@@ -1,219 +1,382 @@
-# Blog Automation
-
-An AI content agent that turns topics from a Google Sheet into full blog posts and social media copy, saves each post as a WordPress draft, and publishes it only after someone approves it in Discord.
-
-Text is generated locally with [Ollama](https://ollama.com), so there are no paid AI API costs.
-
-## How it works
-
+<div align="center">
+# 🤖 AI Content & Social Media Agent
+ 
+**From a row in Google Sheets to a live WordPress post, with a human approval step in Discord.**
+ 
+![Python](https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white)
+![Ollama](https://img.shields.io/badge/LLM-Ollama%20(local)-000000?logo=ollama&logoColor=white)
+![WordPress](https://img.shields.io/badge/CMS-WordPress%20REST%20API-21759B?logo=wordpress&logoColor=white)
+![Discord](https://img.shields.io/badge/approval-Discord%20bot-5865F2?logo=discord&logoColor=white)
+![Google Sheets](https://img.shields.io/badge/data-Google%20Sheets-34A853?logo=googlesheets&logoColor=white)
+![Pydantic](https://img.shields.io/badge/validation-Pydantic%20v2-E92063?logo=pydantic&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-yellow)
+ 
+</div>
+---
+ 
+A Python automation pipeline that reads blog topics from Google Sheets and uses a local **Ollama** model to write an SEO-ready article plus **LinkedIn, X and Instagram** posts. It saves the article as a **WordPress draft**, logs everything to an audit sheet and sends a **Discord approval card**. One click on **Approve & Publish** makes the post live. If someone clicks **Reject**, or nobody responds within 72 hours, the post stays a draft.
+ 
+## 📑 Table of Contents
+ 
+- [Highlights](#-highlights)
+- [Architecture](#-architecture)
+- [Workflow Stages](#-workflow-stages)
+- [Status Lifecycle](#-status-lifecycle)
+- [Tech Stack](#-tech-stack)
+- [Project Structure](#-project-structure)
+- [Google Sheets Layout](#-google-sheets-layout)
+- [Configuration](#%EF%B8%8F-configuration-env)
+- [Installation](#-installation)
+- [Usage](#-usage)
+- [Reliability & Safety](#%EF%B8%8F-reliability--safety)
+- [Generated Output](#-generated-output)
+- [Troubleshooting](#-troubleshooting)
+- [Roadmap](#%EF%B8%8F-roadmap)
+- [Contributing](#-contributing)
+- [License](#-license)
+---
+ 
+## ✨ Highlights
+ 
+- 📊 **Google Sheets is the control panel.** Add a topic row and the agent picks it up.
+- 🤖 **Local AI writing with Ollama.** The default model is `qwen3.5:4b`, so the estimated cost is **$0.00**.
+- 🧱 **Structured output** enforced with Pydantic JSON schemas.
+- 🔁 **Self-healing generation.** Separate retries for empty output, failed JSON validation and articles that are too short.
+- 📝 **800–1,200 word SEO article** in clean HTML, with an SEO title (≤60 chars) and meta description (≤155 chars).
+- 📣 **Social posts for LinkedIn, X and Instagram.** X posts are trimmed to ≤280 chars, and template posts are used if generation fails.
+- 🗂️ **WordPress drafts** created through the REST API using Application Passwords.
+- 🧾 **Full audit trail** in an `Audit_Log` worksheet, which is created automatically.
+- ✅ **One-click Discord approval** with an approver allow-list.
+- ⏳ **Auto-expiry.** Drafts nobody reviews expire after 72 hours (configurable).
+- 🔒 **Run lock.** A lock file prevents overlapping scheduled runs.
+- ⏰ **Built-in scheduler** that runs daily, at an interval, or once.
+---
+ 
+## 🏗 Architecture
+ 
+```mermaid
+flowchart LR
+    A[📊 Google Sheets<br/>topic rows] --> B[🐍 runner.py<br/>scheduler + lock]
+    B --> C[🧠 content_generator.py<br/>Ollama + Pydantic]
+    C --> D[📝 wp_publisher.py<br/>WordPress DRAFT]
+    C --> E[🧾 sheets_client.py<br/>Audit_Log: PENDING]
+    D --> F{💬 Discord Approval Bot}
+    F -- Approve & Publish --> G[🚀 Publish LIVE<br/>status: PUBLISHED]
+    F -- Reject --> H[📄 Stays a WordPress draft<br/>status: REJECTED]
+    E -. 72h timeout .-> I[⏳ Stays a draft<br/>status: EXPIRED]
 ```
-Google Sheet (topics)
-        │
-        ▼
-  runner.py ──► Ollama: blog post + SEO title + meta description
-        │                + LinkedIn / X / Instagram copy
-        ▼
-  WordPress draft (REST API)
-        │
-        ▼
-  Audit_Log tab (status: PENDING) ──► Discord message with
-        │                              [Approve & Publish] [Reject]
-        ▼
-  discord_approval_bot.py
-     ├─ Approve → publishes the WordPress post, sheet status → PUBLISHED
-     ├─ Reject  → leaves it as a draft,         sheet status → REJECTED
-     └─ No action within 72h →                  sheet status → EXPIRED
+ 
+---
+ 
+## 🔄 Workflow Stages
+ 
+| # | Stage | Component | What happens |
+|---|-------|-----------|--------------|
+| 1 | **Trigger** | Google Sheets | Each row holds a topic, audience, tone and an optional source URL. Rows whose status is empty, `PENDING` or `ERROR` are picked up, so failed rows are retried automatically. |
+| 2 | **Automated Execution** | `runner.py` | Loads `.env`, takes a run lock and expires stale approvals. It then marks each eligible row `PROCESSING` and runs it through the pipeline. |
+| 3 | **Content Generation** | `content_generator.py` | Calls Ollama with a Pydantic JSON schema to write the title, SEO title, meta description, HTML article and three social posts. It retries on empty output, invalid JSON and articles that are too short. |
+| 4 | **Drafting & Logging** | `wp_publisher.py` + `sheets_client.py` | Creates a WordPress draft and writes a `PENDING` audit record with a unique ID (`apr_xxxxxxxxxx`). It then saves the content back to the sheet as `PENDING_APPROVAL`. |
+| 5 | **Approval** | `discord_approval_bot.py` | Posts an embed showing the title, preview URL, SEO fields and AI cost, with **Approve & Publish** / **Reject** buttons. Only allow-listed users can act. |
+| 6 | **Publishing & Status Update** | `wp_publisher.py` + `sheets_client.py` | **Approve** publishes the post, saves the live URL and marks the row `PUBLISHED`. **Reject** or a timeout keeps the post as a draft and marks it `REJECTED` or `EXPIRED`. |
+ 
+---
+ 
+## 🚦 Status Lifecycle
+ 
+**Main sheet**
+ 
 ```
-
-1. The runner reads every row in the worksheet whose status is empty, `PENDING` or `ERROR`.
-2. For each row, Ollama writes an 800–1,200 word HTML article, an SEO title (60 characters or fewer) and a meta description (155 characters or fewer). Then it writes a LinkedIn post, an X post and an Instagram caption. The output is checked against Pydantic schemas, and the runner retries when the output is invalid or too short.
-3. The article is saved as a WordPress draft.
-4. An approval record goes into the `Audit_Log` tab, and an approval request with buttons is posted to a Discord channel.
-5. The generated title, preview URL and social posts are written back to the sheet, and the row's status becomes `PENDING_APPROVAL`.
-6. The Discord bot handles button clicks, publishes approved posts, and marks requests nobody has acted on as expired.
-
-## Project structure
-
+'' | PENDING | ERROR  →  PROCESSING  →  PENDING_APPROVAL  →  PUBLISHED | REJECTED | EXPIRED
 ```
-src/
-├── runner.py                # Entry point: scheduler and batch processing
-├── content_generator.py     # Ollama prompts, Pydantic schemas, retries
-├── wp_publisher.py          # WordPress REST API: create drafts, publish
-├── sheets_client.py         # Google Sheets I/O and the Audit_Log table
-└── discord_approval_bot.py  # Discord approval buttons and expiry loop
+ 
+| Status | Meaning |
+|--------|---------|
+| `''` / `PENDING` | Ready to be processed |
+| `PROCESSING` | Currently being generated |
+| `PENDING_APPROVAL` | WordPress draft created, waiting for a Discord decision |
+| `PUBLISHED` | Approved; column **F** holds the live URL |
+| `REJECTED` | Rejected in Discord; post kept as a draft |
+| `EXPIRED` | No decision within the timeout; post kept as a draft |
+| `ERROR` | Something failed; message in column **J**; retried on the next run |
+ 
+**Audit log:** `PENDING → APPROVED | REJECTED | EXPIRED`. The `decided_by` column records the Discord user, or `SYSTEM_TIMEOUT` for expired drafts. All timestamps are UTC ISO-8601.
+ 
+---
+ 
+## 🧰 Tech Stack
+ 
+| Layer | Technology |
+|-------|------------|
+| Runtime | Python 3.10+ |
+| LLM | Ollama (local): `qwen3.5:4b` by default |
+| Validation | `pydantic` 2.10.3 |
+| Google Sheets | `gspread` 6.1.2 + `google-auth` 2.36.0 (service account) |
+| CMS | WordPress REST API via `requests` 2.32.3 |
+| Approval | `discord.py` (buttons + embeds) |
+| Scheduler | `schedule` 1.2.2 |
+ 
+---
+ 
+## 📁 Project Structure
+ 
+> The scripts load `.env` from the folder **one level above them**, so keep them in a subfolder such as `src/`.
+ 
 ```
-
-## Requirements
-
-- Python 3.10+
-- [Ollama](https://ollama.com) running locally, with a model pulled (default: `qwen3.5:4b`)
-- A Google Cloud service account with the Sheets and Drive APIs enabled
-- A WordPress site with the REST API enabled and an [Application Password](https://make.wordpress.org/core/2020/11/05/application-passwords-integration-guide/)
-- A Discord bot added to your server
-
-## Setup
-
-### 1. Clone and install
-
-```bash
-git clone <repo-url>
-cd Blog_Automation
-python -m venv .venv
-# Windows
-.venv\Scripts\activate
-# macOS / Linux
-source .venv/bin/activate
-
-pip install -r requirements.txt
-pip install discord.py
+ai-content-agent/
+├── .env                        # your secrets and settings (never commit)
+├── credentials.json            # Google service-account key (never commit)
+├── requirements.txt
+├── logs/
+│   └── agent.lock              # created during a run
+└── src/
+    ├── runner.py               # entry point, scheduler, batch loop
+    ├── content_generator.py    # Ollama + Pydantic content generation
+    ├── wp_publisher.py         # WordPress draft + publish
+    ├── sheets_client.py        # Sheets read/write, audit log, expiry
+    └── discord_approval_bot.py # approval embed, buttons, expiry loop
 ```
-
-### 2. Pull an Ollama model
-
-```bash
-ollama pull qwen3.5:4b
-```
-
-### 3. Google Sheets
-
-1. Create a service account in Google Cloud, download its JSON key, and save it in the project root as `service_account.json`.
-2. Share your Google Sheet with the service account's email address and give it **Editor** access.
-3. Put a header row in the main worksheet, using these columns:
-
-| Column | Field | Filled by |
-|---|---|---|
-| A | Topic | You |
-| B | Audience (default: `creators`) | You |
-| C | Tone (default: `Practical and clear`) | You |
-| D | Status | Agent |
-| E | Blog title | Agent |
-| F | WordPress URL (preview, or live once published) | Agent |
-| G | LinkedIn post | Agent |
-| H | X post | Agent |
-| I | Instagram caption | Agent |
-| J | Error message | Agent |
-| K | Source social post URL (optional) | You |
-
-The `Audit_Log` tab is created automatically the first time the agent runs.
-
-### 4. Discord bot
-
-1. Create an application and a bot in the [Discord Developer Portal](https://discord.com/developers/applications), and copy the bot token.
-2. Invite the bot to your server with permission to send messages, embed links and read message history in the approval channel.
-3. Turn on Developer Mode in Discord, then copy the approval channel ID and the user IDs of the people allowed to approve.
-
-### 5. Environment variables
-
-Create a `.env` file in the project root. It is listed in `.gitignore`, so it won't be committed.
-
-```ini
+ 
+---
+ 
+## 📊 Google Sheets Layout
+ 
+### Main worksheet (default: `Sheet1`, header in row 1)
+ 
+| Col | Field | Filled by | Default |
+|-----|-------|-----------|---------|
+| A | Topic | **You** (required) | — |
+| B | Audience | **You** | `creators` |
+| C | Tone | **You** | `Practical and clear` |
+| D | Status | Agent | — |
+| E | Blog Title | Agent | — |
+| F | WordPress URL (preview → live) | Agent | — |
+| G | LinkedIn Post | Agent | — |
+| H | X Post | Agent | — |
+| I | Instagram Caption | Agent | — |
+| J | Error Message | Agent | — |
+| K | Source Social Post URL | **You** | `N/A` |
+ 
+### Audit worksheet (default: `Audit_Log`, created automatically)
+ 
+`approval_id` · `sheet_row` · `wp_post_id` · `blog_title` · `source_url` · `preview_url` · `seo_title` · `meta_description` · `ai_cost` · `status` · `decided_by` · `decided_at` · `created_at`
+ 
+> 🔑 Share the spreadsheet with your service account's email address as an **Editor**.
+ 
+---
+ 
+## ⚙️ Configuration (`.env`)
+ 
+The agent loads `.env` at startup and again before each batch. Values in it **override** existing environment variables, and surrounding quotes are stripped.
+ 
+<details>
+<summary><b>📋 Full variable reference</b></summary>
+#### Google Sheets
+| Variable | Required | Default | Notes |
+|----------|:-------:|---------|-------|
+| `GOOGLE_CREDS_FILE` | ✅ | — | Service-account JSON; relative paths resolve from the project root |
+| `GOOGLE_SHEET_ID` | ✅ | — | ID from the spreadsheet URL |
+| `GOOGLE_WORKSHEET_NAME` | | `Sheet1` | |
+| `GOOGLE_AUDIT_WORKSHEET_NAME` | | `Audit_Log` | |
+ 
+#### WordPress
+| Variable | Required | Default | Notes |
+|----------|:-------:|---------|-------|
+| `WP_SITE_URL` | ✅ | — | `https://` added if missing |
+| `WP_USERNAME` | ✅ | — | |
+| `WP_APP_PASSWORD` | ✅ | — | Application Password; spaces removed automatically |
+| `WP_POST_STATUS` | | `draft` | `draft` / `pending` / `private` / `publish` |
+ 
+#### Ollama
+| Variable | Default |
+|----------|---------|
+| `OLLAMA_MODEL` | `qwen3.5:4b` |
+| `OLLAMA_NUM_CTX` | `8192` |
+| `OLLAMA_BLOG_NUM_PREDICT` | `8192` |
+| `OLLAMA_SOCIAL_NUM_PREDICT` | `2048` |
+| `OLLAMA_TEMPERATURE` | `0.45` |
+| `OLLAMA_MIN_BLOG_WORDS` | `400` |
+| `ESTIMATED_AI_COST` | `$0.00 (Local Ollama)` |
+ 
+#### Discord
+| Variable | Required | Default | Notes |
+|----------|:-------:|---------|-------|
+| `DISCORD_BOT_TOKEN` | ✅ | — | |
+| `DISCORD_APPROVAL_CHANNEL_ID` | ✅ | — | Numeric channel ID |
+| `DISCORD_APPROVER_IDS` | | *(empty)* | Comma-separated user IDs. **If empty, anyone in the channel can approve.** |
+| `DISCORD_APPROVAL_TIMEOUT_HOURS` | | `72` | |
+ 
+#### Runner
+| Variable | Default |
+|----------|---------|
+| `LOCK_FILE_PATH` | `logs/agent.lock` |
+ 
+</details>
+### Example `.env`
+ 
+```env
 # Google Sheets
+GOOGLE_CREDS_FILE=credentials.json
 GOOGLE_SHEET_ID=your_sheet_id
 GOOGLE_WORKSHEET_NAME=Sheet1
 GOOGLE_AUDIT_WORKSHEET_NAME=Audit_Log
-GOOGLE_CREDS_FILE=service_account.json
-
-# Ollama
-OLLAMA_MODEL=qwen3.5:4b
-OLLAMA_NUM_CTX=8192
-OLLAMA_TEMPERATURE=0.45
-
+ 
 # WordPress
-WP_SITE_URL=https://your-site.com
-WP_USERNAME=your_username
+WP_SITE_URL=https://yourblog.com
+WP_USERNAME=admin
 WP_APP_PASSWORD=xxxx xxxx xxxx xxxx xxxx xxxx
 WP_POST_STATUS=draft
-
+ 
+# Ollama
+OLLAMA_MODEL=qwen3.5:4b
+OLLAMA_TEMPERATURE=0.45
+OLLAMA_MIN_BLOG_WORDS=400
+ 
 # Discord
 DISCORD_BOT_TOKEN=your_bot_token
 DISCORD_APPROVAL_CHANNEL_ID=123456789012345678
-DISCORD_APPROVER_IDS=111111111111111111,222222222222222222
+DISCORD_APPROVER_IDS=123456789012345678
 DISCORD_APPROVAL_TIMEOUT_HOURS=72
-
-# Runtime
-LOCK_FILE_PATH=logs/agent.lock
 ```
-
-<details>
-<summary>All configuration options</summary>
-
-| Variable | Default | Description |
-|---|---|---|
-| `GOOGLE_SHEET_ID` | (required) | ID of the Google Sheet, taken from its URL |
-| `GOOGLE_WORKSHEET_NAME` | `Sheet1` | Tab that holds the topics |
-| `GOOGLE_AUDIT_WORKSHEET_NAME` | `Audit_Log` | Tab that holds approval records |
-| `GOOGLE_CREDS_FILE` | (required) | Path to the service account JSON, absolute or relative to the project root |
-| `OLLAMA_MODEL` | `qwen3.5:4b` | Ollama model to use |
-| `OLLAMA_NUM_CTX` | `8192` | Context window size |
-| `OLLAMA_TEMPERATURE` | `0.45` | Sampling temperature |
-| `OLLAMA_BLOG_NUM_PREDICT` | `8192` | Maximum tokens for the blog |
-| `OLLAMA_SOCIAL_NUM_PREDICT` | `2048` | Maximum tokens for the social posts |
-| `OLLAMA_MIN_BLOG_WORDS` | `400` | Minimum word count before a post is rejected |
-| `ESTIMATED_AI_COST` | `$0.00 (Local Ollama)` | Cost label shown in the Discord message |
-| `WP_SITE_URL` | (required) | WordPress site URL |
-| `WP_USERNAME` | (required) | WordPress username |
-| `WP_APP_PASSWORD` | (required) | WordPress Application Password |
-| `WP_POST_STATUS` | `draft` | Status for new posts: `draft`, `pending`, `private` or `publish` |
-| `DISCORD_BOT_TOKEN` | (required) | Discord bot token |
-| `DISCORD_APPROVAL_CHANNEL_ID` | (required) | Channel where approval requests are posted |
-| `DISCORD_APPROVER_IDS` | (empty: anyone can approve) | Comma-separated user IDs allowed to approve or reject |
-| `DISCORD_APPROVAL_TIMEOUT_HOURS` | `72` | Hours before a pending approval expires |
-| `LOCK_FILE_PATH` | `logs/agent.lock` | Lock file that stops runs from overlapping |
-
-</details>
-
-## Usage
-
-Run both processes from the `src/` directory.
-
-**1. Start the Discord approval bot.** Keep it running so it can handle button clicks:
-
+ 
+---
+ 
+## 📦 Installation
+ 
+### Prerequisites
+ 
+- Python **3.10+**
+- [Ollama](https://ollama.com) installed and running locally
+- A WordPress site with the REST API enabled and an **Application Password**
+- A Google Cloud **service account** with the Sheets and Drive APIs enabled
+- A **Discord bot** in your server with permission to send messages and embeds
+### Setup
+ 
 ```bash
-cd src
-python discord_approval_bot.py
+# 1. Clone
+git clone https://github.com/<your-username>/ai-content-agent.git
+cd ai-content-agent
+ 
+# 2. Virtual environment
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+ 
+# 3. Dependencies
+pip install -r requirements.txt discord.py
+ 
+# 4. Pull the model
+ollama pull qwen3.5:4b
 ```
-
-**2. Run the content agent:**
-
+ 
+5. Put `credentials.json` in the project root and share your sheet with the service-account email.
+6. Create `.env` from the example above and fill in your values.
+---
+ 
+## 🚀 Usage
+ 
+> **Start the Discord bot first** so button clicks are handled, then start the runner.
+ 
 ```bash
-cd src
-
-# Process all pending rows once, then exit
-python runner.py --once
-
-# Run every day at 09:00 (the default)
-python runner.py --mode daily --daily-time 09:00
-
-# Run every 30 minutes, starting with an immediate run
-python runner.py --mode interval --interval-minutes 30 --run-on-start
+# Discord approval bot (handles buttons and expires stale drafts every 15 minutes)
+python src/discord_approval_bot.py
+ 
+# Process the sheet once and exit
+python src/runner.py --once
+ 
+# Run every day at 09:00 (default)
+python src/runner.py --mode daily --daily-time 09:00
+ 
+# Run every 30 minutes, starting immediately
+python src/runner.py --mode interval --interval-minutes 30 --run-on-start
 ```
-
-| Flag | Default | Description |
-|---|---|---|
-| `--once` | off | Run one batch, then exit |
-| `--mode` | `daily` | `daily` or `interval` |
-| `--daily-time` | `09:00` | Time of day for daily mode, in 24-hour HH:MM |
-| `--interval-minutes` | `30` | Minutes between runs in interval mode |
-| `--run-on-start` | off | Also run a batch as soon as the scheduler starts |
-
-## Row status lifecycle
-
-```
-(empty) / PENDING ──► PROCESSING ──► PENDING_APPROVAL ──┬──► PUBLISHED
-                           │                            ├──► REJECTED
-                           ▼                            └──► EXPIRED
-                         ERROR  (picked up again on the next run)
-```
-
-## Reliability
-
-- **Run lock:** a lock file stops two batches from running at the same time.
-- **Retries:** Google Sheets calls are retried when the network fails, and Ollama calls are retried when the output is empty, invalid or too short.
-- **Errors are contained:** a failure on one row is written to that row's column J, and the batch moves on to the next row.
-- **No double decisions:** an approval record can only move out of `PENDING` once, so clicking a button twice has no effect.
-- **Buttons survive restarts:** each button's ID includes its approval ID, so buttons on older messages still work after the bot restarts.
-
-## Security
-
-Never commit `.env`, `service_account.json` or other credential files. `.gitignore` already excludes them. If a secret is ever committed by mistake, rotate it straight away.
-
+ 
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--once` | Run one batch immediately and exit | — |
+| `--mode` | `daily` or `interval` | `daily` |
+| `--daily-time` | `HH:MM`, 24-hour | `09:00` |
+| `--interval-minutes` | Minutes between runs in interval mode | `30` |
+| `--run-on-start` | Run one batch before the schedule starts | — |
+ 
+---
+ 
+## 🛡️ Reliability & Safety
+ 
+**Content generation**
+- Empty response → retried with a larger token budget, higher temperature and plain JSON mode.
+- Invalid JSON or schema mismatch → retried with a stricter "output only valid JSON" prompt.
+- Article too short → retried with an instruction to write 5+ sections; fails with a clear error if it's still too short.
+- Social generation empty → template fallback posts are used.
+- HTML is stripped from SEO fields and social posts, and the X post is trimmed to 280 characters.
+**Infrastructure**
+- **Google Sheets:** network errors are retried 3 times with linear backoff (0.8s × attempt).
+- **WordPress:** 45-second request timeout, with clear errors that include the endpoint and a response excerpt.
+- **Concurrency:** a lock file stops a run from starting while another is active.
+- **Error isolation:** a failed row is marked `ERROR` with its message, other rows continue, and the failed row is retried next run.
+**Approvals**
+- Approver allow-list via `DISCORD_APPROVER_IDS`.
+- Status is re-checked before every action, so double clicks and late clicks are ignored.
+- Stable button IDs keep the buttons working after the bot restarts.
+- Drafts expire automatically after `DISCORD_APPROVAL_TIMEOUT_HOURS`.
+---
+ 
+## 📝 Generated Output
+ 
+| Field | Format |
+|-------|--------|
+| `blog_title` | Compelling, specific title |
+| `seo_title` | ≤ 60 characters |
+| `meta_description` | ≤ 155 characters |
+| `blog_html` | 800–1,200 words; `<h2>`, `<h3>`, `<p>`, `<ul>`, `<ol>`, `<li>` (no `<h1>`) |
+| `linkedin_post` | Emoji hook, ✅ bullets, 👇 CTA, 4–5 hashtags |
+| `x_post` | Question hook, 1️⃣ 2️⃣ 3️⃣ points, 🧵 CTA, ≤ 280 chars |
+| `instagram_caption` | ✍️✨ hook, ✅/❌ bullets, question CTA, 6–8 hashtags |
+| `estimated_ai_cost` | Shown in the Discord approval card |
+ 
+---
+ 
+## 🔧 Troubleshooting
+ 
+| Problem | Fix |
+|---------|-----|
+| `Skipping scheduled run: Another agent run is active` | A previous run crashed and left `logs/agent.lock`. Delete it if no run is active. |
+| WordPress `HTTP 401` / `403` | Check `WP_USERNAME` and `WP_APP_PASSWORD`, and make sure a security plugin isn't blocking the REST API. |
+| `SpreadsheetNotFound` / permission error | Share the sheet with the service-account email as an Editor and check `GOOGLE_SHEET_ID`. |
+| `Generated blog_html too short` | Use a larger model, raise `OLLAMA_BLOG_NUM_PREDICT`, or lower `OLLAMA_MIN_BLOG_WORDS`. |
+| Discord buttons do nothing | Make sure `discord_approval_bot.py` is running and your user ID is in `DISCORD_APPROVER_IDS`. |
+| `DISCORD_APPROVAL_CHANNEL_ID must be numeric` | Enable Developer Mode in Discord, right-click the channel and choose **Copy Channel ID**. |
+ 
+---
+ 
+## 🗺️ Roadmap
+ 
+- [ ] **OpenRouter API** as an automatic fallback when Ollama fails
+- [ ] Push `seo_title` / `meta_description` to Yoast or Rank Math
+- [ ] Auto-post approved social content to LinkedIn, X and Instagram
+- [ ] Featured-image generation
+- [ ] Docker Compose setup for the runner, bot and Ollama
+---
+ 
+## 🤝 Contributing
+ 
+1. Fork the repository
+2. Create a branch: `git checkout -b feature/my-feature`
+3. Commit: `git commit -m "Add my feature"`
+4. Push: `git push origin feature/my-feature`
+5. Open a pull request
+> ⚠️ **Never commit** `.env`, `credentials.json` or any tokens. Add them to `.gitignore`.
+ 
+---
+ 
+## 📄 License
+ 
+Released under the **MIT License**. See [`LICENSE`](LICENSE) for details.
+ 
+---
+ 
+<div align="center">
+**Built by [&lt;Your Name&gt;](https://github.com/<your-username>)** · Engineer
+ 
+⭐ If this project helps you, consider giving it a star!
+ 
+</div>
+ 
