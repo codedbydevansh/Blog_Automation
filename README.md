@@ -366,17 +366,3 @@ python src/runner.py --mode interval --interval-minutes 30 --run-on-start
 > ⚠️ **Never commit** `.env`, `credentials.json` or any tokens. Add them to `.gitignore`.
  
 ---
- 
-## 📄 License
- 
-Released under the **MIT License**. See [`LICENSE`](LICENSE) for details.
- 
----
- 
-<div align="center">
-**Built by [&lt;Your Name&gt;](https://github.com/<your-username>)** · Engineer
- 
-⭐ If this project helps you, consider giving it a star!
- 
-</div>
- 
