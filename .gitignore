@@ -1,0 +1,44 @@
+# --- Secrets & credentials (never commit) ---
+.env
+.env.*
+!.env.example
+service_account.json
+*service_account*.json
+credentials*.json
+token*.json
+*.pem
+*.key
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+ENV/
+
+# --- Logs & runtime output ---
+logs/
+*.log
+
+# --- Editor / IDE ---
+.vscode/
+.idea/
+*.swp
+
+# --- OS files ---
+.DS_Store
+Thumbs.db
+desktop.ini
