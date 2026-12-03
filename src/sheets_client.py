@@ -35,9 +35,11 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _ENV_PATH = _PROJECT_ROOT / ".env"
 _load_env_override(_ENV_PATH)
 
+# Sheets-only: open_by_key and all worksheet calls use the Sheets API.
+# Do not add the Drive scope; it grants access to every file shared with
+# the service account.
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
 ]
 
 AUDIT_HEADERS = [
