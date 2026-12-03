@@ -202,7 +202,7 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 |----------|:-------:|---------|-------|
 | `DISCORD_BOT_TOKEN` | ✅ | — | |
 | `DISCORD_APPROVAL_CHANNEL_ID` | ✅ | — | Numeric channel ID |
-| `DISCORD_APPROVER_IDS` | | *(empty)* | Comma-separated user IDs. **If empty, anyone in the channel can approve.** |
+| `DISCORD_APPROVER_IDS` | ✅ | — | Comma-separated user IDs allowed to approve or reject. **If empty, every click is refused.** Clicks from any channel other than `DISCORD_APPROVAL_CHANNEL_ID` are also refused. |
 | `DISCORD_APPROVAL_TIMEOUT_HOURS` | | `72` | |
  
 #### Runner
@@ -261,7 +261,7 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
  
 # 3. Dependencies
-pip install -r requirements.txt discord.py
+pip install -r requirements.txt
  
 # 4. Pull the model
 ollama pull qwen3.5:4b

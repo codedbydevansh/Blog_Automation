@@ -130,6 +130,7 @@ def run_batch() -> None:
                     )
                     send_discord_approval_request(
                         approval_id=approval_id,
+                        wp_post_id=draft["post_id"],
                         blog_title=pkg.blog_title,
                         source_url=source_url,
                         preview_url=draft["preview_url"],
