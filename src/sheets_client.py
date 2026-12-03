@@ -217,6 +217,23 @@ def get_audit_record(approval_id: str) -> tuple[int, dict[str, str]] | None:
     return None
 
 
+def list_audit_records() -> list[dict[str, str]]:
+    ws = get_audit_worksheet()
+    rows = _retry_sheets(lambda: ws.get_all_values())
+    if len(rows) <= 1:
+        return []
+    headers = rows[0]
+    return [
+        {headers[c]: (raw[c] if c < len(raw) else "") for c in range(len(headers))}
+        for raw in rows[1:]
+    ]
+
+
+def _set_cell_raw(ws: Worksheet, a1: str, value: str) -> None:
+    # RAW so a value can never be interpreted as a formula.
+    _retry_sheets(lambda: ws.update(range_name=a1, values=[[value]]))
+
+
 def finalize_audit_status(
     approval_id: str,
     status: str,
@@ -244,11 +261,11 @@ def finalize_audit_status(
         try:
             main_ws = get_worksheet()
             if status == "APPROVED":
-                _retry_sheets(lambda: main_ws.update_acell(f"D{sheet_row}", "PUBLISHED"))
+                _set_cell_raw(main_ws, f"D{sheet_row}", "PUBLISHED")
                 if published_url:
-                    _retry_sheets(lambda: main_ws.update_acell(f"F{sheet_row}", published_url))
+                    _set_cell_raw(main_ws, f"F{sheet_row}", published_url)
             elif status in {"REJECTED", "EXPIRED"}:
-                _retry_sheets(lambda: main_ws.update_acell(f"D{sheet_row}", status))
+                _set_cell_raw(main_ws, f"D{sheet_row}", status)
         except Exception as exc:
             logger.warning(
                 "Audit status %s recorded for %s, but updating main sheet row %d failed: %s",
@@ -294,7 +311,7 @@ def expire_stale_approvals(max_age_hours: float = 72.0) -> list[dict[str, str]]:
             if sheet_row >= 2:
                 try:
                     main_ws = get_worksheet()
-                    _retry_sheets(lambda: main_ws.update_acell(f"D{sheet_row}", "EXPIRED"))
+                    _set_cell_raw(main_ws, f"D{sheet_row}", "EXPIRED")
                 except Exception as exc:
                     logger.warning(
                         "Audit record %s expired, but updating main sheet row %d failed: %s",
