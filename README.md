@@ -245,7 +245,7 @@ DISCORD_APPROVAL_TIMEOUT_HOURS=72
 - Python **3.10+**
 - [Ollama](https://ollama.com) installed and running locally
 - A WordPress site with the REST API enabled and an **Application Password**
-- A Google Cloud **service account** with the Sheets and Drive APIs enabled
+- A Google Cloud **service account** with the Google Sheets API enabled
 - A **Discord bot** in your server with permission to send messages and embeds
 ### Setup
  
