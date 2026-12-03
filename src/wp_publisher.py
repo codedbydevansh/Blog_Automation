@@ -1,4 +1,7 @@
 import os
+import re
+from html import unescape
+from urllib.parse import urlsplit
 
 import nh3
 import requests
@@ -20,6 +23,19 @@ def sanitize_post_html(html: str) -> str:
         url_schemes=_ALLOWED_URL_SCHEMES,
         link_rel="noopener noreferrer nofollow",
     ).strip()
+
+
+_HREF_RE = re.compile(r'<a\b[^>]*\bhref="([^"]*)"', re.IGNORECASE)
+
+
+def external_link_domains(html: str) -> list[str]:
+    """Distinct link hosts in the sanitised article, for the approver to review."""
+    hosts: list[str] = []
+    for href in _HREF_RE.findall(sanitize_post_html(html)):
+        host = urlsplit(unescape(href)).hostname or ""
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
 
 
 def sanitize_post_title(title: str) -> str:
