@@ -201,6 +201,8 @@ class ApprovalView(discord.ui.View):
             return
 
         wp_post_id = self.wp_post_id
+        if wp_post_id is None:  # already refused by _validate_and_lock; narrows the type
+            return
         blog_title = rec.get("blog_title") or f"Post #{wp_post_id}"
         actor = f"{interaction.user} ({interaction.user.id})"
 
