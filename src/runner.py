@@ -48,19 +48,61 @@ logger = logging.getLogger("content-agent")
 RETRYABLE_STATUSES = {"", "PENDING", "ERROR"}
 
 
+# Byte range locked on Windows. It sits past the PID text so the holder can
+# still rewrite the file contents while holding the lock.
+_WIN_LOCK_OFFSET = 1 << 20
+
+
+def _try_lock(fd: int) -> None:
+    """Take an exclusive, non-blocking OS lock on fd; raise OSError if held."""
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 @contextmanager
 def run_lock(lock_path: str):
-    os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
-    if os.path.exists(lock_path):
-        raise RuntimeError(f"Another agent run is active (lock exists: {lock_path})")
+    """Single-instance guard using an OS file lock.
 
-    with open(lock_path, "w", encoding="utf-8") as f:
-        f.write(str(os.getpid()))
+    Acquisition is atomic, and the OS releases the lock when the process
+    exits (including crashes), so a leftover lock file never blocks later
+    runs. The file itself is left in place; only the lock matters.
+    """
+    os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
-        yield
+        try:
+            _try_lock(fd)
+        except OSError:
+            raise RuntimeError(f"Another agent run is active (lock held: {lock_path})") from None
+        try:
+            # Informational only: which process holds the lock.
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+            yield
+        finally:
+            _unlock(fd)
     finally:
-        if os.path.exists(lock_path):
-            os.remove(lock_path)
+        os.close(fd)
 
 
 def _safe_mark_error(worksheet, row_idx: int, message: str) -> None:
