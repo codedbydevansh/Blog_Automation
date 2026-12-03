@@ -10,7 +10,7 @@ from sheets_client import (
     finalize_audit_status,
     get_audit_record,
 )
-from wp_publisher import publish_wordpress_post_by_id
+from wp_publisher import publish_wordpress_post_by_id, revert_wordpress_post_to_draft
 
 
 def _load_env_override(env_path: Path) -> None:
@@ -33,6 +33,11 @@ _ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 _load_env_override(_ENV_PATH)
 
 logger = logging.getLogger("discord-approver")
+
+# Serialises every Audit_Log state change made by this bot process (approve,
+# reject, expiry) so the check-PENDING -> act -> finalize sequence cannot
+# interleave with another decision on the same record.
+_decision_lock = asyncio.Lock()
 
 
 def _allowed_user_ids() -> set[int]:
@@ -201,17 +206,30 @@ class ApprovalView(discord.ui.View):
 
         try:
             published_url = await asyncio.to_thread(publish_wordpress_post_by_id, wp_post_id)
-            updated = await asyncio.to_thread(
-                finalize_audit_status,
-                self.approval_id,
-                "APPROVED",
-                actor,
-                published_url,
-            )
+            try:
+                updated = await asyncio.to_thread(
+                    finalize_audit_status,
+                    self.approval_id,
+                    "APPROVED",
+                    actor,
+                    published_url,
+                )
+            except Exception:
+                logger.exception(
+                    "Post %s published but Audit_Log update failed for %s",
+                    wp_post_id, self.approval_id,
+                )
+                updated = False
             if not updated:
+                # The post went live but the audit record could not be marked
+                # APPROVED (another decision won, or Sheets failed). Put the post
+                # back to draft so WordPress matches the audit log.
+                reverted = await self._revert_to_draft(wp_post_id)
                 await _safe_followup_send(
                     interaction,
-                    "Already processed by another action.",
+                    "Could not record the approval in the Audit_Log (already decided, or Sheets error). "
+                    + ("The post was returned to draft." if reverted
+                       else f"**Post #{wp_post_id} is still live and could not be reverted — check WordPress.**"),
                     ephemeral=True,
                 )
                 return
@@ -247,6 +265,21 @@ class ApprovalView(discord.ui.View):
                 f"Failed to publish: {exc}",
                 ephemeral=True,
             )
+
+    async def _revert_to_draft(self, wp_post_id: int) -> bool:
+        try:
+            await asyncio.to_thread(revert_wordpress_post_to_draft, wp_post_id)
+            logger.error(
+                "Reverted post %s to draft: approval %s could not be finalized",
+                wp_post_id, self.approval_id,
+            )
+            return True
+        except Exception:
+            logger.critical(
+                "Post %s is LIVE but approval %s was not recorded, and reverting to draft failed",
+                wp_post_id, self.approval_id, exc_info=True,
+            )
+            return False
 
     async def _on_reject(self, interaction: discord.Interaction) -> None:
         ok, rec = await self._validate_and_lock(interaction)
@@ -321,10 +354,19 @@ class ApprovalBotClient(discord.Client):
                 approval_id = match.group(2)
                 post_id = int(match.group(3)) if match.group(3) else None
                 view = ApprovalView(approval_id, post_id)
-                if match.group(1) == "approve":
-                    await view._on_approve(interaction)
-                else:
-                    await view._on_reject(interaction)
+                # Acknowledge within Discord's 3-second window before waiting
+                # on the lock, which may be held by a slow publish.
+                if not interaction.response.is_done():
+                    try:
+                        await interaction.response.defer(ephemeral=True)
+                    except discord.NotFound:
+                        logger.warning("Interaction expired before defer for %s", approval_id)
+                        return
+                async with _decision_lock:
+                    if match.group(1) == "approve":
+                        await view._on_approve(interaction)
+                    else:
+                        await view._on_reject(interaction)
                 return
 
     async def _expiry_loop(self) -> None:
@@ -332,7 +374,8 @@ class ApprovalBotClient(discord.Client):
         timeout_hours = float(os.environ.get("DISCORD_APPROVAL_TIMEOUT_HOURS", "72"))
         while not self.is_closed():
             try:
-                await asyncio.to_thread(expire_stale_approvals, timeout_hours)
+                async with _decision_lock:
+                    await asyncio.to_thread(expire_stale_approvals, timeout_hours)
             except Exception:
                 logger.exception("Error while checking 72-hour expirations")
             await asyncio.sleep(900)
