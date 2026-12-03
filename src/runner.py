@@ -37,7 +37,7 @@ from sheets_client import (
     mark_processing,
     read_rows,
 )
-from wp_publisher import create_wordpress_draft
+from wp_publisher import create_wordpress_draft, external_link_domains
 
 logging.basicConfig(
     level=logging.INFO,
@@ -170,6 +170,7 @@ def run_batch() -> None:
                         seo_title=pkg.seo_title,
                         meta_description=pkg.meta_description,
                         ai_cost=pkg.estimated_ai_cost,
+                        link_domains=external_link_domains(pkg.blog_html),
                     )
                     mark_done(
                         worksheet=worksheet,
