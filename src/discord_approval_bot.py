@@ -307,7 +307,7 @@ class ApprovalView(discord.ui.View):
 class ApprovalBotClient(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
-        super().__init__(intents=intents)
+        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self._expiry_task: asyncio.Task | None = None
 
     async def setup_hook(self) -> None:
@@ -347,7 +347,7 @@ async def _send_channel_message(
     token = os.environ["DISCORD_BOT_TOKEN"].strip()
     target_channel_id = _channel_id()
     intents = discord.Intents.default()
-    client = discord.Client(intents=intents)
+    client = discord.Client(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 
     @client.event
     async def on_ready():
