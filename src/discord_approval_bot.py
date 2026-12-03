@@ -1,14 +1,18 @@
 import asyncio
+import json
 import logging
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 import discord
+from discord.utils import escape_markdown
 
 from sheets_client import (
     expire_stale_approvals,
     finalize_audit_status,
     get_audit_record,
+    list_audit_records,
 )
 from wp_publisher import publish_wordpress_post_by_id, revert_wordpress_post_to_draft
 
@@ -29,7 +33,8 @@ def _load_env_override(env_path: Path) -> None:
             os.environ[clean_key] = clean_val
 
 
-_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_ENV_PATH = _PROJECT_ROOT / ".env"
 _load_env_override(_ENV_PATH)
 
 logger = logging.getLogger("discord-approver")
@@ -38,6 +43,90 @@ logger = logging.getLogger("discord-approver")
 # reject, expiry) so the check-PENDING -> act -> finalize sequence cannot
 # interleave with another decision on the same record.
 _decision_lock = asyncio.Lock()
+
+
+# ---------------------------------------------------------------------------
+# Decision ledger
+#
+# Audit_Log lives in a spreadsheet that other people can edit, so its status
+# column cannot be the only record of what was decided: someone could set a
+# REJECTED/EXPIRED row back to PENDING and re-use the old Discord card. The
+# bot therefore keeps its own append-only ledger on local disk and refuses to
+# act on any approval_id it has already decided, whatever the sheet says.
+# All writes happen under _decision_lock.
+# ---------------------------------------------------------------------------
+def _ledger_path() -> Path:
+    raw = os.environ.get("DECISION_LEDGER_PATH", "logs/decisions.jsonl").strip()
+    p = Path(raw)
+    return p if p.is_absolute() else _PROJECT_ROOT / p
+
+
+def _ledger_lookup(approval_id: str) -> dict | None:
+    path = _ledger_path()
+    if not path.exists():
+        return None
+    with path.open(encoding="utf-8") as f:
+        for line in f:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if entry.get("approval_id") == approval_id:
+                return entry
+    return None
+
+
+def _ledger_record(approval_id: str, status: str, actor: str) -> None:
+    path = _ledger_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "approval_id": approval_id,
+        "status": status,
+        "actor": actor,
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _ledger_seed_from_sheet() -> int:
+    """Record every already-decided Audit_Log row the ledger does not know yet."""
+    path = _ledger_path()
+    known: set[str] = set()
+    if path.exists():
+        with path.open(encoding="utf-8") as f:
+            for line in f:
+                try:
+                    known.add(json.loads(line).get("approval_id", ""))
+                except ValueError:
+                    continue
+    added = 0
+    for rec in list_audit_records():
+        aid = rec.get("approval_id", "")
+        status = rec.get("status", "").upper()
+        if aid and status and status != "PENDING" and aid not in known:
+            _ledger_record(aid, status, rec.get("decided_by") or "SEEDED_FROM_SHEET")
+            known.add(aid)
+            added += 1
+    return added
+
+
+def _md(text: str) -> str:
+    """Escape untrusted text (model output, sheet cells) for Discord markdown."""
+    return escape_markdown(text or "", as_needed=False)
+
+
+_PLAIN_URL_RE = re.compile(r"^https?://[^\s<>\[\]()`*_~|]+$")
+
+
+def _safe_url(url: str) -> str:
+    """Show a URL only if it is a plain http(s) URL; otherwise escape it as text."""
+    url = (url or "").strip()
+    if _PLAIN_URL_RE.match(url):
+        return url
+    return _md(url) or "N/A"
 
 
 def _allowed_user_ids() -> set[int]:
@@ -65,18 +154,25 @@ def build_approval_embed(
     seo_title: str,
     meta_description: str,
     ai_cost: str,
+    link_domains: list[str] | None = None,
 ) -> discord.Embed:
     embed = discord.Embed(
         title="✅ Draft Generated — Approval Required",
-        description=f"**{blog_title}**",
+        description=f"**{_md(blog_title)[:4000]}**",
         color=discord.Color.gold(),
     )
-    embed.add_field(name="Blog Title", value=blog_title[:1024], inline=False)
-    embed.add_field(name="Source Social Post URL", value=source_url or "N/A", inline=False)
-    embed.add_field(name="WordPress Preview URL", value=preview_url, inline=False)
-    embed.add_field(name="SEO Title", value=seo_title[:1024], inline=True)
-    embed.add_field(name="Estimated AI Cost", value=ai_cost[:256], inline=True)
-    embed.add_field(name="Meta Description", value=meta_description[:1024], inline=False)
+    embed.add_field(name="Blog Title", value=_md(blog_title)[:1024] or "N/A", inline=False)
+    embed.add_field(name="Source Social Post URL", value=_safe_url(source_url)[:1024], inline=False)
+    embed.add_field(name="WordPress Preview URL", value=_safe_url(preview_url)[:1024], inline=False)
+    embed.add_field(name="SEO Title", value=_md(seo_title)[:1024] or "N/A", inline=True)
+    embed.add_field(name="Estimated AI Cost", value=_md(ai_cost)[:256] or "N/A", inline=True)
+    embed.add_field(name="Meta Description", value=_md(meta_description)[:1024] or "N/A", inline=False)
+    domains = ", ".join(_md(d) for d in (link_domains or []))
+    embed.add_field(
+        name="External Links in Article",
+        value=(domains[:1000] + ("…" if len(domains) > 1000 else "")) if domains else "None",
+        inline=False,
+    )
     embed.set_footer(text=f"Approval ID: {approval_id} • Expires in 72 hours")
     return embed
 
@@ -188,7 +284,22 @@ class ApprovalView(discord.ui.View):
         if current_status != "PENDING":
             await _safe_followup_send(
                 interaction,
-                f"This draft is already **{current_status}** (decided by {rec.get('decided_by') or 'N/A'}). Duplicate action ignored.",
+                f"This draft is already **{_md(current_status)}** (decided by {_md(rec.get('decided_by') or 'N/A')}). Duplicate action ignored.",
+                ephemeral=True,
+            )
+            return False, None
+
+        prior = await asyncio.to_thread(_ledger_lookup, self.approval_id)
+        if prior:
+            logger.error(
+                "Audit_Log shows %s as PENDING but the bot ledger has it %s by %s at %s; "
+                "the sheet was edited. Refusing action.",
+                self.approval_id, prior.get("status"), prior.get("actor"), prior.get("at"),
+            )
+            await _safe_followup_send(
+                interaction,
+                f"This draft was already **{_md(str(prior.get('status')))}** according to the bot's own records. "
+                "The spreadsheet appears to have been edited; nothing was changed.",
                 ephemeral=True,
             )
             return False, None
@@ -236,6 +347,8 @@ class ApprovalView(discord.ui.View):
                 )
                 return
 
+            await asyncio.to_thread(_ledger_record, self.approval_id, "APPROVED", actor)
+
             for child in self.children:
                 if isinstance(child, discord.ui.Button):
                     child.disabled = True
@@ -252,12 +365,12 @@ class ApprovalView(discord.ui.View):
 
             if isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
                 await interaction.channel.send(
-                    f"🚀 **Successfully Published:** **{blog_title}**\nLive URL: {published_url}"
+                    f"🚀 **Successfully Published:** **{_md(blog_title)}**\nLive URL: {_safe_url(published_url)}"
                 )
 
             await _safe_followup_send(
                 interaction,
-                f"Published WordPress post #{wp_post_id}: {published_url}",
+                f"Published WordPress post #{wp_post_id}: {_safe_url(published_url)}",
                 ephemeral=True,
             )
         except Exception as exc:
@@ -306,6 +419,8 @@ class ApprovalView(discord.ui.View):
                 )
                 return
 
+            await asyncio.to_thread(_ledger_record, self.approval_id, "REJECTED", actor)
+
             for child in self.children:
                 if isinstance(child, discord.ui.Button):
                     child.disabled = True
@@ -322,7 +437,7 @@ class ApprovalView(discord.ui.View):
 
             if isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
                 await interaction.channel.send(
-                    f"❌ **Approval Decision (Rejected):** **{blog_title}** by {actor} (kept as draft)."
+                    f"❌ **Approval Decision (Rejected):** **{_md(blog_title)}** by {_md(actor)} (kept as draft)."
                 )
 
             await _safe_followup_send(
@@ -374,10 +489,21 @@ class ApprovalBotClient(discord.Client):
     async def _expiry_loop(self) -> None:
         await self.wait_until_ready()
         timeout_hours = float(os.environ.get("DISCORD_APPROVAL_TIMEOUT_HOURS", "72"))
+        try:
+            async with _decision_lock:
+                added = await asyncio.to_thread(_ledger_seed_from_sheet)
+            if added:
+                logger.info("Seeded decision ledger with %d already-decided approvals", added)
+        except Exception:
+            logger.exception("Could not seed decision ledger from Audit_Log")
         while not self.is_closed():
             try:
                 async with _decision_lock:
-                    await asyncio.to_thread(expire_stale_approvals, timeout_hours)
+                    expired = await asyncio.to_thread(expire_stale_approvals, timeout_hours)
+                    for rec in expired:
+                        aid = rec.get("approval_id", "")
+                        if aid:
+                            await asyncio.to_thread(_ledger_record, aid, "EXPIRED", "SYSTEM_TIMEOUT")
             except Exception:
                 logger.exception("Error while checking 72-hour expirations")
             await asyncio.sleep(900)
@@ -423,6 +549,7 @@ def send_discord_approval_request(
     seo_title: str,
     meta_description: str,
     ai_cost: str,
+    link_domains: list[str] | None = None,
 ) -> None:
     embed = build_approval_embed(
         approval_id=approval_id,
@@ -432,6 +559,7 @@ def send_discord_approval_request(
         seo_title=seo_title,
         meta_description=meta_description,
         ai_cost=ai_cost,
+        link_domains=link_domains,
     )
     view = ApprovalView(approval_id=approval_id, wp_post_id=int(wp_post_id))
     asyncio.run(_send_channel_message(embed=embed, view=view))
