@@ -27,17 +27,14 @@ def _wp_auth_and_url() -> tuple[str, tuple[str, str], dict[str, str]]:
     return site_url, (username, app_password), headers
 
 
-def create_wordpress_draft(title: str, html_content: str, status: str = "draft") -> dict:
+def create_wordpress_draft(title: str, html_content: str) -> dict:
+    # Always a draft: the Discord approval flow is the only path to publishing.
     site_url, auth, headers = _wp_auth_and_url()
-    clean_status = status.strip().lower()
-    if clean_status not in {"draft", "publish", "pending", "private"}:
-        clean_status = "draft"
-
     endpoint = f"{site_url}/wp-json/wp/v2/posts"
     payload = {
         "title": title,
         "content": html_content,
-        "status": clean_status,
+        "status": "draft",
     }
 
     try:
@@ -67,11 +64,17 @@ def create_wordpress_draft(title: str, html_content: str, status: str = "draft")
         ) from exc
 
     post_id = int(data["id"])
+    created_status = data.get("status", "draft")
+    if created_status != "draft":
+        raise RuntimeError(
+            f"WordPress created post {post_id} with status {created_status!r} instead of 'draft'; "
+            "refusing to continue. Check the site for plugins that change post status on create."
+        )
     preview_url = data.get("link") or f"{site_url}/?p={post_id}&preview=true"
     return {
         "post_id": post_id,
         "preview_url": preview_url,
-        "status": data.get("status", clean_status),
+        "status": created_status,
     }
 
 
@@ -106,7 +109,3 @@ def publish_wordpress_post_by_id(post_id: int) -> str:
 def revert_wordpress_post_to_draft(post_id: int) -> None:
     _set_wordpress_post_status(post_id, "draft")
 
-
-def publish_wordpress_post(title: str, html_content: str, status: str = "draft") -> str:
-    created = create_wordpress_draft(title=title, html_content=html_content, status=status)
-    return created["preview_url"]

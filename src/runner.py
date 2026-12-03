@@ -73,7 +73,6 @@ def _safe_mark_error(worksheet, row_idx: int, message: str) -> None:
 def run_batch() -> None:
     _load_env_override(_ENV_PATH)
     lock_path = os.environ.get("LOCK_FILE_PATH", "logs/agent.lock")
-    wp_status = os.environ.get("WP_POST_STATUS", "draft")
 
     try:
         with run_lock(lock_path):
@@ -107,7 +106,6 @@ def run_batch() -> None:
                     draft = create_wordpress_draft(
                         title=pkg.blog_title,
                         html_content=pkg.blog_html,
-                        status=wp_status,
                     )
                     approval_id = f"apr_{uuid.uuid4().hex[:10]}"
                     create_audit_pending(
