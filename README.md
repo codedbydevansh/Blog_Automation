@@ -181,7 +181,7 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 #### WordPress
 | Variable | Required | Default | Notes |
 |----------|:-------:|---------|-------|
-| `WP_SITE_URL` | ✅ | — | `https://` added if missing |
+| `WP_SITE_URL` | ✅ | — | Must be `https://` (added if no scheme given); `http://` is refused |
 | `WP_USERNAME` | ✅ | — | |
 | `WP_APP_PASSWORD` | ✅ | — | Application Password; spaces removed automatically |
 | `WP_POST_STATUS` | | `draft` | `draft` / `pending` / `private` / `publish` |
