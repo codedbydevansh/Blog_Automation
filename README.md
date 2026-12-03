@@ -184,7 +184,6 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | `WP_SITE_URL` | ✅ | — | Must be `https://` (added if no scheme given); `http://` is refused |
 | `WP_USERNAME` | ✅ | — | |
 | `WP_APP_PASSWORD` | ✅ | — | Application Password; spaces removed automatically |
-| `WP_POST_STATUS` | | `draft` | `draft` / `pending` / `private` / `publish` |
  
 #### Ollama
 | Variable | Default |
@@ -224,7 +223,6 @@ GOOGLE_AUDIT_WORKSHEET_NAME=Audit_Log
 WP_SITE_URL=https://yourblog.com
 WP_USERNAME=admin
 WP_APP_PASSWORD=xxxx xxxx xxxx xxxx xxxx xxxx
-WP_POST_STATUS=draft
  
 # Ollama
 OLLAMA_MODEL=qwen3.5:4b
