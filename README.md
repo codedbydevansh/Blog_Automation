@@ -127,7 +127,8 @@ ai-content-agent/
 ├── credentials.json            # Google service-account key (never commit)
 ├── requirements.txt
 ├── logs/
-│   └── agent.lock              # run lock (file persists; PID of current holder)
+│   ├── agent.lock              # run lock (file persists; PID of current holder)
+│   └── decisions.jsonl         # bot's append-only approval ledger — do not delete
 └── src/
     ├── runner.py               # entry point, scheduler, batch loop
     ├── content_generator.py    # Ollama + Pydantic content generation
@@ -208,6 +209,7 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | Variable | Default |
 |----------|---------|
 | `LOCK_FILE_PATH` | `logs/agent.lock` |
+| `DECISION_LEDGER_PATH` | `logs/decisions.jsonl` |
  
 </details>
 ### Example `.env`
@@ -312,6 +314,8 @@ python src/runner.py --mode interval --interval-minutes 30 --run-on-start
 - **Error isolation:** a failed row is marked `ERROR` with its message, other rows continue, and the failed row is retried next run.
 **Approvals**
 - Approver allow-list via `DISCORD_APPROVER_IDS`.
+- The bot keeps its own append-only decision ledger (`logs/decisions.jsonl`), so resetting a decided row to `PENDING` in the sheet cannot re-open it. Back this file up with the server; on startup it is re-seeded from already-decided Audit_Log rows.
+- Model- and sheet-supplied text on approval cards is Markdown-escaped, and the card lists every external link domain in the article.
 - Status is re-checked before every action, so double clicks and late clicks are ignored.
 - Stable button IDs keep the buttons working after the bot restarts.
 - Drafts expire automatically after `DISCORD_APPROVAL_TIMEOUT_HOURS`.
