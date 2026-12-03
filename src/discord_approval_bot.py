@@ -87,20 +87,27 @@ async def _safe_followup_send(
         logger.warning("Interaction token expired before followup could be sent")
 
 
+_CUSTOM_ID_RE = re.compile(r"^(approve|reject):([A-Za-z0-9_]+)(?::(\d+))?$")
+
+
 class ApprovalView(discord.ui.View):
-    def __init__(self, approval_id: str):
+    def __init__(self, approval_id: str, wp_post_id: int | None):
         super().__init__(timeout=None)
         self.approval_id = approval_id
+        # The post ID is baked into the button so a later edit to the
+        # Audit_Log sheet cannot redirect the approval to a different post.
+        self.wp_post_id = wp_post_id
+        suffix = f":{wp_post_id}" if wp_post_id is not None else ""
 
         approve_btn = discord.ui.Button(
             label="Approve & Publish",
             style=discord.ButtonStyle.success,
-            custom_id=f"approve:{approval_id}",
+            custom_id=f"approve:{approval_id}{suffix}",
         )
         reject_btn = discord.ui.Button(
             label="Reject",
             style=discord.ButtonStyle.danger,
-            custom_id=f"reject:{approval_id}",
+            custom_id=f"reject:{approval_id}{suffix}",
         )
         approve_btn.callback = self._on_approve
         reject_btn.callback = self._on_reject
@@ -117,8 +124,30 @@ class ApprovalView(discord.ui.View):
                 logger.warning("Interaction expired before defer for %s", self.approval_id)
                 return False, None
 
+        try:
+            expected_channel = _channel_id()
+        except RuntimeError:
+            expected_channel = None
+        if expected_channel is None or interaction.channel_id != expected_channel:
+            logger.warning(
+                "Rejected interaction for %s from channel %s (user %s)",
+                self.approval_id, interaction.channel_id, interaction.user.id,
+            )
+            await _safe_followup_send(
+                interaction,
+                "Approvals can only be made in the configured approval channel.",
+                ephemeral=True,
+            )
+            return False, None
+
+        # Fail closed: with no approvers configured, nobody may approve or reject.
         allowed = _allowed_user_ids()
-        if allowed and interaction.user.id not in allowed:
+        if not allowed or interaction.user.id not in allowed:
+            if not allowed:
+                logger.warning(
+                    "DISCORD_APPROVER_IDS is empty; refusing interaction for %s",
+                    self.approval_id,
+                )
             await _safe_followup_send(
                 interaction,
                 "You are not authorized to approve or reject blog drafts.",
@@ -136,6 +165,20 @@ class ApprovalView(discord.ui.View):
             return False, None
 
         _, rec = found
+        sheet_post_id = rec.get("wp_post_id", "").strip()
+        if self.wp_post_id is None or sheet_post_id != str(self.wp_post_id):
+            logger.error(
+                "Post ID mismatch for %s: card has %s, Audit_Log has %r. Refusing action.",
+                self.approval_id, self.wp_post_id, sheet_post_id,
+            )
+            await _safe_followup_send(
+                interaction,
+                "This approval card does not match the Audit_Log record "
+                "(the WordPress post ID differs or is missing). Nothing was changed.",
+                ephemeral=True,
+            )
+            return False, None
+
         current_status = rec.get("status", "").upper()
         if current_status != "PENDING":
             await _safe_followup_send(
@@ -152,7 +195,7 @@ class ApprovalView(discord.ui.View):
         if not ok or not rec:
             return
 
-        wp_post_id = int(rec["wp_post_id"])
+        wp_post_id = self.wp_post_id
         blog_title = rec.get("blog_title") or f"Post #{wp_post_id}"
         actor = f"{interaction.user} ({interaction.user.id})"
 
@@ -273,10 +316,11 @@ class ApprovalBotClient(discord.Client):
     async def on_interaction(self, interaction: discord.Interaction) -> None:
         if interaction.type == discord.InteractionType.component and interaction.data:
             custom_id = str(interaction.data.get("custom_id", ""))
-            match = re.match(r"^(approve|reject):(.+)$", custom_id)
+            match = _CUSTOM_ID_RE.match(custom_id)
             if match:
                 approval_id = match.group(2)
-                view = ApprovalView(approval_id)
+                post_id = int(match.group(3)) if match.group(3) else None
+                view = ApprovalView(approval_id, post_id)
                 if match.group(1) == "approve":
                     await view._on_approve(interaction)
                 else:
@@ -327,6 +371,7 @@ async def _send_channel_message(
 
 def send_discord_approval_request(
     approval_id: str,
+    wp_post_id: int,
     blog_title: str,
     source_url: str,
     preview_url: str,
@@ -343,7 +388,7 @@ def send_discord_approval_request(
         meta_description=meta_description,
         ai_cost=ai_cost,
     )
-    view = ApprovalView(approval_id=approval_id)
+    view = ApprovalView(approval_id=approval_id, wp_post_id=int(wp_post_id))
     asyncio.run(_send_channel_message(embed=embed, view=view))
 
 
