@@ -31,7 +31,6 @@ from content_generator import generate_content_package
 from discord_approval_bot import send_discord_approval_request
 from sheets_client import (
     create_audit_pending,
-    expire_stale_approvals,
     get_worksheet,
     mark_done,
     mark_error,
@@ -75,15 +74,9 @@ def run_batch() -> None:
     _load_env_override(_ENV_PATH)
     lock_path = os.environ.get("LOCK_FILE_PATH", "logs/agent.lock")
     wp_status = os.environ.get("WP_POST_STATUS", "draft")
-    timeout_hours = float(os.environ.get("DISCORD_APPROVAL_TIMEOUT_HOURS", "72"))
 
     try:
         with run_lock(lock_path):
-            try:
-                expire_stale_approvals(timeout_hours)
-            except Exception:
-                logger.exception("Failed checking expired approvals")
-
             worksheet = get_worksheet()
             rows = read_rows(worksheet)
             if len(rows) <= 1:

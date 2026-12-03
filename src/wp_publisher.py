@@ -71,7 +71,7 @@ def create_wordpress_draft(title: str, html_content: str, status: str = "draft")
     }
 
 
-def publish_wordpress_post_by_id(post_id: int) -> str:
+def _set_wordpress_post_status(post_id: int, status: str) -> str:
     site_url, auth, headers = _wp_auth_and_url()
     endpoint = f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}"
 
@@ -80,19 +80,27 @@ def publish_wordpress_post_by_id(post_id: int) -> str:
             endpoint,
             auth=auth,
             headers=headers,
-            json={"status": "publish"},
+            json={"status": status},
             timeout=45,
         )
     except requests.RequestException as exc:
-        raise RuntimeError(f"WordPress publish failed for post {post_id}: {exc}") from exc
+        raise RuntimeError(f"WordPress set status={status} failed for post {post_id}: {exc}") from exc
 
     if resp.status_code not in (200, 201):
         raise RuntimeError(
-            f"WordPress publish HTTP {resp.status_code} for post {post_id}: {resp.text[:250]}"
+            f"WordPress set status={status} HTTP {resp.status_code} for post {post_id}: {resp.text[:250]}"
         )
 
     data = resp.json()
     return data.get("link") or f"{site_url}/?p={post_id}"
+
+
+def publish_wordpress_post_by_id(post_id: int) -> str:
+    return _set_wordpress_post_status(post_id, "publish")
+
+
+def revert_wordpress_post_to_draft(post_id: int) -> None:
+    _set_wordpress_post_status(post_id, "draft")
 
 
 def publish_wordpress_post(title: str, html_content: str, status: str = "draft") -> str:

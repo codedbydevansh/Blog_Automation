@@ -73,7 +73,7 @@ flowchart LR
 | # | Stage | Component | What happens |
 |---|-------|-----------|--------------|
 | 1 | **Trigger** | Google Sheets | Each row holds a topic, audience, tone and an optional source URL. Rows whose status is empty, `PENDING` or `ERROR` are picked up, so failed rows are retried automatically. |
-| 2 | **Automated Execution** | `runner.py` | Loads `.env`, takes a run lock and expires stale approvals. It then marks each eligible row `PROCESSING` and runs it through the pipeline. |
+| 2 | **Automated Execution** | `runner.py` | Loads `.env` and takes a run lock. It then marks each eligible row `PROCESSING` and runs it through the pipeline. |
 | 3 | **Content Generation** | `content_generator.py` | Calls Ollama with a Pydantic JSON schema to write the title, SEO title, meta description, HTML article and three social posts. It retries on empty output, invalid JSON and articles that are too short. |
 | 4 | **Drafting & Logging** | `wp_publisher.py` + `sheets_client.py` | Creates a WordPress draft and writes a `PENDING` audit record with a unique ID (`apr_xxxxxxxxxx`). It then saves the content back to the sheet as `PENDING_APPROVAL`. |
 | 5 | **Approval** | `discord_approval_bot.py` | Posts an embed showing the title, preview URL, SEO fields and AI cost, with **Approve & Publish** / **Reject** buttons. Only allow-listed users can act. |
