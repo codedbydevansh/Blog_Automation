@@ -12,7 +12,19 @@ import requests
 # and drop everything else (scripts, iframes, styles, on* attributes, ...).
 _ALLOWED_TAGS = {"h2", "h3", "p", "ul", "ol", "li", "strong", "em", "a"}
 _ALLOWED_ATTRIBUTES = {"a": {"href", "title"}}
-_ALLOWED_URL_SCHEMES = {"http", "https", "mailto"}
+_ALLOWED_URL_SCHEMES = {"http", "https"}
+
+
+def _href_filter(tag: str, attr: str, value: str) -> "str | None":
+    # Keep only links whose host Python and browsers agree on, so the
+    # approval card's domain list covers every link that gets published.
+    # Browsers read "/\evil.com" and "https:/\evil.com" as evil.com, but
+    # urlsplit finds no host in them.
+    if tag == "a" and attr == "href":
+        parts = urlsplit(value)
+        if parts.scheme not in _ALLOWED_URL_SCHEMES or not parts.hostname or "\\" in value or value != value.strip():
+            return None
+    return value
 
 
 def sanitize_post_html(html: str) -> str:
@@ -21,6 +33,7 @@ def sanitize_post_html(html: str) -> str:
         tags=_ALLOWED_TAGS,
         attributes=_ALLOWED_ATTRIBUTES,
         url_schemes=_ALLOWED_URL_SCHEMES,
+        attribute_filter=_href_filter,
         link_rel="noopener noreferrer nofollow",
     ).strip()
 
