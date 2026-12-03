@@ -182,7 +182,7 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | Variable | Required | Default | Notes |
 |----------|:-------:|---------|-------|
 | `WP_SITE_URL` | ✅ | — | Must be `https://` (added if no scheme given); `http://` is refused |
-| `WP_USERNAME` | ✅ | — | |
+| `WP_USERNAME` | ✅ | — | A dedicated user with the **Author** role — **not** an Administrator or Editor (see Prerequisites) |
 | `WP_APP_PASSWORD` | ✅ | — | Application Password; spaces removed automatically |
  
 #### Ollama
@@ -221,7 +221,7 @@ GOOGLE_AUDIT_WORKSHEET_NAME=Audit_Log
  
 # WordPress
 WP_SITE_URL=https://yourblog.com
-WP_USERNAME=admin
+WP_USERNAME=blog-automation-author
 WP_APP_PASSWORD=xxxx xxxx xxxx xxxx xxxx xxxx
  
 # Ollama
@@ -244,7 +244,7 @@ DISCORD_APPROVAL_TIMEOUT_HOURS=72
  
 - Python **3.10+**
 - [Ollama](https://ollama.com) installed and running locally
-- A WordPress site with the REST API enabled and an **Application Password**
+- A WordPress site with the REST API enabled, and a dedicated user with the **Author** role plus an **Application Password** for it. Do not use an Administrator or Editor account: those roles have `unfiltered_html`, so WordPress would not filter scripts out of generated content, and an admin previewing the draft could have their session hijacked. Authors can still publish their own posts, which is all the pipeline needs.
 - A Google Cloud **service account** with the Google Sheets API enabled
 - A **Discord bot** in your server with permission to send messages and embeds
 ### Setup

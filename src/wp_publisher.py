@@ -1,5 +1,30 @@
 import os
+
+import nh3
 import requests
+
+# Model output is untrusted (it is steered by sheet cells). WordPress only
+# applies its own kses filter to users without unfiltered_html, so sanitise
+# here as well: keep the structural tags the generator is asked to produce
+# and drop everything else (scripts, iframes, styles, on* attributes, ...).
+_ALLOWED_TAGS = {"h2", "h3", "p", "ul", "ol", "li", "strong", "em", "a"}
+_ALLOWED_ATTRIBUTES = {"a": {"href", "title"}}
+_ALLOWED_URL_SCHEMES = {"http", "https", "mailto"}
+
+
+def sanitize_post_html(html: str) -> str:
+    return nh3.clean(
+        html,
+        tags=_ALLOWED_TAGS,
+        attributes=_ALLOWED_ATTRIBUTES,
+        url_schemes=_ALLOWED_URL_SCHEMES,
+        link_rel="noopener noreferrer nofollow",
+    ).strip()
+
+
+def sanitize_post_title(title: str) -> str:
+    # Titles are plain text: strip every tag.
+    return nh3.clean(title, tags=set()).strip()
 
 
 def _get_required_env(name: str) -> str:
@@ -30,10 +55,15 @@ def _wp_auth_and_url() -> tuple[str, tuple[str, str], dict[str, str]]:
 def create_wordpress_draft(title: str, html_content: str) -> dict:
     # Always a draft: the Discord approval flow is the only path to publishing.
     site_url, auth, headers = _wp_auth_and_url()
+    clean_title = sanitize_post_title(title)
+    clean_html = sanitize_post_html(html_content)
+    if not clean_title or not clean_html:
+        raise RuntimeError("Post title or content is empty after HTML sanitisation; refusing to create draft.")
+
     endpoint = f"{site_url}/wp-json/wp/v2/posts"
     payload = {
-        "title": title,
-        "content": html_content,
+        "title": clean_title,
+        "content": clean_html,
         "status": "draft",
     }
 
