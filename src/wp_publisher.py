@@ -11,8 +11,12 @@ def _get_required_env(name: str) -> str:
 
 def _wp_auth_and_url() -> tuple[str, tuple[str, str], dict[str, str]]:
     site_url = _get_required_env("WP_SITE_URL").rstrip("/")
-    if not site_url.startswith(("http://", "https://")):
+    if "://" not in site_url:
         site_url = f"https://{site_url}"
+    if not site_url.lower().startswith("https://"):
+        # The Application Password is sent via HTTP Basic auth on every
+        # request; refuse anything that would send it in cleartext.
+        raise RuntimeError("WP_SITE_URL must use https:// (refusing to send credentials over plain HTTP)")
 
     username = _get_required_env("WP_USERNAME")
     app_password = _get_required_env("WP_APP_PASSWORD").replace(" ", "")
