@@ -48,7 +48,7 @@ A Python automation pipeline that reads blog topics from Google Sheets and uses 
 - 🧾 **Full audit trail** in an `Audit_Log` worksheet, which is created automatically.
 - ✅ **One-click Discord approval** with an approver allow-list.
 - ⏳ **Auto-expiry.** Drafts nobody reviews expire after 72 hours (configurable).
-- 🔒 **Run lock.** A lock file prevents overlapping scheduled runs.
+- 🔒 **Run lock.** An OS file lock prevents overlapping scheduled runs and is released automatically if a run crashes.
 - ⏰ **Built-in scheduler** that runs daily, at an interval, or once.
 ---
  
@@ -127,7 +127,7 @@ ai-content-agent/
 ├── credentials.json            # Google service-account key (never commit)
 ├── requirements.txt
 ├── logs/
-│   └── agent.lock              # created during a run
+│   └── agent.lock              # run lock (file persists; PID of current holder)
 └── src/
     ├── runner.py               # entry point, scheduler, batch loop
     ├── content_generator.py    # Ollama + Pydantic content generation
@@ -336,7 +336,7 @@ python src/runner.py --mode interval --interval-minutes 30 --run-on-start
  
 | Problem | Fix |
 |---------|-----|
-| `Skipping scheduled run: Another agent run is active` | A previous run crashed and left `logs/agent.lock`. Delete it if no run is active. |
+| `Skipping scheduled run: Another agent run is active` | Another `runner.py` process is genuinely running (its PID is in `logs/agent.lock`). Crashed runs release the lock automatically, so deleting the file is not needed. |
 | WordPress `HTTP 401` / `403` | Check `WP_USERNAME` and `WP_APP_PASSWORD`, and make sure a security plugin isn't blocking the REST API. |
 | `SpreadsheetNotFound` / permission error | Share the sheet with the service-account email as an Editor and check `GOOGLE_SHEET_ID`. |
 | `Generated blog_html too short` | Use a larger model, raise `OLLAMA_BLOG_NUM_PREDICT`, or lower `OLLAMA_MIN_BLOG_WORDS`. |
