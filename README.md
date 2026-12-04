@@ -5,6 +5,7 @@
  
 ![Python](https://img.shields.io/badge/python-3.10+-3776AB?logo=python&logoColor=white)
 ![Ollama](https://img.shields.io/badge/LLM-Ollama%20(local)-000000?logo=ollama&logoColor=white)
+![OpenRouter](https://img.shields.io/badge/LLM-OpenRouter%20(hosted)-6566F1)
 ![WordPress](https://img.shields.io/badge/CMS-WordPress%20REST%20API-21759B?logo=wordpress&logoColor=white)
 ![Discord](https://img.shields.io/badge/approval-Discord%20bot-5865F2?logo=discord&logoColor=white)
 ![Google Sheets](https://img.shields.io/badge/data-Google%20Sheets-34A853?logo=googlesheets&logoColor=white)
@@ -14,7 +15,7 @@
 </div>
 ---
  
-A Python automation pipeline that reads blog topics from Google Sheets and uses a local **Ollama** model to write an SEO-ready article plus **LinkedIn, X and Instagram** posts. An **automated quality gate** scores every article and social post out of 100, revises content that falls short a limited number of times, and flags anything that still fails for manual review. The agent then saves the article as a **WordPress draft**, logs everything to an audit sheet and sends a **Discord approval card**. One click on **Approve & Publish** makes the post live. If someone clicks **Reject**, or nobody responds within 72 hours, the post stays a draft.
+A Python automation pipeline that reads blog topics from Google Sheets and uses a local **Ollama** model, a hosted **OpenRouter** model, or both (Ollama first with automatic OpenRouter fallback) to write an SEO-ready article plus **LinkedIn, X and Instagram** posts. An **automated quality gate** scores every article and social post out of 100, revises content that falls short a limited number of times, and flags anything that still fails for manual review. The agent then saves the article as a **WordPress draft**, logs everything to an audit sheet and sends a **Discord approval card**. One click on **Approve & Publish** makes the post live. If someone clicks **Reject**, or nobody responds within 72 hours, the post stays a draft.
  
 ## 📑 Table of Contents
  
@@ -39,7 +40,8 @@ A Python automation pipeline that reads blog topics from Google Sheets and uses 
 ## ✨ Highlights
  
 - 📊 **Google Sheets is the control panel.** Add a topic row and the agent picks it up.
-- 🤖 **Local AI writing with Ollama.** The default model is `qwen3.5:4b`, so the estimated cost is **$0.00**.
+- 🤖 **Local or hosted AI.** Ollama (default `qwen3.5:4b`, **$0.00**), OpenRouter (any hosted model), or `auto`: Ollama first, OpenRouter when Ollama is down or returns nothing.
+- 💰 **Real AI cost per article.** Every OpenRouter call's tokens and dollar cost are recorded and shown on the approval card and in the execution log.
 - 🧱 **Structured output** enforced with Pydantic JSON schemas.
 - 🔁 **Self-healing generation.** Separate retries for empty output, failed JSON validation and articles that are too short.
 - 📝 **800–1,200 word SEO article** in clean HTML, with an SEO title (≤60 chars) and meta description (≤155 chars).
@@ -59,7 +61,7 @@ A Python automation pipeline that reads blog topics from Google Sheets and uses 
 ```mermaid
 flowchart LR
     A[📊 Google Sheets<br/>topic rows] --> B[🐍 runner.py<br/>scheduler + lock]
-    B --> C[🧠 content_generator.py<br/>Ollama + Pydantic]
+    B --> C[🧠 content_generator.py<br/>Ollama / OpenRouter + Pydantic]
     C --> Q{🧪 Quality gate<br/>content_evaluator.py}
     Q -- below 75 --> R[✏️ content_reviser.py<br/>limited revisions]
     R --> Q
@@ -79,8 +81,8 @@ flowchart LR
 |---|-------|-----------|--------------|
 | 1 | **Trigger** | Google Sheets | Each row holds a title, audience, tone, keywords, website and an optional source URL. Rows that are `NEW` (or empty), `RETRY_REQUIRED`, `RETRY`, or left mid-flight by a crashed run are picked up. |
 | 2 | **Validation & Execution** | `runner.py` + `pipeline.py` | Checks the configuration once, takes a run lock, then runs each eligible row in isolation. Every row is validated (required fields, website, duplicates) before any AI call, gets a stable **Request ID**, and every attempt gets a unique **Execution ID**. See [Reliability](#%EF%B8%8F-reliability--safety). |
-| 3 | **Content Generation** | `content_generator.py` | Calls Ollama with a Pydantic JSON schema to write the title, SEO title, meta description, HTML article and three social posts. It retries on empty output, invalid JSON and articles that are too short. |
-| 3b | **Quality Gate** | `content_evaluator.py` + `content_reviser.py` | Scores the article and social posts (automatic checks + an Ollama judge) and builds a quality report. Content below the threshold is revised and re-evaluated, up to `QUALITY_MAX_REVISIONS` times. If it still fails it is flagged `NEEDS_REVIEW`. It is never discarded or silently marked complete. |
+| 3 | **Content Generation** | `content_generator.py` + `llm_client.py` | Calls the configured LLM provider (Ollama, OpenRouter, or Ollama with OpenRouter fallback) with a Pydantic JSON schema to write the title, SEO title, meta description, HTML article and three social posts. It retries on empty output, invalid JSON and articles that are too short. |
+| 3b | **Quality Gate** | `content_evaluator.py` + `content_reviser.py` | Scores the article and social posts (automatic checks + an AI judge on Ollama or OpenRouter) and builds a quality report. Content below the threshold is revised and re-evaluated, up to `QUALITY_MAX_REVISIONS` times. If it still fails it is flagged `NEEDS_REVIEW`. It is never discarded or silently marked complete. |
 | 4 | **Drafting & Logging** | `wp_publisher.py` + `sheets_client.py` | Creates a WordPress draft and writes a `PENDING` audit record with a unique ID (`apr_xxxxxxxxxx`). The quality score, status, revision count and full report are stored with the audit record. The content is saved back to the sheet as `PENDING_APPROVAL`, or as `NEEDS_REVIEW` if the quality gate failed, with the score in column **L**. |
 | 5 | **Approval** | `discord_approval_bot.py` | Posts an embed showing the title, preview URL, a link to the sheet row with the social posts, SEO fields, AI cost, the **quality score, per-criterion scores, flagged issues and suggestions**, with the full quality report attached. Failed content gets an orange **Manual Review Required** card. Both have **Approve & Publish** / **Reject** buttons; a human always decides. Only allow-listed users can act. |
 | 6 | **Publishing & Status Update** | `wp_publisher.py` + `sheets_client.py` | **Approve** publishes the post, saves the live URL and sets Approval Status (column **S**) to `PUBLISHED`. **Reject** or a timeout keeps the post as a draft and sets it to `REJECTED` or `EXPIRED`. |
@@ -127,7 +129,7 @@ A row is only "left behind" in an in-flight status when a run was killed mid-req
 | Layer | Technology |
 |-------|------------|
 | Runtime | Python 3.10+ |
-| LLM | Ollama (local): `qwen3.5:4b` by default |
+| LLM | Ollama (local, `qwen3.5:4b` by default) and/or OpenRouter (hosted, any model) via the REST API |
 | Validation | `pydantic` 2.10.3 |
 | Google Sheets | `gspread` 6.1.2 + `google-auth` 2.36.0 (service account) |
 | CMS | WordPress REST API via `requests` 2.32.3 |
@@ -242,6 +244,25 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | `WP_USERNAME` | ✅ | — | A dedicated user with the **Author** role — **not** an Administrator or Editor (see Prerequisites) |
 | `WP_APP_PASSWORD` | ✅ | — | Application Password; spaces removed automatically |
  
+#### LLM provider (Ollama / OpenRouter)
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `LLM_PROVIDER` | `ollama` | `ollama` (local only), `openrouter` (hosted only) or `auto` (Ollama first, then `LLM_FALLBACK_PROVIDER`) |
+| `LLM_FALLBACK_PROVIDER` | — | `openrouter`, `ollama` or `none`. Used when the first provider errors or returns nothing |
+| `QUALITY_JUDGE_PROVIDER` | `LLM_PROVIDER` | Same values; lets the quality judge use a different provider from the writer |
+| `OPENROUTER_API_KEY` | — | Required whenever OpenRouter is used. Keep it only in `.env`; it is masked in all logs |
+| `OPENROUTER_MODEL` | — | Required with OpenRouter, e.g. `deepseek/deepseek-v4.1-flash-1017` (see [openrouter.ai/models](https://openrouter.ai/models)) |
+| `OPENROUTER_JUDGE_MODEL` | `OPENROUTER_MODEL` | Model for the quality judge |
+| `OPENROUTER_REASONING` | `off` | `off`, `low`, `medium` or `high`. Reasoning costs more tokens; reasoning text is never returned |
+| `OPENROUTER_SITE_URL` / `OPENROUTER_APP_NAME` | — | Optional attribution headers shown in your OpenRouter dashboard |
+| `OLLAMA_HOST` | `localhost:11434` | Ollama server address |
+
+How the providers behave:
+- **Cost:** OpenRouter returns the real cost of every call; it is added up per article and shown as e.g. `$0.0050 (OpenRouter, 4 calls)` on the approval card, and logged per execution with prompt/completion tokens and the `provider:model` used. Ollama calls are logged with tokens at `$0.00`.
+- **Retries:** each OpenRouter call is retried 3 times on timeouts, network errors, 429 and 5xx. `401`/`403` (bad key) and `402` (no credit) are not retried: the request is marked `FAILED` with an alert naming `OPENROUTER_API_KEY`.
+- **Structured output:** JSON-schema output is requested; if the model refuses it, the call is repeated in JSON mode with the schema in the prompt.
+- **Ollama down in `auto` mode:** after one refused connection Ollama is skipped for 10 minutes and OpenRouter serves the calls, so a stopped Ollama does not slow every request.
+
 #### Ollama
 | Variable | Default |
 |----------|---------|
@@ -308,6 +329,13 @@ WP_SITE_URL=https://yourblog.com
 WP_USERNAME=blog-automation-author
 WP_APP_PASSWORD=xxxx xxxx xxxx xxxx xxxx xxxx
  
+# LLM: Ollama first, OpenRouter when Ollama fails
+LLM_PROVIDER=auto
+LLM_FALLBACK_PROVIDER=openrouter
+OPENROUTER_API_KEY=sk-or-v1-your-key
+OPENROUTER_MODEL=deepseek/deepseek-v4.1-flash-1017
+OPENROUTER_APP_NAME=Content Agent
+
 # Ollama
 OLLAMA_MODEL=qwen3.5:4b
 OLLAMA_TEMPERATURE=0.45
@@ -331,7 +359,7 @@ DISCORD_APPROVAL_TIMEOUT_HOURS=72
 ### Prerequisites
  
 - Python **3.10+**
-- [Ollama](https://ollama.com) installed and running locally
+- An LLM: [Ollama](https://ollama.com) installed and running locally, and/or an [OpenRouter](https://openrouter.ai) account with an API key and some credit (needed for `LLM_PROVIDER=openrouter` or `auto` fallback)
 - A WordPress site with the REST API enabled, and a dedicated user with the **Author** role plus an **Application Password** for it. Do not use an Administrator or Editor account: those roles have `unfiltered_html`, so WordPress would not filter scripts out of generated content, and an admin previewing the draft could have their session hijacked. Authors can still publish their own posts, which is all the pipeline needs.
 - A Google Cloud **service account** with the Google Sheets API enabled
 - A **Discord bot** in your server with permission to send messages, embeds and files, and to **read message history** (used to avoid posting an approval card twice)
@@ -349,7 +377,7 @@ source .venv/bin/activate          # Windows: .venv\Scripts\activate
 # 3. Dependencies
 pip install -r requirements.txt
  
-# 4. Pull the model
+# 4. Pull the model (skip if you only use OpenRouter)
 ollama pull qwen3.5:4b
 ```
  
@@ -474,7 +502,11 @@ Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md
 | WordPress `HTTP 401` / `403` | Check `WP_USERNAME` and `WP_APP_PASSWORD`, and make sure a security plugin isn't blocking the REST API. |
 | `SpreadsheetNotFound` / permission error | Share the sheet with the service-account email as an Editor and check `GOOGLE_SHEET_ID`. |
 | `Generated blog_html too short` | Use a larger model, raise `OLLAMA_BLOG_NUM_PREDICT`, or lower `OLLAMA_MIN_BLOG_WORDS`. |
-| Every card says "AI judge unavailable" | Ollama is not reachable or the judge model is not pulled. Check `ollama list` and `QUALITY_JUDGE_MODEL`. |
+| Every card says "AI judge unavailable" | The judge provider is unreachable. For Ollama check `ollama list` and `QUALITY_JUDGE_MODEL`; for OpenRouter check `OPENROUTER_API_KEY` and `OPENROUTER_JUDGE_MODEL`. |
+| `OpenRouter HTTP 401` / `403` | The API key is wrong or revoked. Create a new key at openrouter.ai → Keys and update `OPENROUTER_API_KEY`, then retry the row. |
+| `OpenRouter HTTP 402` | The OpenRouter account is out of credit. Add credit, then retry the row. |
+| `LLM provider is openrouter but OPENROUTER_API_KEY is not set` | Add the key to `.env`, or set `LLM_PROVIDER=ollama`. |
+| Cost on the card says `$0.00 (Local Ollama)` with `auto` | Ollama served every call, so nothing was spent on OpenRouter. |
 | Too many drafts flagged `NEEDS_REVIEW` | Read the attached quality report; tune `QUALITY_THRESHOLD` / `QUALITY_CRITERION_FLOOR`, or use a stronger generation model. Run `python tests/quality_benchmark.py samples` after any change. |
 | Discord buttons do nothing | Make sure `discord_approval_bot.py` is running and your user ID is in `DISCORD_APPROVER_IDS`. |
 | `DISCORD_APPROVAL_CHANNEL_ID must be numeric` | Enable Developer Mode in Discord, right-click the channel and choose **Copy Channel ID**. |
@@ -483,7 +515,7 @@ Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md
  
 ## 🗺️ Roadmap
  
-- [ ] **OpenRouter API** as an automatic fallback when Ollama fails
+- [x] **OpenRouter API** as an automatic fallback when Ollama fails
 - [ ] Push `seo_title` / `meta_description` to Yoast or Rank Math
 - [ ] Auto-post approved social content to LinkedIn, X and Instagram
 - [ ] Featured-image generation
