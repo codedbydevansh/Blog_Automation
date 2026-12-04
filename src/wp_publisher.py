@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 from html import unescape
@@ -5,6 +6,8 @@ from urllib.parse import urlsplit
 
 import nh3
 import requests
+
+logger = logging.getLogger("wp-publisher")
 
 # Model output is untrusted (it is steered by sheet cells). WordPress only
 # applies its own kses filter to users without unfiltered_html, so sanitise
@@ -59,7 +62,7 @@ def sanitize_post_title(title: str) -> str:
 def _get_required_env(name: str) -> str:
     value = os.environ.get(name, "").strip().strip('"').strip("'")
     if not value:
-        raise RuntimeError(f"Missing required environment variable: {name}")
+        raise WordPressError(f"Missing required environment variable: {name}", retryable=False, kind="config")
     return value
 
 
@@ -70,7 +73,11 @@ def _wp_auth_and_url() -> tuple[str, tuple[str, str], dict[str, str]]:
     if not site_url.lower().startswith("https://"):
         # The Application Password is sent via HTTP Basic auth on every
         # request; refuse anything that would send it in cleartext.
-        raise RuntimeError("WP_SITE_URL must use https:// (refusing to send credentials over plain HTTP)")
+        raise WordPressError(
+            "WP_SITE_URL must use https:// (refusing to send credentials over plain HTTP)",
+            retryable=False,
+            kind="config",
+        )
 
     username = _get_required_env("WP_USERNAME")
     app_password = _get_required_env("WP_APP_PASSWORD").replace(" ", "")
@@ -81,13 +88,152 @@ def _wp_auth_and_url() -> tuple[str, tuple[str, str], dict[str, str]]:
     return site_url, (username, app_password), headers
 
 
-def create_wordpress_draft(title: str, html_content: str) -> dict:
+class WordPressError(RuntimeError):
+    """A WordPress REST failure that knows whether retrying can help."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        retryable: bool | None = None,
+        kind: str | None = None,
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        if retryable is None:
+            retryable = status_code is None or status_code in (408, 425, 429) or status_code >= 500
+        self.retryable = retryable
+        self.kind = kind or (
+            "auth" if status_code in (401, 403)
+            else "timeout" if status_code is None and "timed out" in message.lower()
+            else "network" if status_code is None
+            else "wordpress_http"
+        )
+
+
+def _attempts() -> int:
+    raw = os.environ.get("WP_RETRY_ATTEMPTS", "").strip()
+    return max(1, min(int(raw), 8)) if raw.isdigit() else 3
+
+
+def _backoff(attempt: int) -> None:
+    from reliability import _sleep, backoff_delay
+
+    _sleep(backoff_delay(attempt, 2.0, 20.0))
+
+
+# The request ID is stored in the post as an HTML comment (invisible to
+# readers, kept by WordPress) so a retry can find a draft whose create call
+# succeeded on the server even though the response never arrived.
+def request_marker(request_id: str) -> str:
+    return f"<!-- content-agent:request={request_id} -->"
+
+
+_REQUEST_ID_RE = re.compile(r"^req_[A-Za-z0-9]{6,40}$")
+
+
+_own_user_id: dict[str, int] = {}
+
+
+def current_user_id() -> int:
+    """WordPress user ID of the account the agent authenticates as (cached per site/user)."""
+    site_url, auth, headers = _wp_auth_and_url()
+    key = f"{site_url}|{auth[0]}"
+    if key in _own_user_id:
+        return _own_user_id[key]
+    try:
+        resp = requests.get(f"{site_url}/wp-json/wp/v2/users/me", auth=auth, headers=headers, timeout=30)
+    except requests.RequestException as exc:
+        raise WordPressError(f"WordPress users/me request failed: {exc}") from exc
+    if resp.status_code != 200:
+        raise WordPressError(f"WordPress users/me HTTP {resp.status_code}: {resp.text[:200]}", resp.status_code)
+    try:
+        user_id = int(resp.json()["id"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise WordPressError(f"WordPress users/me returned no user id: {resp.text[:200]}", resp.status_code) from exc
+    _own_user_id[key] = user_id
+    return user_id
+
+
+def find_post_by_request_id(request_id: str) -> dict | None:
+    """The draft this agent created earlier for this request, if any.
+
+    Only drafts authored by the agent's own WordPress user are trusted: request
+    IDs are visible in the sheet, so another author could otherwise plant a
+    post carrying the marker and have it sent for approval as if the agent
+    wrote it.
+    """
+    if not _REQUEST_ID_RE.match(request_id or ""):
+        raise ValueError(f"Invalid request id {request_id!r}")
+    site_url, auth, headers = _wp_auth_and_url()
+    own_id = current_user_id()
+    endpoint = f"{site_url}/wp-json/wp/v2/posts"
+    params: dict[str, str | int] = {
+        "search": request_id,
+        "status": "draft",
+        "author": own_id,
+        "context": "edit",
+        "per_page": 10,
+        "_fields": "id,status,link,content,author",
+    }
+    try:
+        resp = requests.get(endpoint, auth=auth, headers=headers, params=params, timeout=30)
+    except requests.RequestException as exc:
+        raise WordPressError(f"WordPress lookup for {request_id} failed: {exc}") from exc
+    if resp.status_code == 400:
+        # Some security plugins refuse search queries. The local checkpoint
+        # still prevents duplicates; only lost-response recovery is lost.
+        logger.warning("WordPress refused the duplicate-draft lookup (HTTP 400); relying on local checkpoints")
+        return None
+    if resp.status_code != 200:
+        raise WordPressError(
+            f"WordPress lookup HTTP {resp.status_code} for {request_id}: {resp.text[:200]}", resp.status_code
+        )
+    try:
+        posts = resp.json()
+    except ValueError as exc:
+        raise WordPressError(f"WordPress lookup returned invalid JSON: {resp.text[:200]}", resp.status_code) from exc
+    marker = request_marker(request_id)
+    for post in posts if isinstance(posts, list) else []:
+        content = post.get("content") or {}
+        raw = content.get("raw", "") if isinstance(content, dict) else str(content)
+        # Re-check server-side filters: a plugin could ignore author/status params.
+        if post.get("author") != own_id or post.get("status") != "draft":
+            continue
+        if marker in raw:
+            post_id = int(post["id"])
+            return {
+                "post_id": post_id,
+                "preview_url": post.get("link") or f"{site_url}/?p={post_id}&preview=true",
+                "status": post.get("status", "draft"),
+                "reused": True,
+            }
+    return None
+
+
+def create_wordpress_draft(title: str, html_content: str, request_id: str | None = None) -> dict:
+    """Create the post as a draft, at most once per request_id.
+
+    With a request_id the call is idempotent: an existing post carrying the
+    request's marker is returned instead of creating another. Network errors,
+    timeouts, 429 and 5xx are retried; after an ambiguous failure (the post
+    may exist) the marker is looked up again before the next attempt.
+    """
     # Always a draft: the Discord approval flow is the only path to publishing.
     site_url, auth, headers = _wp_auth_and_url()
     clean_title = sanitize_post_title(title)
     clean_html = sanitize_post_html(html_content)
     if not clean_title or not clean_html:
-        raise RuntimeError("Post title or content is empty after HTML sanitisation; refusing to create draft.")
+        raise WordPressError(
+            "Post title or content is empty after HTML sanitisation; refusing to create draft.",
+            retryable=False,
+            kind="content",
+        )
+    if request_id:
+        existing = find_post_by_request_id(request_id)
+        if existing:
+            return existing
+        clean_html = f"{clean_html}\n{request_marker(request_id)}"
 
     endpoint = f"{site_url}/wp-json/wp/v2/posts"
     payload = {
@@ -96,69 +242,91 @@ def create_wordpress_draft(title: str, html_content: str) -> dict:
         "status": "draft",
     }
 
-    try:
-        resp = requests.post(
-            endpoint,
-            auth=auth,
-            headers=headers,
-            json=payload,
-            timeout=45,
-        )
-    except requests.RequestException as exc:
-        raise RuntimeError(f"WordPress request failed for {endpoint}: {exc}") from exc
-
-    if resp.status_code not in (200, 201):
-        allow_hdr = resp.headers.get("Allow", "")
-        raise RuntimeError(
-            f"WordPress HTTP {resp.status_code} "
-            f"(endpoint={endpoint}, final_url={resp.url}, allow={allow_hdr}): {resp.text[:250]}"
-        )
+    attempts = _attempts()
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.post(
+                endpoint,
+                auth=auth,
+                headers=headers,
+                json=payload,
+                timeout=45,
+            )
+        except requests.RequestException as exc:
+            error = WordPressError(f"WordPress request failed for {endpoint}: {exc}")
+        else:
+            if resp.status_code in (200, 201):
+                break
+            allow_hdr = resp.headers.get("Allow", "")
+            error = WordPressError(
+                f"WordPress HTTP {resp.status_code} "
+                f"(endpoint={endpoint}, final_url={resp.url}, allow={allow_hdr}): {resp.text[:250]}",
+                resp.status_code,
+            )
+        if not error.retryable or attempt >= attempts:
+            raise error
+        _backoff(attempt)
+        if request_id:
+            existing = find_post_by_request_id(request_id)
+            if existing:
+                return existing
 
     try:
         data = resp.json()
     except ValueError as exc:
-        raise RuntimeError(
+        raise WordPressError(
             f"WordPress returned HTTP {resp.status_code} with invalid JSON "
-            f"(endpoint={endpoint}, final_url={resp.url}): {resp.text[:250]}"
+            f"(endpoint={endpoint}, final_url={resp.url}): {resp.text[:250]}",
+            resp.status_code,
         ) from exc
 
     post_id = int(data["id"])
     created_status = data.get("status", "draft")
     if created_status != "draft":
-        raise RuntimeError(
+        raise WordPressError(
             f"WordPress created post {post_id} with status {created_status!r} instead of 'draft'; "
-            "refusing to continue. Check the site for plugins that change post status on create."
+            "refusing to continue. Check the site for plugins that change post status on create.",
+            retryable=False,
+            kind="wordpress_state",
         )
     preview_url = data.get("link") or f"{site_url}/?p={post_id}&preview=true"
     return {
         "post_id": post_id,
         "preview_url": preview_url,
         "status": created_status,
+        "reused": False,
     }
 
 
 def _set_wordpress_post_status(post_id: int, status: str) -> str:
+    # Setting a status is idempotent, so transient failures are retried.
     site_url, auth, headers = _wp_auth_and_url()
     endpoint = f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}"
 
-    try:
-        resp = requests.post(
-            endpoint,
-            auth=auth,
-            headers=headers,
-            json={"status": status},
-            timeout=45,
-        )
-    except requests.RequestException as exc:
-        raise RuntimeError(f"WordPress set status={status} failed for post {post_id}: {exc}") from exc
-
-    if resp.status_code not in (200, 201):
-        raise RuntimeError(
-            f"WordPress set status={status} HTTP {resp.status_code} for post {post_id}: {resp.text[:250]}"
-        )
-
-    data = resp.json()
-    return data.get("link") or f"{site_url}/?p={post_id}"
+    attempts = _attempts()
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.post(
+                endpoint,
+                auth=auth,
+                headers=headers,
+                json={"status": status},
+                timeout=45,
+            )
+        except requests.RequestException as exc:
+            error = WordPressError(f"WordPress set status={status} failed for post {post_id}: {exc}")
+        else:
+            if resp.status_code in (200, 201):
+                data = resp.json()
+                return data.get("link") or f"{site_url}/?p={post_id}"
+            error = WordPressError(
+                f"WordPress set status={status} HTTP {resp.status_code} for post {post_id}: {resp.text[:250]}",
+                resp.status_code,
+            )
+        if not error.retryable or attempt >= attempts:
+            raise error
+        _backoff(attempt)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def publish_wordpress_post_by_id(post_id: int) -> str:

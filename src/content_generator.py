@@ -77,6 +77,52 @@ class ContentPackage(BaseModel):
     linkedin_post: str
     x_post: str
     instagram_caption: str
+    # True when social generation returned nothing and template posts were
+    # used instead; the quality evaluator flags these as generic.
+    social_is_fallback: bool = False
+
+
+def ollama_settings() -> dict:
+    """Generation settings shared by the generator and the revision workflow."""
+    return {
+        "model": os.environ.get("OLLAMA_MODEL", "qwen3.5:4b"),
+        "num_ctx": int(os.environ.get("OLLAMA_NUM_CTX", "8192")),
+        "blog_predict": int(os.environ.get("OLLAMA_BLOG_NUM_PREDICT", "8192")),
+        "social_predict": int(os.environ.get("OLLAMA_SOCIAL_NUM_PREDICT", "2048")),
+        "temperature": float(os.environ.get("OLLAMA_TEMPERATURE", "0.45")),
+        "min_words": int(os.environ.get("OLLAMA_MIN_BLOG_WORDS", "400")),
+    }
+
+
+def plain_text(html_str: str) -> str:
+    return " ".join(re.sub(r"<[^>]+>", " ", html_str).split())
+
+
+def count_words(html_str: str) -> int:
+    return _count_words(html_str)
+
+
+def trim_x_post(x_post: str) -> str:
+    if len(x_post) <= 280:
+        return x_post
+    trimmed = x_post[:265].rsplit(" ", 1)[0].rstrip(".,;:-")
+    return f"{trimmed} 🧵"
+
+
+def finalize_seo_fields(blog: "BlogDraft", audience: str) -> tuple[str, str]:
+    seo_title = (blog.seo_title or blog.blog_title)[:60].strip()
+    meta_description = (
+        blog.meta_description or f"Practical guide on {blog.blog_title} for {audience}."
+    )[:155].strip()
+    return seo_title, meta_description
+
+
+SOCIAL_SYSTEM_PROMPT = (
+    "You are a social media strategist. Output plain text only—zero HTML tags or ```.\n"
+    "- linkedin_post: emoji hook, short paragraphs, 3-4 '✅ Label: detail' bullets, '👇' CTA, 4-5 hashtags.\n"
+    "- x_post: question hook + emoji, 2-line setup, 1️⃣/2️⃣/3️⃣ points, '🧵' CTA, under 260 chars.\n"
+    "- instagram_caption: hook with '✍️✨', 1-2 short paragraphs, '✅'/'❌' bullets, question CTA with '👇'/'🔗', 6-8 hashtags."
+)
 
 
 def _reply_text(resp) -> str:
@@ -91,9 +137,53 @@ def _ask_ollama(
     opts: dict,
     extra_instruction: str = "",
 ) -> str | None:
+    """Generation call routed by LLM_PROVIDER (ollama / openrouter / auto with fallback)."""
+    from llm_client import call_with_fallback, openrouter_chat, openrouter_model
+
+    prompt_user = f"{user}\n\n{extra_instruction}".strip() if extra_instruction else user
+    return call_with_fallback(
+        "generator",
+        {
+            "ollama": lambda: _ask_ollama_local(model, system, user, schema, opts, extra_instruction),
+            "openrouter": lambda: openrouter_chat(
+                system,
+                prompt_user,
+                schema,
+                model=openrouter_model("generator"),
+                temperature=opts.get("temperature", 0.45),
+                max_tokens=int(opts.get("num_predict", 8192)),
+                schema_name=str(schema.get("title", "response")),
+            ),
+        },
+    )
+
+
+def _ollama_chat(model: str, **kwargs):
+    """ollama.chat that records model and token usage for the execution log."""
+    from llm_client import record_usage
+
+    resp = chat(model=model, **kwargs)
+    record_usage(
+        "ollama",
+        str(getattr(resp, "model", "") or model),
+        int(getattr(resp, "prompt_eval_count", 0) or 0),
+        int(getattr(resp, "eval_count", 0) or 0),
+        0.0,
+    )
+    return resp
+
+
+def _ask_ollama_local(
+    model: str,
+    system: str,
+    user: str,
+    schema: dict,
+    opts: dict,
+    extra_instruction: str = "",
+) -> str | None:
     prompt_user = f"{user}\n\n{extra_instruction}".strip() if extra_instruction else user
     messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt_user}]
-    text = _reply_text(chat(model=model, messages=messages, format=schema, options=opts))
+    text = _reply_text(_ollama_chat(model, messages=messages, format=schema, options=opts))
     if text:
         return text
 
@@ -106,7 +196,7 @@ def _ask_ollama(
         messages[0],
         {"role": "user", "content": f"{prompt_user}\n\nReturn ONLY valid JSON matching the required fields."},
     ]
-    return _reply_text(chat(model=model, messages=retry_msgs, format="json", options=retry_opts)) or None
+    return _reply_text(_ollama_chat(model, messages=retry_msgs, format="json", options=retry_opts)) or None
 
 
 def _fallback_social(title: str, keywords: str) -> SocialPosts:
@@ -119,13 +209,14 @@ def _fallback_social(title: str, keywords: str) -> SocialPosts:
 
 
 def generate_content_package(topic: str, audience: str, tone: str, keywords: str) -> ContentPackage:
-    model = os.environ.get("OLLAMA_MODEL", "qwen3.5:4b")
-    num_ctx = int(os.environ.get("OLLAMA_NUM_CTX", "8192"))
-    blog_predict = int(os.environ.get("OLLAMA_BLOG_NUM_PREDICT", "8192"))
-    social_predict = int(os.environ.get("OLLAMA_SOCIAL_NUM_PREDICT", "2048"))
-    temp = float(os.environ.get("OLLAMA_TEMPERATURE", "0.45"))
+    cfg = ollama_settings()
+    model = cfg["model"]
+    num_ctx = cfg["num_ctx"]
+    blog_predict = cfg["blog_predict"]
+    social_predict = cfg["social_predict"]
+    temp = cfg["temperature"]
     estimated_ai_cost = os.environ.get("ESTIMATED_AI_COST", "$0.00 (Local Ollama)")
-    min_words = int(os.environ.get("OLLAMA_MIN_BLOG_WORDS", "400"))
+    min_words = cfg["min_words"]
 
     blog_system = (
         "You are a senior editorial writer. Write sharp, practical, non-repetitive content.\n"
@@ -198,33 +289,23 @@ def generate_content_package(topic: str, audience: str, tone: str, keywords: str
     if words < min_words:
         raise ValueError(f"Generated blog_html too short ({words} words); expected ~800-1,200 words.")
 
-    plain_text = " ".join(re.sub(r"<[^>]+>", " ", blog.blog_html).split())
-    seo_title = (blog.seo_title or blog.blog_title)[:60].strip()
-    meta_description = (
-        blog.meta_description or f"Practical guide on {blog.blog_title} for {audience}."
-    )[:155].strip()
+    article_text = plain_text(blog.blog_html)
+    seo_title, meta_description = finalize_seo_fields(blog, audience)
 
     social_raw = _ask_ollama(
         model=model,
-        system=(
-            "You are a social media strategist. Output plain text only—zero HTML tags or ```.\n"
-            "- linkedin_post: emoji hook, short paragraphs, 3-4 '✅ Label: detail' bullets, '👇' CTA, 4-5 hashtags.\n"
-            "- x_post: question hook + emoji, 2-line setup, 1️⃣/2️⃣/3️⃣ points, '🧵' CTA, under 260 chars.\n"
-            "- instagram_caption: hook with '✍️✨', 1-2 short paragraphs, '✅'/'❌' bullets, question CTA with '👇'/'🔗', 6-8 hashtags."
-        ),
+        system=SOCIAL_SYSTEM_PROMPT,
         user=(
             f"Title: {blog.blog_title}\nAudience: {audience}\nTone: {tone}\n"
-            f"Summary: {plain_text[:1500]}\nGenerate linkedin_post, x_post, and instagram_caption."
+            f"Summary: {article_text[:1500]}\nGenerate linkedin_post, x_post, and instagram_caption."
         ),
         schema=SocialPosts.model_json_schema(),
         opts={"num_ctx": num_ctx, "num_predict": social_predict, "temperature": temp},
     )
+    social_is_fallback = not social_raw
     social = SocialPosts.model_validate_json(social_raw) if social_raw else _fallback_social(blog.blog_title, keywords)
 
-    x_post = social.x_post
-    if len(x_post) > 280:
-        trimmed = x_post[:265].rsplit(" ", 1)[0].rstrip(".,;:-")
-        x_post = f"{trimmed} 🧵"
+    x_post = trim_x_post(social.x_post)
 
     return ContentPackage(
         blog_title=blog.blog_title,
@@ -235,4 +316,5 @@ def generate_content_package(topic: str, audience: str, tone: str, keywords: str
         linkedin_post=social.linkedin_post,
         x_post=x_post,
         instagram_caption=social.instagram_caption,
+        social_is_fallback=social_is_fallback,
     )

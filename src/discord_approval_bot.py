@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import logging
 import os
@@ -13,8 +14,10 @@ from sheets_client import (
     finalize_audit_status,
     get_audit_record,
     list_audit_records,
+    request_retry,
 )
 from wp_publisher import publish_wordpress_post_by_id, revert_wordpress_post_to_draft
+from content_evaluator import QualityReport, report_to_markdown
 
 
 def _load_env_override(env_path: Path) -> None:
@@ -146,6 +149,72 @@ def _channel_id() -> int:
     return int(val)
 
 
+def _alert_channel_id() -> int:
+    """Channel for failure / manual-intervention alerts (defaults to the approval channel)."""
+    val = os.environ.get("DISCORD_ALERT_CHANNEL_ID", "").strip()
+    if val:
+        if not val.isdigit():
+            raise RuntimeError("DISCORD_ALERT_CHANNEL_ID must be a numeric Discord channel ID")
+        return int(val)
+    return _channel_id()
+
+
+def _bullet_list(items: list[str], limit_chars: int = 1000, item_chars: int = 180) -> str:
+    """Markdown-escaped bullets that fit one embed field, with an overflow count."""
+    lines: list[str] = []
+    used = 0
+    for i, item in enumerate(items):
+        text = item if len(item) <= item_chars else item[: item_chars - 1].rstrip() + "…"
+        line = f"• {_md(text)}"
+        more = len(items) - i - 1
+        reserve = len(f"\n…and {more} more") if more else 0
+        if used + len(line) + 1 + reserve > limit_chars:
+            lines.append(f"…and {len(items) - i} more (see attached report)")
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return "\n".join(lines) or "None"
+
+
+def _score_badge(score: int | None, threshold: int, floor: int) -> str:
+    if score is None:
+        return "n/a"
+    mark = "🟢" if score >= threshold else ("🟡" if score >= floor else "🔴")
+    return f"{mark} {score}"
+
+
+def _add_quality_fields(embed: discord.Embed, report: "QualityReport") -> None:
+    # Scores only: the issue and suggestion lists live in the attached report.
+    thr, floor = report.threshold, report.criterion_floor
+    verdict = "✅ Passed" if report.passed else "⚠️ **Failed — manual review required**"
+    revisions = f"{report.revision_count} automatic revision{'s' if report.revision_count != 1 else ''}"
+    embed.add_field(
+        name="Quality Score",
+        value=f"**{report.overall_score}/100** — {verdict}\nThreshold {thr} · {revisions}"
+        + ("" if report.ai_judge_available else "\n⚠️ AI judge unavailable: relevance/tone/accuracy not assessed"),
+        inline=False,
+    )
+    blog_lines = [f"{c.label}: {_score_badge(c.score, thr, floor)}" for c in report.blog.criteria]
+    embed.add_field(
+        name=f"Blog Scores ({report.blog.score if report.blog.score is not None else 'n/a'}/100)",
+        value="\n".join(blog_lines)[:1024],
+        inline=True,
+    )
+    social_lines = [
+        f"{p.name}: {_score_badge(p.score, thr, floor)}" for p in report.social_platforms.values()
+    ] + [f"{c.label}: {_score_badge(c.score, thr, floor)}" for c in report.social.criteria]
+    embed.add_field(
+        name=f"Social Scores ({report.social.score if report.social.score is not None else 'n/a'}/100)",
+        value="\n".join(social_lines)[:1024],
+        inline=True,
+    )
+    if report.failure_reasons:
+        embed.add_field(name="Why It Was Flagged", value=_bullet_list(report.failure_reasons, 700), inline=False)
+
+
+EMBED_BUDGET = 5700
+
+
 def build_approval_embed(
     approval_id: str,
     blog_title: str,
@@ -155,15 +224,29 @@ def build_approval_embed(
     meta_description: str,
     ai_cost: str,
     link_domains: list[str] | None = None,
+    quality_report: "QualityReport | None" = None,
+    content_sheet_url: str = "",
+    request_id: str = "",
 ) -> discord.Embed:
+    needs_review = quality_report is not None and not quality_report.passed
     embed = discord.Embed(
-        title="✅ Draft Generated — Approval Required",
-        description=f"**{_md(blog_title)[:4000]}**",
-        color=discord.Color.gold(),
+        title=(
+            "⚠️ Quality Check Failed — Manual Review Required"
+            if needs_review
+            else "✅ Draft Generated — Approval Required"
+        ),
+        description=f"**{_md(blog_title)[:300]}**",
+        color=discord.Color.orange() if needs_review else discord.Color.gold(),
     )
     embed.add_field(name="Blog Title", value=_md(blog_title)[:1024] or "N/A", inline=False)
     embed.add_field(name="Source Social Post URL", value=_safe_url(source_url)[:1024], inline=False)
     embed.add_field(name="WordPress Preview URL", value=_safe_url(preview_url)[:1024], inline=False)
+    if content_sheet_url:
+        embed.add_field(
+            name="Social Posts & Request Row (Google Sheet)",
+            value=_safe_url(content_sheet_url)[:1024],
+            inline=False,
+        )
     embed.add_field(name="SEO Title", value=_md(seo_title)[:1024] or "N/A", inline=True)
     embed.add_field(name="Estimated AI Cost", value=_md(ai_cost)[:256] or "N/A", inline=True)
     embed.add_field(name="Meta Description", value=_md(meta_description)[:1024] or "N/A", inline=False)
@@ -173,7 +256,24 @@ def build_approval_embed(
         value=(domains[:1000] + ("…" if len(domains) > 1000 else "")) if domains else "None",
         inline=False,
     )
-    embed.set_footer(text=f"Approval ID: {approval_id} • Expires in 72 hours")
+    if quality_report is not None:
+        _add_quality_fields(embed, quality_report)
+    footer = f"Approval ID: {approval_id}"
+    if request_id:
+        footer += f" • Request ID: {request_id}"
+    embed.set_footer(text=f"{footer} • Expires in 72 hours")
+    # Discord rejects embeds over 6,000 characters in total. Trim free-text
+    # fields to EMBED_BUDGET, which leaves room for the "Approval Decision"
+    # field the approve/reject handlers append later.
+    for name in ("Why It Was Flagged", "Meta Description", "External Links in Article"):
+        if len(embed) <= EMBED_BUDGET:
+            break
+        for i, field in enumerate(embed.fields):
+            if field.name == name and field.value:
+                over = len(embed) - EMBED_BUDGET
+                keep = max(20, len(field.value) - over - 2)
+                embed.set_field_at(i, name=field.name, value=field.value[:keep] + "…", inline=field.inline)
+                break
     return embed
 
 
@@ -189,6 +289,65 @@ async def _safe_followup_send(
 
 
 _CUSTOM_ID_RE = re.compile(r"^(approve|reject):([A-Za-z0-9_]+)(?::(\d+))?$")
+_RETRY_ID_RE = re.compile(r"^retry:(req_[A-Za-z0-9]{6,40})$")
+
+
+class RetryView(discord.ui.View):
+    """The Retry button on a failure alert. Handled by ApprovalBotClient.on_interaction."""
+
+    def __init__(self, request_id: str, disabled: bool = False):
+        super().__init__(timeout=None)
+        self.add_item(
+            discord.ui.Button(
+                label="Retry request",
+                emoji="🔁",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"retry:{request_id}",
+                disabled=disabled,
+            )
+        )
+
+
+async def handle_retry_interaction(interaction: discord.Interaction, request_id: str) -> None:
+    """Queue a FAILED request for another run on the same sheet row."""
+    allowed_channels: set[int] = set()
+    for getter in (_channel_id, _alert_channel_id):
+        try:
+            allowed_channels.add(getter())
+        except RuntimeError:
+            pass
+    if interaction.channel_id not in allowed_channels:
+        await _safe_followup_send(interaction, "Retries can only be requested in the configured channels.")
+        return
+    allowed = _allowed_user_ids()
+    if not allowed or interaction.user.id not in allowed:
+        await _safe_followup_send(interaction, "You are not authorized to retry requests.")
+        return
+
+    actor = f"{interaction.user} ({interaction.user.id})"
+    try:
+        row, _, previous = await asyncio.to_thread(request_retry, request_id, actor)
+    except (LookupError, ValueError) as exc:
+        await _safe_followup_send(interaction, f"Retry not queued: {_md(str(exc))}")
+        return
+    except Exception as exc:
+        logger.exception("Retry request failed for %s", request_id)
+        await _safe_followup_send(interaction, f"Retry not queued (Google Sheets error): {_md(str(exc))[:300]}")
+        return
+
+    logger.info("Retry of %s (row %d, was %s) requested by %s", request_id, row, previous, actor)
+    if interaction.message and interaction.message.embeds:
+        emb = interaction.message.embeds[0].copy()
+        emb.add_field(name="Retry", value=f"🔁 Queued by {_md(actor)}", inline=False)
+        try:
+            await interaction.message.edit(embed=emb, view=RetryView(request_id, disabled=True))
+        except discord.HTTPException:
+            logger.warning("Could not update the alert message for %s", request_id)
+    await _safe_followup_send(
+        interaction,
+        f"Request `{request_id}` (row {row}) is queued with status RETRY. "
+        "It runs on the next scheduled batch, reusing the same row and any draft already created.",
+    )
 
 
 class ApprovalView(discord.ui.View):
@@ -200,18 +359,19 @@ class ApprovalView(discord.ui.View):
         self.wp_post_id = wp_post_id
         suffix = f":{wp_post_id}" if wp_post_id is not None else ""
 
-        approve_btn = discord.ui.Button(
+        approve_btn: discord.ui.Button[ApprovalView] = discord.ui.Button(
             label="Approve & Publish",
             style=discord.ButtonStyle.success,
             custom_id=f"approve:{approval_id}{suffix}",
         )
-        reject_btn = discord.ui.Button(
+        reject_btn: discord.ui.Button[ApprovalView] = discord.ui.Button(
             label="Reject",
             style=discord.ButtonStyle.danger,
             custom_id=f"reject:{approval_id}{suffix}",
         )
-        approve_btn.callback = self._on_approve
-        reject_btn.callback = self._on_reject
+        # discord.py's documented way to attach a callback to a Button.
+        approve_btn.callback = self._on_approve  # type: ignore[method-assign]
+        reject_btn.callback = self._on_reject  # type: ignore[method-assign]
         self.add_item(approve_btn)
         self.add_item(reject_btn)
 
@@ -363,16 +523,24 @@ class ApprovalView(discord.ui.View):
                 )
                 await interaction.message.edit(embed=emb, view=self)
 
+            # One confirmation only: the public "Successfully Published" message.
+            # The private follow-up is sent only if that message could not be posted.
+            announced = False
             if isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
-                await interaction.channel.send(
-                    f"🚀 **Successfully Published:** **{_md(blog_title)}**\nLive URL: {_safe_url(published_url)}"
+                try:
+                    await interaction.channel.send(
+                        f"🚀 **Successfully Published:** **{_md(blog_title)}**\nLive URL: {_safe_url(published_url)}",
+                        suppress_embeds=True,  # no link-preview card under the message
+                    )
+                    announced = True
+                except discord.HTTPException:
+                    logger.warning("Could not post the publish announcement for %s", self.approval_id)
+            if not announced:
+                await _safe_followup_send(
+                    interaction,
+                    f"🚀 Successfully Published: {_md(blog_title)}\nLive URL: {_safe_url(published_url)}",
+                    ephemeral=True,
                 )
-
-            await _safe_followup_send(
-                interaction,
-                f"Published WordPress post #{wp_post_id}: {_safe_url(published_url)}",
-                ephemeral=True,
-            )
         except Exception as exc:
             logger.exception("Approve & Publish failed for %s", self.approval_id)
             await _safe_followup_send(
@@ -466,6 +634,15 @@ class ApprovalBotClient(discord.Client):
     async def on_interaction(self, interaction: discord.Interaction) -> None:
         if interaction.type == discord.InteractionType.component and interaction.data:
             custom_id = str(interaction.data.get("custom_id", ""))
+            retry_match = _RETRY_ID_RE.match(custom_id)
+            if retry_match:
+                if not interaction.response.is_done():
+                    try:
+                        await interaction.response.defer(ephemeral=True)
+                    except discord.NotFound:
+                        return
+                await handle_retry_interaction(interaction, retry_match.group(1))
+                return
             match = _CUSTOM_ID_RE.match(custom_id)
             if match:
                 approval_id = match.group(2)
@@ -509,35 +686,81 @@ class ApprovalBotClient(discord.Client):
             await asyncio.sleep(900)
 
 
+DISCORD_SEND_TIMEOUT = 60.0
+
+
 async def _send_channel_message(
     content: str | None = None,
     embed: discord.Embed | None = None,
     view: discord.ui.View | None = None,
-) -> None:
+    attachment: tuple[str, bytes] | None = None,
+    channel_id: int | None = None,
+    dedupe_marker: str | None = None,
+) -> str:
+    """Post one message and return "sent", or "already_sent" when a recent
+    message in the channel already carries dedupe_marker in its embed footer.
+
+    Errors raised while sending are re-raised to the caller (discord.py
+    would otherwise only log them from inside its event handler).
+    """
     _load_env_override(_ENV_PATH)
     token = os.environ["DISCORD_BOT_TOKEN"].strip()
-    target_channel_id = _channel_id()
+    target_channel_id = channel_id or _channel_id()
     intents = discord.Intents.default()
     client = discord.Client(intents=intents, allowed_mentions=discord.AllowedMentions.none())
+    outcome: dict[str, object] = {}
 
     @client.event
     async def on_ready():
         try:
             ch = client.get_channel(target_channel_id) or await client.fetch_channel(target_channel_id)
-            if isinstance(ch, (discord.TextChannel, discord.Thread)):
-                kwargs: dict[str, object] = {}
-                if content is not None:
-                    kwargs["content"] = content
-                if embed is not None:
-                    kwargs["embed"] = embed
-                if view is not None:
-                    kwargs["view"] = view
-                if kwargs:
-                    await ch.send(**kwargs)  # type: ignore[arg-type]
+            if not isinstance(ch, (discord.TextChannel, discord.Thread)):
+                raise RuntimeError(f"Discord channel {target_channel_id} is not a text channel or thread")
+            if dedupe_marker:
+                try:
+                    me = client.user
+                    async for msg in ch.history(limit=100):
+                        if me is not None and msg.author.id == me.id and any(
+                            dedupe_marker in ((e.footer.text if e.footer else "") or "") for e in msg.embeds
+                        ):
+                            outcome["result"] = "already_sent"
+                            return
+                except discord.Forbidden:
+                    logger.warning("No Read Message History permission; cannot check for an earlier card")
+            kwargs: dict[str, object] = {}
+            if content is not None:
+                kwargs["content"] = content
+            if embed is not None:
+                kwargs["embed"] = embed
+            if view is not None:
+                kwargs["view"] = view
+            if attachment is not None:
+                kwargs["file"] = discord.File(io.BytesIO(attachment[1]), filename=attachment[0])
+            if kwargs:
+                await ch.send(**kwargs)  # type: ignore[call-overload]
+            outcome["result"] = "sent"
+        except Exception as exc:  # noqa: BLE001 - handed back to the caller
+            outcome["error"] = exc
         finally:
             await client.close()
 
-    await client.start(token)
+    try:
+        await asyncio.wait_for(client.start(token), timeout=DISCORD_SEND_TIMEOUT)
+    except asyncio.TimeoutError:
+        if not client.is_closed():
+            await client.close()
+        raise TimeoutError(f"Discord send timed out after {DISCORD_SEND_TIMEOUT:.0f}s") from None
+    if "error" in outcome:
+        raise outcome["error"]  # type: ignore[misc]
+    if "result" not in outcome:
+        raise RuntimeError("Discord client closed before the message was sent")
+    return str(outcome["result"])
+
+
+def send_alert_embed(embed: discord.Embed, retry_request_id: str | None = None) -> str:
+    """Post a failure / manual-intervention alert, with a Retry button when given a request ID."""
+    view = RetryView(retry_request_id) if retry_request_id else None
+    return asyncio.run(_send_channel_message(embed=embed, view=view, channel_id=_alert_channel_id()))
 
 
 def send_discord_approval_request(
@@ -550,7 +773,11 @@ def send_discord_approval_request(
     meta_description: str,
     ai_cost: str,
     link_domains: list[str] | None = None,
-) -> None:
+    quality_report: "QualityReport | None" = None,
+    content_sheet_url: str = "",
+    request_id: str = "",
+) -> str:
+    """Post the approval card once. Returns "sent" or "already_sent"."""
     embed = build_approval_embed(
         approval_id=approval_id,
         blog_title=blog_title,
@@ -560,12 +787,29 @@ def send_discord_approval_request(
         meta_description=meta_description,
         ai_cost=ai_cost,
         link_domains=link_domains,
+        quality_report=quality_report,
+        content_sheet_url=content_sheet_url,
+        request_id=request_id,
     )
+    attachment = None
+    if quality_report is not None:
+        md = report_to_markdown(quality_report, title=blog_title, approval_id=approval_id)
+        attachment = (f"quality-report-{approval_id}.md", md.encode("utf-8"))
     view = ApprovalView(approval_id=approval_id, wp_post_id=int(wp_post_id))
-    asyncio.run(_send_channel_message(embed=embed, view=view))
+    return asyncio.run(
+        _send_channel_message(
+            embed=embed,
+            view=view,
+            attachment=attachment,
+            dedupe_marker=f"Approval ID: {approval_id}",
+        )
+    )
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    from reliability import install_log_redaction
+
+    install_log_redaction()
     bot = ApprovalBotClient()
     bot.run(os.environ["DISCORD_BOT_TOKEN"].strip())

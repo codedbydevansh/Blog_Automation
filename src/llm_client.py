@@ -1,0 +1,286 @@
+"""Provider routing for LLM calls: local Ollama, hosted OpenRouter, or both.
+
+Settings (.env):
+  LLM_PROVIDER           ollama | openrouter | auto   (default ollama)
+                         auto = Ollama first, then LLM_FALLBACK_PROVIDER
+  LLM_FALLBACK_PROVIDER  openrouter | ollama | none   (used when the first
+                         provider errors or returns nothing)
+  QUALITY_JUDGE_PROVIDER same values; the quality judge's provider
+                         (default: LLM_PROVIDER)
+  OPENROUTER_API_KEY, OPENROUTER_MODEL, OPENROUTER_JUDGE_MODEL (default
+  OPENROUTER_MODEL), OPENROUTER_SITE_URL, OPENROUTER_APP_NAME,
+  OPENROUTER_REASONING   off | low | medium | high (default off)
+
+Every LLM call (OpenRouter or Ollama) adds its provider:model, token counts
+and dollar cost to USAGE so each execution can log real spend. Ollama is
+local, so its cost is $0.
+
+LLM_RETRY_ATTEMPTS (default 3) bounds retries of transient Ollama errors
+when no fallback provider is configured; OpenRouter retries internally.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from typing import Any, Callable
+
+import requests
+
+from reliability import backoff_delay, classify_error, retry_call
+
+logger = logging.getLogger("llm-client")
+
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+_VALID = {"ollama", "openrouter"}
+
+_usage_lock = threading.Lock()
+USAGE: dict[str, Any] = {
+    "calls": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "cost_usd": 0.0,
+    "hosted_calls": 0,   # calls that cost money (OpenRouter)
+    "models": [],        # "provider:model", in first-use order
+}
+
+
+def _copy(usage: dict[str, Any]) -> dict[str, Any]:
+    out = dict(usage)
+    out["models"] = list(usage["models"])
+    return out
+
+
+def reset_usage() -> dict[str, Any]:
+    with _usage_lock:
+        snapshot = _copy(USAGE)
+        USAGE.update(calls=0, prompt_tokens=0, completion_tokens=0, cost_usd=0.0, hosted_calls=0, models=[])
+    return snapshot
+
+
+def usage_snapshot() -> dict[str, Any]:
+    with _usage_lock:
+        return _copy(USAGE)
+
+
+def record_usage(
+    provider: str,
+    model: str,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    cost_usd: float = 0.0,
+) -> None:
+    label = f"{provider}:{model}"
+    with _usage_lock:
+        USAGE["calls"] += 1
+        USAGE["prompt_tokens"] += int(prompt_tokens or 0)
+        USAGE["completion_tokens"] += int(completion_tokens or 0)
+        USAGE["cost_usd"] += float(cost_usd or 0.0)
+        if provider == "openrouter":
+            USAGE["hosted_calls"] += 1
+        if label not in USAGE["models"]:
+            USAGE["models"].append(label)
+
+
+def provider_chain(kind: str = "generator") -> list[str]:
+    """Providers to try, in order, for 'generator' or 'judge' calls."""
+    base = os.environ.get("LLM_PROVIDER", "").strip().lower() or "ollama"
+    primary = base
+    if kind == "judge":
+        primary = os.environ.get("QUALITY_JUDGE_PROVIDER", "").strip().lower() or base
+    fallback = os.environ.get("LLM_FALLBACK_PROVIDER", "").strip().lower()
+
+    if primary == "auto":
+        chain = ["ollama", fallback if fallback in _VALID else "openrouter"]
+    elif primary in _VALID:
+        chain = [primary] + ([fallback] if fallback in _VALID else [])
+    else:
+        logger.warning("Unknown LLM provider %r; using ollama", primary)
+        chain = ["ollama"]
+    # De-duplicate, and skip OpenRouter when no key is configured.
+    out: list[str] = []
+    for p in chain:
+        if p in out:
+            continue
+        if p == "openrouter" and not os.environ.get("OPENROUTER_API_KEY", "").strip():
+            if p == chain[0]:
+                raise RuntimeError("LLM provider is openrouter but OPENROUTER_API_KEY is not set")
+            continue
+        out.append(p)
+    return out
+
+
+def openrouter_model(kind: str = "generator") -> str:
+    model = os.environ.get("OPENROUTER_MODEL", "").strip()
+    if kind == "judge":
+        model = os.environ.get("OPENROUTER_JUDGE_MODEL", "").strip() or model
+    if not model:
+        raise RuntimeError("OPENROUTER_MODEL is not set")
+    return model
+
+
+def _headers() -> dict[str, str]:
+    h = {
+        "Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY'].strip()}",
+        "Content-Type": "application/json",
+    }
+    site = os.environ.get("OPENROUTER_SITE_URL", "").strip()
+    app = os.environ.get("OPENROUTER_APP_NAME", "").strip()
+    if site:
+        h["HTTP-Referer"] = site
+    if app:
+        h["X-Title"] = app
+    return h
+
+
+def openrouter_chat(
+    system: str,
+    user: str,
+    schema: dict | None,
+    *,
+    model: str,
+    temperature: float,
+    max_tokens: int,
+    schema_name: str = "response",
+    timeout: float = 240,
+) -> str | None:
+    """One OpenRouter chat call returning the message text (JSON when schema is given)."""
+    body: dict = {
+        "model": model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "usage": {"include": True},
+    }
+    effort = os.environ.get("OPENROUTER_REASONING", "off").strip().lower()
+    body["reasoning"] = {"enabled": False} if effort in ("", "off", "none", "false") else {"effort": effort, "exclude": True}
+    if schema is not None:
+        body["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": schema_name, "strict": False, "schema": schema},
+        }
+
+    last_err = ""
+    for attempt in range(1, 4):
+        try:
+            resp = requests.post(OPENROUTER_URL, headers=_headers(), json=body, timeout=timeout)
+        except requests.RequestException as exc:
+            last_err = f"request failed: {exc}"
+        else:
+            if resp.status_code == 200:
+                data = resp.json()
+                if "error" in data:
+                    last_err = f"error: {str(data['error'])[:200]}"
+                else:
+                    usage = data.get("usage") or {}
+                    record_usage(
+                        "openrouter",
+                        str(data.get("model") or model),
+                        int(usage.get("prompt_tokens") or 0),
+                        int(usage.get("completion_tokens") or 0),
+                        float(usage.get("cost") or 0.0),
+                    )
+                    choice = (data.get("choices") or [{}])[0]
+                    if choice.get("finish_reason") == "length":
+                        logger.warning("OpenRouter output hit max_tokens=%d", max_tokens)
+                    return ((choice.get("message") or {}).get("content") or "").strip() or None
+            elif resp.status_code in (401, 402, 403):
+                # Bad key / no credit: retrying will not help. Never log the key.
+                raise RuntimeError(f"OpenRouter HTTP {resp.status_code}: {resp.text[:200]}")
+            elif resp.status_code == 400 and schema is not None and "response_format" in body:
+                # Provider rejected structured output: fall back to JSON mode
+                # with the schema spelled out in the prompt.
+                logger.warning("OpenRouter rejected json_schema; retrying in json_object mode")
+                body["response_format"] = {"type": "json_object"}
+                body["messages"][0]["content"] = (
+                    f"{system}\n\nReturn ONLY a JSON object matching this JSON schema:\n{schema}"
+                )
+                continue
+            else:
+                last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+        if attempt < 3:
+            from reliability import _sleep
+
+            _sleep(backoff_delay(attempt, 2.0, 20.0))
+    raise RuntimeError(f"OpenRouter call failed after retries ({last_err})")
+
+
+def _llm_retry_attempts() -> int:
+    raw = os.environ.get("LLM_RETRY_ATTEMPTS", "").strip()
+    return max(1, min(int(raw), 6)) if raw.isdigit() else 3
+
+
+# When Ollama is not running, every call would first wait on a refused
+# connection and log a warning. After one refusal, skip Ollama (while a
+# fallback exists) until this many seconds pass, then probe it again.
+OLLAMA_DOWN_SECONDS = 600
+_ollama_down_until = 0.0
+
+_UNREACHABLE_MARKERS = (
+    "actively refused",
+    "connection refused",
+    "10061",
+    "failed to connect to ollama",
+    "failed to establish a new connection",
+    "max retries exceeded",
+)
+
+
+def _is_unreachable(exc: BaseException) -> bool:
+    if isinstance(exc, (ConnectionError, requests.ConnectionError)):
+        return True
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return "connecterror" in text or any(m in text for m in _UNREACHABLE_MARKERS)
+
+
+def _ollama_skipped() -> bool:
+    return time.monotonic() < _ollama_down_until
+
+
+def call_with_fallback(kind: str, calls: dict[str, Callable[[], "str | None"]]) -> str | None:
+    """Try each provider in provider_chain(kind); move on when one errors or returns nothing."""
+    global _ollama_down_until
+    chain = provider_chain(kind)
+    if len(chain) > 1 and "ollama" in chain and _ollama_skipped():
+        chain = [p for p in chain if p != "ollama"]
+    last_exc: Exception | None = None
+    failures = 0
+    for i, name in enumerate(chain):
+        has_next = i + 1 < len(chain)
+        try:
+            if name == "ollama" and not has_next:
+                # Last provider standing: ride out timeouts and dropped
+                # connections instead of failing the whole request.
+                text = retry_call(
+                    calls[name],
+                    attempts=_llm_retry_attempts(),
+                    base_delay=3.0,
+                    label=f"{kind} call via ollama",
+                    is_retryable=lambda e: classify_error(e).retryable,
+                )
+            else:
+                text = calls[name]()
+        except Exception as exc:  # noqa: BLE001 - any provider failure triggers the fallback
+            last_exc = exc
+            failures += 1
+            if name == "ollama" and _is_unreachable(exc) and i + 1 < len(chain):
+                _ollama_down_until = time.monotonic() + OLLAMA_DOWN_SECONDS
+                logger.warning(
+                    "Ollama is not reachable (%s); switching to %s for the next %d minutes",
+                    str(exc)[:120], chain[i + 1], OLLAMA_DOWN_SECONDS // 60,
+                )
+            else:
+                logger.warning("%s call via %s failed: %s", kind, name, str(exc)[:200])
+            continue
+        if text:
+            if i > 0:
+                logger.info("%s call served by fallback provider %s", kind, name)
+            return text
+        logger.warning("%s call via %s returned no content", kind, name)
+    if last_exc is not None and failures == len(chain):
+        # Every provider raised: surface the real error (auth, timeout, ...)
+        # so the pipeline can tell a retryable failure from a permanent one.
+        raise last_exc
+    return None

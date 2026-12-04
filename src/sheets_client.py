@@ -6,6 +6,8 @@ import time
 from typing import Callable, TypeVar
 from google.oauth2.service_account import Credentials
 from gspread.client import Client
+from gspread.exceptions import APIError
+from gspread.utils import ValueInputOption
 from gspread.worksheet import Worksheet
 from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
 from urllib3.exceptions import ProtocolError
@@ -56,6 +58,74 @@ AUDIT_HEADERS = [
     "decided_by",
     "decided_at",
     "created_at",
+    # Quality evaluation results. Appended after created_at so the existing
+    # column positions (status/decided_by/decided_at = J:L) never move.
+    "quality_score",
+    "quality_status",
+    "revision_count",
+    "quality_report",
+    # Reliability fields, appended for the same reason.
+    "request_id",
+    "execution_id",
+]
+
+# Main worksheet layout. A-L predate the reliability work and keep their
+# positions; M-S were added after them. "You" = filled in by a person.
+MAIN_COLUMNS: list[tuple[str, str]] = [
+    ("topic", "Blog Title / Topic"),          # A  you (required)
+    ("audience", "Audience"),                 # B  you (required)
+    ("tone", "Tone"),                         # C  you (required)
+    ("status", "Status"),                     # D  lifecycle status
+    ("blog_title", "Generated Blog Title"),   # E
+    ("wp_url", "WordPress URL"),              # F
+    ("linkedin", "LinkedIn Post"),            # G
+    ("x", "X Post"),                          # H
+    ("instagram", "Instagram Caption"),       # I
+    ("error", "Error / Note"),                # J
+    ("source_url", "Source Social Post URL"), # K  you (optional)
+    ("quality", "Quality Score"),             # L
+    ("keywords", "Keywords"),                 # M  you (required, comma-separated)
+    ("website", "Website"),                   # N  you (required)
+    ("request_id", "Request ID"),             # O
+    ("execution_id", "Last Execution ID"),    # P
+    ("attempts", "Attempts"),                 # Q
+    ("updated_at", "Last Updated (UTC)"),     # R
+    ("approval_status", "Approval Status"),   # S  PENDING_APPROVAL / NEEDS_REVIEW / PUBLISHED / REJECTED / EXPIRED
+]
+COLUMNS: dict[str, int] = {key: i for i, (key, _) in enumerate(MAIN_COLUMNS)}
+
+
+def col_letter(key: str) -> str:
+    return chr(ord("A") + COLUMNS[key])
+
+
+# Kept for callers that still use the letter directly.
+QUALITY_COLUMN = col_letter("quality")
+APPROVAL_COLUMN = col_letter("approval_status")
+
+EXECUTION_LOG_HEADERS = [
+    "execution_id",
+    "request_id",
+    "sheet_row",
+    "attempt",
+    "trigger",
+    "started_at",
+    "ended_at",
+    "duration_s",
+    "status",
+    "stage_reached",
+    "models",
+    "llm_calls",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "cost_usd",
+    "wp_post_id",
+    "approval_id",
+    "error_stage",
+    "error_kind",
+    "error_retryable",
+    "error_message",
 ]
 
 
@@ -64,7 +134,9 @@ def _retry_sheets(fn: Callable[[], T], attempts: int = 3, base_delay: float = 0.
     for attempt in range(1, max(attempts, 1) + 1):
         try:
             return fn()
-        except (RequestsConnectionError, RequestsTimeout, ProtocolError, OSError) as exc:
+        except (RequestsConnectionError, RequestsTimeout, ProtocolError, OSError, APIError) as exc:
+            if isinstance(exc, APIError) and exc.response.status_code not in (408, 429, 500, 502, 503, 504):
+                raise
             last_exc = exc
             if attempt == attempts:
                 raise
@@ -74,7 +146,9 @@ def _retry_sheets(fn: Callable[[], T], attempts: int = 3, base_delay: float = 0.
                 attempts,
                 exc,
             )
-            time.sleep(base_delay * attempt)
+            # Sheets quota errors (429) need a longer pause than network blips.
+            delay = base_delay * attempt * (8 if isinstance(exc, APIError) else 1)
+            time.sleep(delay)
     raise RuntimeError("Google Sheets call failed") from last_exc
 
 
@@ -114,8 +188,14 @@ def get_audit_worksheet() -> Worksheet:
         _retry_sheets(lambda: ws.append_row(AUDIT_HEADERS))
         return ws
 
-    if not _retry_sheets(lambda: ws.row_values(1)):
+    header = _retry_sheets(lambda: ws.row_values(1))
+    if not header:
         _retry_sheets(lambda: ws.append_row(AUDIT_HEADERS))
+    elif len(header) < len(AUDIT_HEADERS) and header == AUDIT_HEADERS[: len(header)]:
+        # Sheet created before the quality columns existed: add them.
+        if ws.col_count < len(AUDIT_HEADERS):
+            _retry_sheets(lambda: ws.add_cols(len(AUDIT_HEADERS) - ws.col_count))
+        _retry_sheets(lambda: ws.update(range_name="A1", values=[AUDIT_HEADERS], value_input_option=ValueInputOption.raw))
     return ws
 
 
@@ -123,50 +203,114 @@ def read_rows(worksheet: Worksheet) -> list[list[str]]:
     return _retry_sheets(lambda: worksheet.get_all_values())
 
 
-def mark_processing(worksheet: Worksheet, row_idx: int) -> None:
-    _retry_sheets(
-        lambda: worksheet.update(
-            range_name=f"D{row_idx}:J{row_idx}",
-            values=[["PROCESSING", "", "", "", "", "", ""]],
-        )
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def ensure_main_headers(worksheet: Worksheet, rows: list[list[str]] | None = None) -> None:
+    """Name any unnamed header cells for the columns the agent uses.
+
+    Only blank header cells are written, so a person's own header text is kept.
+    """
+    header = (rows[0] if rows else None) or _retry_sheets(lambda: worksheet.row_values(1))
+    updates = []
+    for key, name in MAIN_COLUMNS:
+        idx = COLUMNS[key]
+        if idx >= len(header) or not header[idx].strip():
+            updates.append({"range": f"{col_letter(key)}1", "values": [[name]]})
+    if not updates:
+        return
+    if worksheet.col_count < len(MAIN_COLUMNS):
+        _retry_sheets(lambda: worksheet.add_cols(len(MAIN_COLUMNS) - worksheet.col_count))
+    _retry_sheets(lambda: worksheet.batch_update(updates, value_input_option=ValueInputOption.raw))
+
+
+def update_row_fields(worksheet: Worksheet, row_idx: int, fields: dict[str, str]) -> None:
+    """Write named main-sheet fields of one row in a single API call (RAW, never formulas)."""
+    if not fields:
+        return
+    data = [
+        {"range": f"{col_letter(key)}{row_idx}", "values": [[str(value)[:49000]]]}
+        for key, value in fields.items()
+    ]
+    if worksheet.col_count < len(MAIN_COLUMNS):
+        _retry_sheets(lambda: worksheet.add_cols(len(MAIN_COLUMNS) - worksheet.col_count))
+    _retry_sheets(lambda: worksheet.batch_update(data, value_input_option=ValueInputOption.raw))
+
+
+def find_row_by_request_id(worksheet: Worksheet, request_id: str) -> tuple[int, list[str]] | None:
+    rows = read_rows(worksheet)
+    idx = COLUMNS["request_id"]
+    for row_idx in range(2, len(rows) + 1):
+        row = rows[row_idx - 1]
+        if idx < len(row) and row[idx].strip() == request_id:
+            return row_idx, row
+    return None
+
+
+RETRYABLE_BY_PERSON = {"FAILED", "RETRY_REQUIRED", "ERROR"}
+
+
+def request_retry(identifier: str, requested_by: str = "manual") -> tuple[int, str, str]:
+    """Queue a failed request for another run on the same row.
+
+    identifier is a Request ID (req_...) or a sheet row number. Sets the
+    status to RETRY, which the next run picks up with a fresh attempt
+    budget and the same Request ID. Returns (row, request_id, previous_status).
+    """
+    ws = get_worksheet()
+    ident = identifier.strip()
+    if ident.isdigit():
+        row_idx = int(ident)
+        rows = read_rows(ws)
+        if row_idx < 2 or row_idx > len(rows):
+            raise LookupError(f"Row {row_idx} does not exist")
+        row = rows[row_idx - 1]
+    else:
+        found = find_row_by_request_id(ws, ident)
+        if not found:
+            raise LookupError(f"No row has Request ID {ident}")
+        row_idx, row = found
+    status_idx, rid_idx = COLUMNS["status"], COLUMNS["request_id"]
+    status = row[status_idx].strip().upper() if status_idx < len(row) else ""
+    request_id = row[rid_idx].strip() if rid_idx < len(row) else ""
+    if status not in RETRYABLE_BY_PERSON:
+        raise ValueError(f"Row {row_idx} is {status or 'empty'}; only FAILED or RETRY_REQUIRED requests can be retried")
+    update_row_fields(
+        ws,
+        row_idx,
+        {"status": "RETRY", "updated_at": utc_now_iso(), "error": f"Retry requested by {requested_by}"[:300]},
     )
+    return row_idx, request_id, status
 
 
-def mark_done(
-    worksheet: Worksheet,
-    row_idx: int,
-    blog_title: str,
-    wp_url: str,
-    linkedin_post: str,
-    x_post: str,
-    instagram_post: str,
-    status: str = "PENDING_APPROVAL",
-) -> None:
-    _retry_sheets(
-        lambda: worksheet.update(
-            range_name=f"D{row_idx}:J{row_idx}",
-            values=[
-                [
-                    status,
-                    blog_title,
-                    wp_url,
-                    linkedin_post,
-                    x_post,
-                    instagram_post,
-                    "",
-                ]
-            ],
+def get_execution_log_worksheet() -> Worksheet:
+    tab = os.environ.get("GOOGLE_EXECUTION_LOG_WORKSHEET_NAME", "Execution_Log").strip()
+    _, spreadsheet = _get_client_and_spreadsheet()
+    try:
+        ws = _retry_sheets(lambda: spreadsheet.worksheet(tab))
+    except Exception:
+        ws = _retry_sheets(
+            lambda: spreadsheet.add_worksheet(title=tab, rows=500, cols=len(EXECUTION_LOG_HEADERS))
         )
-    )
+        _retry_sheets(lambda: ws.append_row(EXECUTION_LOG_HEADERS))
+        return ws
+    if not _retry_sheets(lambda: ws.row_values(1)):
+        _retry_sheets(lambda: ws.append_row(EXECUTION_LOG_HEADERS))
+    return ws
 
 
-def mark_error(worksheet: Worksheet, row_idx: int, error_msg: str) -> None:
-    _retry_sheets(
-        lambda: worksheet.update(
-            range_name=f"D{row_idx}:J{row_idx}",
-            values=[["ERROR", "", "", "", "", "", error_msg[:300]]],
-        )
-    )
+_exec_ws_cache: dict[str, Worksheet] = {}
+
+
+def append_execution_log(record: dict) -> None:
+    """Mirror one execution record into the Execution_Log worksheet."""
+    ws = _exec_ws_cache.get("ws")
+    if ws is None:
+        ws = get_execution_log_worksheet()
+        _exec_ws_cache["ws"] = ws
+    row = [str(record.get(h, "") if record.get(h) is not None else "")[:5000] for h in EXECUTION_LOG_HEADERS]
+    _retry_sheets(lambda: ws.append_row(row))
 
 
 def create_audit_pending(
@@ -179,6 +323,12 @@ def create_audit_pending(
     seo_title: str,
     meta_description: str,
     ai_cost: str,
+    quality_score: int | str = "",
+    quality_status: str = "",
+    revision_count: int | str = "",
+    quality_report: str = "",
+    request_id: str = "",
+    execution_id: str = "",
 ) -> None:
     ws = get_audit_worksheet()
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -198,6 +348,12 @@ def create_audit_pending(
                 "",
                 "",
                 now_iso,
+                str(quality_score),
+                quality_status,
+                str(revision_count),
+                quality_report,
+                request_id,
+                execution_id,
             ]
         )
     )
@@ -231,7 +387,7 @@ def list_audit_records() -> list[dict[str, str]]:
 
 def _set_cell_raw(ws: Worksheet, a1: str, value: str) -> None:
     # RAW so a value can never be interpreted as a formula.
-    _retry_sheets(lambda: ws.update(range_name=a1, values=[[value]]))
+    _retry_sheets(lambda: ws.update(range_name=a1, values=[[value]], value_input_option=ValueInputOption.raw))
 
 
 def finalize_audit_status(
@@ -253,19 +409,22 @@ def finalize_audit_status(
         lambda: ws.update(
             range_name=f"J{row_idx}:L{row_idx}",
             values=[[status, decided_by, now_iso]],
+            value_input_option=ValueInputOption.raw,
         )
     )
 
     sheet_row = int(rec["sheet_row"]) if rec.get("sheet_row", "").isdigit() else 0
     if sheet_row >= 2:
         try:
+            # The approval decision has its own column (S); column D keeps
+            # the processing lifecycle status (COMPLETED).
             main_ws = get_worksheet()
             if status == "APPROVED":
-                _set_cell_raw(main_ws, f"D{sheet_row}", "PUBLISHED")
+                _set_cell_raw(main_ws, f"{APPROVAL_COLUMN}{sheet_row}", "PUBLISHED")
                 if published_url:
                     _set_cell_raw(main_ws, f"F{sheet_row}", published_url)
             elif status in {"REJECTED", "EXPIRED"}:
-                _set_cell_raw(main_ws, f"D{sheet_row}", status)
+                _set_cell_raw(main_ws, f"{APPROVAL_COLUMN}{sheet_row}", status)
         except Exception as exc:
             logger.warning(
                 "Audit status %s recorded for %s, but updating main sheet row %d failed: %s",
@@ -305,13 +464,13 @@ def expire_stale_approvals(max_age_hours: float = 72.0) -> list[dict[str, str]]:
         if age_hours >= max_age_hours:
             now_iso = now.isoformat()
             _retry_sheets(
-                lambda: ws.update(range_name=f"J{idx}:L{idx}", values=[["EXPIRED", "SYSTEM_TIMEOUT", now_iso]])
+                lambda: ws.update(range_name=f"J{idx}:L{idx}", values=[["EXPIRED", "SYSTEM_TIMEOUT", now_iso]], value_input_option=ValueInputOption.raw)
             )
             sheet_row = int(rec["sheet_row"]) if rec.get("sheet_row", "").isdigit() else 0
             if sheet_row >= 2:
                 try:
                     main_ws = get_worksheet()
-                    _set_cell_raw(main_ws, f"D{sheet_row}", "EXPIRED")
+                    _set_cell_raw(main_ws, f"{APPROVAL_COLUMN}{sheet_row}", "EXPIRED")
                 except Exception as exc:
                     logger.warning(
                         "Audit record %s expired, but updating main sheet row %d failed: %s",

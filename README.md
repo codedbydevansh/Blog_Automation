@@ -14,7 +14,7 @@
 </div>
 ---
  
-A Python automation pipeline that reads blog topics from Google Sheets and uses a local **Ollama** model to write an SEO-ready article plus **LinkedIn, X and Instagram** posts. It saves the article as a **WordPress draft**, logs everything to an audit sheet and sends a **Discord approval card**. One click on **Approve & Publish** makes the post live. If someone clicks **Reject**, or nobody responds within 72 hours, the post stays a draft.
+A Python automation pipeline that reads blog topics from Google Sheets and uses a local **Ollama** model to write an SEO-ready article plus **LinkedIn, X and Instagram** posts. An **automated quality gate** scores every article and social post out of 100, revises content that falls short a limited number of times, and flags anything that still fails for manual review. The agent then saves the article as a **WordPress draft**, logs everything to an audit sheet and sends a **Discord approval card**. One click on **Approve & Publish** makes the post live. If someone clicks **Reject**, or nobody responds within 72 hours, the post stays a draft.
  
 ## 📑 Table of Contents
  
@@ -44,12 +44,14 @@ A Python automation pipeline that reads blog topics from Google Sheets and uses 
 - 🔁 **Self-healing generation.** Separate retries for empty output, failed JSON validation and articles that are too short.
 - 📝 **800–1,200 word SEO article** in clean HTML, with an SEO title (≤60 chars) and meta description (≤155 chars).
 - 📣 **Social posts for LinkedIn, X and Instagram.** X posts are trimmed to ≤280 chars, and template posts are used if generation fails.
+- 🧪 **Automated quality gate.** Every article is scored on 10 blog criteria and 5 social criteria. Content under 75/100 is revised automatically (at most 3 times) and flagged `NEEDS_REVIEW` if it still fails. See [docs/quality-evaluation.md](docs/quality-evaluation.md).
 - 🗂️ **WordPress drafts** created through the REST API using Application Passwords.
 - 🧾 **Full audit trail** in an `Audit_Log` worksheet, which is created automatically.
 - ✅ **One-click Discord approval** with an approver allow-list.
 - ⏳ **Auto-expiry.** Drafts nobody reviews expire after 72 hours (configurable).
 - 🔒 **Run lock.** An OS file lock prevents overlapping scheduled runs and is released automatically if a run crashes.
 - ⏰ **Built-in scheduler** that runs daily, at an interval, or once.
+- 🛟 **Runs unattended.** Validation before any AI call, a clear `NEW → … → COMPLETED` lifecycle, automatic retries for transient failures, checkpoints so retries never duplicate drafts or cards, per-execution cost/token/timing logs, and Discord alerts with a one-click **Retry**.
 ---
  
 ## 🏗 Architecture
@@ -58,8 +60,11 @@ A Python automation pipeline that reads blog topics from Google Sheets and uses 
 flowchart LR
     A[📊 Google Sheets<br/>topic rows] --> B[🐍 runner.py<br/>scheduler + lock]
     B --> C[🧠 content_generator.py<br/>Ollama + Pydantic]
-    C --> D[📝 wp_publisher.py<br/>WordPress DRAFT]
-    C --> E[🧾 sheets_client.py<br/>Audit_Log: PENDING]
+    C --> Q{🧪 Quality gate<br/>content_evaluator.py}
+    Q -- below 75 --> R[✏️ content_reviser.py<br/>limited revisions]
+    R --> Q
+    Q --> D[📝 wp_publisher.py<br/>WordPress DRAFT]
+    Q --> E[🧾 sheets_client.py<br/>Audit_Log: PENDING + quality report]
     D --> F{💬 Discord Approval Bot}
     F -- Approve & Publish --> G[🚀 Publish LIVE<br/>status: PUBLISHED]
     F -- Reject --> H[📄 Stays a WordPress draft<br/>status: REJECTED]
@@ -72,34 +77,48 @@ flowchart LR
  
 | # | Stage | Component | What happens |
 |---|-------|-----------|--------------|
-| 1 | **Trigger** | Google Sheets | Each row holds a topic, audience, tone and an optional source URL. Rows whose status is empty, `PENDING` or `ERROR` are picked up, so failed rows are retried automatically. |
-| 2 | **Automated Execution** | `runner.py` | Loads `.env` and takes a run lock. It then marks each eligible row `PROCESSING` and runs it through the pipeline. |
+| 1 | **Trigger** | Google Sheets | Each row holds a title, audience, tone, keywords, website and an optional source URL. Rows that are `NEW` (or empty), `RETRY_REQUIRED`, `RETRY`, or left mid-flight by a crashed run are picked up. |
+| 2 | **Validation & Execution** | `runner.py` + `pipeline.py` | Checks the configuration once, takes a run lock, then runs each eligible row in isolation. Every row is validated (required fields, website, duplicates) before any AI call, gets a stable **Request ID**, and every attempt gets a unique **Execution ID**. See [Reliability](#%EF%B8%8F-reliability--safety). |
 | 3 | **Content Generation** | `content_generator.py` | Calls Ollama with a Pydantic JSON schema to write the title, SEO title, meta description, HTML article and three social posts. It retries on empty output, invalid JSON and articles that are too short. |
-| 4 | **Drafting & Logging** | `wp_publisher.py` + `sheets_client.py` | Creates a WordPress draft and writes a `PENDING` audit record with a unique ID (`apr_xxxxxxxxxx`). It then saves the content back to the sheet as `PENDING_APPROVAL`. |
-| 5 | **Approval** | `discord_approval_bot.py` | Posts an embed showing the title, preview URL, SEO fields and AI cost, with **Approve & Publish** / **Reject** buttons. Only allow-listed users can act. |
-| 6 | **Publishing & Status Update** | `wp_publisher.py` + `sheets_client.py` | **Approve** publishes the post, saves the live URL and marks the row `PUBLISHED`. **Reject** or a timeout keeps the post as a draft and marks it `REJECTED` or `EXPIRED`. |
+| 3b | **Quality Gate** | `content_evaluator.py` + `content_reviser.py` | Scores the article and social posts (automatic checks + an Ollama judge) and builds a quality report. Content below the threshold is revised and re-evaluated, up to `QUALITY_MAX_REVISIONS` times. If it still fails it is flagged `NEEDS_REVIEW`. It is never discarded or silently marked complete. |
+| 4 | **Drafting & Logging** | `wp_publisher.py` + `sheets_client.py` | Creates a WordPress draft and writes a `PENDING` audit record with a unique ID (`apr_xxxxxxxxxx`). The quality score, status, revision count and full report are stored with the audit record. The content is saved back to the sheet as `PENDING_APPROVAL`, or as `NEEDS_REVIEW` if the quality gate failed, with the score in column **L**. |
+| 5 | **Approval** | `discord_approval_bot.py` | Posts an embed showing the title, preview URL, a link to the sheet row with the social posts, SEO fields, AI cost, the **quality score, per-criterion scores, flagged issues and suggestions**, with the full quality report attached. Failed content gets an orange **Manual Review Required** card. Both have **Approve & Publish** / **Reject** buttons; a human always decides. Only allow-listed users can act. |
+| 6 | **Publishing & Status Update** | `wp_publisher.py` + `sheets_client.py` | **Approve** publishes the post, saves the live URL and sets Approval Status (column **S**) to `PUBLISHED`. **Reject** or a timeout keeps the post as a draft and sets it to `REJECTED` or `EXPIRED`. |
  
 ---
  
 ## 🚦 Status Lifecycle
  
-**Main sheet**
+**Main sheet, column D: processing lifecycle**
  
 ```
-'' | PENDING | ERROR  →  PROCESSING  →  PENDING_APPROVAL  →  PUBLISHED | REJECTED | EXPIRED
+NEW → READY → PROCESSING → CONTENT_GENERATED → WP_DRAFT_CREATED → COMPLETED
+                    └──────────── on error ────────────┘
+                 RETRY_REQUIRED (transient: retried automatically on the next run)
+                 FAILED         (permanent, or automatic retries used up: needs a person)
 ```
  
-| Status | Meaning |
-|--------|---------|
-| `''` / `PENDING` | Ready to be processed |
-| `PROCESSING` | Currently being generated |
-| `PENDING_APPROVAL` | WordPress draft created, waiting for a Discord decision |
-| `PUBLISHED` | Approved; column **F** holds the live URL |
-| `REJECTED` | Rejected in Discord; post kept as a draft |
-| `EXPIRED` | No decision within the timeout; post kept as a draft |
-| `ERROR` | Something failed; message in column **J**; retried on the next run |
+| Status | Meaning | Picked up by the next run? |
+|--------|---------|:---:|
+| `NEW` / empty | Not processed yet (legacy `PENDING` is treated the same) | ✅ |
+| `READY` | Validated, Request ID assigned | resumed if left behind |
+| `PROCESSING` | Generating content and running the quality gate | resumed if left behind |
+| `CONTENT_GENERATED` | Article, social posts and quality score saved to the row | resumed if left behind |
+| `WP_DRAFT_CREATED` | WordPress draft exists (column **F**) | resumed if left behind |
+| `COMPLETED` | Audit record written and approval card posted; see column **S** | — |
+| `RETRY_REQUIRED` | A transient error (timeout, network, 5xx, rate limit). Retried automatically, up to `MAX_EXECUTION_ATTEMPTS` | ✅ |
+| `FAILED` | Validation error, duplicate, permanent error (bad credentials, ...), or attempts used up. Error in column **J**, Discord alert sent | ❌ until you retry it |
+| `RETRY` | **Typed by you** (or set by `--retry` / the Discord **Retry** button) to run a FAILED request again with a fresh attempt budget | ✅ |
+ 
+A row is only "left behind" in an in-flight status when a run was killed mid-request; the run lock guarantees nothing else is working on it, so the next run resumes it from its last checkpoint.
+ 
+**Main sheet, column S: approval status** (after `COMPLETED`)
+
+`PENDING_APPROVAL` (passed the quality gate) or `NEEDS_REVIEW` (failed it after automatic revisions) → `PUBLISHED` | `REJECTED` | `EXPIRED`
  
 **Audit log:** `PENDING → APPROVED | REJECTED | EXPIRED`. The `decided_by` column records the Discord user, or `SYSTEM_TIMEOUT` for expired drafts. All timestamps are UTC ISO-8601.
+
+> **Upgrading:** rows from before this lifecycle keep their old column-D values (`PUBLISHED`, `PENDING_APPROVAL`, ...) and are left alone. Rows only need Topic, Audience and Tone; Keywords (M) and Website (N) are optional.
  
 ---
  
@@ -128,10 +147,27 @@ ai-content-agent/
 ├── requirements.txt
 ├── logs/
 │   ├── agent.lock              # run lock (file persists; PID of current holder)
-│   └── decisions.jsonl         # bot's append-only approval ledger — do not delete
+│   ├── decisions.jsonl         # bot's append-only approval ledger — do not delete
+│   ├── requests/               # per-request checkpoints (req_*.json) — keep for safe retries
+│   ├── executions.jsonl        # one record per execution, with tracebacks
+│   ├── agent.log               # rotating application log
+│   └── quality_benchmark/      # benchmark outputs (tests/quality_benchmark.py)
+├── docs/
+│   ├── quality-evaluation.md   # quality gate design + testing results
+│   └── reliability-test-report.md  # reliability scenarios + execution log
+├── tests/                      # pytest suite + quality benchmark samples
 └── src/
-    ├── runner.py               # entry point, scheduler, batch loop
+    ├── runner.py               # entry point, scheduler, batch loop, retry CLI
+    ├── pipeline.py             # one request through the lifecycle, with checkpoints
+    ├── validation.py           # row parsing, validation, duplicate detection
+    ├── reliability.py          # statuses, IDs, error classification, retry/backoff
+    ├── request_store.py        # per-request checkpoints (logs/requests/)
+    ├── execution_log.py        # execution records (logs/executions.jsonl + sheet)
+    ├── notifier.py             # Discord failure / manual-intervention alerts
+    ├── llm_client.py           # provider routing, usage + cost tracking
     ├── content_generator.py    # Ollama + Pydantic content generation
+    ├── content_evaluator.py    # quality scoring: automatic checks + AI judge
+    ├── content_reviser.py      # bounded revise -> re-evaluate workflow
     ├── wp_publisher.py         # WordPress draft + publish
     ├── sheets_client.py        # Sheets read/write, audit log, expiry
     └── discord_approval_bot.py # approval embed, buttons, expiry loop
@@ -143,23 +179,43 @@ ai-content-agent/
  
 ### Main worksheet (default: `Sheet1`, header in row 1)
  
-| Col | Field | Filled by | Default |
-|-----|-------|-----------|---------|
-| A | Topic | **You** (required) | — |
-| B | Audience | **You** | `creators` |
-| C | Tone | **You** | `Practical and clear` |
-| D | Status | Agent | — |
-| E | Blog Title | Agent | — |
+Blank header cells for the agent's columns are named automatically.
+
+| Col | Field | Filled by | Validation |
+|-----|-------|-----------|------------|
+| A | Blog Title / Topic | **You** | Required, ≤ 200 characters |
+| B | Audience | **You** | Required |
+| C | Tone | **You** | Required |
+| D | Status (lifecycle, see above) | Agent (you may type `RETRY`) | — |
+| E | Generated Blog Title | Agent | — |
 | F | WordPress URL (preview → live) | Agent | — |
 | G | LinkedIn Post | Agent | — |
 | H | X Post | Agent | — |
 | I | Instagram Caption | Agent | — |
-| J | Error Message | Agent | — |
-| K | Source Social Post URL | **You** | `N/A` |
+| J | Error / Note (`[stage] kind: message`) | Agent | — |
+| K | Source Social Post URL | **You** (optional) | `http(s)://` URL or empty |
+| L | Quality Score (e.g. `82/100 PASSED, 1 revision`) | Agent | — |
+| M | Keywords, comma-separated | **You** (optional) | ≤ 15; blank = the title is used as the keyword. Set `REQUIRE_KEYWORDS=true` to make it mandatory |
+| N | Website | **You** (optional) | If given, must be the `WP_SITE_URL` site (`www.` and paths ignored); blank = that site. Set `REQUIRE_WEBSITE=true` to make it mandatory |
+| O | Request ID (`req_…`) | Agent | Stable for the life of the row — do not copy it into new rows |
+| P | Last Execution ID (`exe_…`) | Agent | — |
+| Q | Attempts | Agent | — |
+| R | Last Updated (UTC) | Agent | — |
+| S | Approval Status | Agent / bot | — |
+
+**Duplicates:** a row asking for the same title, audience, tone, keywords and website as another row (case, punctuation and keyword order ignored), or as an earlier request that already has a WordPress draft, is marked `FAILED` as a duplicate instead of generating a second article.
  
 ### Audit worksheet (default: `Audit_Log`, created automatically)
  
-`approval_id` · `sheet_row` · `wp_post_id` · `blog_title` · `source_url` · `preview_url` · `seo_title` · `meta_description` · `ai_cost` · `status` · `decided_by` · `decided_at` · `created_at`
+`approval_id` · `sheet_row` · `wp_post_id` · `blog_title` · `source_url` · `preview_url` · `seo_title` · `meta_description` · `ai_cost` · `status` · `decided_by` · `decided_at` · `created_at` · `quality_score` · `quality_status` · `revision_count` · `quality_report` (JSON) · `request_id` · `execution_id`
+
+Existing Audit_Log sheets get the new columns added automatically. The `approval_id` is derived from the Request ID, so a retried request can never get a second audit record.
+
+### Execution log worksheet (default: `Execution_Log`, created automatically)
+
+One row per execution: `execution_id` · `request_id` · `sheet_row` · `attempt` · `trigger` (`new` / `auto_retry` / `manual_retry` / `resume`) · `started_at` · `ended_at` · `duration_s` · `status` · `stage_reached` · `models` · `llm_calls` · `prompt_tokens` · `completion_tokens` · `total_tokens` · `cost_usd` · `wp_post_id` · `approval_id` · `error_stage` · `error_kind` · `error_retryable` · `error_message`.
+
+The same records, plus per-stage timings, reused checkpoints, notifications sent and the full traceback, are appended to `logs/executions.jsonl`.
  
 > 🔑 Share the spreadsheet with your service account's email address as an **Editor**.
  
@@ -197,6 +253,17 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | `OLLAMA_MIN_BLOG_WORDS` | `400` |
 | `ESTIMATED_AI_COST` | `$0.00 (Local Ollama)` |
  
+#### Quality gate
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `QUALITY_THRESHOLD` | `75` | Minimum overall score (0-100) to pass |
+| `QUALITY_CRITERION_FLOOR` | `50` | Any single criterion below this fails the content, whatever the average |
+| `QUALITY_MAX_REVISIONS` | `2` | Automatic revision attempts; clamped to 0-3 |
+| `QUALITY_BLOG_WEIGHT` | `0.75` | Blog share of the overall score (social = the rest) |
+| `QUALITY_JUDGE_MODEL` | `OLLAMA_MODEL` | Model for the AI judge; a larger model (e.g. `gemma4:12b`) grades more reliably |
+| `QUALITY_JUDGE_NUM_PREDICT` | `3072` | |
+| `QUALITY_JUDGE_TEMPERATURE` | `0.1` | |
+
 #### Discord
 | Variable | Required | Default | Notes |
 |----------|:-------:|---------|-------|
@@ -204,12 +271,27 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | `DISCORD_APPROVAL_CHANNEL_ID` | ✅ | — | Numeric channel ID |
 | `DISCORD_APPROVER_IDS` | ✅ | — | Comma-separated user IDs allowed to approve or reject. **If empty, every click is refused.** Clicks from any channel other than `DISCORD_APPROVAL_CHANNEL_ID` are also refused. |
 | `DISCORD_APPROVAL_TIMEOUT_HOURS` | | `72` | |
+| `DISCORD_ALERT_CHANNEL_ID` | | approval channel | Where failure and manual-intervention alerts go. The bot also accepts **Retry** clicks here. |
  
-#### Runner
-| Variable | Default |
-|----------|---------|
-| `LOCK_FILE_PATH` | `logs/agent.lock` |
-| `DECISION_LEDGER_PATH` | `logs/decisions.jsonl` |
+#### Runner & reliability
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `LOCK_FILE_PATH` | `logs/agent.lock` | |
+| `DECISION_LEDGER_PATH` | `logs/decisions.jsonl` | |
+| `MAX_EXECUTION_ATTEMPTS` | `3` | Executions per request before a transient failure becomes `FAILED` (1-10) |
+| `GENERATION_STEP_ATTEMPTS` | `2` | In-run tries of generation + quality gate on a transient error |
+| `STEP_RETRY_ATTEMPTS` | `3` | In-run tries of the Audit_Log and Discord steps |
+| `WP_RETRY_ATTEMPTS` | `3` | Tries of each WordPress call on timeouts, network errors, 429 and 5xx |
+| `LLM_RETRY_ATTEMPTS` | `3` | Tries of a local Ollama call when no fallback provider is configured |
+| `MAX_REQUESTS_PER_RUN` | `25` | Requests executed per batch (`0` = unlimited). Bounds LLM spend if the sheet is flooded; the rest wait for the next run |
+| `MAX_ALERTS_PER_RUN` | `25` | Discord alerts per batch; any beyond it are logged and summarised in one message |
+| `REQUIRE_KEYWORDS` | `false` | Make Keywords (column M) mandatory |
+| `REQUIRE_WEBSITE` | `false` | Make Website (column N) mandatory |
+| `REQUEST_STATE_DIR` | `logs/requests` | Per-request checkpoints. Keep with the server: they make retries skip finished stages |
+| `EXECUTION_LOG_PATH` | `logs/executions.jsonl` | |
+| `EXECUTION_LOG_TO_SHEET` | `true` | Mirror execution records to the `Execution_Log` worksheet |
+| `GOOGLE_EXECUTION_LOG_WORKSHEET_NAME` | `Execution_Log` | |
+| `LOG_FILE_PATH` | `logs/agent.log` | Rotating application log (5 MB × 5) |
  
 </details>
 ### Example `.env`
@@ -230,6 +312,10 @@ WP_APP_PASSWORD=xxxx xxxx xxxx xxxx xxxx xxxx
 OLLAMA_MODEL=qwen3.5:4b
 OLLAMA_TEMPERATURE=0.45
 OLLAMA_MIN_BLOG_WORDS=400
+
+# Quality gate
+QUALITY_THRESHOLD=75
+QUALITY_MAX_REVISIONS=2
  
 # Discord
 DISCORD_BOT_TOKEN=your_bot_token
@@ -248,7 +334,7 @@ DISCORD_APPROVAL_TIMEOUT_HOURS=72
 - [Ollama](https://ollama.com) installed and running locally
 - A WordPress site with the REST API enabled, and a dedicated user with the **Author** role plus an **Application Password** for it. Do not use an Administrator or Editor account: those roles have `unfiltered_html`, so WordPress would not filter scripts out of generated content, and an admin previewing the draft could have their session hijacked. Authors can still publish their own posts, which is all the pipeline needs.
 - A Google Cloud **service account** with the Google Sheets API enabled
-- A **Discord bot** in your server with permission to send messages and embeds
+- A **Discord bot** in your server with permission to send messages, embeds and files, and to **read message history** (used to avoid posting an approval card twice)
 ### Setup
  
 ```bash
@@ -296,6 +382,26 @@ python src/runner.py --mode interval --interval-minutes 30 --run-on-start
 | `--daily-time` | `HH:MM`, 24-hour | `09:00` |
 | `--interval-minutes` | Minutes between runs in interval mode | `30` |
 | `--run-on-start` | Run one batch before the schedule starts | — |
+| `--list-failed` | List `FAILED` / `RETRY_REQUIRED` rows with Request ID, attempts and error | — |
+| `--retry ID_OR_ROW` | Re-run a failed request on its existing row (repeatable), then exit | — |
+| `--retry-failed` | Re-run every `FAILED` request, then exit | — |
+
+**Retrying a failed request** (same row, same Request ID, nothing new in the sheet). Pick one:
+
+1. Press **🔁 Retry request** on its Discord alert (allow-listed users only). It runs on the next scheduled batch.
+2. Type `RETRY` in its Status cell (column D).
+3. Run `python src/runner.py --retry req_1a2b3c4d5e6f` (or `--retry 7` for row 7, or `--retry-failed`).
+
+Fix the cause first (the alert's **Next Step** says what). A retry gets a fresh attempt budget and resumes from the last checkpoint: content that was already generated is reused, and an existing WordPress draft, audit record or approval card is never created twice. If you edit the row's inputs before a draft exists, the content is regenerated.
+
+**Tests**
+
+```bash
+python -m pytest tests                                   # unit + reliability tests (no network)
+python tests/reliability_harness.py                      # reliability scenarios -> docs/reliability-test-report.md
+python tests/quality_benchmark.py samples                # 18 labelled samples, live AI judge
+python tests/quality_benchmark.py live --topics tests/quality_samples/live_topics.csv
+```
  
 ---
  
@@ -307,11 +413,32 @@ python src/runner.py --mode interval --interval-minutes 30 --run-on-start
 - Article too short → retried with an instruction to write 5+ sections; fails with a clear error if it's still too short.
 - Social generation empty → template fallback posts are used.
 - HTML is stripped from SEO fields and social posts, and the X post is trimmed to 280 characters.
-**Infrastructure**
-- **Google Sheets:** network errors are retried 3 times with linear backoff (0.8s × attempt).
-- **WordPress:** 45-second request timeout, with clear errors that include the endpoint and a response excerpt.
+**Quality gate**
+- Every article is evaluated; there is no switch to skip it.
+- Revisions are hard-capped (max 3), the best-scoring version is kept, and a worse revision is discarded.
+- If the AI judge is unreachable or returns invalid output twice, the content is flagged `NEEDS_REVIEW` (never passed on automatic checks alone).
+- Judge calls disable model "thinking" so reasoning models return JSON instead of spending the token budget.
+
+**Execution reliability**
+- **Validation first:** required fields, website, source URL and duplicates are checked before any AI call. All problems in a row are reported together.
+- **Preflight:** missing or invalid configuration stops the batch before any row is touched and sends one Discord alert, so a bad `.env` cannot burn every request's retry budget.
+- **Error classification:** every error is labelled (`timeout`, `network`, `rate_limit`, `server`, `auth`, `billing`, `config`, `llm_output`, `validation`, `duplicate`, `internal`) and marked retryable or not. Only retryable errors are retried; secrets are redacted from logs and alerts.
+- **Two retry layers:** in-run retries with exponential backoff and jitter (LLM, WordPress, Sheets incl. quota 429s, Audit_Log, Discord), then cross-run retries via `RETRY_REQUIRED`, up to `MAX_EXECUTION_ATTEMPTS`.
+- **Idempotency:** each stage saves a checkpoint in `logs/requests/<request_id>.json` before the next starts. In addition, the WordPress post carries an invisible `<!-- content-agent:request=req_… -->` marker that is searched for before creating a post (covers a create whose response was lost), the approval ID is derived from the Request ID and only appended when absent, and the approval card is only posted when the channel does not already hold it. Social posts are written to the request's own cells, never appended.
+- **Crash recovery:** a run killed mid-request leaves the row in an in-flight status; the next run resumes it from its checkpoints.
+- **Isolation:** each row runs in its own error boundary. A failure, a Sheets write error on that row, or a Discord outage never stops the other rows.
+- **Observability:** every execution is logged with Request ID, row, start/end, duration, models, tokens, cost, status and error (Execution_Log sheet + `logs/executions.jsonl`), and the application log rotates in `logs/agent.log`.
+- **Alerts:** Discord gets the approval card when a draft is created, a red alert when an execution fails and will be retried, and a **Manual Intervention Required** alert (with a **Retry** button) for validation errors, duplicates, permanent errors and exhausted retries. Alerts carry the Request/Execution IDs, a link to the row, the failed stage, the error type and message, the attempt count and the next step.
 - **Concurrency:** a lock file stops a run from starting while another is active.
-- **Error isolation:** a failed row is marked `ERROR` with its message, other rows continue, and the failed row is retried next run.
+
+**Security**
+- **Secrets never leave the machine in logs:** every log line, stored traceback, sheet error cell and Discord alert is passed through a redactor that masks OpenRouter keys, Discord bot tokens, WordPress Application Passwords, PEM private keys, `Authorization` values and `user:pass@` URL credentials.
+- **Sheet cells are untrusted input:** all writes use `RAW` (no formula injection), Request IDs are format-checked before they are used in file paths or WordPress queries, free-text cells are length-limited before they reach a prompt, control characters are rejected, and malformed or credential-bearing URLs fail validation instead of crashing.
+- **Draft reuse is authenticated:** a WordPress post is only reused for a retry if it is a *draft* written by the agent's own WordPress user, so another author cannot plant a post carrying a request's marker and have it sent for approval.
+- **Decisions are not reversible from the sheet:** typing `RETRY` on a completed row repeats nothing and never resets a `PUBLISHED` / `REJECTED` approval status; the bot's decision ledger still guards the buttons.
+- **Abuse limits:** `MAX_REQUESTS_PER_RUN` caps spend per batch and `MAX_ALERTS_PER_RUN` caps Discord alerts; Retry buttons only work for allow-listed users in the configured channels.
+
+Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md).
 **Approvals**
 - Approver allow-list via `DISCORD_APPROVER_IDS`.
 - The bot keeps its own append-only decision ledger (`logs/decisions.jsonl`), so resetting a decided row to `PENDING` in the sheet cannot re-open it. Back this file up with the server; on startup it is re-seeded from already-decided Audit_Log rows.
@@ -340,10 +467,15 @@ python src/runner.py --mode interval --interval-minutes 30 --run-on-start
  
 | Problem | Fix |
 |---------|-----|
-| `Skipping scheduled run: Another agent run is active` | Another `runner.py` process is genuinely running (its PID is in `logs/agent.lock`). Crashed runs release the lock automatically, so deleting the file is not needed. |
+| A row is `FAILED` | Read column **J** or run `python src/runner.py --list-failed`; the Discord alert's **Next Step** says what to fix. Then retry it (see [Usage](#-usage)). |
+| Row `FAILED` as a duplicate | Another row (or an earlier request with a draft) asks for the same content. Delete the row, or change its title/keywords and set Status to `RETRY`. |
+| `Blog automation is misconfigured` alert | The preflight check found a missing or invalid `.env` value; no rows were touched. |
+| `Skipping run: Another agent run is active` | Another `runner.py` process is genuinely running (its PID is in `logs/agent.lock`). Crashed runs release the lock automatically, so deleting the file is not needed. |
 | WordPress `HTTP 401` / `403` | Check `WP_USERNAME` and `WP_APP_PASSWORD`, and make sure a security plugin isn't blocking the REST API. |
 | `SpreadsheetNotFound` / permission error | Share the sheet with the service-account email as an Editor and check `GOOGLE_SHEET_ID`. |
 | `Generated blog_html too short` | Use a larger model, raise `OLLAMA_BLOG_NUM_PREDICT`, or lower `OLLAMA_MIN_BLOG_WORDS`. |
+| Every card says "AI judge unavailable" | Ollama is not reachable or the judge model is not pulled. Check `ollama list` and `QUALITY_JUDGE_MODEL`. |
+| Too many drafts flagged `NEEDS_REVIEW` | Read the attached quality report; tune `QUALITY_THRESHOLD` / `QUALITY_CRITERION_FLOOR`, or use a stronger generation model. Run `python tests/quality_benchmark.py samples` after any change. |
 | Discord buttons do nothing | Make sure `discord_approval_bot.py` is running and your user ID is in `DISCORD_APPROVER_IDS`. |
 | `DISCORD_APPROVAL_CHANNEL_ID must be numeric` | Enable Developer Mode in Discord, right-click the channel and choose **Copy Channel ID**. |
  
