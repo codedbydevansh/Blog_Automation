@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import time
 from typing import Callable, TypeVar
+from google.auth.exceptions import TransportError as GoogleAuthTransportError
 from google.oauth2.service_account import Credentials
 from gspread.client import Client
 from gspread.exceptions import APIError
@@ -134,7 +135,7 @@ def _retry_sheets(fn: Callable[[], T], attempts: int = 3, base_delay: float = 0.
     for attempt in range(1, max(attempts, 1) + 1):
         try:
             return fn()
-        except (RequestsConnectionError, RequestsTimeout, ProtocolError, OSError, APIError) as exc:
+        except (RequestsConnectionError, RequestsTimeout, ProtocolError, OSError, APIError, GoogleAuthTransportError) as exc:
             if isinstance(exc, APIError) and exc.response.status_code not in (408, 429, 500, 502, 503, 504):
                 raise
             last_exc = exc
@@ -166,6 +167,9 @@ def _get_client_and_spreadsheet():
     sheet_id = os.environ["GOOGLE_SHEET_ID"].strip().strip('"').strip("'")
     creds = Credentials.from_service_account_file(creds_file, scopes=SCOPES)
     client = Client(auth=creds)
+    # Without a timeout a stalled Sheets request blocks the whole run forever.
+    raw = os.environ.get("SHEETS_TIMEOUT_SECONDS", "").strip()
+    client.set_timeout((10, float(raw) if raw.replace(".", "", 1).isdigit() else 60.0))
     spreadsheet = _retry_sheets(lambda: client.open_by_key(sheet_id))
     return client, spreadsheet
 
@@ -222,7 +226,9 @@ def ensure_main_headers(worksheet: Worksheet, rows: list[list[str]] | None = Non
         return
     if worksheet.col_count < len(MAIN_COLUMNS):
         _retry_sheets(lambda: worksheet.add_cols(len(MAIN_COLUMNS) - worksheet.col_count))
-    _retry_sheets(lambda: worksheet.batch_update(updates, value_input_option=ValueInputOption.raw))
+    # Fresh copies each attempt: gspread rewrites each range in place, so a
+    # retry after a timeout would otherwise send 'Sheet1'!'Sheet1'!D16.
+    _retry_sheets(lambda: worksheet.batch_update([dict(d) for d in updates], value_input_option=ValueInputOption.raw))
 
 
 def update_row_fields(worksheet: Worksheet, row_idx: int, fields: dict[str, str]) -> None:
@@ -235,7 +241,9 @@ def update_row_fields(worksheet: Worksheet, row_idx: int, fields: dict[str, str]
     ]
     if worksheet.col_count < len(MAIN_COLUMNS):
         _retry_sheets(lambda: worksheet.add_cols(len(MAIN_COLUMNS) - worksheet.col_count))
-    _retry_sheets(lambda: worksheet.batch_update(data, value_input_option=ValueInputOption.raw))
+    # Fresh copies each attempt: gspread rewrites each range in place, so a
+    # retry after a timeout would otherwise send 'Sheet1'!'Sheet1'!D16.
+    _retry_sheets(lambda: worksheet.batch_update([dict(d) for d in data], value_input_option=ValueInputOption.raw))
 
 
 def find_row_by_request_id(worksheet: Worksheet, request_id: str) -> tuple[int, list[str]] | None:
@@ -463,9 +471,15 @@ def expire_stale_approvals(max_age_hours: float = 72.0) -> list[dict[str, str]]:
         age_hours = (now - created_dt).total_seconds() / 3600.0
         if age_hours >= max_age_hours:
             now_iso = now.isoformat()
-            _retry_sheets(
-                lambda: ws.update(range_name=f"J{idx}:L{idx}", values=[["EXPIRED", "SYSTEM_TIMEOUT", now_iso]], value_input_option=ValueInputOption.raw)
-            )
+
+            def mark_expired(row: int = idx, at: str = now_iso):
+                return ws.update(
+                    range_name=f"J{row}:L{row}",
+                    values=[["EXPIRED", "SYSTEM_TIMEOUT", at]],
+                    value_input_option=ValueInputOption.raw,
+                )
+
+            _retry_sheets(mark_expired)
             sheet_row = int(rec["sheet_row"]) if rec.get("sheet_row", "").isdigit() else 0
             if sheet_row >= 2:
                 try:

@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import os
 import re
@@ -174,7 +175,7 @@ def find_post_by_request_id(request_id: str) -> dict | None:
         "author": own_id,
         "context": "edit",
         "per_page": 10,
-        "_fields": "id,status,link,content,author",
+        "_fields": "id,status,link,content,author,featured_media",
     }
     try:
         resp = requests.get(endpoint, auth=auth, headers=headers, params=params, timeout=30)
@@ -206,12 +207,189 @@ def find_post_by_request_id(request_id: str) -> dict | None:
                 "post_id": post_id,
                 "preview_url": post.get("link") or f"{site_url}/?p={post_id}&preview=true",
                 "status": post.get("status", "draft"),
+                "featured_media": int(post.get("featured_media") or 0),
                 "reused": True,
             }
     return None
 
 
-def create_wordpress_draft(title: str, html_content: str, request_id: str | None = None) -> dict:
+# ---------------------------------------------------------------------------
+# Featured image (Media Library)
+# ---------------------------------------------------------------------------
+_MEDIA_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+
+
+def image_digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:12]
+
+
+def _media_stem(request_id: str, digest: str) -> str:
+    return f"featured-{request_id}-{digest}"
+
+
+def _media_marker(request_id: str, digest: str) -> str:
+    return f"{request_marker(request_id)}<!-- content-agent:image={digest} -->"
+
+
+def media_filename(request_id: str, mime: str, digest: str) -> str:
+    # The request ID in the filename becomes the attachment's initial title,
+    # which is what find_media_by_request_id searches for. The digest ties the
+    # upload to these exact bytes, so a regenerated image is never confused
+    # with an earlier one for the same request.
+    return f"{_media_stem(request_id, digest)}.{_MEDIA_EXT[mime]}"
+
+
+def find_media_by_request_id(request_id: str, digest: str) -> dict | None:
+    """This exact image, if this agent already uploaded it for this request."""
+    if not _REQUEST_ID_RE.match(request_id or ""):
+        raise ValueError(f"Invalid request id {request_id!r}")
+    site_url, auth, headers = _wp_auth_and_url()
+    own_id = current_user_id()
+    params: dict[str, str | int] = {
+        "search": request_id,
+        "author": own_id,
+        "media_type": "image",
+        "context": "edit",
+        "per_page": 10,
+        "_fields": "id,author,source_url,title,description",
+    }
+    try:
+        resp = requests.get(f"{site_url}/wp-json/wp/v2/media", auth=auth, headers=headers, params=params, timeout=30)
+    except requests.RequestException as exc:
+        raise WordPressError(f"WordPress media lookup for {request_id} failed: {exc}") from exc
+    if resp.status_code == 400:
+        logger.warning("WordPress refused the media lookup (HTTP 400); relying on local checkpoints")
+        return None
+    if resp.status_code != 200:
+        raise WordPressError(f"WordPress media lookup HTTP {resp.status_code}: {resp.text[:200]}", resp.status_code)
+    try:
+        items = resp.json()
+    except ValueError as exc:
+        raise WordPressError(f"WordPress media lookup returned invalid JSON: {resp.text[:200]}", resp.status_code) from exc
+    marker = _media_marker(request_id, digest)
+    for item in items if isinstance(items, list) else []:
+        if item.get("author") != own_id:
+            continue  # uploaded by someone else: never trusted
+        title = item.get("title") or {}
+        desc = item.get("description") or {}
+        title_raw = title.get("raw", "") if isinstance(title, dict) else str(title)
+        desc_raw = desc.get("raw", "") if isinstance(desc, dict) else str(desc)
+        if marker in desc_raw or title_raw.strip() == _media_stem(request_id, digest):
+            return {"media_id": int(item["id"]), "source_url": item.get("source_url", ""), "reused": True}
+    return None
+
+
+def _update_media_details(media_id: int, alt_text: str, title: str, request_id: str | None, digest: str) -> None:
+    site_url, auth, headers = _wp_auth_and_url()
+    payload: dict[str, str] = {"alt_text": sanitize_post_title(alt_text), "title": sanitize_post_title(title)}
+    if request_id:
+        payload["description"] = _media_marker(request_id, digest)
+    endpoint = f"{site_url}/wp-json/wp/v2/media/{int(media_id)}"
+    attempts = _attempts()
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.post(endpoint, auth=auth, headers=headers, json=payload, timeout=45)
+        except requests.RequestException as exc:
+            error = WordPressError(f"WordPress media update failed for {media_id}: {exc}")
+        else:
+            if resp.status_code in (200, 201):
+                return
+            error = WordPressError(
+                f"WordPress media update HTTP {resp.status_code} for {media_id}: {resp.text[:250]}", resp.status_code
+            )
+        if not error.retryable or attempt >= attempts:
+            raise error
+        _backoff(attempt)
+
+
+def upload_featured_image(
+    data: bytes,
+    mime: str,
+    alt_text: str,
+    title: str,
+    request_id: str | None = None,
+) -> dict:
+    """Upload the image to the Media Library with its alt text, at most once per request_id.
+
+    Returns {"media_id", "source_url", "reused"}.
+    """
+    if mime not in _MEDIA_EXT:
+        raise WordPressError(f"Unsupported featured image type {mime!r}", retryable=False, kind="content")
+    site_url, auth, headers = _wp_auth_and_url()
+    digest = image_digest(data)
+    if request_id:
+        existing = find_media_by_request_id(request_id, digest)
+        if existing:
+            _update_media_details(existing["media_id"], alt_text, title, request_id, digest)
+            return existing
+
+    filename = media_filename(request_id, mime, digest) if request_id else f"featured-{digest}.{_MEDIA_EXT[mime]}"
+    endpoint = f"{site_url}/wp-json/wp/v2/media"
+    upload_headers = {
+        **headers,
+        "Content-Type": mime,
+        "Content-Disposition": f'attachment; filename="{filename}"',
+    }
+    attempts = _attempts()
+    resp: "requests.Response | None" = None
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.post(endpoint, auth=auth, headers=upload_headers, data=data, timeout=120)
+        except requests.RequestException as exc:
+            error = WordPressError(f"WordPress media upload failed: {exc}")
+        else:
+            if resp.status_code in (200, 201):
+                break
+            error = WordPressError(f"WordPress media upload HTTP {resp.status_code}: {resp.text[:250]}", resp.status_code)
+        if not error.retryable or attempt >= attempts:
+            raise error
+        _backoff(attempt)
+        if request_id:
+            existing = find_media_by_request_id(request_id, digest)
+            if existing:
+                _update_media_details(existing["media_id"], alt_text, title, request_id, digest)
+                return existing
+    if resp is None:  # unreachable: every attempt breaks with a response, returns or raises
+        raise WordPressError("WordPress media upload produced no response")
+    try:
+        media = resp.json()
+        media_id = int(media["id"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise WordPressError(f"WordPress media upload returned no id: {resp.text[:250]}", resp.status_code) from exc
+    _update_media_details(media_id, alt_text, title, request_id, digest)
+    return {"media_id": media_id, "source_url": media.get("source_url", ""), "reused": False}
+
+
+def set_post_featured_media(post_id: int, media_id: int) -> None:
+    """Attach an uploaded image as the post's featured image (idempotent)."""
+    site_url, auth, headers = _wp_auth_and_url()
+    endpoint = f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}"
+    attempts = _attempts()
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.post(
+                endpoint, auth=auth, headers=headers, json={"featured_media": int(media_id)}, timeout=45
+            )
+        except requests.RequestException as exc:
+            error = WordPressError(f"WordPress set featured image failed for post {post_id}: {exc}")
+        else:
+            if resp.status_code in (200, 201):
+                return
+            error = WordPressError(
+                f"WordPress set featured image HTTP {resp.status_code} for post {post_id}: {resp.text[:250]}",
+                resp.status_code,
+            )
+        if not error.retryable or attempt >= attempts:
+            raise error
+        _backoff(attempt)
+
+
+def create_wordpress_draft(
+    title: str,
+    html_content: str,
+    request_id: str | None = None,
+    featured_media: int | None = None,
+) -> dict:
     """Create the post as a draft, at most once per request_id.
 
     With a request_id the call is idempotent: an existing post carrying the
@@ -236,13 +414,16 @@ def create_wordpress_draft(title: str, html_content: str, request_id: str | None
         clean_html = f"{clean_html}\n{request_marker(request_id)}"
 
     endpoint = f"{site_url}/wp-json/wp/v2/posts"
-    payload = {
+    payload: dict[str, str | int] = {
         "title": clean_title,
         "content": clean_html,
         "status": "draft",
     }
+    if featured_media:
+        payload["featured_media"] = int(featured_media)
 
     attempts = _attempts()
+    resp: "requests.Response | None" = None
     for attempt in range(1, attempts + 1):
         try:
             resp = requests.post(
@@ -271,6 +452,8 @@ def create_wordpress_draft(title: str, html_content: str, request_id: str | None
             if existing:
                 return existing
 
+    if resp is None:  # unreachable: every attempt breaks with a response, returns or raises
+        raise WordPressError(f"WordPress request to {endpoint} produced no response")
     try:
         data = resp.json()
     except ValueError as exc:
@@ -294,6 +477,7 @@ def create_wordpress_draft(title: str, html_content: str, request_id: str | None
         "post_id": post_id,
         "preview_url": preview_url,
         "status": created_status,
+        "featured_media": int(data.get("featured_media") or 0),
         "reused": False,
     }
 

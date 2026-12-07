@@ -11,6 +11,9 @@ stage that already succeeded:
 
 * content is generated once per request (unless the inputs change before a
   draft exists);
+* the featured image is generated once (file kept under the store's assets/)
+  and uploaded to the Media Library once (checkpoint, plus a lookup by the
+  request ID and image hash in the filename when an upload response was lost);
 * the WordPress draft is created once (checkpoint, plus a marker in the post
   that is searched for when a create response was lost);
 * the Audit_Log record uses an approval ID derived from the request ID and
@@ -123,13 +126,17 @@ class Services:
     the reliability tests wire in-memory fakes."""
 
     generate: Callable[[RequestInput], Generated]
-    create_draft: Callable[[str, str, str], dict]         # title, html, request_id -> {post_id, preview_url, reused}
+    create_draft: Callable[[str, str, str, "int | None"], dict]  # title, html, request_id, featured_media -> {post_id, preview_url, featured_media, reused}
     get_audit: Callable[[str], Any]                        # approval_id -> record | None
     create_audit: Callable[..., None]
     send_card: Callable[..., str]                          # -> "sent" | "already_sent"
     link_domains: Callable[[str], list[str]]
     usage_reset: Callable[[], Any]
     usage_snapshot: Callable[[], dict]
+    # Featured image. None disables the image stages (FEATURED_IMAGE_ENABLED=false).
+    generate_image: "Callable[[str, str], Any] | None" = None   # title, summary -> GeneratedImage
+    upload_image: "Callable[..., dict] | None" = None           # data, mime, alt_text, title, request_id -> {media_id, source_url}
+    set_featured_media: "Callable[[int, int], None] | None" = None  # post_id, media_id
 
 
 def _now_iso() -> str:
@@ -141,6 +148,31 @@ def _cost_label(usage: dict) -> str:
     if hosted:
         return f"${float(usage.get('cost_usd') or 0):.4f} (OpenRouter, {hosted} call{'' if hosted == 1 else 's'})"
     return os.environ.get("ESTIMATED_AI_COST", "$0.00 (Local Ollama)")
+
+
+_COST_LABEL_RE = re.compile(r"^\$([0-9.]+) \(OpenRouter, (\d+) calls?\)")
+
+
+def _text_usage(content: dict[str, Any]) -> tuple[float, int]:
+    """(OpenRouter cost, OpenRouter calls) spent writing the content."""
+    usage = content.get("usage")
+    if isinstance(usage, dict):
+        return float(usage.get("cost_usd") or 0.0), int(usage.get("hosted_calls") or 0)
+    # Checkpoints saved before the usage was stored: read the label back.
+    m = _COST_LABEL_RE.match(str((content.get("package") or {}).get("estimated_ai_cost") or ""))
+    return (float(m.group(1)), int(m.group(2))) if m else (0.0, 0)
+
+
+def _combined_cost_label(state: dict[str, Any], text_label: str) -> str:
+    """One total for the article: text calls plus the featured image."""
+    image = state.get("image")
+    if not image:
+        return text_label
+    text_cost, text_calls = _text_usage(state.get("content") or {})
+    total = text_cost + float(image.get("cost_usd") or 0.0)
+    calls = text_calls + 1
+    label = f"${total:.4f} (OpenRouter, {calls} call{'' if calls == 1 else 's'})"
+    return label if text_calls else f"{label[:-1]} + local Ollama)"
 
 
 class RequestProcessor:
@@ -180,6 +212,7 @@ class RequestProcessor:
             rec.stages.append({"stage": stage, "seconds": round(time.monotonic() - stage_t0, 3), "result": "ok"})
             stage, stage_t0 = name, time.monotonic()
             rec.stage_reached = name
+            logger.info("[%s] row %d -> %s", rec.execution_id, req.row, name)
 
         rec.stage_reached = stage
         try:
@@ -237,6 +270,8 @@ class RequestProcessor:
                 if state.get("content") and state.get("fingerprint") and state["fingerprint"] != fingerprint:
                     logger.info("[%s] inputs changed since content was generated; regenerating", rec.execution_id)
                     state["content"] = None
+                    state["image"] = None
+                    state["media"] = None
             elif state.get("fingerprint") and state["fingerprint"] != fingerprint:
                 logger.warning(
                     "[%s] inputs changed after the WordPress draft was created; keeping the existing draft",
@@ -288,6 +323,10 @@ class RequestProcessor:
                 state["content"] = {
                     "package": gen.package.model_dump(mode="json"),
                     "report": gen.report.model_dump(mode="json"),
+                    "usage": {
+                        "cost_usd": round(float(usage.get("cost_usd") or 0.0), 6),
+                        "hosted_calls": int(usage.get("hosted_calls") or 0),
+                    },
                 }
                 state["status"] = Status.CONTENT_GENERATED.value
                 self.store.save(state)
@@ -303,19 +342,33 @@ class RequestProcessor:
                 "updated_at": _now_iso(),
             })
 
+            # -- featured image --------------------------------------------------
+            image_path, media_id = self._featured_image(req, rec, state, pkg, enter)
+            ai_cost = _combined_cost_label(state, pkg.estimated_ai_cost)
+
             # -- WordPress draft ------------------------------------------------
             enter("wordpress_draft")
             if state.get("wp"):
                 rec.reused_checkpoints.append("wordpress_draft")
             else:
-                draft = self.s.create_draft(pkg.blog_title, pkg.blog_html, request_id)
+                draft = self.s.create_draft(pkg.blog_title, pkg.blog_html, request_id, media_id)
                 if draft.get("reused"):
                     rec.reused_checkpoints.append("wordpress_draft(found by marker)")
-                state["wp"] = {"post_id": int(draft["post_id"]), "preview_url": draft["preview_url"]}
+                state["wp"] = {
+                    "post_id": int(draft["post_id"]),
+                    "preview_url": draft["preview_url"],
+                    "featured_media": int(draft.get("featured_media") or 0) or None,
+                }
                 state["status"] = Status.WP_DRAFT_CREATED.value
                 self.store.save(state)
             wp = state["wp"]
             rec.wp_post_id = wp["post_id"]
+            if media_id and wp.get("featured_media") != media_id and self.s.set_featured_media is not None:
+                # A draft found by its marker, or created before featured
+                # images existed, does not carry the image yet.
+                self.s.set_featured_media(wp["post_id"], media_id)
+                wp["featured_media"] = media_id
+                self.store.save(state)
             self._sheet(req.row, {
                 "status": Status.WP_DRAFT_CREATED.value,
                 "wp_url": wp["preview_url"],
@@ -342,7 +395,7 @@ class RequestProcessor:
                             preview_url=wp["preview_url"],
                             seo_title=pkg.seo_title,
                             meta_description=pkg.meta_description,
-                            ai_cost=pkg.estimated_ai_cost,
+                            ai_cost=ai_cost,
                             quality_score=report.overall_score,
                             quality_status=report.status,
                             revision_count=report.revision_count,
@@ -373,11 +426,12 @@ class RequestProcessor:
                         preview_url=wp["preview_url"],
                         seo_title=pkg.seo_title,
                         meta_description=pkg.meta_description,
-                        ai_cost=pkg.estimated_ai_cost,
+                        ai_cost=ai_cost,
                         link_domains=self.s.link_domains(pkg.blog_html),
                         quality_report=report,
                         content_sheet_url=self.sheet.row_url(req.row),
                         request_id=request_id,
+                        featured_image=self._card_image(state, image_path),
                     ),
                     attempts=self.cfg.step_attempts,
                     label="Discord approval card",
@@ -414,6 +468,69 @@ class RequestProcessor:
         return rec
 
     # ------------------------------------------------------------------
+    def _featured_image(self, req, rec, state, pkg, enter) -> "tuple[str | None, int | None]":
+        """Generate (once) and upload (once) the featured image.
+
+        Returns (local image path or None, Media Library id or None). Skipped
+        entirely when no image generator is configured.
+        """
+        if self.s.generate_image is None or self.s.upload_image is None:
+            return None, None
+        request_id = state["request_id"]
+
+        enter("featured_image")
+        img = state.get("image")
+        path = self.store.asset_path(request_id, img["file"]) if img else None
+        if img and path is not None and (path.exists() or state.get("media")):
+            rec.reused_checkpoints.append("featured_image")
+        else:
+            generated = retry_call(
+                lambda: self.s.generate_image(pkg.blog_title, pkg.meta_description),  # type: ignore[misc]
+                attempts=self.cfg.generation_attempts,
+                base_delay=5.0,
+                label=f"featured image for {request_id}",
+            )
+            name = f"featured.{generated.extension}"
+            path = self.store.save_asset(request_id, name, generated.data)
+            state["image"] = {
+                "file": name,
+                "mime": generated.mime,
+                "alt_text": generated.alt_text,
+                "model": generated.model,
+                "cost_usd": round(float(generated.cost_usd or 0.0), 6),
+                "prompt": generated.prompt,
+            }
+            state["media"] = None  # a new image needs a new upload
+            self.store.save(state)
+            img = state["image"]
+
+        enter("wordpress_media")
+        if state.get("media"):
+            rec.reused_checkpoints.append("wordpress_media")
+        else:
+            media = self.s.upload_image(
+                path.read_bytes(), img["mime"], img["alt_text"], pkg.blog_title, request_id  # type: ignore[union-attr]
+            )
+            if media.get("reused"):
+                rec.reused_checkpoints.append("wordpress_media(found by request id)")
+            state["media"] = {"media_id": int(media["media_id"]), "source_url": media.get("source_url", "")}
+            self.store.save(state)
+        return (str(path) if path is not None and path.exists() else None), int(state["media"]["media_id"])
+
+    @staticmethod
+    def _card_image(state: dict[str, Any], image_path: "str | None") -> "dict | None":
+        img, media = state.get("image"), state.get("media")
+        if not img or not media:
+            return None
+        return {
+            "path": image_path,
+            "mime": img.get("mime", ""),
+            "alt_text": img.get("alt_text", ""),
+            "media_id": media.get("media_id"),
+            "media_url": media.get("source_url", ""),
+            "model": img.get("model", ""),
+        }
+
     def _sheet(self, row: int, fields: dict[str, str]) -> None:
         self.sheet.update(row, fields)
 
@@ -496,7 +613,9 @@ class RequestProcessor:
         self._fill_usage(rec)
         alert.models, alert.cost_usd = rec.models, rec.cost_usd
         alert.duration_s = time.monotonic() - started
-        if self.notifier.send(alert):
+        if not self.notifier.wants(alert):
+            rec.notifications.append(f"{alert.kind}(not posted)")
+        elif self.notifier.send(alert):
             rec.notifications.append(alert.kind)
         else:
             rec.notifications.append(f"{alert.kind}(not delivered)")

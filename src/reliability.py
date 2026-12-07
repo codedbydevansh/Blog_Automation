@@ -242,6 +242,12 @@ def classify_error(exc: BaseException) -> ErrorInfo:
     etype = type(exc).__name__
     message = redact(" ".join(str(exc).split()) or etype)[:1500]
 
+    if _is_instance(exc, ["google.auth.exceptions.TransportError"]):
+        # google-auth marks every TransportError retryable=False, but it is
+        # raised for network failures while refreshing the access token.
+        kind = "timeout" if re.search(r"timed? ?out", message, re.I) else "network"
+        return ErrorInfo(kind, True, etype, message)
+
     explicit = getattr(exc, "retryable", None)
     if isinstance(explicit, bool):
         return ErrorInfo(str(getattr(exc, "kind", "") or "internal"), explicit, etype, message)

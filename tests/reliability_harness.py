@@ -139,9 +139,33 @@ class FakeWordPress:
         self.create_plan: list[str] = []
         self.create_calls = 0
         self.search_calls = 0
+        self.media: dict[int, dict] = {}
+        self.upload_plan: list[str] = []
+        self.upload_calls = 0
 
-    def post(self, url, auth=None, headers=None, json: dict | None = None, timeout=None):  # noqa: A002
+    def post(self, url, auth=None, headers=None, json: dict | None = None, timeout=None, data=None):  # noqa: A002
         body: dict = json or {}
+        if url.endswith("/wp-json/wp/v2/media"):
+            self.upload_calls += 1
+            action = self.upload_plan.pop(0) if self.upload_plan else "ok"
+            if action.isdigit():
+                return FakeResponse(int(action), {"code": "simulated", "message": "Simulated media error"}, url=url)
+            disposition = (headers or {}).get("Content-Disposition", "")
+            filename = disposition.split('filename="', 1)[-1].rstrip('"')
+            mid = self.next_id
+            self.next_id += 1
+            self.media[mid] = {
+                "id": mid, "author": self.AGENT_USER_ID, "title": filename.rsplit(".", 1)[0], "description": "",
+                "alt_text": "", "mime": (headers or {}).get("Content-Type", ""), "bytes": len(data or b""),
+                "source_url": f"{SITE}/wp-content/uploads/{filename}",
+            }
+            if action == "timeout_after":
+                raise requests.Timeout("Read timed out (the server stored the upload; the response was lost)")
+            return FakeResponse(201, {"id": mid, "source_url": self.media[mid]["source_url"]}, url=url)
+        if "/wp-json/wp/v2/media/" in url:
+            mid = int(url.rstrip("/").rsplit("/", 1)[-1])
+            self.media[mid].update(body)
+            return FakeResponse(200, {"id": mid}, url=url)
         if url.endswith("/wp-json/wp/v2/posts"):
             self.create_calls += 1
             action = self.create_plan.pop(0) if self.create_plan else "ok"
@@ -155,17 +179,32 @@ class FakeWordPress:
             self.posts[pid] = {
                 "id": pid, "title": body["title"], "content": body["content"],
                 "status": body["status"], "author": self.AGENT_USER_ID,
+                "featured_media": int(body.get("featured_media") or 0),
             }
             if action == "timeout_after":
                 raise requests.Timeout("Read timed out (the server accepted the post; the response was lost)")
-            return FakeResponse(201, {"id": pid, "status": "draft", "link": f"{SITE}/?p={pid}&preview=true"}, url=url)
+            return FakeResponse(201, {
+                "id": pid, "status": "draft", "link": f"{SITE}/?p={pid}&preview=true",
+                "featured_media": self.posts[pid]["featured_media"],
+            }, url=url)
         pid = int(url.rstrip("/").rsplit("/", 1)[-1])
-        self.posts[pid]["status"] = body["status"]
+        self.posts[pid].update(body)
         return FakeResponse(200, {"id": pid, "link": f"{SITE}/?p={pid}"}, url=url)
 
     def get(self, url, auth=None, headers=None, params=None, timeout=None):
         if url.endswith("/wp-json/wp/v2/users/me"):
             return FakeResponse(200, {"id": self.AGENT_USER_ID, "name": "harness"}, url=url)
+        if url.endswith("/wp-json/wp/v2/media"):
+            term = (params or {}).get("search", "")
+            hits = [
+                {
+                    "id": m["id"], "author": m["author"], "source_url": m["source_url"],
+                    "title": {"raw": m["title"]}, "description": {"raw": m["description"]},
+                }
+                for m in self.media.values()
+                if term in m["title"] or term in m["description"]
+            ]
+            return FakeResponse(200, hits, url=url)
         self.search_calls += 1
         term = (params or {}).get("search", "")
         # Deliberately ignores the author/status filters, like a site whose
@@ -174,6 +213,7 @@ class FakeWordPress:
             {
                 "id": p["id"], "status": p["status"], "author": p["author"],
                 "link": f"{SITE}/?p={p['id']}", "content": {"raw": p["content"]},
+                "featured_media": p.get("featured_media", 0),
             }
             for p in self.posts.values()
             if term in p["content"] or term in p["title"]
@@ -300,6 +340,33 @@ class FakeDiscord:
         return "sent"
 
 
+class FakeImageGen:
+    MODEL = "bytedance-seed/seedream-5-0-flash"
+    # A valid 1x1 PNG.
+    PNG = bytes.fromhex(
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+        "0000000c49444154789c63e0aa38010001da014b10fbf1000000000049454e44ae426082"
+    )
+
+    def __init__(self):
+        self.calls = 0
+        self.plan: list[BaseException | None] = []
+
+    def __call__(self, title: str, summary: str):
+        from image_generator import GeneratedImage, alt_text_for, build_prompt
+
+        self.calls += 1
+        if self.plan:
+            exc = self.plan.pop(0)
+            if exc is not None:
+                raise exc
+        record_usage("openrouter", self.MODEL, 30, 4096, 0.0177)
+        return GeneratedImage(
+            data=self.PNG, mime="image/png", alt_text=alt_text_for(title),
+            prompt=build_prompt(title, summary), model=self.MODEL, cost_usd=0.0177,
+        )
+
+
 class FakeAlerts:
     def __init__(self):
         self.sent: list[dict] = []
@@ -328,6 +395,8 @@ class Env:
         self.llm = FakeLLM()
         self.audit = FakeAudit()
         self.discord = FakeDiscord()
+        self.images = FakeImageGen()
+        self.images_enabled = True
         self.alerts = FakeAlerts()
         self.store = RequestStore(workdir / "requests")
         self.log = ExecutionLogger(workdir / "executions.jsonl")
@@ -339,17 +408,23 @@ class Env:
         )
         self.records: list = []
         self.notifier_limit = 25
+        self.notify_retries = False
 
     def services(self) -> Services:
         return Services(
             generate=self.llm.generate,
-            create_draft=lambda t, h, rid: wp_publisher.create_wordpress_draft(t, h, request_id=rid),
+            create_draft=lambda t, h, rid, media: wp_publisher.create_wordpress_draft(
+                t, h, request_id=rid, featured_media=media
+            ),
             get_audit=self.audit.get,
             create_audit=self.audit.create,
             send_card=self.discord.send_card,
             link_domains=wp_publisher.external_link_domains,
             usage_reset=reset_usage,
             usage_snapshot=usage_snapshot,
+            generate_image=self.images if self.images_enabled else None,
+            upload_image=wp_publisher.upload_featured_image if self.images_enabled else None,
+            set_featured_media=wp_publisher.set_post_featured_media if self.images_enabled else None,
         )
 
     def run(self) -> list:
@@ -364,7 +439,10 @@ class Env:
                 sheet=self.sheet,
                 store=self.store,
                 exec_log=self.log,
-                notifier=Notifier(transport=self.alerts, attempts=2, max_alerts=self.notifier_limit),
+                notifier=Notifier(
+                    transport=self.alerts, attempts=2, max_alerts=self.notifier_limit,
+                    notify_retries=self.notify_retries,
+                ),
                 config=self.config,
                 use_lock=False,
                 load_env=False,
@@ -429,9 +507,25 @@ def s_happy(d: Path, ok: Checks) -> Env:
     ok(env.sheet.get(2, "approval_status") in {"PENDING_APPROVAL", "NEEDS_REVIEW"}, "approval status set")
     ok(env.sheet.get(2, "request_id").startswith("req_"), "request id written to sheet")
     ok(len(env.wp.posts) == 1 and len(env.audit.records) == 1 and len(env.discord.cards) == 1, "one draft, one audit, one card")
-    ok(r.cost_usd > 0 and r.total_tokens > 0 and r.models == [f"openrouter:{FakeLLM.MODEL}"], "cost, tokens and model recorded")
+    ok(
+        r.cost_usd > 0 and r.total_tokens > 0
+        and r.models == [f"openrouter:{FakeLLM.MODEL}", f"openrouter:{FakeImageGen.MODEL}"],
+        "cost, tokens and models (text + image) recorded",
+    )
     ok(bool(env.sheet.get(2, "linkedin")) and bool(env.sheet.get(2, "x")), "social posts written to the row")
     ok(not env.alerts.sent, "no failure alerts")
+    [post] = env.wp.posts.values()
+    [media] = env.wp.media.values()
+    ok(post["status"] == "draft" and post["featured_media"] == media["id"], "draft created with featured_media set")
+    ok(media["alt_text"].startswith("Illustration for ") and post["title"] in media["alt_text"], "alt text built from the blog title")
+    ok(media["title"] == post["title"] and wp_publisher.request_marker(r.request_id) in media["description"]
+       and wp_publisher.image_digest(FakeImageGen.PNG) in media["description"], "media titled and tagged with request + image hash")
+    card = env.discord.cards[0]
+    fi = card.get("featured_image") or {}
+    ok(fi.get("media_id") == media["id"] and bool(fi.get("path")) and Path(fi["path"]).read_bytes() == FakeImageGen.PNG,
+       "approval card carries the image file and media id")
+    # Text: 0.0041 + 0.0009 over 2 calls; image: 0.0177 -> one combined total.
+    ok(card["ai_cost"] == "$0.0227 (OpenRouter, 3 calls)", f"card shows one combined cost (got {card['ai_cost']!r})")
     return env
 
 
@@ -522,7 +616,7 @@ def s_llm_timeout(d: Path, ok: Checks) -> Env:
     env.llm.plan = [requests.Timeout("OpenRouter read timed out (240s)")]
     [r] = env.run()
     ok(r.status == "COMPLETED" and env.llm.calls == 2, "completed after 2 generation calls")
-    ok(r.llm_calls == 3, "failed call counted in usage (1 failed + 2 successful)")
+    ok(r.llm_calls == 4, "failed call counted in usage (1 failed + 2 successful + 1 image)")
     return env
 
 
@@ -533,12 +627,23 @@ def s_llm_runs(d: Path, ok: Checks) -> Env:
     [r1] = env.run()
     rid = env.sheet.get(2, "request_id")
     ok(r1.status == "RETRY_REQUIRED" and env.status(2) == "RETRY_REQUIRED", "run 1 RETRY_REQUIRED")
-    ok(bool(env.alerts.sent) and "Retrying Automatically" in env.alerts.sent[0]["title"], "retry alert sent")
-    ok(bool(env.alerts.sent) and env.alerts.sent[0]["retry_button"] is None, "no Retry button while automatic retries remain")
+    ok(not env.alerts.sent and "retry_scheduled(not posted)" in r1.notifications, "automatic retry is logged, not posted to Discord")
     [r2] = env.run()
     ok(r2.status == "COMPLETED" and r2.request_id == rid and r2.attempt == 2, "run 2 completes, same request id, attempt 2")
     ok(r2.trigger == "auto_retry", "trigger auto_retry")
     ok(len(env.sheet.data) == 2 and len(env.wp.posts) == 1, "no new sheet row, one draft")
+    return env
+
+
+@scenario("retry_alerts_opt_in", "retry", "With ALERT_ON_RETRY on, an automatic retry posts a Discord alert without a Retry button.")
+def s_retry_alert_opt_in(d: Path, ok: Checks) -> Env:
+    env = Env(d, [make_row()])
+    env.notify_retries = True
+    env.llm.plan = [requests.ConnectionError("Connection refused"), requests.Timeout("timed out")]
+    [r1] = env.run()
+    ok(r1.status == "RETRY_REQUIRED", "RETRY_REQUIRED")
+    ok(bool(env.alerts.sent) and "Retrying Automatically" in env.alerts.sent[0]["title"], "retry alert posted")
+    ok(bool(env.alerts.sent) and env.alerts.sent[0]["retry_button"] is None, "no Retry button while automatic retries remain")
     return env
 
 
@@ -810,6 +915,76 @@ def s_malformed(d: Path, ok: Checks) -> Env:
     return env
 
 
+@scenario("image_failure_retried_across_runs", "image_failure", "Image generation times out for a whole run: no draft is created without an image; the next run reuses the content and completes with one.")
+def s_image_runs(d: Path, ok: Checks) -> Env:
+    env = Env(d, [make_row()])
+    env.images.plan = [requests.Timeout("image read timed out"), requests.Timeout("image read timed out")]
+    [r1] = env.run()
+    ok(r1.status == "RETRY_REQUIRED" and r1.error_stage == "featured_image", "run 1 RETRY_REQUIRED at featured_image")
+    ok(not env.wp.posts and not env.wp.media, "no draft and no upload without an image")
+    [r2] = env.run()
+    ok(r2.status == "COMPLETED" and "content" in r2.reused_checkpoints and env.llm.calls == 1, "run 2 completes from the content checkpoint")
+    ok(env.images.calls == 3 and len(env.wp.media) == 1, "image generated once successfully, one upload")
+    return env
+
+
+@scenario("image_refused_permanent", "image_failure", "The image model refuses the prompt (HTTP 400): FAILED at once with image guidance.")
+def s_image_refused(d: Path, ok: Checks) -> Env:
+    from image_generator import ImageGenerationError
+
+    env = Env(d, [make_row()])
+    env.images.plan = [ImageGenerationError("Image model refused the request (HTTP 400)", retryable=False)]
+    [r] = env.run()
+    alert: dict[str, Any] = env.alerts.sent[0] if env.alerts.sent else {"fields": {}}
+    ok(r.status == "FAILED" and r.error_kind == "image_generation" and env.images.calls == 1, "FAILED without retrying")
+    ok("FEATURED_IMAGE_ENABLED" in _plain(alert["fields"].get("Next Step", "")), "guidance explains the switch")
+    ok(not env.wp.posts, "no draft without an image")
+    return env
+
+
+@scenario("media_upload_response_lost", "wordpress_failure", "WordPress stores the image but the upload response is lost; the retry finds it by request ID, no duplicate upload.")
+def s_media_lost(d: Path, ok: Checks) -> Env:
+    env = Env(d, [make_row()])
+    env.wp.upload_plan = ["timeout_after"]
+    [r] = env.run()
+    ok(r.status == "COMPLETED", "completed")
+    ok(len(env.wp.media) == 1 and env.wp.upload_calls == 1, "exactly one media item; no second upload")
+    ok(any("found by request id" in c for c in r.reused_checkpoints), "upload recovered by request id")
+    return env
+
+
+@scenario("planted_media_not_reused", "security", "Media uploaded by another author with the request's filename is never used as the featured image.")
+def s_planted_media(d: Path, ok: Checks) -> Env:
+    env = Env(d, [make_row()])
+    env.images.plan = [requests.Timeout("t"), requests.Timeout("t")]
+    env.run()  # assigns the request ID, stops before uploading
+    rid = env.sheet.get(2, "request_id")
+    env.wp.media[999] = {
+        "id": 999, "author": 99, "title": f"featured-{rid}-{wp_publisher.image_digest(FakeImageGen.PNG)}",
+        "description": "", "alt_text": "",
+        "mime": "image/png", "bytes": 1, "source_url": f"{SITE}/evil.png",
+    }
+    [r] = env.run()
+    [post] = env.wp.posts.values()
+    ok(r.status == "COMPLETED" and post["featured_media"] not in (0, 999), "agent's own upload used")
+    return env
+
+
+@scenario("existing_draft_gets_featured_image", "image_failure", "A draft created before featured images were enabled gets one attached when the request resumes.")
+def s_existing_draft(d: Path, ok: Checks) -> Env:
+    env = Env(d, [make_row()])
+    env.images_enabled = False
+    env.audit.plan = ["crash"]
+    env.run()
+    [post] = env.wp.posts.values()
+    ok(post["featured_media"] == 0, "draft starts without an image")
+    env.images_enabled = True
+    [r] = env.run()
+    ok(r.status == "COMPLETED" and len(env.wp.posts) == 1, "resumed, still one draft")
+    ok(post["featured_media"] in env.wp.media, "featured image attached to the existing draft")
+    return env
+
+
 # ---------------------------------------------------------------------------
 # Runner + report
 # ---------------------------------------------------------------------------
@@ -826,6 +1001,17 @@ def _invariants(env: Env, ok: Checks) -> None:
                 markers[rid] += 1
     ok(all(v == 1 for v in markers.values()), "invariant: at most one WordPress post per request")
     ok(len({c["approval_id"] for c in env.discord.cards}) == len(env.discord.cards), "invariant: at most one approval card per request")
+    if env.images_enabled:
+        ok(
+            all(
+                env.wp.posts[c["wp_post_id"]]["status"] == "draft"
+                and env.wp.posts[c["wp_post_id"]]["featured_media"] in env.wp.media
+                and env.wp.media[env.wp.posts[c["wp_post_id"]]["featured_media"]]["alt_text"]
+                and (c.get("featured_image") or {}).get("media_id") == env.wp.posts[c["wp_post_id"]]["featured_media"]
+                for c in env.discord.cards
+            ),
+            "invariant: every draft sent for approval has a featured image with alt text, shown on its card",
+        )
 
 
 def run_scenario(name: str, fn, workdir: Path) -> dict:

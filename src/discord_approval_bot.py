@@ -176,16 +176,9 @@ def _bullet_list(items: list[str], limit_chars: int = 1000, item_chars: int = 18
     return "\n".join(lines) or "None"
 
 
-def _score_badge(score: int | None, threshold: int, floor: int) -> str:
-    if score is None:
-        return "n/a"
-    mark = "🟢" if score >= threshold else ("🟡" if score >= floor else "🔴")
-    return f"{mark} {score}"
-
-
 def _add_quality_fields(embed: discord.Embed, report: "QualityReport") -> None:
-    # Scores only: the issue and suggestion lists live in the attached report.
-    thr, floor = report.threshold, report.criterion_floor
+    # Overall score only: per-criterion scores, issues and suggestions live in the attached report.
+    thr = report.threshold
     verdict = "✅ Passed" if report.passed else "⚠️ **Failed — manual review required**"
     revisions = f"{report.revision_count} automatic revision{'s' if report.revision_count != 1 else ''}"
     embed.add_field(
@@ -193,20 +186,6 @@ def _add_quality_fields(embed: discord.Embed, report: "QualityReport") -> None:
         value=f"**{report.overall_score}/100** — {verdict}\nThreshold {thr} · {revisions}"
         + ("" if report.ai_judge_available else "\n⚠️ AI judge unavailable: relevance/tone/accuracy not assessed"),
         inline=False,
-    )
-    blog_lines = [f"{c.label}: {_score_badge(c.score, thr, floor)}" for c in report.blog.criteria]
-    embed.add_field(
-        name=f"Blog Scores ({report.blog.score if report.blog.score is not None else 'n/a'}/100)",
-        value="\n".join(blog_lines)[:1024],
-        inline=True,
-    )
-    social_lines = [
-        f"{p.name}: {_score_badge(p.score, thr, floor)}" for p in report.social_platforms.values()
-    ] + [f"{c.label}: {_score_badge(c.score, thr, floor)}" for c in report.social.criteria]
-    embed.add_field(
-        name=f"Social Scores ({report.social.score if report.social.score is not None else 'n/a'}/100)",
-        value="\n".join(social_lines)[:1024],
-        inline=True,
     )
     if report.failure_reasons:
         embed.add_field(name="Why It Was Flagged", value=_bullet_list(report.failure_reasons, 700), inline=False)
@@ -227,6 +206,8 @@ def build_approval_embed(
     quality_report: "QualityReport | None" = None,
     content_sheet_url: str = "",
     request_id: str = "",
+    featured_image: dict | None = None,
+    image_attachment_name: str | None = None,
 ) -> discord.Embed:
     needs_review = quality_report is not None and not quality_report.passed
     embed = discord.Embed(
@@ -256,6 +237,20 @@ def build_approval_embed(
         value=(domains[:1000] + ("…" if len(domains) > 1000 else "")) if domains else "None",
         inline=False,
     )
+    if featured_image:
+        media_url = _safe_url(featured_image.get("media_url", ""))
+        lines = [f"Alt text: {_md(featured_image.get('alt_text', ''))[:400] or 'N/A'}"]
+        if featured_image.get("media_id"):
+            lines.append(f"Media Library ID: {int(featured_image['media_id'])} (set as the draft's featured image)")
+        if media_url and media_url != "N/A":
+            lines.append(f"Image URL: {media_url[:400]}")
+        embed.add_field(name="🖼️ Featured Image", value="\n".join(lines)[:1024], inline=False)
+        if image_attachment_name:
+            embed.set_image(url=f"attachment://{image_attachment_name}")
+        elif _PLAIN_URL_RE.match(featured_image.get("media_url", "") or ""):
+            embed.set_image(url=featured_image["media_url"])
+    elif os.environ.get("FEATURED_IMAGE_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"}:
+        embed.add_field(name="🖼️ Featured Image", value="⚠️ No featured image is attached to this draft.", inline=False)
     if quality_report is not None:
         _add_quality_fields(embed, quality_report)
     footer = f"Approval ID: {approval_id}"
@@ -265,7 +260,7 @@ def build_approval_embed(
     # Discord rejects embeds over 6,000 characters in total. Trim free-text
     # fields to EMBED_BUDGET, which leaves room for the "Approval Decision"
     # field the approve/reject handlers append later.
-    for name in ("Why It Was Flagged", "Meta Description", "External Links in Article"):
+    for name in ("Why It Was Flagged", "Meta Description", "External Links in Article", "🖼️ Featured Image"):
         if len(embed) <= EMBED_BUDGET:
             break
         for i, field in enumerate(embed.fields):
@@ -695,6 +690,7 @@ async def _send_channel_message(
     view: discord.ui.View | None = None,
     attachment: tuple[str, bytes] | None = None,
     channel_id: int | None = None,
+    attachments: list[tuple[str, bytes]] | None = None,
     dedupe_marker: str | None = None,
 ) -> str:
     """Post one message and return "sent", or "already_sent" when a recent
@@ -734,8 +730,9 @@ async def _send_channel_message(
                 kwargs["embed"] = embed
             if view is not None:
                 kwargs["view"] = view
-            if attachment is not None:
-                kwargs["file"] = discord.File(io.BytesIO(attachment[1]), filename=attachment[0])
+            files = list(attachments or []) + ([attachment] if attachment is not None else [])
+            if files:
+                kwargs["files"] = [discord.File(io.BytesIO(data), filename=name) for name, data in files]
             if kwargs:
                 await ch.send(**kwargs)  # type: ignore[call-overload]
             outcome["result"] = "sent"
@@ -776,8 +773,25 @@ def send_discord_approval_request(
     quality_report: "QualityReport | None" = None,
     content_sheet_url: str = "",
     request_id: str = "",
+    featured_image: dict | None = None,
 ) -> str:
-    """Post the approval card once. Returns "sent" or "already_sent"."""
+    """Post the approval card once. Returns "sent" or "already_sent".
+
+    featured_image: {"path", "mime", "alt_text", "media_id", "media_url"}. The
+    local file is attached and shown inline; without it the Media Library URL
+    is used for the preview.
+    """
+    attachments: list[tuple[str, bytes]] = []
+    image_name = None
+    if featured_image and featured_image.get("path"):
+        try:
+            data = Path(featured_image["path"]).read_bytes()
+        except OSError:
+            logger.warning("Featured image file %s is missing; using the Media Library URL", featured_image["path"])
+        else:
+            ext = Path(featured_image["path"]).suffix.lower() or ".jpg"
+            image_name = f"featured-{approval_id}{ext}"
+            attachments.append((image_name, data))
     embed = build_approval_embed(
         approval_id=approval_id,
         blog_title=blog_title,
@@ -790,17 +804,18 @@ def send_discord_approval_request(
         quality_report=quality_report,
         content_sheet_url=content_sheet_url,
         request_id=request_id,
+        featured_image=featured_image,
+        image_attachment_name=image_name,
     )
-    attachment = None
     if quality_report is not None:
         md = report_to_markdown(quality_report, title=blog_title, approval_id=approval_id)
-        attachment = (f"quality-report-{approval_id}.md", md.encode("utf-8"))
+        attachments.append((f"quality-report-{approval_id}.md", md.encode("utf-8")))
     view = ApprovalView(approval_id=approval_id, wp_post_id=int(wp_post_id))
     return asyncio.run(
         _send_channel_message(
             embed=embed,
             view=view,
-            attachment=attachment,
+            attachments=attachments,
             dedupe_marker=f"Approval ID: {approval_id}",
         )
     )

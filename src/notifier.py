@@ -15,6 +15,7 @@ never fail a request or stop the batch.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -33,6 +34,7 @@ _GUIDANCE = {
     "config": "Configuration problem. Fix .env as the error describes, then retry.",
     "content": "The generated article was empty after HTML sanitising. Retry to generate it again.",
     "wordpress_state": "WordPress changed the post status on create. Check the site's plugins before retrying.",
+    "image_generation": "The featured image could not be generated. Retry; if it persists, check IMAGE_MODEL or set FEATURED_IMAGE_ENABLED=false.",
     "llm_output": "The model kept returning unusable output. Retry; if it persists, switch model or provider.",
     "timeout": "A service did not answer in time.",
     "network": "A service could not be reached.",
@@ -165,16 +167,26 @@ class Notifier:
         attempts: int = 3,
         enabled: bool = True,
         max_alerts: int | None = None,
+        notify_retries: bool | None = None,
     ):
         self.transport = transport or _default_transport
         self.attempts = attempts
         self.enabled = enabled
         self.max_alerts = max_alerts if max_alerts is not None else _env_alert_limit()
+        # "Retrying automatically" alerts need nobody, so they are only logged
+        # unless ALERT_ON_RETRY=true. Requests that need a person always alert.
+        if notify_retries is None:
+            notify_retries = os.environ.get("ALERT_ON_RETRY", "false").strip().lower() in {"1", "true", "yes", "on"}
+        self.notify_retries = notify_retries
         self.sent = 0
         self.suppressed = 0
 
+    def wants(self, alert: Alert) -> bool:
+        """Whether this kind of alert is posted to Discord at all."""
+        return self.enabled and (alert.kind != "retry_scheduled" or self.notify_retries)
+
     def send(self, alert: Alert) -> bool:
-        if not self.enabled:
+        if not self.wants(alert):
             return False
         if self.sent >= self.max_alerts:
             self.suppressed += 1

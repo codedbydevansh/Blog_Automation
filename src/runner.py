@@ -48,7 +48,13 @@ from sheets_client import (
     request_retry,
 )
 from validation import DuplicateIndex, is_blank, parse_row, site_host
-from wp_publisher import create_wordpress_draft, external_link_domains
+from image_generator import featured_image_enabled, generate_featured_image
+from wp_publisher import (
+    create_wordpress_draft,
+    external_link_domains,
+    set_post_featured_media,
+    upload_featured_image,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -164,6 +170,8 @@ def preflight_errors() -> list[str]:
         provider_chain("generator")
     except RuntimeError as exc:
         errors.append(str(exc))
+    if featured_image_enabled() and not os.environ.get("OPENROUTER_API_KEY", "").strip():
+        errors.append("FEATURED_IMAGE_ENABLED is on but OPENROUTER_API_KEY is not set")
     return errors
 
 
@@ -184,15 +192,21 @@ def _generate(req) -> Generated:
 
 
 def build_services() -> Services:
+    images = featured_image_enabled()
     return Services(
         generate=_generate,
-        create_draft=lambda title, html, request_id: create_wordpress_draft(title, html, request_id=request_id),
+        create_draft=lambda title, html, request_id, featured_media: create_wordpress_draft(
+            title, html, request_id=request_id, featured_media=featured_media
+        ),
         get_audit=get_audit_record,
         create_audit=create_audit_pending,
         send_card=send_discord_approval_request,
         link_domains=external_link_domains,
         usage_reset=reset_usage,
         usage_snapshot=usage_snapshot,
+        generate_image=generate_featured_image if images else None,
+        upload_image=upload_featured_image if images else None,
+        set_featured_media=set_post_featured_media if images else None,
     )
 
 
@@ -331,7 +345,7 @@ def list_failed() -> list[dict[str, str]]:
     out = []
     for row_idx in range(2, len(rows) + 1):
         row = rows[row_idx - 1]
-        get = lambda k: row[COLUMNS[k]].strip() if COLUMNS[k] < len(row) else ""  # noqa: E731
+        get = lambda k, row=row: row[COLUMNS[k]].strip() if COLUMNS[k] < len(row) else ""  # noqa: E731
         status = get("status").upper()
         if status in {Status.FAILED.value, Status.RETRY_REQUIRED.value, "RETRY"}:
             out.append({

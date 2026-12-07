@@ -10,6 +10,11 @@ Settings (.env):
   OPENROUTER_API_KEY, OPENROUTER_MODEL, OPENROUTER_JUDGE_MODEL (default
   OPENROUTER_MODEL), OPENROUTER_SITE_URL, OPENROUTER_APP_NAME,
   OPENROUTER_REASONING   off | low | medium | high (default off)
+  OPENROUTER_STALL_SECONDS  give up on a call (and retry) when the model
+                         sends no output for this long (default 45). Calls
+                         are streamed, so a slow model that is still
+                         writing is never cut off, but a hung provider is
+                         noticed in seconds instead of minutes.
 
 Every LLM call (OpenRouter or Ollama) adds its provider:model, token counts
 and dollar cost to USAGE so each execution can log real spend. Ollama is
@@ -21,6 +26,7 @@ when no fallback provider is configured; OpenRouter retries internally.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -135,6 +141,61 @@ def _headers() -> dict[str, str]:
     return h
 
 
+class StreamStalled(RuntimeError):
+    """The model stopped sending output (a hung upstream provider)."""
+
+
+def _stall_seconds() -> float:
+    raw = os.environ.get("OPENROUTER_STALL_SECONDS", "").strip()
+    try:
+        return max(10.0, min(float(raw), 600.0)) if raw else 45.0
+    except ValueError:
+        return 45.0
+
+
+def _read_stream(resp, *, stall: float, total: float) -> dict:
+    """Collect an OpenRouter SSE stream into the non-streaming response shape.
+
+    OpenRouter sends ": OPENROUTER PROCESSING" comments while it waits on the
+    provider, so a quiet socket alone does not reveal a hung provider: the
+    call is abandoned when no output token arrives for `stall` seconds, or
+    when the whole call runs past `total` seconds.
+    """
+    started = last_output = time.monotonic()
+    parts: list[str] = []
+    out: dict[str, Any] = {"choices": [{"message": {"content": ""}, "finish_reason": None}]}
+    for raw in resp.iter_lines(decode_unicode=True):
+        now = time.monotonic()
+        if now - last_output > stall:
+            raise StreamStalled(f"no output for {now - last_output:.0f}s")
+        if now - started > total:
+            raise StreamStalled(f"call exceeded {total:.0f}s")
+        if not raw or raw.startswith(":") or not raw.startswith("data:"):
+            continue
+        payload = raw[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            chunk = json.loads(payload)
+        except ValueError:
+            continue
+        if "error" in chunk:
+            return {"error": chunk["error"]}
+        if chunk.get("model"):
+            out["model"] = chunk["model"]
+        if chunk.get("usage"):
+            out["usage"] = chunk["usage"]
+        for choice in chunk.get("choices") or []:
+            delta = (choice.get("delta") or {}).get("content")
+            if delta:
+                parts.append(delta)
+                last_output = now
+            if choice.get("finish_reason"):
+                out["choices"][0]["finish_reason"] = choice["finish_reason"]
+    out["choices"][0]["message"]["content"] = "".join(parts)
+    return out
+
+
 def openrouter_chat(
     system: str,
     user: str,
@@ -144,7 +205,7 @@ def openrouter_chat(
     temperature: float,
     max_tokens: int,
     schema_name: str = "response",
-    timeout: float = 240,
+    timeout: float = 300,
 ) -> str | None:
     """One OpenRouter chat call returning the message text (JSON when schema is given)."""
     body: dict = {
@@ -162,15 +223,32 @@ def openrouter_chat(
             "json_schema": {"name": schema_name, "strict": False, "schema": schema},
         }
 
+    body["stream"] = True
+    stall = _stall_seconds()
+    if "effort" in body["reasoning"]:
+        stall = max(stall, 180.0)  # hidden reasoning sends no output while the model thinks
     last_err = ""
     for attempt in range(1, 4):
         try:
-            resp = requests.post(OPENROUTER_URL, headers=_headers(), json=body, timeout=timeout)
+            # Logged before the call: a long wait now shows what it is waiting on.
+            logger.info(
+                "OpenRouter %s call to %s (attempt %d/3, gives up after %.0fs without output)...",
+                schema_name, model, attempt, stall,
+            )
+            started = time.monotonic()
+            resp = requests.post(
+                OPENROUTER_URL, headers=_headers(), json=body, timeout=(15, stall), stream=True
+            )
         except requests.RequestException as exc:
             last_err = f"request failed: {exc}"
         else:
             if resp.status_code == 200:
-                data = resp.json()
+                try:
+                    data = _read_stream(resp, stall=stall, total=timeout)
+                except (requests.RequestException, StreamStalled) as exc:
+                    data = {"error": f"stream failed: {exc}"}
+                finally:
+                    resp.close()
                 if "error" in data:
                     last_err = f"error: {str(data['error'])[:200]}"
                 else:
@@ -183,6 +261,12 @@ def openrouter_chat(
                         float(usage.get("cost") or 0.0),
                     )
                     choice = (data.get("choices") or [{}])[0]
+                    logger.info(
+                        "OpenRouter %s call done in %.1fs (%d tokens, $%.4f)",
+                        schema_name, time.monotonic() - started,
+                        int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0),
+                        float(usage.get("cost") or 0.0),
+                    )
                     if choice.get("finish_reason") == "length":
                         logger.warning("OpenRouter output hit max_tokens=%d", max_tokens)
                     return ((choice.get("message") or {}).get("content") or "").strip() or None
@@ -200,6 +284,10 @@ def openrouter_chat(
                 continue
             else:
                 last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+        logger.warning(
+            "OpenRouter %s attempt %d/3 failed: %s%s",
+            schema_name, attempt, last_err[:200], "; retrying" if attempt < 3 else "",
+        )
         if attempt < 3:
             from reliability import _sleep
 
@@ -249,6 +337,8 @@ def call_with_fallback(kind: str, calls: dict[str, Callable[[], "str | None"]]) 
     failures = 0
     for i, name in enumerate(chain):
         has_next = i + 1 < len(chain)
+        if name == "ollama":
+            logger.info("%s call via ollama (local)...", kind)
         try:
             if name == "ollama" and not has_next:
                 # Last provider standing: ride out timeouts and dropped

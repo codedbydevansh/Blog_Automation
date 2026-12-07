@@ -1031,7 +1031,7 @@ class JudgeCriterion(BaseModel):
         try:
             v = int(round(float(v)))
         except (TypeError, ValueError):
-            raise ValueError("score must be a number")
+            raise ValueError("score must be a number") from None
         return max(1, min(10, v))
 
     @field_validator("issues", "suggestions", mode="before")

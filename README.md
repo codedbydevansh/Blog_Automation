@@ -48,6 +48,7 @@ A Python automation pipeline that reads blog topics from Google Sheets and uses 
 - 📣 **Social posts for LinkedIn, X and Instagram.** X posts are trimmed to ≤280 chars, and template posts are used if generation fails.
 - 🧪 **Automated quality gate.** Every article is scored on 10 blog criteria and 5 social criteria. Content under 75/100 is revised automatically (at most 3 times) and flagged `NEEDS_REVIEW` if it still fails. See [docs/quality-evaluation.md](docs/quality-evaluation.md).
 - 🗂️ **WordPress drafts** created through the REST API using Application Passwords.
+- 🖼️ **Generated featured image** for every draft (OpenRouter, default `bytedance-seed/seedream-5-0-flash`). It is uploaded to the Media Library with alt text taken from the title, set as the draft's featured image, and shown on the approval card.
 - 🧾 **Full audit trail** in an `Audit_Log` worksheet, which is created automatically.
 - ✅ **One-click Discord approval** with an approver allow-list.
 - ⏳ **Auto-expiry.** Drafts nobody reviews expire after 72 hours (configurable).
@@ -65,7 +66,8 @@ flowchart LR
     C --> Q{🧪 Quality gate<br/>content_evaluator.py}
     Q -- below 75 --> R[✏️ content_reviser.py<br/>limited revisions]
     R --> Q
-    Q --> D[📝 wp_publisher.py<br/>WordPress DRAFT]
+    Q --> M[🖼️ image_generator.py<br/>featured image via OpenRouter]
+    M --> D[📝 wp_publisher.py<br/>Media Library + WordPress DRAFT]
     Q --> E[🧾 sheets_client.py<br/>Audit_Log: PENDING + quality report]
     D --> F{💬 Discord Approval Bot}
     F -- Approve & Publish --> G[🚀 Publish LIVE<br/>status: PUBLISHED]
@@ -83,8 +85,9 @@ flowchart LR
 | 2 | **Validation & Execution** | `runner.py` + `pipeline.py` | Checks the configuration once, takes a run lock, then runs each eligible row in isolation. Every row is validated (required fields, website, duplicates) before any AI call, gets a stable **Request ID**, and every attempt gets a unique **Execution ID**. See [Reliability](#%EF%B8%8F-reliability--safety). |
 | 3 | **Content Generation** | `content_generator.py` + `llm_client.py` | Calls the configured LLM provider (Ollama, OpenRouter, or Ollama with OpenRouter fallback) with a Pydantic JSON schema to write the title, SEO title, meta description, HTML article and three social posts. It retries on empty output, invalid JSON and articles that are too short. |
 | 3b | **Quality Gate** | `content_evaluator.py` + `content_reviser.py` | Scores the article and social posts (automatic checks + an AI judge on Ollama or OpenRouter) and builds a quality report. Content below the threshold is revised and re-evaluated, up to `QUALITY_MAX_REVISIONS` times. If it still fails it is flagged `NEEDS_REVIEW`. It is never discarded or silently marked complete. |
-| 4 | **Drafting & Logging** | `wp_publisher.py` + `sheets_client.py` | Creates a WordPress draft and writes a `PENDING` audit record with a unique ID (`apr_xxxxxxxxxx`). The quality score, status, revision count and full report are stored with the audit record. The content is saved back to the sheet as `PENDING_APPROVAL`, or as `NEEDS_REVIEW` if the quality gate failed, with the score in column **L**. |
-| 5 | **Approval** | `discord_approval_bot.py` | Posts an embed showing the title, preview URL, a link to the sheet row with the social posts, SEO fields, AI cost, the **quality score, per-criterion scores, flagged issues and suggestions**, with the full quality report attached. Failed content gets an orange **Manual Review Required** card. Both have **Approve & Publish** / **Reject** buttons; a human always decides. Only allow-listed users can act. |
+| 3c | **Featured Image** | `image_generator.py` + `wp_publisher.py` | Generates a 16:9 header image from the blog title and meta description (no text in the image), resizes it to a ≤1600px JPEG, uploads it to the WordPress **Media Library** with alt text built from the title (`Illustration for <title>`), and keeps it as a checkpoint so a retry never generates or uploads it twice. If the image cannot be generated, the request is retried; no draft is created without one. |
+| 4 | **Drafting & Logging** | `wp_publisher.py` + `sheets_client.py` | Creates a WordPress draft (status `draft`, `featured_media` set to the uploaded image) and writes a `PENDING` audit record with a unique ID (`apr_xxxxxxxxxx`). The quality score, status, revision count and full report are stored with the audit record. The content is saved back to the sheet as `PENDING_APPROVAL`, or as `NEEDS_REVIEW` if the quality gate failed, with the score in column **L**. |
+| 5 | **Approval** | `discord_approval_bot.py` | Posts an embed showing the **featured image inline** (with its alt text and Media Library ID), the title, preview URL, a link to the sheet row with the social posts, SEO fields, AI cost (including the image), the **overall quality score** and, if it failed, why it was flagged. Per-criterion blog and social scores, issues and suggestions are in the attached full quality report. Failed content gets an orange **Manual Review Required** card. Both have **Approve & Publish** / **Reject** buttons; a human always decides. Only allow-listed users can act. |
 | 6 | **Publishing & Status Update** | `wp_publisher.py` + `sheets_client.py` | **Approve** publishes the post, saves the live URL and sets Approval Status (column **S**) to `PUBLISHED`. **Reject** or a timeout keeps the post as a draft and sets it to `REJECTED` or `EXPIRED`. |
  
 ---
@@ -170,7 +173,8 @@ ai-content-agent/
     ├── content_generator.py    # Ollama + Pydantic content generation
     ├── content_evaluator.py    # quality scoring: automatic checks + AI judge
     ├── content_reviser.py      # bounded revise -> re-evaluate workflow
-    ├── wp_publisher.py         # WordPress draft + publish
+    ├── image_generator.py      # featured image via OpenRouter + alt text
+    ├── wp_publisher.py         # WordPress media upload, draft + publish
     ├── sheets_client.py        # Sheets read/write, audit log, expiry
     └── discord_approval_bot.py # approval embed, buttons, expiry loop
 ```
@@ -257,6 +261,17 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | `OPENROUTER_SITE_URL` / `OPENROUTER_APP_NAME` | — | Optional attribution headers shown in your OpenRouter dashboard |
 | `OLLAMA_HOST` | `localhost:11434` | Ollama server address |
 
+#### Featured image
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `FEATURED_IMAGE_ENABLED` | `true` | When on, every draft gets a generated featured image and needs `OPENROUTER_API_KEY` (checked before each run). `false` skips the image stages |
+| `IMAGE_MODEL` | `bytedance-seed/seedream-5-0-flash` | Any OpenRouter model with image output |
+| `IMAGE_ASPECT_RATIO` | `16:9` | Sent as `image_config.aspect_ratio` |
+| `IMAGE_STYLE` | modern editorial illustration | One sentence appended to the prompt, e.g. your brand's visual style |
+| `IMAGE_MAX_WIDTH` | `1600` | The image is resized to this width and saved as JPEG (needs Pillow) |
+
+The image is generated after the quality gate and before the draft. Its cost is added to the article's cost (e.g. `$0.0050 (OpenRouter, 4 calls) + $0.0180 image`). The file is kept in `logs/requests/assets/` and uploaded once to the Media Library as `featured-<request id>-<image hash>.jpg`, with the blog title as its title and `Illustration for <blog title>` as its alt text. The WordPress user needs the `upload_files` capability; the **Author** role has it.
+
 How the providers behave:
 - **Cost:** OpenRouter returns the real cost of every call; it is added up per article and shown as e.g. `$0.0050 (OpenRouter, 4 calls)` on the approval card, and logged per execution with prompt/completion tokens and the `provider:model` used. Ollama calls are logged with tokens at `$0.00`.
 - **Retries:** each OpenRouter call is retried 3 times on timeouts, network errors, 429 and 5xx. `401`/`403` (bad key) and `402` (no credit) are not retried: the request is marked `FAILED` with an alert naming `OPENROUTER_API_KEY`.
@@ -306,6 +321,7 @@ How the providers behave:
 | `LLM_RETRY_ATTEMPTS` | `3` | Tries of a local Ollama call when no fallback provider is configured |
 | `MAX_REQUESTS_PER_RUN` | `25` | Requests executed per batch (`0` = unlimited). Bounds LLM spend if the sheet is flooded; the rest wait for the next run |
 | `MAX_ALERTS_PER_RUN` | `25` | Discord alerts per batch; any beyond it are logged and summarised in one message |
+| `ALERT_ON_RETRY` | `false` | Post a Discord alert when a request fails and will be **retried automatically**. Off by default: those are only logged. Requests that end `FAILED` and need a person always alert |
 | `REQUIRE_KEYWORDS` | `false` | Make Keywords (column M) mandatory |
 | `REQUIRE_WEBSITE` | `false` | Make Website (column N) mandatory |
 | `REQUEST_STATE_DIR` | `logs/requests` | Per-request checkpoints. Keep with the server: they make retries skip finished stages |
@@ -335,6 +351,10 @@ LLM_FALLBACK_PROVIDER=openrouter
 OPENROUTER_API_KEY=sk-or-v1-your-key
 OPENROUTER_MODEL=deepseek/deepseek-v4.1-flash-1017
 OPENROUTER_APP_NAME=Content Agent
+
+# Featured image (uses OPENROUTER_API_KEY)
+FEATURED_IMAGE_ENABLED=true
+IMAGE_MODEL=bytedance-seed/seedream-5-0-flash
 
 # Ollama
 OLLAMA_MODEL=qwen3.5:4b
@@ -508,6 +528,9 @@ Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md
 | `LLM provider is openrouter but OPENROUTER_API_KEY is not set` | Add the key to `.env`, or set `LLM_PROVIDER=ollama`. |
 | Cost on the card says `$0.00 (Local Ollama)` with `auto` | Ollama served every call, so nothing was spent on OpenRouter. |
 | Too many drafts flagged `NEEDS_REVIEW` | Read the attached quality report; tune `QUALITY_THRESHOLD` / `QUALITY_CRITERION_FLOOR`, or use a stronger generation model. Run `python tests/quality_benchmark.py samples` after any change. |
+| Row `FAILED` at `featured_image` | The image model refused the prompt or the model ID is wrong. Check `IMAGE_MODEL`, then retry the row; or set `FEATURED_IMAGE_ENABLED=false` to draft without images. Timeouts and 5xx are retried automatically. |
+| WordPress `HTTP 401`/`403` at `wordpress_media` | The WordPress user cannot upload files. Give it the Author role (which has `upload_files`), or check that a security plugin allows `POST /wp/v2/media`. |
+| WordPress `HTTP 413` on the image upload | The server's upload limit is too small. Lower `IMAGE_MAX_WIDTH` or raise `upload_max_filesize` / `client_max_body_size`. |
 | Discord buttons do nothing | Make sure `discord_approval_bot.py` is running and your user ID is in `DISCORD_APPROVER_IDS`. |
 | `DISCORD_APPROVAL_CHANNEL_ID must be numeric` | Enable Developer Mode in Discord, right-click the channel and choose **Copy Channel ID**. |
  
@@ -518,7 +541,7 @@ Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md
 - [x] **OpenRouter API** as an automatic fallback when Ollama fails
 - [ ] Push `seo_title` / `meta_description` to Yoast or Rank Math
 - [ ] Auto-post approved social content to LinkedIn, X and Instagram
-- [ ] Featured-image generation
+- [x] Featured-image generation
 - [ ] Docker Compose setup for the runner, bot and Ollama
 ---
  
