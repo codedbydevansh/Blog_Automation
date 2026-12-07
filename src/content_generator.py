@@ -4,8 +4,38 @@ from ollama import chat
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 
+NO_EM_DASH_RULE = (
+    "Never use em dashes (—) anywhere; use a comma, colon, period or parentheses instead."
+)
+
+# An em dash (or its HTML entities), or an en dash used as one between spaces.
+# Only spaces/tabs around it are consumed, so line breaks survive.
+_EM_DASH_RE = re.compile(
+    r"[ \t]*(?:—|&mdash;|&#8212;|&#x2014;)[ \t]*|[ \t]+–[ \t]+", re.IGNORECASE
+)
+
+
+def strip_em_dashes(text: str) -> str:
+    """Replace em dashes the model still wrote with a comma.
+
+    Small local models do not reliably follow the prompt rule, so this runs on
+    every generated field. A dash that opens a line or an HTML element is
+    dropped rather than turned into a comma.
+    """
+
+    def repl(m: re.Match) -> str:
+        before = text[: m.start()].rstrip(" \t")
+        if not before or before[-1] in "\n>":
+            return ""
+        return "," if text[m.end() : m.end() + 1] in ("\r", "\n") else ", "
+
+    out = _EM_DASH_RE.sub(repl, text)
+    # "word, ." or "word, </p>" left by a trailing dash: drop the stray comma.
+    return re.sub(r",[ \t]*(?=[.,;:!?]|</)", "", out)
+
+
 def _clean_plain(val: str, *, allow_html: bool = False) -> str:
-    text = val.strip()
+    text = strip_em_dashes(val.strip())
     if not text:
         raise ValueError("Field cannot be empty")
     if allow_html:
@@ -118,7 +148,8 @@ def finalize_seo_fields(blog: "BlogDraft", audience: str) -> tuple[str, str]:
 
 
 SOCIAL_SYSTEM_PROMPT = (
-    "You are a social media strategist. Output plain text only—zero HTML tags or ```.\n"
+    "You are a social media strategist. Output plain text only, zero HTML tags or ```.\n"
+    f"{NO_EM_DASH_RULE}\n"
     "- linkedin_post: emoji hook, short paragraphs, 3-4 '✅ Label: detail' bullets, '👇' CTA, 4-5 hashtags.\n"
     "- x_post: question hook + emoji, 2-line setup, 1️⃣/2️⃣/3️⃣ points, '🧵' CTA, under 260 chars.\n"
     "- instagram_caption: hook with '✍️✨', 1-2 short paragraphs, '✅'/'❌' bullets, question CTA with '👇'/'🔗', 6-8 hashtags."
@@ -222,7 +253,8 @@ def generate_content_package(topic: str, audience: str, tone: str, keywords: str
         "You are a senior editorial writer. Write sharp, practical, non-repetitive content.\n"
         "Rules: 800-1,200 words; clean HTML (<h2>, <h3>, <p>, <ul>, <ol>, <li>) with no <h1> or ```; "
         "include a hook, real-world examples, actionable fixes, and a strong takeaway; "
-        "also provide a concise seo_title (<=60 chars) and meta_description (<=155 chars)."
+        "also provide a concise seo_title (<=60 chars) and meta_description (<=155 chars).\n"
+        f"{NO_EM_DASH_RULE}"
     )
     blog_user = (
         f"Topic: {topic}\nAudience: {audience}\nTone: {tone}\nKeywords: {keywords}\n"
@@ -252,7 +284,8 @@ def generate_content_package(topic: str, audience: str, tone: str, keywords: str
             system=(
                 "You are a senior editorial writer. Output ONLY valid, complete JSON.\n"
                 "Keep the article concise (~750-900 words) in clean HTML (<h2>, <h3>, <p>, <ul>, <ol>, <li>) "
-                "with no <h1> or ```; include seo_title (<=60 chars) and meta_description (<=155 chars)."
+                "with no <h1> or ```; include seo_title (<=60 chars) and meta_description (<=155 chars).\n"
+                f"{NO_EM_DASH_RULE}"
             ),
             user=blog_user,
             schema=BlogDraft.model_json_schema(),

@@ -28,6 +28,7 @@ from content_evaluator import (
 )
 from content_generator import (
     SOCIAL_SYSTEM_PROMPT,
+    NO_EM_DASH_RULE,
     BlogDraft,
     ContentPackage,
     SocialPosts,
@@ -67,6 +68,7 @@ def revise_blog(pkg: ContentPackage, report: QualityReport, request: ContentRequ
         "- Use the primary keyword in the title, the first paragraph and at least one <h2>, without stuffing.\n"
         "- Do NOT invent statistics, studies or quotes. Remove or soften any claim you cannot attribute.\n"
         "- Replace generic filler with specific examples and concrete steps.\n"
+        f"- {NO_EM_DASH_RULE}\n"
         "Return the complete revised article as JSON with blog_title, seo_title (<=60 chars), "
         "meta_description (<=155 chars) and blog_html."
     )
