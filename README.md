@@ -421,6 +421,16 @@ ollama pull qwen3.5:4b
  
 5. Put `credentials.json` in the project root and share your sheet with the service-account email.
 6. Create `.env` from the example above and fill in your values.
+
+### n8n workflow (optional)
+
+`n8n/blog_automation.workflow.json` sanitises the article HTML with the [`sanitize-html`](https://www.npmjs.com/package/sanitize-html) library before it creates the WordPress draft. On a self-hosted n8n, install the package where n8n can load it (`npm install -g sanitize-html`, or add it to your n8n Docker image) and allow it in Code nodes:
+
+```bash
+NODE_FUNCTION_ALLOW_EXTERNAL=sanitize-html
+```
+
+Without that setting the **Build WP Post** node fails and no draft is created. The workflow never falls back to unsanitised HTML. Regenerate the JSON after editing the builder with `python n8n/build_workflow.py n8n`. That gives every node and webhook a new ID, so re-import the workflow afterwards.
 ---
  
 ## 🚀 Usage

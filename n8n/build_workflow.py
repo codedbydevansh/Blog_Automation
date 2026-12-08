@@ -569,23 +569,36 @@ return [{ json: { state } }];
 BUILD_WP_POST = H + r"""
 const state = clone($input.first().json.state);
 const p = state.best.pkg;
-const host = new URL(cfg.wpSiteUrl).host.replace(/^www\./, '');
-// 1. Sanitise to an allow-list.
-let html = p.blog_html
-  .replace(/<(script|style|iframe|object|embed|form|noscript)\b[\s\S]*?<\/\1>/gi, '')
-  .replace(/<(script|iframe|object|embed|link|meta)\b[^>]*>/gi, '')
-  .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-  .replace(/\sstyle\s*=\s*("[^"]*"|'[^']*')/gi, '')
-  .replace(/<h1\b([^>]*)>([\s\S]*?)<\/h1>/gi, '<h2$1>$2</h2>');
-html = html.replace(/<a\b([^>]*)>/gi, (full, attrs) => {
-  const href = (attrs.match(/href\s*=\s*"([^"]*)"/i) || [])[1] || '';
-  let u; try { u = new URL(href, cfg.wpSiteUrl); } catch (e) { return '<a>'; }
-  if (!/^https?:$/.test(u.protocol)) return '<a>';
-  const own = u.host.replace(/^www\./, '') === host;
-  return own ? `<a href="${u.href}">` : `<a href="${u.href}" rel="nofollow noopener" target="_blank">`;
-});
-html = html.replace(/<img\b[^>]*src="([^"]*)"[^>]*>/gi, (full, src) => {
-  try { return new URL(src, cfg.wpSiteUrl).host.replace(/^www\./, '') === host ? full : ''; } catch (e) { return ''; }
+// Model output is untrusted (it is steered by sheet cells), and WordPress skips
+// its kses filter for users with unfiltered_html. Sanitise with a real HTML
+// parser, not regexes. Needs NODE_FUNCTION_ALLOW_EXTERNAL=sanitize-html on the
+// n8n host and the sanitize-html package installed there (see README).
+const sanitizeHtml = require('sanitize-html');
+const host = new URL(cfg.wpSiteUrl).host.replace(/^www\./, '').toLowerCase();
+const hostOf = (url) => { try { return new URL(url, cfg.wpSiteUrl).host.replace(/^www\./, '').toLowerCase(); } catch (e) { return ''; } };
+const plain = (s) => sanitizeHtml(String(s ?? ''), { allowedTags: [], allowedAttributes: {} }).trim();
+// 1. Sanitise to an allow-list (mirrors src/wp_publisher.py).
+let html = sanitizeHtml(String(p.blog_html ?? ''), {
+  allowedTags: ['h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'ul', 'ol', 'li', 'strong', 'em', 'a', 'code', 'blockquote',
+    'table', 'caption', 'thead', 'tbody', 'tr', 'th', 'td', 'figure', 'figcaption', 'img'],
+  allowedAttributes: { a: ['href', 'rel', 'target'], img: ['src', 'alt', 'width', 'height', 'loading'], th: ['scope'] },
+  allowedSchemes: ['http', 'https'],
+  allowedSchemesByTag: { img: ['https'] },
+  allowProtocolRelative: false,
+  disallowedTagsMode: 'discard',
+  nonTextTags: ['script', 'style', 'textarea', 'option', 'noscript', 'iframe', 'object', 'embed', 'template', 'title'],
+  transformTags: {
+    h1: 'h2',
+    a: (tagName, attribs) => {
+      // Resolve with the WHATWG parser (what browsers use) and emit the normalised URL.
+      let u; try { u = new URL(attribs.href || '', cfg.wpSiteUrl); } catch (e) { return { tagName, attribs: {} }; }
+      if (!attribs.href || !/^https?:$/.test(u.protocol)) return { tagName, attribs: {} };
+      const own = u.host.replace(/^www\./, '').toLowerCase() === host;
+      return { tagName, attribs: own ? { href: u.href } : { href: u.href, rel: 'nofollow noopener noreferrer', target: '_blank' } };
+    },
+  },
+  // Only images hosted on this site's own Media Library.
+  exclusiveFilter: (frame) => frame.tag === 'img' && hostOf(frame.attribs.src || '') !== host,
 });
 // 2. Convert top-level elements to WordPress blocks.
 const VOID = new Set(['br', 'img', 'hr', 'input', 'source', 'col', 'wbr']);
@@ -614,7 +627,7 @@ const block = ({ tag, html: h }) => {
   return `<!-- wp:html -->\n${h}\n<!-- /wp:html -->`;
 };
 const content = (cfg.wpBlockMarkup ? parts.map(block).join('\n\n') : html) + `\n<!-- request:${state.request_id} -->`;
-const post = { title: p.blog_title.replace(/<[^>]+>/g, ''), content, status: 'draft', slug: p.slug, excerpt: p.meta_description };
+const post = { title: plain(p.blog_title), content, status: 'draft', slug: p.slug, excerpt: plain(p.meta_description) };
 if (state.media_id) post.featured_media = state.media_id;
 return [{ json: { state, post } }];
 """
