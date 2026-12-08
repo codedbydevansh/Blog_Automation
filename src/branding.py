@@ -105,7 +105,16 @@ def _download(url: str, site_host: str) -> bytes:
     host = (parts.hostname or "").lower().removeprefix("www.")
     if parts.scheme != "https" or host != site_host:
         raise ValueError(f"logo URL {url!r} is not on the WordPress site")
-    resp = requests.get(url, timeout=30, stream=True, allow_redirects=False)
+    import safe_http
+
+    # Same SSRF guard as _download_public: the URL comes from the site's REST
+    # response, so the address is checked at connect time unless private hosts
+    # are allowed for local testing.
+    getter = requests.get if env_flag("PLANNER_ALLOW_PRIVATE_HOSTS", False) else safe_http.get
+    try:
+        resp = getter(url, timeout=30, stream=True, allow_redirects=False)
+    except safe_http.UnsafeAddressError as exc:
+        raise ValueError(str(exc)) from exc
     resp.raise_for_status()
     buf = io.BytesIO()
     for chunk in resp.iter_content(64 * 1024):
