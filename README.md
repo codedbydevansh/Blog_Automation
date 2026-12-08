@@ -162,8 +162,7 @@ ai-content-agent/
 │   ├── agent.log               # rotating application log
 │   └── quality_benchmark/      # benchmark outputs (tests/quality_benchmark.py)
 ├── docs/
-│   ├── quality-evaluation.md   # quality gate design + testing results
-│   └── reliability-test-report.md  # reliability scenarios + execution log
+│   └── quality-evaluation.md   # quality gate design + testing results
 ├── tests/                      # pytest suite + quality benchmark samples
 └── src/
     ├── runner.py               # entry point, scheduler, batch loop, retry CLI
@@ -512,8 +511,7 @@ Fix the cause first (the alert's **Next Step** says what). A retry gets a fresh 
 **Tests**
 
 ```bash
-python -m pytest tests                                   # unit + reliability tests (no network)
-python tests/reliability_harness.py                      # reliability scenarios -> docs/reliability-test-report.md
+python -m pytest tests                                   # unit tests (no network)
 python tests/quality_benchmark.py samples                # 18 labelled samples, live AI judge
 python tests/quality_benchmark.py live --topics tests/quality_samples/live_topics.csv
 ```
@@ -554,7 +552,6 @@ python tests/quality_benchmark.py live --topics tests/quality_samples/live_topic
 - **No requests into private networks:** the site crawler, the website-logo fetch and the generated-image download only connect to public addresses. Each connection resolves the host once, refuses loopback, private, link-local, carrier-grade NAT and similar ranges, and then connects to that checked address. A DNS answer that changes between the check and the connection (DNS rebinding) cannot redirect a request inside your network. These requests ignore `HTTP(S)_PROXY`. Set `PLANNER_ALLOW_PRIVATE_HOSTS=true` only for local testing.
 - **Abuse limits:** `MAX_REQUESTS_PER_RUN` caps spend per batch and `MAX_ALERTS_PER_RUN` caps Discord alerts; Retry buttons only work for allow-listed users in the configured channels.
 
-Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md).
 **Approvals**
 - Approver allow-list via `DISCORD_APPROVER_IDS`.
 - The bot keeps its own append-only decision ledger (`logs/decisions.jsonl`), so resetting a decided row to `PENDING` in the sheet cannot re-open it. Back this file up with the server; on startup it is re-seeded from already-decided Audit_Log rows.
