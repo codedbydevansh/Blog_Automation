@@ -638,8 +638,11 @@ state.post_id = $json.id;
 state.preview_url = `${cfg.wpSiteUrl.replace(/\/$/, '')}/?p=${$json.id}&preview=true`;
 state.approval_id = 'apv_' + Array.from({ length: 12 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
 state.approval_status = state.passed ? 'PENDING_APPROVAL' : 'NEEDS_REVIEW';
+// The expiry is part of the signed payload, so it cannot be extended by editing the link.
+const ttlHours = Math.min(Math.max(Number(cfg.approvalTtlHours) || 72, 1), 720);
+state.approval_exp = Math.floor(Date.now() / 1000) + Math.round(ttlHours * 3600);
 return [{ json: {
-  state, signPayload: `${state.approval_id}:${state.post_id}:${state.row}`,
+  state, signPayload: `${state.approval_id}:${state.post_id}:${state.row}:${state.approval_exp}`,
   row_number: state.row, 'Status': 'WP_DRAFT_CREATED', 'WordPress URL': state.preview_url,
   'Last Updated (UTC)': new Date().toISOString(),
 } }];
@@ -663,7 +666,8 @@ return [{ json: {
 DISCORD_CARD = H + r"""
 const signed = $('Sign Approval').first().json;
 const s = signed.state;
-const q = new URLSearchParams({ approval_id: s.approval_id, post_id: String(s.post_id), row: String(s.row), sig: signed.sig });
+const q = new URLSearchParams({ approval_id: s.approval_id, post_id: String(s.post_id), row: String(s.row),
+  exp: String(s.approval_exp), sig: signed.sig });
 const reviewUrl = `${cfg.approvalWebhookUrl}?${q}`;
 const reasons = s.best.reasons.length ? s.best.reasons.map((r) => '• ' + r).join('\n').slice(0, 1000) : 'None';
 const embed = {
@@ -674,6 +678,7 @@ const embed = {
   fields: [
     { name: 'Focus keyword', value: s.focus_keyword.slice(0, 1000), inline: true },
     { name: 'Approval', value: s.approval_status, inline: true },
+    { name: 'Link expires', value: `<t:${s.approval_exp}:R>`, inline: true },
     { name: 'Words', value: String(s.auto?.words ?? ''), inline: true },
     { name: 'Needs attention', value: reasons },
     { name: 'Manual checks', value: 'Grammarly, WordCounter, SmallSEOTools before approving.' },
@@ -695,11 +700,13 @@ return [{ json: {
 CONFIRM_PAGE = r"""
 const q = $json.query || {};
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const hidden = ['approval_id', 'post_id', 'row', 'sig'].map((k) => `<input type="hidden" name="${k}" value="${esc(q[k])}">`).join('');
-const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Blog approval</title>
-<style>body{font-family:system-ui,sans-serif;max-width:520px;margin:60px auto;padding:0 20px;color:#222}button{font-size:16px;padding:10px 22px;margin-right:10px;border:0;border-radius:6px;cursor:pointer}.ok{background:#2e7d32;color:#fff}.no{background:#c62828;color:#fff}input[type=text]{width:100%;padding:8px;margin:8px 0 18px}</style></head>
+const hidden = ['approval_id', 'post_id', 'row', 'exp', 'sig'].map((k) => `<input type="hidden" name="${k}" value="${esc(q[k])}">`).join('');
+// Early, friendly notice only: the POST handler re-checks the signed expiry.
+const expired = !/^\d+$/.test(String(q.exp ?? '')) || Date.now() / 1000 > Number(q.exp);
+const html = expired ? `<!doctype html><html><head><meta charset="utf-8"><title>Link expired</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:60px auto"><h2>This approval link has expired</h2><p>Review the draft in WordPress directly, or re-run the row to get a new link.</p></body></html>` :`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Blog approval</title>
+<style>body{font-family:system-ui,sans-serif;max-width:520px;margin:60px auto;padding:0 20px;color:#222}button{font-size:16px;padding:10px 22px;margin-right:10px;border:0;border-radius:6px;cursor:pointer}.ok{background:#2e7d32;color:#fff}.no{background:#c62828;color:#fff}input[type=password]{width:100%;padding:8px;margin:8px 0 18px}</style></head>
 <body><h2>Approve this blog draft?</h2><p>Approval <code>${esc(q.approval_id)}</code>, WordPress post ${esc(q.post_id)}.</p>
-<form method="post">${hidden}<label>Your name<input type="text" name="by" required maxlength="60"></label>
+<form method="post">${hidden}<label>Your approver passcode<input type="password" name="passcode" required maxlength="200" autocomplete="off"></label>
 <button class="ok" name="action" value="approve">Approve and publish</button><button class="no" name="action" value="reject">Reject</button></form></body></html>`;
 return [{ json: { html } }];
 """
@@ -711,14 +718,33 @@ const b = v.body || {};
 const audit = $input.first().json || {};
 const esc = (x) => String(x ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const page = (title, msg) => `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:60px auto"><h2>${esc(title)}</h2><p>${esc(msg)}</p></body></html>`;
+// Constant-time string comparison: the loop always runs over the full input,
+// so response timing does not reveal how many leading characters matched.
+const safeEqual = (x, y) => {
+  x = String(x ?? ''); y = String(y ?? '');
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < x.length; i++) diff |= x.charCodeAt(i) ^ (y.charCodeAt(i % (y.length || 1)) || 0);
+  return diff === 0 && x.length > 0;
+};
+// Approvers: "Name=<sha256 hex of passcode>" entries separated by commas or newlines.
+// The decision is recorded under the configured name, never under text the visitor typed.
+const approvers = String(cfg.approvers ?? '').split(/[,\n]/).map((e) => e.trim()).filter(Boolean)
+  .map((e) => { const i = e.lastIndexOf('='); return { name: e.slice(0, i).trim().slice(0, 60), hash: e.slice(i + 1).trim().toLowerCase() }; })
+  .filter((a) => a.name && /^[0-9a-f]{64}$/.test(a.hash));
+const submitted = String($('Hash Passcode').first().json.passcodeHash ?? '').toLowerCase();
+let approver = null;
+for (const a of approvers) if (safeEqual(submitted, a.hash) && b.passcode) approver = approver || a;   // no early exit
 let error = '';
 if (!cfg.approvalSecret || cfg.approvalSecret.startsWith('CHANGE_ME')) error = 'Approval secret is not configured.';
-else if (!b.sig || b.sig !== v.expected) error = 'This approval link is not valid.';
+else if (!approvers.length) error = 'No approvers are configured.';                 // fail closed
+else if (!safeEqual(b.sig, v.expected)) error = 'This approval link is not valid.';
+else if (!/^\d+$/.test(String(b.exp ?? '')) || Date.now() / 1000 > Number(b.exp)) error = 'This approval link has expired.';
+else if (!approver) error = 'Approver passcode not recognised.';
 else if (!['approve', 'reject'].includes(b.action)) error = 'Unknown action.';
 else if (String(audit.approval_id ?? '') !== String(b.approval_id)) error = 'Approval record not found.';
 else if (!['PENDING_APPROVAL', 'NEEDS_REVIEW'].includes(String(audit.status ?? ''))) error = `Already decided: ${audit.status}.`;
 const approve = b.action === 'approve';
-const by = String(b.by || 'unknown').slice(0, 60);
+const by = approver ? approver.name : '';
 const status = approve ? 'PUBLISHED' : 'REJECTED';
 return [{ json: {
   valid: !error, approve, post_id: Number(b.post_id), row: Number(b.row), approval_id: b.approval_id, by, status,
@@ -737,6 +763,29 @@ return [{ json: { approval_id: c.approval_id, status: c.status, decided_by: c.by
 """
 
 # --------------------------------------------------------------------------- node factories
+def keep_ids(wf, path):
+    """Reuse node, webhook, assignment and condition ids from an existing export at
+    `path`, so a rebuild keeps webhook URLs stable and the diff small."""
+    if not path.exists():
+        return wf
+    old = {n["name"]: n for n in json.loads(path.read_text(encoding="utf-8"))["nodes"]}
+    for n in wf["nodes"]:
+        o = old.get(n["name"])
+        if not o or o["type"] != n["type"]:
+            continue
+        n["id"] = o["id"]
+        if "webhookId" in o and "webhookId" in n:
+            n["webhookId"] = o["webhookId"]
+        old_a = {a["name"]: a["id"] for a in o["parameters"].get("assignments", {}).get("assignments", [])}
+        for a in n["parameters"].get("assignments", {}).get("assignments", []):
+            a["id"] = old_a.get(a["name"], a["id"])
+        old_c = o["parameters"].get("conditions", {}).get("conditions", [])
+        for i, c in enumerate(n["parameters"].get("conditions", {}).get("conditions", [])):
+            if i < len(old_c):
+                c["id"] = old_c[i]["id"]
+    return wf
+
+
 nodes, conns = [], {}
 _pos = {}
 
@@ -836,10 +885,11 @@ CONFIG = [
     ("maxAttempts", 3), ("maxRequestsPerRun", 5), ("requireKeywords", False), ("requireFullBrief", False),
     ("discordWebhookUrl", "https://discord.com/api/webhooks/REPLACE/ME"),
     ("approvalWebhookUrl", "https://YOUR-N8N-HOST/webhook/blog-approval"),
+    ("approvalTtlHours", 72),   # approval links stop working after this many hours (max 720)
 ]
 
 Y0, Y1 = 300, 700
-sticky("Note: Setup", "## Blog automation (from the Python pipeline)\n1. Fill **Config** and **Approval Config** (same sheet ID, site URL and secret).\n2. Credentials: Google service account, OpenRouter (Header Auth: `Authorization` = `Bearer sk-or-...`), WordPress (Basic Auth: user + application password).\n3. Set this workflow's error workflow to *Blog Automation - Error Alerts*.\n4. Activate. Runs daily at 09:00; the approval link in Discord opens the approval form.",
+sticky("Note: Setup", "## Blog automation (from the Python pipeline)\n1. Fill **Config** and **Approval Config** (same sheet ID, site URL and secret; add **approvers** or nobody can approve).\n2. Credentials: Google service account, OpenRouter (Header Auth: `Authorization` = `Bearer sk-or-...`), WordPress (Basic Auth: user + application password).\n3. Set this workflow's error workflow to *Blog Automation - Error Alerts*.\n4. Activate. Runs daily at 09:00; the approval link in Discord opens the approval form.",
        -400, -60, 520, 300, 4)
 node("Daily 09:00", "n8n-nodes-base.scheduleTrigger", 1.2, {"rule": {"interval": [{"triggerAtHour": 9}]}}, -400, Y0)
 node("Run manually", "n8n-nodes-base.manualTrigger", 1, {}, -400, Y0 + 180)
@@ -959,8 +1009,8 @@ chain("Attach Media", "Build WP Post", "WP Create Draft", "Approval Data", "Sign
 
 # --------------------------------------------------------------------------- approval branch (same workflow)
 YA = 1150
-sticky("Note: Approval", "## Approval links\nThe Discord card links to **GET /webhook/blog-approval**, which shows a form. Only the form's POST (signed with the approval secret) publishes or rejects, so link previews can never approve a post.",
-       -400, YA - 260, 520, 200, 6)
+sticky("Note: Approval", "## Approval links\nThe Discord card links to **GET /webhook/blog-approval**, which shows a form. Only the form's POST publishes or rejects, so link previews can never approve a post. The POST needs a valid signature (compared in constant time), an unexpired link (**approvalTtlHours** in Config) and a passcode from **approvers** in Approval Config: `Name=<sha256 hex>` entries, comma separated. The decision is recorded under that name.",
+       -400, YA - 340, 520, 280, 6)
 node("Approval Link (GET)", "n8n-nodes-base.webhook", 2, {"httpMethod": "GET", "path": "blog-approval",
      "responseMode": "responseNode", "options": {}}, -400, YA, webhookId=str(uuid.uuid4()))
 code("Confirm Page", CONFIRM_PAGE, -180, YA)
@@ -970,14 +1020,19 @@ node("Show Form", "n8n-nodes-base.respondToWebhook", 1.1, RESPOND_HTML, 40, YA)
 node("Approval Decision (POST)", "n8n-nodes-base.webhook", 2, {"httpMethod": "POST", "path": "blog-approval",
      "responseMode": "responseNode", "options": {}}, -400, YA + 220, webhookId=str(uuid.uuid4()))
 APPROVAL_CFG = [("sheetId", "YOUR_GOOGLE_SHEET_ID"), ("sheetName", "Sheet1"), ("auditSheet", "Audit_Log"),
-                ("wpSiteUrl", "https://your-site.com"), ("approvalSecret", "CHANGE_ME_to_a_long_random_string")]
+                ("wpSiteUrl", "https://your-site.com"), ("approvalSecret", "CHANGE_ME_to_a_long_random_string"),
+                # "Name=<sha256 hex of passcode>", comma separated. Empty = nobody can approve.
+                ("approvers", "")]
 ac = cfg_assign(APPROVAL_CFG)
 ac["includeOtherFields"] = True
 node("Approval Config", "n8n-nodes-base.set", 3.4, ac, -180, YA + 220)
 node("Verify Signature", "n8n-nodes-base.crypto", 1, {
     "action": "hmac", "type": "SHA256",
-    "value": "={{ $json.body.approval_id }}:{{ $json.body.post_id }}:{{ $json.body.row }}",
+    "value": "={{ $json.body.approval_id }}:{{ $json.body.post_id }}:{{ $json.body.row }}:{{ $json.body.exp }}",
     "dataPropertyName": "expected", "secret": "={{ $json.approvalSecret }}", "encoding": "hex"}, 40, YA + 220)
+node("Hash Passcode", "n8n-nodes-base.crypto", 1, {
+    "action": "hash", "type": "SHA256", "value": "={{ String($json.body.passcode ?? '') }}",
+    "dataPropertyName": "passcodeHash", "encoding": "hex"}, 150, YA + 400)
 sheet("Find Audit Row", "read", "auditSheet", 260, YA + 220, cfg_node="Approval Config", alwaysOutputData=True,
       params={"filtersUI": {"values": [{"lookupColumn": "approval_id",
                                         "lookupValue": "={{ $('Verify Signature').first().json.body.approval_id }}"}]}})
@@ -1008,7 +1063,7 @@ node("Show Error", "n8n-nodes-base.respondToWebhook", 1.1,
      {**RESPOND_HTML, "options": {**RESPOND_HTML["options"], "responseCode": 403}}, 920, YA + 340)
 
 chain("Approval Link (GET)", "Confirm Page", "Show Form")
-chain("Approval Decision (POST)", "Approval Config", "Verify Signature", "Find Audit Row", "Check Approval", "Valid Request?")
+chain("Approval Decision (POST)", "Approval Config", "Verify Signature", "Hash Passcode", "Find Audit Row", "Check Approval", "Valid Request?")
 link("Valid Request?", "Approve?", 0)
 link("Valid Request?", "Show Error", 1)
 link("Approve?", "WP Publish Post", 0)
@@ -1018,6 +1073,7 @@ chain("WP Publish Post", "Decision Fields", "Record Decision", "Audit Decision F
 main = {"name": "Blog Automation - Sheet to WordPress", "nodes": nodes, "connections": conns,
         "settings": {"executionOrder": "v1", "saveManualExecutions": True, "timezone": "UTC"},
         "pinData": {}, "active": False, "tags": []}
+main = keep_ids(main, OUT / "blog_automation.workflow.json")
 (OUT / "blog_automation.workflow.json").write_text(json.dumps(main, indent=2, ensure_ascii=False), encoding="utf-8")
 
 # --------------------------------------------------------------------------- error workflow
@@ -1039,5 +1095,6 @@ node("Send Discord Alert", "n8n-nodes-base.httpRequest", 4.2, {
 chain("Error Trigger", "Format Alert", "Send Discord Alert")
 err = {"name": "Blog Automation - Error Alerts", "nodes": nodes, "connections": conns,
        "settings": {"executionOrder": "v1"}, "pinData": {}, "active": False, "tags": []}
+err = keep_ids(err, OUT / "blog_automation_error.workflow.json")
 (OUT / "blog_automation_error.workflow.json").write_text(json.dumps(err, indent=2, ensure_ascii=False), encoding="utf-8")
 print("ok")

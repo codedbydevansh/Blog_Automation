@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## Blog automation (from the Python pipeline)\n1. Fill **Config** and **Approval Config** (same sheet ID, site URL and secret).\n2. Credentials: Google service account, OpenRouter (Header Auth: `Authorization` = `Bearer sk-or-...`), WordPress (Basic Auth: user + application password).\n3. Set this workflow's error workflow to *Blog Automation - Error Alerts*.\n4. Activate. Runs daily at 09:00; the approval link in Discord opens the approval form.",
+        "content": "## Blog automation (from the Python pipeline)\n1. Fill **Config** and **Approval Config** (same sheet ID, site URL and secret; add **approvers** or nobody can approve).\n2. Credentials: Google service account, OpenRouter (Header Auth: `Authorization` = `Bearer sk-or-...`), WordPress (Basic Auth: user + application password).\n3. Set this workflow's error workflow to *Blog Automation - Error Alerts*.\n4. Activate. Runs daily at 09:00; the approval link in Discord opens the approval form.",
         "height": 300,
         "width": 520,
         "color": 4
@@ -212,6 +212,12 @@
               "name": "approvalWebhookUrl",
               "value": "https://YOUR-N8N-HOST/webhook/blog-approval",
               "type": "string"
+            },
+            {
+              "id": "459bf3a6-5921-4a09-9de5-76860c03d429",
+              "name": "approvalTtlHours",
+              "value": 72,
+              "type": "number"
             },
             {
               "id": "5b25dedd-9ad0-438a-8516-a9ce4e3175d0",
@@ -1166,7 +1172,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($('Build WP Post').first().json.state);\nstate.post_id = $json.id;\nstate.preview_url = `${cfg.wpSiteUrl.replace(/\\/$/, '')}/?p=${$json.id}&preview=true`;\nstate.approval_id = 'apv_' + Array.from({ length: 12 }, () => Math.floor(Math.random() * 16).toString(16)).join('');\nstate.approval_status = state.passed ? 'PENDING_APPROVAL' : 'NEEDS_REVIEW';\nreturn [{ json: {\n  state, signPayload: `${state.approval_id}:${state.post_id}:${state.row}`,\n  row_number: state.row, 'Status': 'WP_DRAFT_CREATED', 'WordPress URL': state.preview_url,\n  'Last Updated (UTC)': new Date().toISOString(),\n} }];\n"
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($('Build WP Post').first().json.state);\nstate.post_id = $json.id;\nstate.preview_url = `${cfg.wpSiteUrl.replace(/\\/$/, '')}/?p=${$json.id}&preview=true`;\nstate.approval_id = 'apv_' + Array.from({ length: 12 }, () => Math.floor(Math.random() * 16).toString(16)).join('');\nstate.approval_status = state.passed ? 'PENDING_APPROVAL' : 'NEEDS_REVIEW';\n// The expiry is part of the signed payload, so it cannot be extended by editing the link.\nconst ttlHours = Math.min(Math.max(Number(cfg.approvalTtlHours) || 72, 1), 720);\nstate.approval_exp = Math.floor(Date.now() / 1000) + Math.round(ttlHours * 3600);\nreturn [{ json: {\n  state, signPayload: `${state.approval_id}:${state.post_id}:${state.row}:${state.approval_exp}`,\n  row_number: state.row, 'Status': 'WP_DRAFT_CREATED', 'WordPress URL': state.preview_url,\n  'Last Updated (UTC)': new Date().toISOString(),\n} }];\n"
       },
       "id": "0c50de10-5c91-4f24-91b8-e7fb44b685de",
       "name": "Approval Data",
@@ -1296,7 +1302,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst signed = $('Sign Approval').first().json;\nconst s = signed.state;\nconst q = new URLSearchParams({ approval_id: s.approval_id, post_id: String(s.post_id), row: String(s.row), sig: signed.sig });\nconst reviewUrl = `${cfg.approvalWebhookUrl}?${q}`;\nconst reasons = s.best.reasons.length ? s.best.reasons.map((r) => '• ' + r).join('\\n').slice(0, 1000) : 'None';\nconst embed = {\n  title: `Review: ${s.best.pkg.blog_title}`.slice(0, 256),\n  url: s.preview_url,\n  color: s.passed ? 0x2ecc71 : 0xf39c12,\n  description: `**${s.quality}**\\n\\n[Open the draft](${s.preview_url}) · [Approve or reject](${reviewUrl})`,\n  fields: [\n    { name: 'Focus keyword', value: s.focus_keyword.slice(0, 1000), inline: true },\n    { name: 'Approval', value: s.approval_status, inline: true },\n    { name: 'Words', value: String(s.auto?.words ?? ''), inline: true },\n    { name: 'Needs attention', value: reasons },\n    { name: 'Manual checks', value: 'Grammarly, WordCounter, SmallSEOTools before approving.' },\n  ],\n  footer: { text: `${s.request_id} · ${s.approval_id}` },\n};\nif (s.media_url) embed.image = { url: s.media_url };\nreturn [{ json: { discord: { username: 'Blog Automation', embeds: [embed], allowed_mentions: { parse: [] } } } }];\n"
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst signed = $('Sign Approval').first().json;\nconst s = signed.state;\nconst q = new URLSearchParams({ approval_id: s.approval_id, post_id: String(s.post_id), row: String(s.row),\n  exp: String(s.approval_exp), sig: signed.sig });\nconst reviewUrl = `${cfg.approvalWebhookUrl}?${q}`;\nconst reasons = s.best.reasons.length ? s.best.reasons.map((r) => '• ' + r).join('\\n').slice(0, 1000) : 'None';\nconst embed = {\n  title: `Review: ${s.best.pkg.blog_title}`.slice(0, 256),\n  url: s.preview_url,\n  color: s.passed ? 0x2ecc71 : 0xf39c12,\n  description: `**${s.quality}**\\n\\n[Open the draft](${s.preview_url}) · [Approve or reject](${reviewUrl})`,\n  fields: [\n    { name: 'Focus keyword', value: s.focus_keyword.slice(0, 1000), inline: true },\n    { name: 'Approval', value: s.approval_status, inline: true },\n    { name: 'Link expires', value: `<t:${s.approval_exp}:R>`, inline: true },\n    { name: 'Words', value: String(s.auto?.words ?? ''), inline: true },\n    { name: 'Needs attention', value: reasons },\n    { name: 'Manual checks', value: 'Grammarly, WordCounter, SmallSEOTools before approving.' },\n  ],\n  footer: { text: `${s.request_id} · ${s.approval_id}` },\n};\nif (s.media_url) embed.image = { url: s.media_url };\nreturn [{ json: { discord: { username: 'Blog Automation', embeds: [embed], allowed_mentions: { parse: [] } } } }];\n"
       },
       "id": "d4af1aeb-d18b-4e5c-be01-a80c5c6e8ccf",
       "name": "Discord Card",
@@ -1389,8 +1395,8 @@
     },
     {
       "parameters": {
-        "content": "## Approval links\nThe Discord card links to **GET /webhook/blog-approval**, which shows a form. Only the form's POST (signed with the approval secret) publishes or rejects, so link previews can never approve a post.",
-        "height": 200,
+        "content": "## Approval links\nThe Discord card links to **GET /webhook/blog-approval**, which shows a form. Only the form's POST publishes or rejects, so link previews can never approve a post. The POST needs a valid signature (compared in constant time), an unexpired link (**approvalTtlHours** in Config) and a passcode from **approvers** in Approval Config: `Name=<sha256 hex>` entries, comma separated. The decision is recorded under that name.",
+        "height": 280,
         "width": 520,
         "color": 6
       },
@@ -1400,7 +1406,7 @@
       "typeVersion": 1,
       "position": [
         -400,
-        890
+        810
       ]
     },
     {
@@ -1422,7 +1428,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const q = $json.query || {};\nconst esc = (v) => String(v ?? '').replace(/[&<>\"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));\nconst hidden = ['approval_id', 'post_id', 'row', 'sig'].map((k) => `<input type=\"hidden\" name=\"${k}\" value=\"${esc(q[k])}\">`).join('');\nconst html = `<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Blog approval</title>\n<style>body{font-family:system-ui,sans-serif;max-width:520px;margin:60px auto;padding:0 20px;color:#222}button{font-size:16px;padding:10px 22px;margin-right:10px;border:0;border-radius:6px;cursor:pointer}.ok{background:#2e7d32;color:#fff}.no{background:#c62828;color:#fff}input[type=text]{width:100%;padding:8px;margin:8px 0 18px}</style></head>\n<body><h2>Approve this blog draft?</h2><p>Approval <code>${esc(q.approval_id)}</code>, WordPress post ${esc(q.post_id)}.</p>\n<form method=\"post\">${hidden}<label>Your name<input type=\"text\" name=\"by\" required maxlength=\"60\"></label>\n<button class=\"ok\" name=\"action\" value=\"approve\">Approve and publish</button><button class=\"no\" name=\"action\" value=\"reject\">Reject</button></form></body></html>`;\nreturn [{ json: { html } }];\n"
+        "jsCode": "const q = $json.query || {};\nconst esc = (v) => String(v ?? '').replace(/[&<>\"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));\nconst hidden = ['approval_id', 'post_id', 'row', 'exp', 'sig'].map((k) => `<input type=\"hidden\" name=\"${k}\" value=\"${esc(q[k])}\">`).join('');\n// Early, friendly notice only: the POST handler re-checks the signed expiry.\nconst expired = !/^\\d+$/.test(String(q.exp ?? '')) || Date.now() / 1000 > Number(q.exp);\nconst html = expired ? `<!doctype html><html><head><meta charset=\"utf-8\"><title>Link expired</title></head><body style=\"font-family:system-ui,sans-serif;max-width:520px;margin:60px auto\"><h2>This approval link has expired</h2><p>Review the draft in WordPress directly, or re-run the row to get a new link.</p></body></html>` :`<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Blog approval</title>\n<style>body{font-family:system-ui,sans-serif;max-width:520px;margin:60px auto;padding:0 20px;color:#222}button{font-size:16px;padding:10px 22px;margin-right:10px;border:0;border-radius:6px;cursor:pointer}.ok{background:#2e7d32;color:#fff}.no{background:#c62828;color:#fff}input[type=password]{width:100%;padding:8px;margin:8px 0 18px}</style></head>\n<body><h2>Approve this blog draft?</h2><p>Approval <code>${esc(q.approval_id)}</code>, WordPress post ${esc(q.post_id)}.</p>\n<form method=\"post\">${hidden}<label>Your approver passcode<input type=\"password\" name=\"passcode\" required maxlength=\"200\" autocomplete=\"off\"></label>\n<button class=\"ok\" name=\"action\" value=\"approve\">Approve and publish</button><button class=\"no\" name=\"action\" value=\"reject\">Reject</button></form></body></html>`;\nreturn [{ json: { html } }];\n"
       },
       "id": "3c4aa4bf-d53e-4ed5-a8f8-913051a5bf25",
       "name": "Confirm Page",
@@ -1507,6 +1513,12 @@
               "name": "approvalSecret",
               "value": "CHANGE_ME_to_a_long_random_string",
               "type": "string"
+            },
+            {
+              "id": "a8d67b8c-91c1-492c-bbb4-8c85f46a58bd",
+              "name": "approvers",
+              "value": "",
+              "type": "string"
             }
           ]
         },
@@ -1526,7 +1538,7 @@
       "parameters": {
         "action": "hmac",
         "type": "SHA256",
-        "value": "={{ $json.body.approval_id }}:{{ $json.body.post_id }}:{{ $json.body.row }}",
+        "value": "={{ $json.body.approval_id }}:{{ $json.body.post_id }}:{{ $json.body.row }}:{{ $json.body.exp }}",
         "dataPropertyName": "expected",
         "secret": "={{ $json.approvalSecret }}",
         "encoding": "hex"
@@ -1538,6 +1550,23 @@
       "position": [
         40,
         1370
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hash",
+        "type": "SHA256",
+        "value": "={{ String($json.body.passcode ?? '') }}",
+        "dataPropertyName": "passcodeHash",
+        "encoding": "hex"
+      },
+      "id": "1b9a4015-5fe5-44ff-8a35-0491b86899b9",
+      "name": "Hash Passcode",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        150,
+        1550
       ]
     },
     {
@@ -1585,7 +1614,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const cfg = $('Approval Config').first().json;\nconst v = $('Verify Signature').first().json;\nconst b = v.body || {};\nconst audit = $input.first().json || {};\nconst esc = (x) => String(x ?? '').replace(/[&<>\"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));\nconst page = (title, msg) => `<!doctype html><html><head><meta charset=\"utf-8\"><title>${esc(title)}</title></head><body style=\"font-family:system-ui,sans-serif;max-width:520px;margin:60px auto\"><h2>${esc(title)}</h2><p>${esc(msg)}</p></body></html>`;\nlet error = '';\nif (!cfg.approvalSecret || cfg.approvalSecret.startsWith('CHANGE_ME')) error = 'Approval secret is not configured.';\nelse if (!b.sig || b.sig !== v.expected) error = 'This approval link is not valid.';\nelse if (!['approve', 'reject'].includes(b.action)) error = 'Unknown action.';\nelse if (String(audit.approval_id ?? '') !== String(b.approval_id)) error = 'Approval record not found.';\nelse if (!['PENDING_APPROVAL', 'NEEDS_REVIEW'].includes(String(audit.status ?? ''))) error = `Already decided: ${audit.status}.`;\nconst approve = b.action === 'approve';\nconst by = String(b.by || 'unknown').slice(0, 60);\nconst status = approve ? 'PUBLISHED' : 'REJECTED';\nreturn [{ json: {\n  valid: !error, approve, post_id: Number(b.post_id), row: Number(b.row), approval_id: b.approval_id, by, status,\n  html: error ? page('Not done', error) : page(approve ? 'Published' : 'Rejected', approve ? 'The post is now live.' : 'The post stays a draft.'),\n} }];\n"
+        "jsCode": "const cfg = $('Approval Config').first().json;\nconst v = $('Verify Signature').first().json;\nconst b = v.body || {};\nconst audit = $input.first().json || {};\nconst esc = (x) => String(x ?? '').replace(/[&<>\"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));\nconst page = (title, msg) => `<!doctype html><html><head><meta charset=\"utf-8\"><title>${esc(title)}</title></head><body style=\"font-family:system-ui,sans-serif;max-width:520px;margin:60px auto\"><h2>${esc(title)}</h2><p>${esc(msg)}</p></body></html>`;\n// Constant-time string comparison: the loop always runs over the full input,\n// so response timing does not reveal how many leading characters matched.\nconst safeEqual = (x, y) => {\n  x = String(x ?? ''); y = String(y ?? '');\n  let diff = x.length ^ y.length;\n  for (let i = 0; i < x.length; i++) diff |= x.charCodeAt(i) ^ (y.charCodeAt(i % (y.length || 1)) || 0);\n  return diff === 0 && x.length > 0;\n};\n// Approvers: \"Name=<sha256 hex of passcode>\" entries separated by commas or newlines.\n// The decision is recorded under the configured name, never under text the visitor typed.\nconst approvers = String(cfg.approvers ?? '').split(/[,\\n]/).map((e) => e.trim()).filter(Boolean)\n  .map((e) => { const i = e.lastIndexOf('='); return { name: e.slice(0, i).trim().slice(0, 60), hash: e.slice(i + 1).trim().toLowerCase() }; })\n  .filter((a) => a.name && /^[0-9a-f]{64}$/.test(a.hash));\nconst submitted = String($('Hash Passcode').first().json.passcodeHash ?? '').toLowerCase();\nlet approver = null;\nfor (const a of approvers) if (safeEqual(submitted, a.hash) && b.passcode) approver = approver || a;   // no early exit\nlet error = '';\nif (!cfg.approvalSecret || cfg.approvalSecret.startsWith('CHANGE_ME')) error = 'Approval secret is not configured.';\nelse if (!approvers.length) error = 'No approvers are configured.';                 // fail closed\nelse if (!safeEqual(b.sig, v.expected)) error = 'This approval link is not valid.';\nelse if (!/^\\d+$/.test(String(b.exp ?? '')) || Date.now() / 1000 > Number(b.exp)) error = 'This approval link has expired.';\nelse if (!approver) error = 'Approver passcode not recognised.';\nelse if (!['approve', 'reject'].includes(b.action)) error = 'Unknown action.';\nelse if (String(audit.approval_id ?? '') !== String(b.approval_id)) error = 'Approval record not found.';\nelse if (!['PENDING_APPROVAL', 'NEEDS_REVIEW'].includes(String(audit.status ?? ''))) error = `Already decided: ${audit.status}.`;\nconst approve = b.action === 'approve';\nconst by = approver ? approver.name : '';\nconst status = approve ? 'PUBLISHED' : 'REJECTED';\nreturn [{ json: {\n  valid: !error, approve, post_id: Number(b.post_id), row: Number(b.row), approval_id: b.approval_id, by, status,\n  html: error ? page('Not done', error) : page(approve ? 'Published' : 'Rejected', approve ? 'The post is now live.' : 'The post stays a draft.'),\n} }];\n"
       },
       "id": "548de725-48bd-4497-9f5e-4407ae3b0fe6",
       "name": "Check Approval",
@@ -2484,6 +2513,17 @@
       ]
     },
     "Verify Signature": {
+      "main": [
+        [
+          {
+            "node": "Hash Passcode",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hash Passcode": {
       "main": [
         [
           {

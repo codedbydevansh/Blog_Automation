@@ -430,7 +430,23 @@ ollama pull qwen3.5:4b
 NODE_FUNCTION_ALLOW_EXTERNAL=sanitize-html
 ```
 
-Without that setting the **Build WP Post** node fails and no draft is created. The workflow never falls back to unsanitised HTML. Regenerate the JSON after editing the builder with `python n8n/build_workflow.py n8n`. That gives every node and webhook a new ID, so re-import the workflow afterwards.
+Without that setting the **Build WP Post** node fails and no draft is created. The workflow never falls back to unsanitised HTML.
+
+**Approvers.** The Discord card's approval link opens a form, and the form only publishes or rejects when all of these hold:
+
+- the link's signature is valid (checked in constant time),
+- the link hasn't expired (`approvalTtlHours` in **Config**, 72 by default, at most 720),
+- the visitor enters a passcode that belongs to an approver.
+
+List approvers in **Approval Config → approvers** as `Name=<sha256 of passcode>`, separated by commas. The decision is recorded under that name. If the list is empty, nobody can approve. To get the hash for a passcode:
+
+```bash
+python -c "import hashlib, getpass; print(hashlib.sha256(getpass.getpass().encode()).hexdigest())"
+```
+
+Give each approver a long passcode of their own. Turn off saving successful executions for this workflow, or prune them, because n8n's execution log keeps the submitted form, passcode included. Approval links sent before this change carry no expiry and are now refused. Review those drafts in WordPress directly.
+
+Regenerate the JSON after editing the builder with `python n8n/build_workflow.py n8n`. The builder reuses node and webhook IDs from the existing files in that folder, so webhook URLs stay the same.
 ---
  
 ## 🚀 Usage
