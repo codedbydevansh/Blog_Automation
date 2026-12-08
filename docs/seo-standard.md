@@ -50,14 +50,16 @@ Example: *"Why You Should Not Use AI in 2027: The AI Reality Check"* → `/not-u
 | # | Rule | Auto |
 |---|------|------|
 | 4.1 | **Exactly one H1**: the post title. The body contains no H1 (WordPress renders the title as H1). | ✅ |
-| 4.2 | **At least 2 H2 sections**. The pipeline aims for 4–7. | ✅ |
+| 4.2 | **At least 2 H2 sections**. The pipeline aims for 5–8, in an article of about 1,500 words (1,300–1,900; `BLOG_TARGET_WORDS`), long enough to answer the searcher's follow-up questions. | ✅ |
 | 4.3 | **Focus keyword in at least one H2**, with related terms and long-tail keywords in the others. | ✅ |
 | 4.4 | **H3 only under an H2**, for sub-points that make the section easy to scan. | ✅ |
-| 4.5 | Headings answer the reader's **search intent** and cover the sub-topics the query needs. | AI judge |
+| 4.5 | Headings answer the reader's **search intent** and cover the sub-topics the query needs. **At least half the H2s are phrased as the searcher's questions** (*What is X?*, *How does X work?*, *How do I…?*). A section about steps, methods or options gives each one a **numbered H3** (*1. Turn on RLS*). | AI judge + prompt |
 | 4.6 | No empty, duplicate or overly long (over 12 words) headings. | ✅ |
 | 4.7 | **Blog layout, not a story:** a short intro (under 90 words) that names the problem and what the post covers, then a **Key takeaways** list of 3–5 points before the first main section. | ✅ |
 | 4.8 | Each H2 starts with a 1–2 sentence direct answer. Steps, options, tips and requirements are written as lists: **at least 3 lists** per post. | ✅ (lists counted) |
-| 4.9 | Paragraphs of 1–3 sentences. The post ends with a *Next steps* section (a short numbered list), optionally preceded by an FAQ. | prompt |
+| 4.9 | **Short paragraphs: 1–2 sentences, under 45 words** (most 15–30), one idea each. Before the final section, an **FAQs** H2 with 3–4 questions people also ask, each answered in its first words (*No. …*, *Yes, if …*). The post ends with a *Next steps* section (a short numbered list). | prompt |
+| 4.10 | Posts with 4+ H2s get an **"In this article" contents list** of jump links before the first section, added when the post is converted to WordPress blocks (each H2 gets an anchor). | ✅ (`WP_TOC`) |
+| 4.11 | **No paragraph says the same words twice** (a repeated 6+ word stretch). The humanizer rejects such rewrites and the checklist fails the draft. | ✅ |
 
 What each level is for:
 - **H1**: the main subject.
@@ -136,11 +138,13 @@ Use visuals only where they make information easier to grasp. Never add one for 
 
 | # | Rule | Auto |
 |---|------|------|
-| 7.1.1 | **At least one visual per article**: a table or a graphic. At most 3 graphics. | ✅ |
+| 7.1.1 | **At least two visuals per article**, about one for every second section: tables or graphics. At most 5 graphics. | ✅ |
 | 7.1.2 | **Tables** for comparisons, specifications and summaries. Written as real HTML tables (indexable text) with a header row, and introduced in the sentence before. | ✅ (header row checked) |
 | 7.1.3 | **Flow diagrams** for ordered processes (3–7 steps). | ✅ |
 | 7.1.4 | **Rating charts** to compare 2–8 items on a 1–5 scale. Always labelled as an editorial rating, never presented as measured data. | ✅ |
 | 7.1.4a | Other graphics, chosen to fit the content: **timeline** (phases or time slots), **checklist** (things to do or check), **comparison** (two sides such as myth/fact or before/after), **cards** (2–6 key points). | ✅ |
+| 7.1.4c | **Data graphics** where the topic has real figures: **bar** chart (2–8 amounts such as fees, limits or durations), **donut** chart (2–6 shares of one whole) and **stats** (2–4 key figures shown big). Every number in one must also be stated in the article text, or the graphic is dropped; its origin is printed as a source line. | ✅ (numbers checked) |
+| 7.1.4d | **Readable at column width:** graphics are drawn 900 px wide for a 650–760 px content column, so their smallest text shows at about 18 px. Side-by-side steps only for up to 3 steps; key-point cards use at most 2 columns. | ✅ |
 | 7.1.4b | **Every post looks different:** each article gets its own colour theme, graphic layouts (e.g. horizontal or vertical flow, bars or dots), table style (plain or striped) and suggested table format, avoiding what the last posts used. Graphic kinds used recently are avoided where the content allows. | ✅ |
 | 7.1.5 | Every graphic follows rule 7: keyword-first hyphenated file name (`review-ai-generated-code-…-diagram.png`), alt text under 125 characters describing what it shows, a title and a caption. | ✅ |
 | 7.1.6 | The text refers to each visual, so it adds to the argument. | prompt |
@@ -161,7 +165,8 @@ SEO must be invisible. The reader should feel a knowledgeable person wrote this 
 | 8.6 | **No invented studies, statistics or quotes.** Cite a source by linking it, or make the point without it. | AI judge |
 | 8.7 | Few stiff transitions (*furthermore*, *moreover*, *additionally*). | ✅ |
 | 8.9 | **No AI cadence** (max 3 per post): no *"X, not Y"* contrasts or *"It's not X. It's Y."* pairs, no label-colon reveals (*"The lesson:"*, *"Here's the thing"*, *"That's backwards."*), no runs of fragments, no one-line slogans. Also caught: one-line slogans (*"Specificity is what makes a promise believable."*), rhythmic triplets (*"on phones, in feeds, in inboxes"*), *"That gap…"* back-reference openers, *", which means…"* chains and repeated sentence templates. Also: signposting (*"The table below compares…"*), *"Picture / Imagine…"* openers, *"the most common mistake"* verdicts, *"Its job is to…"* framing and model-favourite words (*quietly*, *seamlessly*, *ultimately*). Formal *does not / you are* is contracted automatically in running text. A **humanizer** rewrites just those sentences after every draft and revision (no new numbers, keyword kept), and the checklist lists any that remain. | ✅ |
-| 8.8 | Professional blog register: direct and informative, no anecdotes or dramatic build-up. End with a clear next step, not a recap. | prompt |
+| 8.8 | Professional blog register: direct and informative, no anecdotes or dramatic build-up. End with a clear next step, not a recap. First-hand results from rule 8.10 are not anecdotes: they're stated plainly as facts. | prompt |
+| 8.10 | **First-hand material ("non-commodity" content).** When the row's *Our Experience / Data* column (U) is filled, the article is built around it: its results and opinions appear in at least two sections, written in the first person, with every figure exactly as given and nothing added. Those figures count as sourced. The checklist fails the draft unless at least two of the notes' figures appear in it (or the only one, or a third of their key terms when they have no figures), and the AI judge scores originality and depth low if the material is ignored. Without notes the pipeline can only rework what's already public, so fill this column whenever you have something of your own to say. | ✅ (+ AI judge) |
 
 ## 9. Final checks before publishing
 

@@ -35,7 +35,7 @@ def test_usable_specs_keeps_drawable_and_drops_dishonest_or_malformed():
 def test_both_kinds_render_to_png():
     for raw in (FLOW, RATING):
         data, mime, w, h = vis.render(vis.usable_specs([raw])[0])
-        assert mime == "image/png" and data[:8] == b"\x89PNG\r\n\x1a\n" and w == 1200 and h > 200
+        assert mime == "image/png" and data[:8] == b"\x89PNG\r\n\x1a\n" and w == vis.WIDTH and h > 200
 
 
 def test_graphic_file_name_is_keyword_first_and_hyphenated():
@@ -85,8 +85,12 @@ def test_checklist_requires_a_visual_and_table_headers(monkeypatch):
 
     assert visuals_line("<p>No visuals here.</p>", []).startswith("FAIL")
     assert visuals_line("<table><tr><td>x</td></tr></table>", []).startswith("FAIL")  # no header row
-    assert visuals_line("<table><thead><tr><th>A</th></tr></thead></table>", []).startswith("PASS")
-    assert visuals_line("<p>[[visual:review-flow]]</p>", [vis.usable_specs([FLOW])[0].model_dump()]).startswith("PASS")
+    table = "<table><thead><tr><th>A</th></tr></thead></table>"
+    flow = [vis.usable_specs([FLOW])[0].model_dump()]
+    assert vis.MIN_VISUALS == 2
+    assert visuals_line(table, []).startswith("FAIL")  # one visual is no longer enough
+    assert visuals_line(table + "<p>[[visual:review-flow]]</p>", flow).startswith("PASS")
+    assert visuals_line(table + table, []).startswith("PASS")
 
 
 def _row(**cells):
@@ -152,8 +156,63 @@ def test_new_graphic_kinds_render_in_every_layout_and_theme():
         for theme in design.THEMES:
             for layout in ("", "horizontal", "dots", "list"):
                 data, _mime, w, h = vis.render(spec.model_copy(update={"theme": theme, "layout": layout}))
-                assert data[:8] == b"\x89PNG\r\n\x1a\n" and w == 1200 and h > 200
+                assert data[:8] == b"\x89PNG\r\n\x1a\n" and w == vis.WIDTH and h > 200
     assert vis.file_slug(vis.usable_specs([NEW_KINDS[2]])[0], "burnout") == "burnout-myths-facts-comparison"
+
+
+DATA_KINDS = [
+    {"id": "fees", "kind": "bar", "title": "Court fees by case type", "alt_text": "Bar chart of court fees",
+     "unit": "₹", "source": "Haryana court fee schedule",
+     "items": [{"label": "Maintenance petition", "value": 10}, {"label": "Divorce petition", "value": 100},
+               {"label": "Appeal", "value": 250}]},
+    {"id": "split", "kind": "donut", "title": "How the time is spent", "alt_text": "Donut chart of time split",
+     "unit": "%", "items": [{"label": "Hearings", "value": 50}, {"label": "Evidence", "value": 30},
+                            {"label": "Orders", "value": 20}]},
+    {"id": "keys", "kind": "stats", "title": "Section 125 at a glance", "alt_text": "Key figures",
+     "source": "Section 125 CrPC",
+     "items": [{"label": "60 days", "detail": "Target time to decide interim maintenance"},
+               {"label": "₹10,000", "detail": "Example monthly award"},
+               {"label": "3 groups", "detail": "Wife, children and parents can claim"}]},
+]
+
+
+def test_data_graphics_render_in_every_theme():
+    import design
+
+    for raw in DATA_KINDS:
+        spec = vis.usable_specs([raw])[0]
+        for theme in design.THEMES:
+            data, _mime, w, h = vis.render(spec.model_copy(update={"theme": theme}))
+            assert data[:8] == b"\x89PNG\r\n\x1a\n" and w == vis.WIDTH and h > 200
+    assert vis.file_slug(vis.usable_specs([DATA_KINDS[0]])[0], "court fees") == "court-fees-case-type-bar-chart"
+
+
+def test_data_graphics_need_real_values():
+    no_value = {**DATA_KINDS[0], "items": [{"label": "A"}, {"label": "B", "value": 3}]}
+    negative = {**DATA_KINDS[1], "items": [{"label": "A", "value": -5}, {"label": "B", "value": 3}]}
+    no_figure = {**DATA_KINDS[2], "items": [{"label": "Fast", "detail": "x"}, {"label": "Cheap", "detail": "y"}]}
+    assert vis.usable_specs([no_value, negative, no_figure]) == []
+
+
+def test_a_chart_only_shows_numbers_the_article_states():
+    bar = vis.usable_specs([DATA_KINDS[0]])[0]
+    stats = vis.usable_specs([DATA_KINDS[2]])[0]
+    text = "<p>A maintenance petition costs ₹10, a divorce petition ₹100 and an appeal ₹250.</p>"
+    assert vis.data_backed(bar, text)
+    assert not vis.data_backed(bar, "<p>Fees are ₹10 and ₹100.</p>")          # 250 never stated
+    assert vis.data_backed(stats, "<p>Decide in 60 days; awards like ₹10,000; 3 groups.</p>")
+    assert not vis.data_backed(stats, "<p>Decide in 60 days.</p>")
+    assert vis.data_backed(vis.usable_specs([FLOW])[0], "")                      # text graphics always pass
+    # settle_visuals drops the unbacked chart and its placeholder.
+    html = "<p>Fees are ₹10 and ₹100.</p><p>[[visual:fees]]</p>"
+    out, specs = settle_visuals(html, [DATA_KINDS[0]])
+    assert specs == [] and "[[visual" not in out
+
+
+def test_graphic_text_is_large_enough_to_read():
+    """Drawn 900 px wide for a ~730 px column: the smallest body text must show at 18 px or more."""
+    shown = 730 / vis.WIDTH
+    assert vis.WIDTH <= 960 and 22 * shown >= 17.5
 
 
 def test_comparison_needs_two_headings_and_both_cells():

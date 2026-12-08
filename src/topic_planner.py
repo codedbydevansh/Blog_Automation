@@ -96,7 +96,7 @@ class TopicIdea(BaseModel):
     angle: str = Field(default="", description="The specific point of view or promise of the article")
     meta_title: str = Field(default="", description="SEO title, max 65 characters, focus keyword first")
     meta_description: str = Field(default="", description="70-155 characters, includes the focus keyword")
-    outline: list[OutlineItem] = Field(default_factory=list, description="4-7 H2 sections with optional H3s")
+    outline: list[OutlineItem] = Field(default_factory=list, description="5-8 H2 sections with optional H3s")
     internal_link_ids: list[int] = Field(default_factory=list, description="Numbers of 2-5 site pages/posts from the list to link to")
     business_relevance: str = Field(default="", description="Why this topic helps this business, one sentence")
 
@@ -438,7 +438,7 @@ IDEAS_SYSTEM = (
     "- audience: the specific reader segment; tone: the brand voice adapted to this article;\n"
     f"- meta_title max {seo.TITLE_MAX_CHARS} chars starting with the focus keyword; meta_description "
     f"{seo.META_MIN_CHARS}-{seo.META_MAX_CHARS} chars, active voice, with the focus keyword;\n"
-    "- outline: 4-7 H2 sections answering the searcher's sub-questions in order, focus keyword in at least one H2, "
+    "- outline: 5-8 H2 sections (at least half phrased as the searcher questions) answering the searcher's sub-questions in order, focus keyword in at least one H2, "
     "secondary keywords in other H2/H3s;\n"
     "- internal_link_ids: 2-5 numbers from the SITE LINKS list whose topic the article will genuinely mention "
     "(service pages the reader may need, related posts). Never invent numbers.\n"

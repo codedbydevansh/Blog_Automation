@@ -97,6 +97,7 @@ MAIN_COLUMNS: list[tuple[str, str]] = [
     ("updated_at", "Last Updated (UTC)"),     # R
     ("approval_status", "Approval Status"),   # S  PENDING_APPROVAL / NEEDS_REVIEW / PUBLISHED / REJECTED / EXPIRED
     ("topic_plan_id", "Topic Plan ID"),       # T  set by the topic planner (tp_...); blank for typed-in rows
+    ("experience", "Our Experience / Data"),  # U  you (optional): first-hand results, numbers, opinions the post must use
 ]
 COLUMNS: dict[str, int] = {key: i for i, (key, _) in enumerate(MAIN_COLUMNS)}
 

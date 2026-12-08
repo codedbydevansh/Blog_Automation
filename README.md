@@ -213,8 +213,9 @@ Blank header cells for the agent's columns are named automatically.
 | R | Last Updated (UTC) | Agent | — |
 | S | Approval Status | Agent / bot | — |
 | T | Topic Plan ID (`tp_…`) | Topic planner | Set on rows the planner queued; links the row to its brief in `Topic_Plans`. Leave blank on rows you type |
+| U | Our Experience / Data | **You** (optional) | ≤ 3,000 characters. Your own results, numbers, tests and opinions on the topic (e.g. `We moved 40 client sites to static hosting; median load time fell from 3.1s to 1.2s`). The article is built around them, uses every figure exactly as given, and the quality gate fails a draft that ignores them. This is what makes a post more than a summary of what already ranks |
 
-**Duplicates:** a row asking for the same title, audience, tone, keywords and website as another row (case, punctuation and keyword order ignored), or as an earlier request that already has a WordPress draft, is marked `FAILED` as a duplicate instead of generating a second article.
+**Duplicates:** a row asking for the same title, audience, tone, keywords, website and experience notes as another row (case, punctuation and keyword order ignored), or as an earlier request that already has a WordPress draft, is marked `FAILED` as a duplicate instead of generating a second article.
  
 ### Audit worksheet (default: `Audit_Log`, created automatically)
  

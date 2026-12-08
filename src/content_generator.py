@@ -83,7 +83,7 @@ class BlogDraft(BaseModel):
     )
     blog_html: str = Field(
         ...,
-        description="800-1,200 word article in clean HTML (<h2>, <h3>, <p>, <ul>, <ol>, <li>, <a>) without <h1> or ```",
+        description="The full article in clean HTML (<h2>, <h3>, <p>, <ul>, <ol>, <li>, <a>) without <h1> or ```",
     )
     lsi_keywords: list[str] = Field(
         default_factory=list,
@@ -136,8 +136,8 @@ class ArticlePlan(BaseModel):
     audience: str = Field(default="", description="Who the article is for")
     tone: str = Field(default="", description="How it should sound")
     angle: str = Field(default="", description="The honest point of view the article argues")
-    sections: list[SectionPlan] = Field(default_factory=list, description="4-7 H2 sections in order")
-    visuals: list[VisualPlan] = Field(default_factory=list, description="1-3 visuals that genuinely aid understanding")
+    sections: list[SectionPlan] = Field(default_factory=list, description="5-8 H2 sections in order, at least half phrased as the searcher's questions")
+    visuals: list[VisualPlan] = Field(default_factory=list, description="2-5 visuals that genuinely aid understanding")
 
 
 class SocialPosts(BaseModel):
@@ -526,30 +526,42 @@ PLAN_SYSTEM_PROMPT = (
     "- long_tail_keyword: a longer, more specific phrase with the same intent.\n"
     "- audience and tone: keep the given ones; if missing, infer the most likely reader and a fitting tone from the topic.\n"
     "- angle: the honest, specific point of view the article will argue (not a neutral summary).\n"
-    "- sections: 4-7 H2 sections that answer the query's sub-questions in a logical order, with optional H3s. "
-    "Headings are specific and scannable; the focus keyword appears in at least one H2.\n"
-    f"- visuals: 1-{vis.MAX_GRAPHICS} visuals ONLY where they make information easier to grasp. Choose the kind "
+    "- sections: 5-8 H2 sections that answer the query's sub-questions (the follow-up questions a searcher "
+    "would ask next) in a logical order. Phrase at least half of the H2s as those questions (\"What is X?\", "
+    "\"How does X work?\", \"How do I ...?\"). A section about steps, methods or options lists each one as a "
+    "numbered H3 (\"1. ...\", \"2. ...\"). Include an FAQs section of 3-4 H3 questions before the final "
+    "next-steps section. Headings are specific and scannable; the focus keyword appears in at least one H2.\n"
+    f"- visuals: {vis.MIN_VISUALS}-{vis.MAX_GRAPHICS} visuals, about one for every second section, ONLY where they make information easier to grasp. Choose the kind "
     "that fits the content: 'table' (comparisons, specifications, summaries), 'flow' (ordered process, 3-7 steps), "
     "'timeline' (phases or time slots), 'checklist' (things to do or check), 'comparison' (two sides: before/after, "
     "myth/fact, do/don't), 'cards' (2-6 key points or habits), 'rating' (2-8 items on a 1-5 scale, an editorial "
-    "judgement, never invented measurements). Use different kinds within one article. No decorative visuals.\n"
+    "judgement, never invented measurements), 'bar' (2-8 amounts compared: fees, limits, durations, costs), "
+    "'donut' (2-6 shares of one whole), 'stats' (2-4 key figures the reader must remember). Look at what each "
+    "section actually explains and pick the kind that shows it best: numbers and amounts -> bar or stats; parts of "
+    "a whole -> donut; steps -> flow; dates or stages -> timeline; who/what qualifies -> cards or table; options "
+    "side by side -> table or comparison. Plan a data graphic (bar, donut, stats) only where the article will state "
+    "those exact figures and they are well established (laws, official rates, published figures); never for "
+    "guesses. Use different kinds within one article. No decorative visuals.\n"
     "Return JSON only."
 )
 
 
 def plan_article(
     topic: str, audience: str, tone: str, keywords: str, model: str, opts: dict, variety: str = "",
-    brief: str = "",
+    brief: str = "", experience: str = "",
 ) -> "ArticlePlan | None":
     """Outline stage. Returns None when the plan cannot be produced; drafting then works from the brief alone.
 
     brief: the topic planner's brief for the row (search intent, outline, brand voice), if any.
+    experience: the site owner's first-hand material (sheet column U); the angle and sections use it.
     """
     user = (
         f"Topic: {topic or '(none: infer it from the keywords)'}\n"
         f"Audience: {audience or '(not given: infer)'}\nTone: {tone or '(not given: infer)'}\n"
         f"Keywords: {keywords or '(none given: choose)'}"
         + (f"\n\n{brief}" if brief else "")
+        + (f"\n\n{style.experience_block(experience)}\nBase the angle on this material and give it a "
+           "section where it fits." if experience.strip() else "")
         + (f"\n\n{variety}" if variety else "")
     )
     try:
@@ -598,7 +610,8 @@ def outline_block(plan: "ArticlePlan") -> str:
 
 def visual_rules() -> str:
     return (
-        "VISUALS (only where they make the content easier to grasp, never decoration; at least one per article):\n"
+        f"VISUALS (only where they make the content easier to grasp, never decoration; at least {vis.MIN_VISUALS} per "
+        "article, about one for every second section):\n"
         "- Tables: write them inline as HTML <table> with a header row (<thead><tr><th>...</th></tr></thead>) and "
         "<tbody>. Use them for comparisons, specifications and summaries. Lead into each table or graphic with "
         "a sentence that makes a point it supports (\"Secondary sales are usually quickest, but they need board "
@@ -610,7 +623,14 @@ def visual_rules() -> str:
         "'checklist' = 3-8 things to do or check, detail says why; 'comparison' = 2-7 rows, columns holds the two "
         "headings (e.g. ['Myth', 'Fact']), label is the left cell and detail the right cell; 'cards' = 2-6 key "
         "points; 'rating' = 2-8 items each scored 1-5 in value with a scale_label (editorial judgement, never "
-        "invented data). Pick the kind that fits the content, and use different kinds within one article. "
+        "invented data).\n"
+        "  Data graphics: 'bar' = 2-8 items, label + value (a number) + unit (e.g. '%', 'days', '₹'), to compare "
+        "amounts; 'donut' = 2-6 items, label + value, the parts of one whole; 'stats' = 2-4 items, label is the "
+        "figure exactly as written in the article (e.g. '60 days', '₹10,000') and detail says what it means. "
+        "Every number in a data graphic MUST also be written in the article text, and must be a well-established "
+        "figure (statute, official rate, published data); give its origin in `source`. A data graphic with a "
+        "number that is not in the text is dropped. No figures you are unsure of: use a text graphic instead.\n"
+        "  Pick the kind that fits what the section explains, and use different kinds within one article. "
         "Each graphic needs a title, alt_text describing what it shows (under 125 characters, no keyword "
         "stuffing), a short caption, and filename words starting with the focus keyword.\n"
         f"- Use at most {vis.MAX_GRAPHICS} graphics. Refer to each visual in the text so it adds to the argument."
@@ -624,10 +644,12 @@ def generate_content_package(
     keywords: str,
     internal_links: "list[dict] | None" = None,
     brief: str = "",
+    experience: str = "",
 ) -> ContentPackage:
     """internal_links: published posts/pages on the site ([{"title", "url"}]) the article may link to.
 
     brief: the topic planner's brief (topic_planner.brief_text) when the row was planned from the website.
+    experience: the site owner's first-hand results, data and opinions (sheet column U), if any.
     """
     cfg = ollama_settings()
     model = cfg["model"]
@@ -649,6 +671,7 @@ def generate_content_package(
         {"num_ctx": num_ctx, "num_predict": 2048, "temperature": max(temp - 0.15, 0.2)},
         variety,
         brief,
+        experience,
     )
     if plan is not None:
         keywords = keywords or plan.focus_keyword
@@ -663,7 +686,7 @@ def generate_content_package(
     blog_system = (
         "You are an experienced practitioner and professional blog writer. You write well-structured, scannable "
         "blog posts that explain things clearly to a smart reader, and you have opinions.\n"
-        "Format: about 1,000 words (900-1,200; never under 850); clean HTML (<h2>, <h3>, <p>, <ul>, <ol>, <li>, "
+        f"Format: {style.length_rule()}; clean HTML (<h2>, <h3>, <p>, <ul>, <ol>, <li>, "
         "<strong>, <a href>, <table>, <code>) with no <h1> or ```. "
         "The blog_title is the page's only H1. Cover one clear search intent; include concrete examples, "
         "actionable fixes and a strong takeaway. Correct grammar, readable sentences, original wording "
@@ -673,6 +696,7 @@ def generate_content_package(
     blog_user = (
         f"Topic: {topic}\nAudience: {audience}\nTone: {tone}\nKeywords: {keywords or '(none given)'}\n"
         + (f"\n{outline_block(plan)}\n\n" if plan else (f"\n{brief}\n\n" if brief else ""))
+        + (f"\n{style.experience_block(experience)}\n\n" if experience.strip() else "")
         + f"\n{variety}\n\n"
         + "Write blog_title, seo_title, meta_description, blog_html, lsi_keywords, focus_keyword, "
         "image_alt, image_caption and visuals."
@@ -702,7 +726,7 @@ def generate_content_package(
             model=model,
             system=(
                 "You are a senior editorial writer. Output ONLY valid, complete JSON.\n"
-                "Keep the article concise (~750-900 words) in clean HTML (<h2>, <h3>, <p>, <ul>, <ol>, <li>, <a href>) "
+                f"Keep the article concise (~{style.length_range()[0]:,} words) in clean HTML (<h2>, <h3>, <p>, <ul>, <ol>, <li>, <a href>) "
                 "with no <h1> or ```.\n"
                 f"{NO_EM_DASH_RULE}\n{rules}"
             ),
@@ -732,14 +756,14 @@ def generate_content_package(
             user=blog_user,
             schema=BlogDraft.model_json_schema(),
             opts=len_retry_opts,
-            extra_instruction=f"Write at least {max(800, min_words)} words of HTML content.",
+            extra_instruction=f"Write at least {max(style.length_range()[0], min_words)} words of HTML content.",
         )
         if blog_raw_len_retry:
             blog = BlogDraft.model_validate_json(blog_raw_len_retry)
             words = _count_words(blog.blog_html)
 
     if words < min_words:
-        raise ValueError(f"Generated blog_html too short ({words} words); expected ~800-1,200 words.")
+        raise ValueError(f"Generated blog_html too short ({words} words); expected {style.length_rule()}.")
 
     html, visual_specs = settle_visuals(finalize_links(blog.blog_html, internal_links), blog.visuals)
     blog = blog.model_copy(update={"blog_html": html})
@@ -790,7 +814,11 @@ def settle_visuals(html: str, drafts) -> tuple[str, list[dict]]:
     """Keep graphics that can be drawn and have a placeholder; drop the rest and their placeholders."""
     specs = vis.usable_specs(drafts)
     placed = set(vis.placeholder_ids(html))
-    kept = [s for s in specs if s.id in placed]
+    # A chart may only show figures the article itself states (and the quality judge checks).
+    unbacked = [s.id for s in specs if not vis.data_backed(s, html)]
+    if unbacked:
+        logger.info("Data graphic(s) with numbers not stated in the article dropped: %s", ", ".join(unbacked))
+    kept = [s for s in specs if s.id in placed and s.id not in unbacked]
     dropped = [s.id for s in specs if s.id not in placed]
     if dropped:
         logger.info("Graphic spec(s) without a placeholder dropped: %s", ", ".join(dropped))

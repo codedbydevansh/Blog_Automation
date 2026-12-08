@@ -35,7 +35,7 @@ RATING_LAYOUTS = ("bars", "dots")
 CARD_LAYOUTS = ("grid", "list")
 TABLE_STYLES = ("regular", "stripes")
 
-GRAPHIC_KINDS = ("flow", "rating", "checklist", "timeline", "comparison", "cards")
+GRAPHIC_KINDS = ("flow", "rating", "checklist", "timeline", "comparison", "cards", "bar", "donut", "stats")
 
 # Table formats the writer can use; one is suggested per article, rotating.
 TABLE_FORMATS = (

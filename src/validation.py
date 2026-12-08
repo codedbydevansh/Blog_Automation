@@ -19,6 +19,7 @@ _MAX_KEYWORD_LEN = 80
 _MAX_AUDIENCE = 200
 _MAX_TONE = 200
 _MAX_URL = 500
+_MAX_EXPERIENCE = 3000
 _NA = {"", "N/A", "NA", "NONE", "-"}
 # Control characters (except tab/newline) have no business in a request.
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -72,6 +73,7 @@ class RequestInput:
     request_id: str
     attempts: int
     plan_id: str = ""   # column T, set by the topic planner
+    experience: str = ""  # column U: first-hand results, data and opinions the article must use
 
     @property
     def keywords_text(self) -> str:
@@ -89,6 +91,8 @@ class RequestInput:
                 ",".join(sorted(_norm(k) for k in self.keywords)),
                 site_host(self.website),
             ]
+            # Only when filled, so rows from before column U keep their fingerprint.
+            + ([_norm(self.experience)] if self.experience else [])
         )
         return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
@@ -108,12 +112,13 @@ def parse_row(row_idx: int, row: list[str]) -> RequestInput:
         request_id=_cell(row, "request_id"),
         attempts=int(attempts_raw) if attempts_raw.isdigit() else 0,
         plan_id=_cell(row, "topic_plan_id"),
+        experience=_cell(row, "experience"),
     )
 
 
 def is_blank(row: list[str]) -> bool:
     """A row with none of the user-entered fields filled is padding, not a request."""
-    return not any(_cell(row, k) for k in ("topic", "audience", "tone", "keywords", "website", "source_url"))
+    return not any(_cell(row, k) for k in ("topic", "audience", "tone", "keywords", "website", "source_url", "experience"))
 
 
 _env_flag = env_flag
@@ -182,7 +187,10 @@ def validate_request(req: RequestInput, settings: ValidationSettings) -> list[st
     elif len(req.tone) > _MAX_TONE:
         errors.append(f"Tone is {len(req.tone)} characters; the limit is {_MAX_TONE}.")
 
-    fields = (req.title, req.audience, req.tone, req.website, req.source_url, *req.keywords)
+    if len(req.experience) > _MAX_EXPERIENCE:
+        errors.append(f"Our Experience / Data (column U) is {len(req.experience)} characters; the limit is {_MAX_EXPERIENCE}.")
+
+    fields = (req.title, req.audience, req.tone, req.website, req.source_url, req.experience, *req.keywords)
     if any(_CONTROL_RE.search(f) for f in fields):
         errors.append("The row contains invisible control characters; retype the affected cells.")
 

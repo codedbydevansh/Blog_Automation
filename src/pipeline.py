@@ -291,6 +291,7 @@ class RequestProcessor:
                 "keywords": list(req.keywords),
                 "website": req.website,
                 "source_url": req.source_url,
+                "experience": req.experience,
             }
 
             enter("ready")

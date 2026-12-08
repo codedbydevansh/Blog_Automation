@@ -154,6 +154,8 @@ def _acceptable(original: str, rewrite: str, keyword: str) -> bool:
         return False  # no new figures: invented data is worse than a stiff sentence
     if keyword and keyword.lower() in original.lower() and keyword.lower() not in rewrite.lower():
         return False
+    if len(style.repeated_phrases(rewrite)) > len(style.repeated_phrases(original)):
+        return False  # a rewrite that restates its own clause is worse than the original
     return not style.ai_patterns([rewrite])
 
 
@@ -320,6 +322,8 @@ def _voice_ok(original: str, rewrite: str, n_tokens: int, keyword: str) -> bool:
         return False
     if _numbers(rewrite) != _numbers(original):
         return False  # every figure kept, none invented
+    if len(style.repeated_phrases(rewrite)) > len(style.repeated_phrases(original)):
+        return False  # padding a paragraph by restating a clause (seen in a published post)
     kw = keyword.lower().strip()
     if kw and rewrite.lower().count(kw) < original.lower().count(kw):
         return False

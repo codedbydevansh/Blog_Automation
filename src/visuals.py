@@ -11,6 +11,16 @@ Pillow, so they are exact, cheap, text-sharp and never contain invented data:
 - "cards":      2-6 key points as a grid of cards
 - "rating":     2-8 items scored 1-5 (editorial ratings such as risk or effort;
                 labelled as a rating, never presented as measured data)
+- "bar":        2-8 amounts compared as a bar chart (fees, durations, limits...)
+- "donut":      2-6 shares of a whole as a donut chart with a legend
+- "stats":      2-4 key figures shown big, each with what it means
+
+Data graphics (bar, donut, stats) are only kept when every number they show
+is also stated in the article text (data_backed), so a chart can never carry
+a figure the reader cannot find, and check, in the article itself.
+
+Graphics are drawn 900 px wide: a typical content column is 650-760 px, so the
+text shows at 80-85% of its drawn size and stays as easy to read as the body.
 
 Colours and layouts come from the article's design (design.py), so posts
 in a row look different from each other.
@@ -32,8 +42,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-MIN_VISUALS = 1      # at least one table or graphic per article
-MAX_GRAPHICS = 3
+MIN_VISUALS = 2      # tables or graphics per article (about one for every second section)
+MAX_GRAPHICS = 5
 ALT_MAX = 125
 
 PLACEHOLDER_RE = re.compile(r"\[\[\s*visual\s*:\s*([A-Za-z0-9_-]{1,40})\s*\]\]", re.IGNORECASE)
@@ -47,22 +57,29 @@ _TABLE_RE = re.compile(r"<table\b.*?</table>", re.IGNORECASE | re.DOTALL)
 KIND_HELP = (
     "'flow' (3-7 ordered steps), 'timeline' (3-7 phases or time slots), 'checklist' (3-8 items to tick off), "
     "'comparison' (2-7 paired rows under two column headings), 'cards' (2-6 key points) or "
-    "'rating' (2-8 items scored 1-5)"
+    "'rating' (2-8 items scored 1-5), 'bar' (2-8 amounts compared, value + unit), "
+    "'donut' (2-6 shares of a whole) or 'stats' (2-4 key figures)"
 )
-ITEM_RANGE = {"flow": (3, 7), "timeline": (3, 7), "checklist": (3, 8), "comparison": (2, 7), "cards": (2, 6), "rating": (2, 8)}
+ITEM_RANGE = {"flow": (3, 7), "timeline": (3, 7), "checklist": (3, 8), "comparison": (2, 7), "cards": (2, 6),
+              "rating": (2, 8), "bar": (2, 8), "donut": (2, 6), "stats": (2, 4)}
 SUFFIX = {"flow": "diagram", "timeline": "timeline", "checklist": "checklist", "comparison": "comparison",
-          "cards": "infographic", "rating": "chart"}
+          "cards": "infographic", "rating": "chart", "bar": "bar-chart", "donut": "chart", "stats": "key-figures"}
+DATA_KINDS = {"bar", "donut", "stats"}
+_CURRENCY = {"₹", "$", "€", "£", "Rs", "Rs.", "INR", "USD"}
 
 
 class VisualItem(BaseModel):
-    label: str = Field(..., description="Step, phase, item or point, 1-5 words (comparison: the left cell)")
-    detail: str = Field(default="", description="One short line (comparison: the right cell)")
-    value: float | None = Field(default=None, description="rating: score from 1 to 5")
+    label: str = Field(..., description="Step, phase, item or point, 1-5 words (comparison: the left cell; "
+                       "stats: the figure itself as written in the article, e.g. '60 days')")
+    detail: str = Field(default="", description="One short line (comparison: the right cell; stats: what the figure means)")
+    value: float | None = Field(default=None, description="rating: score from 1 to 5; bar/donut: the amount, "
+                                "exactly as stated in the article")
 
 
 class VisualSpec(BaseModel):
     id: str = Field(..., description="Short id used in the [[visual:id]] placeholder, e.g. review-flow")
-    kind: Literal["flow", "rating", "checklist", "timeline", "comparison", "cards"] = Field(..., description=KIND_HELP)
+    kind: Literal["flow", "rating", "checklist", "timeline", "comparison", "cards", "bar", "donut", "stats"] = Field(
+        ..., description=KIND_HELP)
     title: str = Field(..., description="Heading drawn on the graphic, under 60 characters")
     purpose: str = Field(default="", description="Why this visual helps the reader (not shown)")
     filename: str = Field(default="", description="3-6 descriptive keywords for the file name, focus keyword first")
@@ -70,6 +87,8 @@ class VisualSpec(BaseModel):
     caption: str = Field(default="", description="One short caption shown under the graphic")
     scale_label: str = Field(default="", description="rating: what the score means, e.g. 'Risk (1 = low, 5 = high)'")
     columns: list[str] = Field(default_factory=list, description="comparison: the two headings, e.g. ['Myth', 'Fact']")
+    unit: str = Field(default="", description="bar/donut: unit of the values, e.g. '%', 'days', '₹'")
+    source: str = Field(default="", description="bar/donut/stats: where the figures come from, e.g. 'Section 125 CrPC'")
     items: list[VisualItem] = Field(default_factory=list)
     # Set by the pipeline from the article's design, not by the writer.
     theme: str = ""
@@ -98,7 +117,10 @@ class VisualDraft(BaseModel):
     caption: str = Field(default="", description="One short caption shown under the graphic")
     scale_label: str = Field(default="", description="rating only: what the score means, e.g. 'Risk (1 = low, 5 = high)'")
     columns: list[str] = Field(default_factory=list, description="comparison only: the two column headings")
-    items: list[VisualItem] = Field(default_factory=list, description="label + detail; rating: label + value 1-5")
+    unit: str = Field(default="", description="bar/donut only: unit of the values, e.g. '%', 'days', '₹'")
+    source: str = Field(default="", description="bar/donut/stats only: where the figures come from")
+    items: list[VisualItem] = Field(default_factory=list, description="label + detail; rating: label + value 1-5; "
+                                    "bar/donut: label + value; stats: label = the figure, detail = its meaning")
 
 
 def usable_specs(specs) -> list[VisualSpec]:
@@ -127,11 +149,49 @@ def usable_specs(specs) -> list[VisualSpec]:
             continue
         if spec.kind == "rating" and any(i.value is None or not 1 <= i.value <= 5 for i in items):
             continue
+        if spec.kind in ("bar", "donut") and any(i.value is None or i.value <= 0 for i in items):
+            continue
+        if spec.kind == "stats" and not all(re.search(r"\d", i.label) for i in items):
+            continue
         seen.add(spec.id)
         out.append(spec.model_copy(update={"items": items, "alt_text": _cut(spec.alt_text, ALT_MAX)}))
         if len(out) >= MAX_GRAPHICS:
             break
     return out
+
+
+_NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def _numbers(text: str) -> set[float]:
+    out = set()
+    for m in _NUM_RE.findall(text or ""):
+        try:
+            out.add(float(m.replace(",", "")))
+        except ValueError:
+            continue
+    return out
+
+
+def spec_numbers(spec: VisualSpec) -> set[float]:
+    """The numbers a data graphic shows (values, and the figures in stats labels)."""
+    if spec.kind in ("bar", "donut"):
+        return {float(i.value) for i in spec.items if i.value is not None}
+    if spec.kind == "stats":
+        return set().union(*(_numbers(i.label) for i in spec.items))
+    return set()
+
+
+def data_backed(spec: VisualSpec, article_text: str) -> bool:
+    """True unless a data graphic shows a number the article text never states.
+
+    Donut percentages are worked out from the values, so only the values themselves
+    are checked. Text-only graphics always pass.
+    """
+    if spec.kind not in DATA_KINDS:
+        return True
+    stated = _numbers(html_lib.unescape(re.sub(r"<[^>]+>", " ", article_text or "")))
+    return spec_numbers(spec) <= stated
 
 
 def _cut(text: str, limit: int) -> str:
@@ -177,13 +237,13 @@ def insert_figures(html: str, figures: dict[str, str]) -> str:
 # ---------------------------------------------------------------------------
 # Rendering (Pillow)
 # ---------------------------------------------------------------------------
-WIDTH = 1200
+WIDTH = 900   # see the module docstring: sized for a 650-760 px content column
 _BG = (255, 255, 255)
 _INK = (31, 41, 55)
-_MUTED = (100, 116, 139)
+_MUTED = (71, 85, 105)   # darker than before: detail text must read at a glance
 _TRACK = (226, 232, 240)
 _WHITE = (255, 255, 255)
-_TITLE_SIZE, _TITLE_LINE = 40, 52
+_TITLE_SIZE, _TITLE_LINE = 38, 48
 
 
 def _palette(spec: VisualSpec) -> dict:
@@ -274,18 +334,18 @@ def _arrow_right(draw, left: int, right: int, y: int, color) -> None:
 
 
 def render_flow(spec: VisualSpec) -> tuple[bytes, int, int]:
-    """Numbered steps with arrows: vertical, or horizontal for 3-5 steps."""
-    if spec.layout == "horizontal" and len(spec.items) <= 5:
+    """Numbered steps with arrows: vertical, or horizontal for 3 steps (more would make each box too narrow to read)."""
+    if spec.layout == "horizontal" and len(spec.items) <= 3:
         return _render_flow_horizontal(spec)
     pal = _palette(spec)
-    label_f, detail_f, num_f = _font(30, bold=True), _font(24), _font(28, bold=True)
+    label_f, detail_f, num_f = _font(30, bold=True), _font(26), _font(28, bold=True)
     pdraw = _probe()
-    box_x, box_w = 150, WIDTH - 210
+    box_x, box_w = 140, WIDTH - 190
     blocks = []
     for item in spec.items:
         label = _wrap(pdraw, item.label, label_f, box_w - 60)
         detail = _wrap(pdraw, item.detail, detail_f, box_w - 60) if item.detail.strip() else []
-        blocks.append((label, detail, 36 + 38 * len(label) + 32 * len(detail) + 20))
+        blocks.append((label, detail, 36 + 38 * len(label) + 34 * len(detail) + 20))
     gap = 56
     height = 50 + _title_height(spec.title) + sum(b[2] for b in blocks) + gap * (len(blocks) - 1) + 50
     img, draw = _canvas(height)
@@ -296,7 +356,7 @@ def render_flow(spec: VisualSpec) -> tuple[bytes, int, int]:
         draw.ellipse((cx - 30, cy - 30, cx + 30, cy + 30), fill=pal["accent"])
         draw.text((cx, cy), str(n), font=num_f, fill=_WHITE, anchor="mm")
         ty = _text_lines(draw, box_x + 30, y + 22, label, label_f, _INK, 38)
-        _text_lines(draw, box_x + 30, ty + 4, detail, detail_f, _MUTED, 32)
+        _text_lines(draw, box_x + 30, ty + 4, detail, detail_f, _MUTED, 34)
         if n < len(blocks):
             _arrow_down(draw, box_x + box_w // 2, y + h + 8, y + h + gap - 8, pal["accent"])
         y += h + gap
@@ -306,8 +366,8 @@ def render_flow(spec: VisualSpec) -> tuple[bytes, int, int]:
 def _render_flow_horizontal(spec: VisualSpec) -> tuple[bytes, int, int]:
     pal = _palette(spec)
     n = len(spec.items)
-    label_f, detail_f, num_f = _font(26, bold=True), _font(21), _font(26, bold=True)
-    gap = 48
+    label_f, detail_f, num_f = _font(28, bold=True), _font(24), _font(26, bold=True)
+    gap = 40
     box_w = (WIDTH - 120 - gap * (n - 1)) // n
     pdraw = _probe()
     cells = []
@@ -315,7 +375,7 @@ def _render_flow_horizontal(spec: VisualSpec) -> tuple[bytes, int, int]:
         label = _wrap(pdraw, item.label, label_f, box_w - 36)
         detail = _wrap(pdraw, item.detail, detail_f, box_w - 36) if item.detail.strip() else []
         cells.append((label, detail))
-    box_h = max(70 + 34 * len(lab) + 29 * len(det) + 24 for lab, det in cells)
+    box_h = max(70 + 36 * len(lab) + 32 * len(det) + 24 for lab, det in cells)
     top = 50 + _title_height(spec.title)
     height = top + 30 + box_h + 50
     img, draw = _canvas(height)
@@ -327,8 +387,8 @@ def _render_flow_horizontal(spec: VisualSpec) -> tuple[bytes, int, int]:
         draw.rounded_rectangle((x, y, x + box_w, y + 10), radius=5, fill=pal["accent"])
         draw.ellipse((x + 18, y + 26, x + 66, y + 74), fill=pal["accent"])
         draw.text((x + 42, y + 50), str(i + 1), font=num_f, fill=_WHITE, anchor="mm")
-        ty = _text_lines(draw, x + 18, y + 90, label, label_f, _INK, 34)
-        _text_lines(draw, x + 18, ty + 6, detail, detail_f, _MUTED, 29)
+        ty = _text_lines(draw, x + 18, y + 90, label, label_f, _INK, 36)
+        _text_lines(draw, x + 18, ty + 6, detail, detail_f, _MUTED, 32)
         if i < n - 1:
             _arrow_right(draw, x + box_w + 6, x + box_w + gap - 6, y + box_h // 2, pal["accent"])
     return _png(img), WIDTH, height
@@ -337,14 +397,14 @@ def _render_flow_horizontal(spec: VisualSpec) -> tuple[bytes, int, int]:
 def render_timeline(spec: VisualSpec) -> tuple[bytes, int, int]:
     """Phases down a vertical line: time/phase on the left, what happens on the right."""
     pal = _palette(spec)
-    label_f, detail_f = _font(26, bold=True), _font(24)
+    label_f, detail_f = _font(28, bold=True), _font(26)
     pdraw = _probe()
-    line_x, label_w, text_x = 280, 200, 330
+    line_x, label_w, text_x = 250, 170, 295
     rows = []
     for item in spec.items:
         label = _wrap(pdraw, item.label, label_f, label_w)
         detail = _wrap(pdraw, item.detail, detail_f, WIDTH - text_x - 60) if item.detail.strip() else []
-        rows.append((label, detail, max(34 * len(label), 32 * len(detail)) + 48))
+        rows.append((label, detail, max(36 * len(label), 35 * len(detail)) + 48))
     top = 50 + _title_height(spec.title)
     height = top + sum(r[2] for r in rows) + 40
     img, draw = _canvas(height)
@@ -357,9 +417,9 @@ def render_timeline(spec: VisualSpec) -> tuple[bytes, int, int]:
         ly = y + 4
         for line in label:
             draw.text((line_x - 40, ly), line, font=label_f, fill=pal["accent"], anchor="ra")
-            ly += 34
+            ly += 36
         draw.ellipse((line_x - 16, y + 2, line_x + 16, y + 34), fill=pal["accent"], outline=_WHITE, width=5)
-        _text_lines(draw, text_x, y + 4, detail, detail_f, _INK, 32)
+        _text_lines(draw, text_x, y + 4, detail, detail_f, _INK, 35)
         y += h
     return _png(img), WIDTH, height
 
@@ -367,14 +427,14 @@ def render_timeline(spec: VisualSpec) -> tuple[bytes, int, int]:
 def render_checklist(spec: VisualSpec) -> tuple[bytes, int, int]:
     """Items to tick off, each with a check mark and a short why."""
     pal = _palette(spec)
-    label_f, detail_f = _font(28, bold=True), _font(23)
+    label_f, detail_f = _font(30, bold=True), _font(26)
     pdraw = _probe()
     text_x, text_w = 150, WIDTH - 150 - 90
     rows = []
     for item in spec.items:
         label = _wrap(pdraw, item.label, label_f, text_w)
         detail = _wrap(pdraw, item.detail, detail_f, text_w) if item.detail.strip() else []
-        rows.append((label, detail, 40 + 36 * len(label) + 31 * len(detail)))
+        rows.append((label, detail, 40 + 38 * len(label) + 34 * len(detail)))
     gap = 14
     top = 50 + _title_height(spec.title)
     height = top + sum(r[2] for r in rows) + gap * (len(rows) - 1) + 50
@@ -387,8 +447,8 @@ def render_checklist(spec: VisualSpec) -> tuple[bytes, int, int]:
         else:
             draw.rounded_rectangle((60, y, WIDTH - 60, y + h), radius=14, outline=pal["soft"], width=3)
         _check(draw, 105, y + 20 + 18, 22, pal["accent"])
-        ty = _text_lines(draw, text_x, y + 20, label, label_f, _INK, 36)
-        _text_lines(draw, text_x, ty + 2, detail, detail_f, _MUTED, 31)
+        ty = _text_lines(draw, text_x, y + 20, label, label_f, _INK, 38)
+        _text_lines(draw, text_x, ty + 2, detail, detail_f, _MUTED, 34)
         y += h + gap
     return _png(img), WIDTH, height
 
@@ -396,7 +456,7 @@ def render_checklist(spec: VisualSpec) -> tuple[bytes, int, int]:
 def render_comparison(spec: VisualSpec) -> tuple[bytes, int, int]:
     """Two headed columns of paired rows (before/after, myth/fact, do/don't)."""
     pal = _palette(spec)
-    head_f, cell_f = _font(28, bold=True), _font(24)
+    head_f, cell_f = _font(28, bold=True), _font(26)
     pdraw = _probe()
     col_w, gutter = (WIDTH - 120 - 20) // 2, 20
     lx, rx = 60, 60 + col_w + gutter
@@ -404,7 +464,7 @@ def render_comparison(spec: VisualSpec) -> tuple[bytes, int, int]:
     for item in spec.items:
         left = _wrap(pdraw, item.label, cell_f, col_w - 48)
         right = _wrap(pdraw, item.detail, cell_f, col_w - 48)
-        rows.append((left, right, 36 + 32 * max(len(left), len(right))))
+        rows.append((left, right, 36 + 34 * max(len(left), len(right))))
     head_h, gap = 64, 12
     top = 50 + _title_height(spec.title)
     height = top + head_h + gap + sum(r[2] for r in rows) + gap * (len(rows) - 1) + 50
@@ -418,8 +478,8 @@ def render_comparison(spec: VisualSpec) -> tuple[bytes, int, int]:
     for left, right, h in rows:
         draw.rounded_rectangle((lx, y, lx + col_w, y + h), radius=12, fill=pal["alt_soft"])
         draw.rounded_rectangle((rx, y, rx + col_w, y + h), radius=12, fill=pal["soft"])
-        _text_lines(draw, lx + 24, y + 18, left, cell_f, _INK, 32)
-        _text_lines(draw, rx + 24, y + 18, right, cell_f, _INK, 32)
+        _text_lines(draw, lx + 24, y + 18, left, cell_f, _INK, 34)
+        _text_lines(draw, rx + 24, y + 18, right, cell_f, _INK, 34)
         y += h + gap
     return _png(img), WIDTH, height
 
@@ -427,9 +487,10 @@ def render_comparison(spec: VisualSpec) -> tuple[bytes, int, int]:
 def render_cards(spec: VisualSpec) -> tuple[bytes, int, int]:
     """Key points as numbered cards: a grid, or a stacked list."""
     pal = _palette(spec)
-    label_f, detail_f, num_f = _font(28, bold=True), _font(23), _font(24, bold=True)
+    label_f, detail_f, num_f = _font(30, bold=True), _font(26), _font(24, bold=True)
     n = len(spec.items)
-    cols = 1 if spec.layout == "list" else (3 if n in (3, 6) else 2)
+    # Two columns at most: a third column leaves too little width to read. Three cards stack.
+    cols = 1 if spec.layout == "list" or n == 3 else 2
     gap = 24
     card_w = (WIDTH - 120 - gap * (cols - 1)) // cols
     pdraw = _probe()
@@ -440,7 +501,7 @@ def render_cards(spec: VisualSpec) -> tuple[bytes, int, int]:
         label = _wrap(pdraw, item.label, label_f, text_w)
         detail = _wrap(pdraw, item.detail, detail_f, text_w) if item.detail.strip() else []
         lead = 36 if cols == 1 else 100
-        cards.append((label, detail, lead + 36 * len(label) + 31 * len(detail) + 30))
+        cards.append((label, detail, lead + 38 * len(label) + 34 * len(detail) + 30))
     row_heights = [max(c[2] for c in cards[i:i + cols]) for i in range(0, n, cols)]
     top = 50 + _title_height(spec.title)
     height = top + sum(row_heights) + gap * (len(row_heights) - 1) + 50
@@ -460,8 +521,8 @@ def render_cards(spec: VisualSpec) -> tuple[bytes, int, int]:
                 cx, cy, ty = x + 52, y + 56, y + 100
             draw.ellipse((cx - 24, cy - 24, cx + 24, cy + 24), fill=pal["accent"])
             draw.text((cx, cy), str(num), font=num_f, fill=_WHITE, anchor="mm")
-            ty = _text_lines(draw, x + text_x_off, ty, label, label_f, _INK, 36)
-            _text_lines(draw, x + text_x_off, ty + 2, detail, detail_f, _MUTED, 31)
+            ty = _text_lines(draw, x + text_x_off, ty, label, label_f, _INK, 38)
+            _text_lines(draw, x + text_x_off, ty + 2, detail, detail_f, _MUTED, 34)
         y += row_h + gap
     return _png(img), WIDTH, height
 
@@ -469,18 +530,18 @@ def render_cards(spec: VisualSpec) -> tuple[bytes, int, int]:
 def render_rating(spec: VisualSpec) -> tuple[bytes, int, int]:
     """Items scored on a labelled 1-5 scale: horizontal bars, or five dots each."""
     pal = _palette(spec)
-    label_f, val_f, note_f = _font(28, bold=True), _font(26, bold=True), _font(22)
-    row_h = 70
+    label_f, val_f, note_f = _font(28, bold=True), _font(26, bold=True), _font(23)
+    row_h = 78
     top = 50 + _title_height(spec.title)
     height = top + row_h * len(spec.items) + 90
     img, draw = _canvas(height)
     y = _title_block(draw, spec.title, 50, pal)
-    label_w, bar_x = 380, 460
+    label_w, bar_x = 280, 360
     bar_w = WIDTH - bar_x - 120
     for item in spec.items:
         lines = _wrap(draw, item.label, label_f, label_w)[:2]
         for k, line in enumerate(lines):
-            draw.text((60, y + row_h // 2 + 38 * k - 19 * (len(lines) - 1)), line, font=label_f, fill=_INK, anchor="lm")
+            draw.text((60, y + row_h // 2 + 36 * k - 18 * (len(lines) - 1)), line, font=label_f, fill=_INK, anchor="lm")
         value = float(item.value or 0)
         if spec.layout == "dots":
             step = bar_w // 5
@@ -500,6 +561,157 @@ def render_rating(spec: VisualSpec) -> tuple[bytes, int, int]:
     return _png(img), WIDTH, height
 
 
+def _fmt(value: float) -> str:
+    """1234567 -> '1,234,567'; 12.50 -> '12.5'."""
+    if float(value).is_integer():
+        return f"{int(value):,}"
+    return f"{value:,.2f}".rstrip("0").rstrip(".")
+
+
+def _with_unit(value: float, unit: str) -> str:
+    unit = unit.strip()
+    if not unit:
+        return _fmt(value)
+    if unit in _CURRENCY:
+        return f"{unit}{_fmt(value)}" if len(unit) == 1 else f"{unit} {_fmt(value)}"
+    return f"{_fmt(value)}{unit}" if unit == "%" else f"{_fmt(value)} {unit}"
+
+
+def _mix(a, b, t: float):
+    return tuple(int(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def _series_colors(pal: dict, n: int) -> list:
+    """n clearly different colours from the theme: accent, alt, then darker/lighter shades of each."""
+    # Light tints before dark shades: a dark theme colour (slate) mixed with ink would look the same.
+    base = [pal["accent"], pal["alt"], _mix(pal["accent"], _WHITE, 0.55), _mix(pal["alt"], _WHITE, 0.5),
+            _mix(pal["alt"], _INK, 0.45), _mix(pal["accent"], _WHITE, 0.8)]
+    return base[:n]
+
+
+def _source_line(draw, spec: VisualSpec, y: int) -> int:
+    if spec.source.strip():
+        f = _font(22)
+        for line in _wrap(draw, f"Source: {spec.source.strip()}", f, WIDTH - 120)[:2]:
+            draw.text((60, y), line, font=f, fill=_MUTED)
+            y += 30
+    return y
+
+
+def _source_height(spec: VisualSpec) -> int:
+    if not spec.source.strip():
+        return 0
+    return 30 * len(_wrap(_probe(), f"Source: {spec.source.strip()}", _font(22), WIDTH - 120)[:2]) + 10
+
+
+def render_bar(spec: VisualSpec) -> tuple[bytes, int, int]:
+    """Amounts compared as horizontal bars, each labelled with its value and unit."""
+    pal = _palette(spec)
+    label_f, val_f = _font(26, bold=True), _font(26, bold=True)
+    pdraw = _probe()
+    label_w, bar_x, value_w = 250, 330, 150
+    bar_w = WIDTH - bar_x - 60 - value_w
+    rows = [(_wrap(pdraw, i.label, label_f, label_w)[:3], float(i.value or 0)) for i in spec.items]
+    heights = [max(74, 34 * len(lines) + 26) for lines, _ in rows]
+    top = 50 + _title_height(spec.title)
+    height = top + sum(heights) + 30 + _source_height(spec) + 30
+    img, draw = _canvas(height)
+    _title_block(draw, spec.title, 50, pal)
+    peak = max(v for _, v in rows) or 1
+    y = top
+    for (lines, value), h in zip(rows, heights):
+        mid = y + h // 2
+        for k, line in enumerate(lines):
+            draw.text((60, mid + 34 * k - 17 * (len(lines) - 1)), line, font=label_f, fill=_INK, anchor="lm")
+        draw.rounded_rectangle((bar_x, mid - 20, bar_x + bar_w, mid + 20), radius=10, fill=_TRACK)
+        draw.rounded_rectangle((bar_x, mid - 20, bar_x + max(20, int(bar_w * value / peak)), mid + 20), radius=10,
+                               fill=pal["accent"])
+        draw.text((bar_x + bar_w + 16, mid), _with_unit(value, spec.unit), font=val_f, fill=_INK, anchor="lm")
+        y += h
+    _source_line(draw, spec, y + 24)
+    return _png(img), WIDTH, height
+
+
+def render_donut(spec: VisualSpec) -> tuple[bytes, int, int]:
+    """Shares of a whole: a donut with the largest share in the middle, and a legend with percentages."""
+    pal = _palette(spec)
+    colors = _series_colors(pal, len(spec.items))
+    values = [float(i.value or 0) for i in spec.items]
+    total = sum(values) or 1
+    leg_f, pct_f, big_f, small_f = _font(26, bold=True), _font(26), _font(44, bold=True), _font(20)
+    pdraw = _probe()
+    size, cx0 = 300, 60
+    leg_x = cx0 + size + 60
+    leg_w = WIDTH - leg_x - 60
+    legend = []
+    for item, value in zip(spec.items, values):
+        lines = _wrap(pdraw, item.label, leg_f, leg_w - 50)[:2]
+        legend.append((lines, value, 34 * len(lines) + 34 + 22))
+    top = 50 + _title_height(spec.title)
+    body = max(size, sum(h for *_, h in legend))
+    height = top + body + 30 + _source_height(spec) + 30
+    img, draw = _canvas(height)
+    _title_block(draw, spec.title, 50, pal)
+    dy = top + (body - size) // 2
+    box = (cx0, dy, cx0 + size, dy + size)
+    start = -90.0
+    for value, color in zip(values, colors):
+        sweep = 360.0 * value / total
+        draw.pieslice(box, start, start + sweep, fill=color, outline=_WHITE, width=4)
+        start += sweep
+    hole = size * 0.31   # inner radius: a ring about a fifth of the chart wide
+    c = (cx0 + size / 2, dy + size / 2)
+    draw.ellipse((c[0] - hole, c[1] - hole, c[0] + hole, c[1] + hole), fill=_WHITE)
+    lead = max(range(len(values)), key=values.__getitem__)
+    draw.text((c[0], c[1] - 8), f"{round(100 * values[lead] / total)}%", font=big_f, fill=_INK, anchor="mm")
+    draw.text((c[0], c[1] + 30), _cut(spec.items[lead].label, 14), font=small_f, fill=_MUTED, anchor="mm")
+    y = top + (body - sum(h for *_, h in legend)) // 2
+    for (lines, value, h), color in zip(legend, colors):
+        draw.rounded_rectangle((leg_x, y + 4, leg_x + 28, y + 32), radius=6, fill=color)
+        ty = _text_lines(draw, leg_x + 44, y, lines, leg_f, _INK, 34)
+        pct = f"{round(100 * value / total)}%"
+        shown = pct if spec.unit.strip() == "%" else f"{pct}  ({_with_unit(value, spec.unit)})"
+        draw.text((leg_x + 44, ty), shown, font=pct_f, fill=_MUTED)
+        y += h
+    _source_line(draw, spec, top + body + 24)
+    return _png(img), WIDTH, height
+
+
+def render_stats(spec: VisualSpec) -> tuple[bytes, int, int]:
+    """2-4 key figures shown big, each with a line on what it means."""
+    pal = _palette(spec)
+    n = len(spec.items)
+    cols = 2 if n == 4 else n
+    gap = 24
+    card_w = (WIDTH - 120 - gap * (cols - 1)) // cols
+    pdraw = _probe()
+    big = 54 if cols <= 2 else 44
+    while big > 30 and any(pdraw.textlength(i.label, font=_font(big, bold=True)) > card_w - 48 for i in spec.items):
+        big -= 4
+    big_f, detail_f = _font(big, bold=True), _font(25)
+    cards = []
+    for item in spec.items:
+        figure = _wrap(pdraw, item.label, big_f, card_w - 48)[:2]
+        detail = _wrap(pdraw, item.detail, detail_f, card_w - 48) if item.detail.strip() else []
+        cards.append((figure, detail, 40 + int(big * 1.2) * len(figure) + 12 + 33 * len(detail) + 36))
+    row_heights = [max(c[2] for c in cards[i:i + cols]) for i in range(0, n, cols)]
+    top = 50 + _title_height(spec.title)
+    height = top + sum(row_heights) + gap * (len(row_heights) - 1) + 30 + _source_height(spec) + 30
+    img, draw = _canvas(height)
+    _title_block(draw, spec.title, 50, pal)
+    y = top
+    for r, row_h in enumerate(row_heights):
+        for c, (figure, detail, _) in enumerate(cards[r * cols:(r + 1) * cols]):
+            x = 60 + c * (card_w + gap)
+            draw.rounded_rectangle((x, y, x + card_w, y + row_h), radius=18, fill=pal["soft"])
+            draw.rounded_rectangle((x, y, x + 10, y + row_h), radius=5, fill=pal["accent"])
+            ty = _text_lines(draw, x + 30, y + 36, figure, big_f, pal["accent"], int(big * 1.2))
+            _text_lines(draw, x + 30, ty + 12, detail, detail_f, _INK, 33)
+        y += row_h + gap
+    _source_line(draw, spec, y - gap + 24)
+    return _png(img), WIDTH, height
+
+
 def _png(img) -> bytes:
     out = io.BytesIO()
     img.save(out, format="PNG", optimize=True)
@@ -509,6 +721,7 @@ def _png(img) -> bytes:
 _RENDERERS = {
     "flow": render_flow, "timeline": render_timeline, "checklist": render_checklist,
     "comparison": render_comparison, "cards": render_cards, "rating": render_rating,
+    "bar": render_bar, "donut": render_donut, "stats": render_stats,
 }
 
 

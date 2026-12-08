@@ -212,6 +212,7 @@ def _generate(req) -> Generated:
         keywords=keywords,
         internal_links=candidates,
         brief=brief,
+        experience=req.experience,
     )
     # Blank audience/tone cells get the defaults the outline stage inferred from the topic.
     request = ContentRequest(
@@ -220,6 +221,7 @@ def _generate(req) -> Generated:
         tone=req.tone or str(pkg.plan.get("tone") or ""),
         keywords=keywords,
         internal_links=tuple((c["title"], c["url"]) for c in candidates),
+        experience=req.experience,
     )
     # Quality gate: evaluate, revise a limited number of times, and flag
     # anything that still fails. A human approves either way.

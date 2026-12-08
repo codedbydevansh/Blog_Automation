@@ -78,7 +78,7 @@ def revise_blog(pkg: ContentPackage, report: QualityReport, request: ContentRequ
         "You are a senior editor revising a blog article that failed quality review.\n"
         "Fix every listed problem while keeping what already works. Rules:\n"
         "- Stay strictly on the brief's topic, audience and tone.\n"
-        "- About 1,000 words (900-1,200); clean HTML (<h2>, <h3>, <p>, <ul>, <ol>, <li>, <a href>, <table>, "
+        f"- Length: {style.length_rule()}; clean HTML (<h2>, <h3>, <p>, <ul>, <ol>, <li>, <a href>, <table>, "
         "<code>), no <h1> or ```.\n"
         "- Keep the blog structure below: short direct intro, Key takeaways list, answer-first sections with lists, "
         "and a closing next-steps section.\n"
@@ -98,7 +98,9 @@ def revise_blog(pkg: ContentPackage, report: QualityReport, request: ContentRequ
     user = (
         f"Topic: {request.topic}\nAudience: {request.audience}\nTone: {request.tone}\n"
         f"Keywords: {request.keywords or pkg.focus_keyword or request.topic}\n\n"
-        f"QUALITY REVIEW PROBLEMS TO FIX (blog score {report.blog.score}/100, needs {report.threshold}+):\n"
+        + (f"{style.experience_block(request.experience)}\nKeep every use of this material.\n\n"
+           if request.experience.strip() else "")
+        + f"QUALITY REVIEW PROBLEMS TO FIX (blog score {report.blog.score}/100, needs {report.threshold}+):\n"
         f"{_feedback_block(feedback)}\n\n"
         f"CURRENT TITLE: {pkg.blog_title}\n\nCURRENT ARTICLE HTML:\n{pkg.blog_html}\n\n"
         f"CURRENT GRAPHIC SPECS (visuals): {json.dumps(pkg.visuals, ensure_ascii=False)}"

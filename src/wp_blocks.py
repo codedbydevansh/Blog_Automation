@@ -72,10 +72,44 @@ def _block(name: str, body: str, attrs: dict | None = None) -> str:
     return f"<!-- wp:{name}{a} -->\n{body}\n<!-- /wp:{name} -->"
 
 
-def _heading(tag: str, outer: str) -> str:
+def _heading(tag: str, outer: str, anchor: str = "") -> str:
     level = int(tag[1])
     attrs = {"level": level} if level != 2 else None
-    return _block("heading", f'<{tag} class="wp-block-heading">{_inner(outer)}</{tag}>', attrs)
+    # The heading block reads its anchor from the id attribute, so id alone round-trips in the editor.
+    ident = f' id="{anchor}"' if anchor else ""
+    return _block("heading", f'<{tag} class="wp-block-heading"{ident}>{_inner(outer)}</{tag}>', attrs)
+
+
+TOC_MIN_H2 = 4
+TOC_TITLE = "In this article"
+
+
+def toc_enabled() -> bool:
+    from reliability import env_flag
+
+    return env_flag("WP_TOC", True)
+
+
+def _anchor(text: str, used: set[str]) -> str:
+    """A readable, unique id for a heading: "How does RLS work?" -> "how-does-rls-work"."""
+    plain = re.sub(r"<[^>]+>", "", text)
+    plain = re.sub(r"&[a-z]+;|&#\d+;", " ", plain.lower())
+    base = "-".join(re.findall(r"[a-z0-9]+", plain))[:60].strip("-") or "section"
+    slug, n = base, 2
+    while slug in used:
+        slug, n = f"{base}-{n}", n + 1
+    used.add(slug)
+    return slug
+
+
+def _toc(entries: list[tuple[str, str]]) -> str:
+    """A jump-link contents list, as the in-depth guides that rank use (title + list block)."""
+    items = "".join(
+        _block("list-item", f'<li><a href="#{anchor}">{re.sub(r"<[^>]+>", "", text).strip()}</a></li>')
+        for anchor, text in entries
+    )
+    title = _block("paragraph", f'<p class="blog-toc-title"><strong>{TOC_TITLE}</strong></p>', {"className": "blog-toc-title"})
+    return title + "\n\n" + _block("list", f'<ul class="wp-block-list blog-toc">{items}</ul>', {"className": "blog-toc"})
 
 
 def _list(tag: str, outer: str) -> str | None:
@@ -125,14 +159,23 @@ def to_blocks(html: str, table_style: str = "") -> str:
     """
     if not html.strip() or "<!-- wp:" in html:
         return html
+    chunks = _top_level(html)
+    h2_at = [i for i, (tag, outer) in enumerate(chunks) if tag == "h2" and not _has_attrs(outer)]
+    # Long posts get a contents list of jump links before the first section (WP_TOC=false turns it off).
+    anchors: dict[int, str] = {}
+    if toc_enabled() and len(h2_at) >= TOC_MIN_H2:
+        used: set[str] = set()
+        anchors = {i: _anchor(_inner(chunks[i][1]), used) for i in h2_at}
     out: list[str] = []
-    for tag, outer in _top_level(html):
+    for i, (tag, outer) in enumerate(chunks):
         block: str | None = None
+        if anchors and i == h2_at[0]:
+            out.append(_toc([(anchors[j], _inner(chunks[j][1])) for j in h2_at]))
         if tag == "p" and not _has_attrs(outer):
             text = _inner(outer)
             block = _block("paragraph", f"<p>{text}</p>") if text else ""
         elif tag in {"h2", "h3", "h4", "h5", "h6"} and not _has_attrs(outer):
-            block = _heading(tag, outer)
+            block = _heading(tag, outer, anchors.get(i, ""))
         elif tag in {"ul", "ol"} and not _has_attrs(outer):
             block = _list(tag, outer)
         elif tag == "table":
