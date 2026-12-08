@@ -636,7 +636,10 @@ APPROVAL_DATA = H + r"""
 const state = clone($('Build WP Post').first().json.state);
 state.post_id = $json.id;
 state.preview_url = `${cfg.wpSiteUrl.replace(/\/$/, '')}/?p=${$json.id}&preview=true`;
-state.approval_id = 'apv_' + Array.from({ length: 12 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+// 128 random bits from the Crypto node (crypto.randomBytes), not Math.random().
+const rnd = String($('Approval Nonce').first().json.nonce ?? '');
+if (!/^[0-9a-f]{32}$/.test(rnd)) throw new Error('Approval Nonce did not return 32 hex characters');
+state.approval_id = 'apv_' + rnd;
 state.approval_status = state.passed ? 'PENDING_APPROVAL' : 'NEEDS_REVIEW';
 // The expiry is part of the signed payload, so it cannot be extended by editing the link.
 const ttlHours = Math.min(Math.max(Number(cfg.approvalTtlHours) || 72, 1), 720);
@@ -761,7 +764,9 @@ return [{ json: {
 # always PUBLISHING or PUBLISHED, never PENDING or REJECTED.
 CLAIM_FIELDS = r"""
 const c = $('Check Approval').first().json;
-const claim_id = 'clm_' + Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+const rnd = String($('Claim Nonce').first().json.nonce ?? '');
+if (!/^[0-9a-f]{32}$/.test(rnd)) throw new Error('Claim Nonce did not return 32 hex characters');
+const claim_id = 'clm_' + rnd;
 return [{ json: { approval_id: c.approval_id, claim_id, action: c.approve ? 'approve' : 'reject',
   decided_by: c.by, claimed_at: new Date().toISOString() } }];
 """
@@ -1005,6 +1010,10 @@ wp("WP Media Alt Text", "POST", "/wp-json/wp/v2/media/{{ $json.id }}", 2240, Y1 
 code("Attach Media", ATTACH_MEDIA, 2460, Y1)
 code("Build WP Post", BUILD_WP_POST, 2680, Y1)
 wp("WP Create Draft", "POST", "/wp-json/wp/v2/posts", 2900, Y1, body_expr="={{ JSON.stringify($json.post) }}")
+# CSPRNG ids: the Crypto node's generate action uses crypto.randomBytes, which a Code
+# node cannot reach without NODE_FUNCTION_ALLOW_BUILTIN.
+NONCE = {"action": "generate", "dataPropertyName": "nonce", "encodingType": "hex", "stringLength": 32}
+node("Approval Nonce", "n8n-nodes-base.crypto", 1, NONCE, 3010, Y1 + 160)
 code("Approval Data", APPROVAL_DATA, 3120, Y1)
 node("Sign Approval", "n8n-nodes-base.crypto", 1, {
     "action": "hmac", "type": "SHA256", "value": "={{ $json.signPayload }}", "dataPropertyName": "sig",
@@ -1047,7 +1056,7 @@ chain("LLM: Featured Image", "Decode Image", "Has Image?")
 link("Has Image?", "WP Upload Media", 0)
 link("Has Image?", "Attach Media", 1)
 chain("WP Upload Media", "Media Details", "WP Media Alt Text", "Attach Media")
-chain("Attach Media", "Build WP Post", "WP Create Draft", "Approval Data", "Sign Approval", "Mark Draft Created",
+chain("Attach Media", "Build WP Post", "WP Create Draft", "Approval Nonce", "Approval Data", "Sign Approval", "Mark Draft Created",
       "Audit Fields", "Append Audit Log", "Discord Card", "Send Approval Card", "Completed Fields", "Mark Completed",
       "Loop Over Rows")
 
@@ -1088,6 +1097,7 @@ node("Valid Request?", "n8n-nodes-base.if", 2.2, {"conditions": {
     "conditions": [{"id": str(uuid.uuid4()), "leftValue": "={{ $json.valid }}", "rightValue": "",
                     "operator": {"type": "boolean", "operation": "true", "singleValue": True}}],
     "combinator": "and"}, "options": {}}, 700, YA + 220)
+node("Claim Nonce", "n8n-nodes-base.crypto", 1, NONCE, 810, YA + 40)
 code("Claim Fields", CLAIM_FIELDS, 920, YA + 140)
 sheet("Append Claim", "append", "ledgerSheet", 1140, YA + 140, cfg_node="Approval Config",
       params={"options": {"useAppend": True, "cellFormat": "RAW", "handlingExtraData": "insertInNewColumn"}})
@@ -1133,7 +1143,8 @@ node("Show Conflict", "n8n-nodes-base.respondToWebhook", 1.1,
 
 chain("Approval Link (GET)", "Confirm Page", "Show Form")
 chain("Approval Decision (POST)", "Approval Config", "Verify Signature", "Hash Passcode", "Find Audit Row", "Check Approval", "Valid Request?")
-link("Valid Request?", "Claim Fields", 0)
+link("Valid Request?", "Claim Nonce", 0)
+link("Claim Nonce", "Claim Fields")
 link("Valid Request?", "Show Error", 1)
 chain("Claim Fields", "Append Claim", "Read Claims", "Resolve Decision", "Decision Confirmed?")
 link("Decision Confirmed?", "Approve?", 0)

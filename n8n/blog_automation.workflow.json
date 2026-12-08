@@ -1172,7 +1172,23 @@
     },
     {
       "parameters": {
-        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($('Build WP Post').first().json.state);\nstate.post_id = $json.id;\nstate.preview_url = `${cfg.wpSiteUrl.replace(/\\/$/, '')}/?p=${$json.id}&preview=true`;\nstate.approval_id = 'apv_' + Array.from({ length: 12 }, () => Math.floor(Math.random() * 16).toString(16)).join('');\nstate.approval_status = state.passed ? 'PENDING_APPROVAL' : 'NEEDS_REVIEW';\n// The expiry is part of the signed payload, so it cannot be extended by editing the link.\nconst ttlHours = Math.min(Math.max(Number(cfg.approvalTtlHours) || 72, 1), 720);\nstate.approval_exp = Math.floor(Date.now() / 1000) + Math.round(ttlHours * 3600);\nreturn [{ json: {\n  state, signPayload: `${state.approval_id}:${state.post_id}:${state.row}:${state.approval_exp}`,\n  row_number: state.row, 'Status': 'WP_DRAFT_CREATED', 'WordPress URL': state.preview_url,\n  'Last Updated (UTC)': new Date().toISOString(),\n} }];\n"
+        "action": "generate",
+        "dataPropertyName": "nonce",
+        "encodingType": "hex",
+        "stringLength": 32
+      },
+      "id": "cb5c5962-6a8a-4489-9c47-0baccf94da67",
+      "name": "Approval Nonce",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        3010,
+        860
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($('Build WP Post').first().json.state);\nstate.post_id = $json.id;\nstate.preview_url = `${cfg.wpSiteUrl.replace(/\\/$/, '')}/?p=${$json.id}&preview=true`;\n// 128 random bits from the Crypto node (crypto.randomBytes), not Math.random().\nconst rnd = String($('Approval Nonce').first().json.nonce ?? '');\nif (!/^[0-9a-f]{32}$/.test(rnd)) throw new Error('Approval Nonce did not return 32 hex characters');\nstate.approval_id = 'apv_' + rnd;\nstate.approval_status = state.passed ? 'PENDING_APPROVAL' : 'NEEDS_REVIEW';\n// The expiry is part of the signed payload, so it cannot be extended by editing the link.\nconst ttlHours = Math.min(Math.max(Number(cfg.approvalTtlHours) || 72, 1), 720);\nstate.approval_exp = Math.floor(Date.now() / 1000) + Math.round(ttlHours * 3600);\nreturn [{ json: {\n  state, signPayload: `${state.approval_id}:${state.post_id}:${state.row}:${state.approval_exp}`,\n  row_number: state.row, 'Status': 'WP_DRAFT_CREATED', 'WordPress URL': state.preview_url,\n  'Last Updated (UTC)': new Date().toISOString(),\n} }];\n"
       },
       "id": "0c50de10-5c91-4f24-91b8-e7fb44b685de",
       "name": "Approval Data",
@@ -1667,7 +1683,23 @@
     },
     {
       "parameters": {
-        "jsCode": "const c = $('Check Approval').first().json;\nconst claim_id = 'clm_' + Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('');\nreturn [{ json: { approval_id: c.approval_id, claim_id, action: c.approve ? 'approve' : 'reject',\n  decided_by: c.by, claimed_at: new Date().toISOString() } }];\n"
+        "action": "generate",
+        "dataPropertyName": "nonce",
+        "encodingType": "hex",
+        "stringLength": 32
+      },
+      "id": "5a8e4143-efda-4e6f-9327-60b8e270eb73",
+      "name": "Claim Nonce",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        810,
+        1190
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const c = $('Check Approval').first().json;\nconst rnd = String($('Claim Nonce').first().json.nonce ?? '');\nif (!/^[0-9a-f]{32}$/.test(rnd)) throw new Error('Claim Nonce did not return 32 hex characters');\nconst claim_id = 'clm_' + rnd;\nreturn [{ json: { approval_id: c.approval_id, claim_id, action: c.approve ? 'approve' : 'reject',\n  decided_by: c.by, claimed_at: new Date().toISOString() } }];\n"
       },
       "id": "4c75be60-9e16-4c93-9e44-379595511cd8",
       "name": "Claim Fields",
@@ -2630,6 +2662,17 @@
       "main": [
         [
           {
+            "node": "Approval Nonce",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Nonce": {
+      "main": [
+        [
+          {
             "node": "Approval Data",
             "type": "main",
             "index": 0
@@ -2828,7 +2871,7 @@
       "main": [
         [
           {
-            "node": "Claim Fields",
+            "node": "Claim Nonce",
             "type": "main",
             "index": 0
           }
@@ -2836,6 +2879,17 @@
         [
           {
             "node": "Show Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim Nonce": {
+      "main": [
+        [
+          {
+            "node": "Claim Fields",
             "type": "main",
             "index": 0
           }
