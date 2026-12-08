@@ -17,7 +17,8 @@ from sheets_client import (
     request_retry,
 )
 from wp_publisher import publish_wordpress_post_by_id, revert_wordpress_post_to_draft
-from content_evaluator import QualityReport, report_to_markdown
+from content_evaluator import QualityReport
+from image_generator import featured_image_enabled
 
 
 def _load_env_override(env_path: Path) -> None:
@@ -249,7 +250,7 @@ def build_approval_embed(
             embed.set_image(url=f"attachment://{image_attachment_name}")
         elif _PLAIN_URL_RE.match(featured_image.get("media_url", "") or ""):
             embed.set_image(url=featured_image["media_url"])
-    elif os.environ.get("FEATURED_IMAGE_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"}:
+    elif featured_image_enabled():
         embed.add_field(name="🖼️ Featured Image", value="⚠️ No featured image is attached to this draft.", inline=False)
     if quality_report is not None:
         _add_quality_fields(embed, quality_report)
@@ -807,9 +808,6 @@ def send_discord_approval_request(
         featured_image=featured_image,
         image_attachment_name=image_name,
     )
-    if quality_report is not None:
-        md = report_to_markdown(quality_report, title=blog_title, approval_id=approval_id)
-        attachments.append((f"quality-report-{approval_id}.md", md.encode("utf-8")))
     view = ApprovalView(approval_id=approval_id, wp_post_id=int(wp_post_id))
     return asyncio.run(
         _send_channel_message(
@@ -823,8 +821,9 @@ def send_discord_approval_request(
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-    from reliability import install_log_redaction
+    from reliability import install_discord_voice_filter, install_log_redaction
 
     install_log_redaction()
+    install_discord_voice_filter()
     bot = ApprovalBotClient()
     bot.run(os.environ["DISCORD_BOT_TOKEN"].strip())

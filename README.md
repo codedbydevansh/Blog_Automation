@@ -212,6 +212,7 @@ Blank header cells for the agent's columns are named automatically.
 | Q | Attempts | Agent | — |
 | R | Last Updated (UTC) | Agent | — |
 | S | Approval Status | Agent / bot | — |
+| T | Topic Plan ID (`tp_…`) | Topic planner | Set on rows the planner queued; links the row to its brief in `Topic_Plans`. Leave blank on rows you type |
 
 **Duplicates:** a row asking for the same title, audience, tone, keywords and website as another row (case, punctuation and keyword order ignored), or as an earlier request that already has a WordPress draft, is marked `FAILED` as a duplicate instead of generating a second article.
  
@@ -220,6 +221,10 @@ Blank header cells for the agent's columns are named automatically.
 `approval_id` · `sheet_row` · `wp_post_id` · `blog_title` · `source_url` · `preview_url` · `seo_title` · `meta_description` · `ai_cost` · `status` · `decided_by` · `decided_at` · `created_at` · `quality_score` · `quality_status` · `revision_count` · `quality_report` (JSON) · `request_id` · `execution_id`
 
 Existing Audit_Log sheets get the new columns added automatically. The `approval_id` is derived from the Request ID, so a retried request can never get a second audit record.
+
+### Topic plans worksheet (default: `Topic_Plans`, created automatically)
+
+One row per topic the [site topic planner](docs/topic-planner.md) planned: `plan_id` · `website` · `created_at` · `status` · `sheet_row` · `title` · `focus_keyword` · `secondary_keywords` · `audience` · `tone` · `search_intent` · `pillar` · `meta_title` · `meta_description` · `slug` · `outline` · `internal_links` · `inbound_link_suggestions` · `related_planned` · `seo_notes` · `plan_json`. It is also the planner's memory: nothing listed here is ever proposed again.
 
 ### Execution log worksheet (default: `Execution_Log`, created automatically)
 
@@ -333,6 +338,15 @@ How the providers behave:
 | `EXECUTION_LOG_TO_SHEET` | `true` | Mirror execution records to the `Execution_Log` worksheet |
 | `GOOGLE_EXECUTION_LOG_WORKSHEET_NAME` | `Execution_Log` | |
 | `LOG_FILE_PATH` | `logs/agent.log` | Rotating application log (5 MB × 5) |
+| `RESEARCH_SITE_URL` | — | The website to **research** (e.g. the client's site): topics, audience and tone come only from here. WordPress (`WP_SITE_URL`) only **publishes**. Setting it turns planning on. (`TOPIC_PLANNER_SITE_URL` is accepted as an older name.) See [docs/topic-planner.md](docs/topic-planner.md) |
+| `TOPIC_PLANNER_ENABLED` | on when `RESEARCH_SITE_URL` is set | `false` pauses automatic planning. `true` without `RESEARCH_SITE_URL` sends a misconfiguration alert |
+| `TOPIC_PLANNER_MIN_QUEUE` | `3` | Plan more topics when fewer rows than this are waiting for the site |
+| `TOPIC_PLANNER_MAX_PER_DAY` | `10` | Hard cap on topics planned per site per 24 hours |
+| `TOPIC_PLANNER_PROFILE_DAYS` | `14` | Re-crawl key pages and rebuild the site profile after this many days |
+| `TOPIC_PLAN_DIR` | `logs/topic_plans` | Local registry of site profiles and plans (also mirrored to `Topic_Plans`) |
+| `GOOGLE_TOPIC_PLAN_WORKSHEET_NAME` | `Topic_Plans` | |
+| `CRAWL_MAX_PAGES` | `12` | Pages fetched per crawl (3-60) |
+| `PLANNER_ALLOW_PRIVATE_HOSTS` | `false` | Allow crawling hosts on private/loopback addresses (local testing only) |
  
 </details>
 ### Example `.env`
@@ -437,6 +451,13 @@ python src/runner.py --mode interval --interval-minutes 30 --run-on-start
 | `--list-failed` | List `FAILED` / `RETRY_REQUIRED` rows with Request ID, attempts and error | — |
 | `--retry ID_OR_ROW` | Re-run a failed request on its existing row (repeatable), then exit | — |
 | `--retry-failed` | Re-run every `FAILED` request, then exit | — |
+| `--plan-topics [URL]` | Research a site (default: `RESEARCH_SITE_URL`) and publish to `WP_SITE_URL`. Crawl the site, plan new non-repeating topics (title, audience, tone, keywords, SEO, internal links) and queue them as `NEW` rows, then exit | — |
+| `--count N` | Topics to plan with `--plan-topics` (1-10) | `5` |
+| `--dry-run` | With `--plan-topics`: print the plan, write nothing | — |
+| `--refresh-profile` | With `--plan-topics`: re-crawl key pages and rebuild the site profile | — |
+| `--then-run` | With `--plan-topics`: process the queued rows right away | — |
+
+**No titles to type: plan from the website.** `python src/runner.py --plan-topics --count 5 --dry-run` researches `RESEARCH_SITE_URL` and shows what it would queue; drop `--dry-run` to add the rows. With `RESEARCH_SITE_URL` set, every scheduled run keeps the queue full and WordPress only publishes. See [docs/topic-planner.md](docs/topic-planner.md).
 
 **Retrying a failed request** (same row, same Request ID, nothing new in the sheet). Pick one:
 

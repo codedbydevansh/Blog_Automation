@@ -1,0 +1,2619 @@
+{
+  "name": "Blog Automation - Sheet to WordPress",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Blog automation (from the Python pipeline)\n1. Fill **Config** and **Approval Config** (same sheet ID, site URL and secret).\n2. Credentials: Google service account, OpenRouter (Header Auth: `Authorization` = `Bearer sk-or-...`), WordPress (Basic Auth: user + application password).\n3. Set this workflow's error workflow to *Blog Automation - Error Alerts*.\n4. Activate. Runs daily at 09:00; the approval link in Discord opens the approval form.",
+        "height": 300,
+        "width": 520,
+        "color": 4
+      },
+      "id": "4c0ec75e-8440-445b-8102-7ab6d46fe9ab",
+      "name": "Note: Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -400,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      },
+      "id": "aa85c278-6ca9-43a3-ad0a-8a8968ac45f7",
+      "name": "Daily 09:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -400,
+        300
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "ee223853-3625-4e0a-97a2-cefcfddc8e7a",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -400,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "1546f9af-c361-49b3-bf7b-b0fa0aae1a07",
+              "name": "sheetId",
+              "value": "YOUR_GOOGLE_SHEET_ID",
+              "type": "string"
+            },
+            {
+              "id": "6430171e-369b-4f2b-9fff-627d9c404c86",
+              "name": "sheetName",
+              "value": "Sheet1",
+              "type": "string"
+            },
+            {
+              "id": "e4096774-cbce-4f1a-a237-f567da2e51db",
+              "name": "auditSheet",
+              "value": "Audit_Log",
+              "type": "string"
+            },
+            {
+              "id": "572849cd-f1db-4ba1-8d31-7d9c612894b9",
+              "name": "wpSiteUrl",
+              "value": "https://your-site.com",
+              "type": "string"
+            },
+            {
+              "id": "09827e39-1855-40d0-9924-329caa454dee",
+              "name": "model",
+              "value": "deepseek/deepseek-v4.1-flash-1017",
+              "type": "string"
+            },
+            {
+              "id": "8d8b7947-6804-45cc-aae4-703124d0c239",
+              "name": "judgeModel",
+              "value": "deepseek/deepseek-v4.1-flash-1017",
+              "type": "string"
+            },
+            {
+              "id": "ccd7fed1-bb25-4da1-92b1-540c51fcd364",
+              "name": "humanizerModel",
+              "value": "deepseek/deepseek-v4.1-flash-1017",
+              "type": "string"
+            },
+            {
+              "id": "9de293ec-740c-4b22-b2cd-6b2b002f5fa9",
+              "name": "imageModel",
+              "value": "bytedance-seed/seedream-5-0-flash",
+              "type": "string"
+            },
+            {
+              "id": "b2853d5b-87da-4c59-80a9-538f9b5fc509",
+              "name": "imageAspectRatio",
+              "value": "16:9",
+              "type": "string"
+            },
+            {
+              "id": "18c90147-d1e0-465d-98e9-c485f092ea48",
+              "name": "imageStyle",
+              "value": "Clean, modern editorial illustration, soft natural light, uncluttered background.",
+              "type": "string"
+            },
+            {
+              "id": "af5dcb57-50a1-455b-b1ad-e845b0f78af5",
+              "name": "featuredImage",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "da136f2d-0d1e-4b18-9e91-38cf1852f344",
+              "name": "wpBlockMarkup",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "c20e9d89-5132-48a1-ad01-e9af09ff1ff4",
+              "name": "blogTemperature",
+              "value": 0.85,
+              "type": "number"
+            },
+            {
+              "id": "a312da8b-f7ba-4c84-b91b-54e3169eac97",
+              "name": "blogFrequencyPenalty",
+              "value": 0,
+              "type": "number"
+            },
+            {
+              "id": "9ce926a3-b334-4be3-b343-59f9f46fb7f3",
+              "name": "humanizerTemperature",
+              "value": 0.9,
+              "type": "number"
+            },
+            {
+              "id": "d9ea75e5-605b-45e1-809f-3c1c0d246275",
+              "name": "humanizerBatch",
+              "value": 30,
+              "type": "number"
+            },
+            {
+              "id": "9efd708b-11c6-4b9e-94d7-22ddd362d866",
+              "name": "minSentenceCv",
+              "value": 0.45,
+              "type": "number"
+            },
+            {
+              "id": "c20a314c-88ef-4783-b61c-04d11911961e",
+              "name": "minWords",
+              "value": 400,
+              "type": "number"
+            },
+            {
+              "id": "d663ba2f-ebd3-4d7b-9e75-17efb0602c0c",
+              "name": "qualityThreshold",
+              "value": 75,
+              "type": "number"
+            },
+            {
+              "id": "059726fe-7c84-4714-8375-2f49be7b1be9",
+              "name": "criterionFloor",
+              "value": 50,
+              "type": "number"
+            },
+            {
+              "id": "b6611f4b-b57b-4c16-944d-8bfd16222f8c",
+              "name": "maxRevisions",
+              "value": 2,
+              "type": "number"
+            },
+            {
+              "id": "7d9e36e4-f5df-430a-8dae-46c2e1beccdc",
+              "name": "maxAttempts",
+              "value": 3,
+              "type": "number"
+            },
+            {
+              "id": "ce831c48-d75f-4022-b7a3-cb84ec5c4395",
+              "name": "maxRequestsPerRun",
+              "value": 5,
+              "type": "number"
+            },
+            {
+              "id": "79a6cbc7-1b86-472b-a84a-f699ad591b50",
+              "name": "requireKeywords",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "36f13071-3cf3-4162-95d7-2040d51704b9",
+              "name": "requireFullBrief",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "8dcbc9ff-e2d1-4209-9acf-1a71e711aa4e",
+              "name": "discordWebhookUrl",
+              "value": "https://discord.com/api/webhooks/REPLACE/ME",
+              "type": "string"
+            },
+            {
+              "id": "09ecbbeb-11b9-4301-9eb6-b10abd3f55bc",
+              "name": "approvalWebhookUrl",
+              "value": "https://YOUR-N8N-HOST/webhook/blog-approval",
+              "type": "string"
+            },
+            {
+              "id": "5b25dedd-9ad0-438a-8516-a9ce4e3175d0",
+              "name": "approvalSecret",
+              "value": "CHANGE_ME_to_a_long_random_string",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ecbfb13c-c242-473e-abba-39e41dcf761e",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -180,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Config').first().json.sheetId }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $('Config').first().json.sheetName }}"
+        },
+        "options": {}
+      },
+      "id": "37da4a85-b6fb-41e0-a3cd-2569e466dbfb",
+      "name": "Read Sheet Rows",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        40,
+        300
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_GOOGLE_CRED",
+          "name": "Google Service Account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $('Config').first().json;\nconst rows = $input.all().map((i) => i.json);\n// Rows this run may pick up: new, retries, and runs that were interrupted before the WordPress draft existed.\nconst OPEN = new Set(['', 'NEW', 'RETRY', 'RETRY_REQUIRED', 'READY', 'PROCESSING', 'CONTENT_GENERATED']);\nconst fnv = (s) => { let h = 0x811c9dc5; for (const ch of s) { h ^= ch.codePointAt(0); h = Math.imul(h, 0x01000193) >>> 0; } return h.toString(16).padStart(8, '0'); };\nconst norm = (s) => String(s ?? '').toLowerCase().replace(/\\s+/g, ' ').trim();\nconst newId = () => 'req_' + Array.from({ length: 12 }, () => Math.floor(Math.random() * 16).toString(16)).join('');\nconst firstSeen = new Map();\nconst out = [];\nlet picked = 0;\nfor (const r of rows) {\n  const topic = String(r['Blog Title / Topic'] ?? '').trim();\n  const keywords = String(r['Keywords'] ?? '').split(',').map((k) => k.trim()).filter(Boolean);\n  if (!topic && !keywords.length) continue;                      // empty row\n  const audience = String(r['Audience'] ?? '').trim();\n  const tone = String(r['Tone'] ?? '').trim();\n  const website = String(r['Website'] ?? '').trim() || cfg.wpSiteUrl;\n  const fp = fnv([topic, audience, tone, keywords.join(','), website].map(norm).join('|'));\n  const dupOf = firstSeen.get(fp);\n  if (dupOf === undefined) firstSeen.set(fp, r.row_number);\n  const status = String(r['Status'] ?? '').trim().toUpperCase();\n  if (!OPEN.has(status)) continue;\n  const errors = [];\n  if (!/^https?:\\/\\/[^\\s/$.?#][^\\s]*$/i.test(website)) errors.push('Website must be a full http(s) URL.');\n  if (topic.length > 200) errors.push('Topic is longer than 200 characters.');\n  if (cfg.requireKeywords && !keywords.length) errors.push('Keywords are required.');\n  if (cfg.requireFullBrief && (!audience || !tone)) errors.push('Audience and Tone are required.');\n  if (dupOf !== undefined) errors.push(`Same brief as row ${dupOf}; the same article is never generated twice.`);\n  const attempts = status === 'RETRY' ? 1 : (parseInt(r['Attempts'], 10) || 0) + 1;\n  if (attempts > cfg.maxAttempts) errors.push(`Gave up after ${cfg.maxAttempts} attempts. Type RETRY in Status to try again.`);\n  if (!errors.length) { if (picked >= cfg.maxRequestsPerRun) continue; picked++; }\n  out.push({ json: {\n    row: r.row_number, valid: !errors.length, error: errors.join(' '),\n    request_id: String(r['Request ID'] ?? '').trim() || newId(), attempts,\n    topic: topic || keywords.join(', '), audience, tone, keywords, website,\n    source_url: String(r['Source Social Post URL'] ?? '').trim(),\n  } });\n}\nreturn out;\n"
+      },
+      "id": "e58247d6-1ff7-43fa-8988-142a7ed3acf6",
+      "name": "Select & Validate Rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "9144a77f-1df7-4395-9f28-ac0d8c81c8ba",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1ce4179d-21df-4cfe-9b6b-ea9d0cb318d7",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return $input.all().map((i) => ({ json: {\n  row_number: i.json.row, 'Status': 'FAILED', 'Error / Note': i.json.error,\n  'Request ID': i.json.request_id, 'Last Updated (UTC)': new Date().toISOString(),\n} }));\n"
+      },
+      "id": "cde8507c-1233-4ba1-9445-aeb987c01b94",
+      "name": "Invalid Row Fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Config').first().json.sheetId }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $('Config').first().json.sheetName }}"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "row_number"
+          ],
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "id": "4b680962-ffbe-4f1a-b3a5-fc16242b433d",
+      "name": "Mark Row Failed",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        920,
+        500
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_GOOGLE_CRED",
+          "name": "Google Service Account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "7259c049-6071-46ca-8423-9ac4efa3a405",
+      "name": "Loop Over Rows",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        700,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const r = $input.first().json;\nreturn [{ json: {\n  row_number: r.row, 'Status': 'PROCESSING', 'Request ID': r.request_id, 'Attempts': String(r.attempts),\n  'Last Execution ID': $execution.id, 'Error / Note': '', 'Last Updated (UTC)': new Date().toISOString(),\n} }];\n"
+      },
+      "id": "f5285fc8-e978-4e3c-99b2-4897b6729e89",
+      "name": "Processing Fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        920,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Config').first().json.sheetId }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $('Config').first().json.sheetName }}"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "row_number"
+          ],
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "id": "79fab7d6-cf6d-4b1e-bd8b-e8986ae64fc5",
+      "name": "Mark Processing",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1140,
+        300
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_GOOGLE_CRED",
+          "name": "Google Service Account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $('Config').first().json.wpSiteUrl.replace(/\\/$/, '') }}/wp-json/wp/v2/posts",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "search",
+              "value": "={{ ($('Loop Over Rows').first().json.keywords[0] || $('Loop Over Rows').first().json.topic).slice(0, 80) }}"
+            },
+            {
+              "name": "per_page",
+              "value": "8"
+            },
+            {
+              "name": "_fields",
+              "value": "id,title,link"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "0064378b-d3de-4628-80cd-52c8f3d828ba",
+      "name": "WP Related Posts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1360,
+        300
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst row = $('Loop Over Rows').first().json;\nconst topicWords = new Set((row.topic + ' ' + row.keywords.join(' ')).toLowerCase().match(/[a-z0-9]{4,}/g) || []);\nconst related = $input.all().map((i) => i.json).filter((p) => p && p.link && p.title)\n  .map((p) => ({ title: String(p.title.rendered ?? p.title).replace(/<[^>]+>/g, '').trim(), url: p.link }))\n  .filter((p) => (p.title.toLowerCase().match(/[a-z0-9]{4,}/g) || []).some((w) => topicWords.has(w)))\n  .slice(0, 8);\nconst state = { ...row, related, revisions: 0, history: [] };\nconst system = `You plan SEO blog posts. Fix ONE search intent (how-to, comparison, informational, commercial or opinion), the focus keyword (the 2-4 word phrase a reader would type into Google), a longer long-tail keyword with the same intent, the most likely audience and a fitting tone when they are missing, an honest angle, 4-7 H2 sections with H3s, and whether an FAQ helps.\nReturn ONLY a JSON object: {\"search_intent\": \"\", \"focus_keyword\": \"\", \"long_tail_keyword\": \"\", \"audience\": \"\", \"tone\": \"\", \"angle\": \"\", \"sections\": [{\"h2\": \"\", \"h3\": [\"\"]}], \"faq\": true}`;\nconst user = `Topic: ${row.topic}\nAudience: ${row.audience || '(choose)'}\nTone: ${row.tone || '(choose)'}\nKeywords: ${row.keywords.join(', ') || '(choose)'}\nWebsite: ${row.website}\n${row.source_url ? 'Source social post: ' + row.source_url : ''}`;\nreturn [{ json: { state, body: {\n  model: cfg.model, temperature: 0.45, max_tokens: 2000, response_format: { type: 'json_object' },\n  reasoning: { enabled: false },\n  messages: [{ role: 'system', content: system }, { role: 'user', content: user }],\n} } }];\n"
+      },
+      "id": "a78b8c1c-8fd9-43a5-a286-74169fccc661",
+      "name": "Build Outline Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1580,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "b3f9f544-94c3-400a-a0a8-cded2356ca54",
+      "name": "LLM: Outline",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1800,
+        300
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_OPENROUTER_CRED",
+          "name": "OpenRouter API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($('Build Outline Request').first().json.state);\nlet plan = null;\ntry { plan = parseJson(reply($json)); } catch (e) { plan = null; }   // a failed outline never fails the article\nstate.plan = plan;\nstate.focus_keyword = state.keywords[0] || plan?.focus_keyword || state.topic;\nstate.long_tail_keyword = plan?.long_tail_keyword || state.keywords[1] || state.focus_keyword;\nstate.audience = state.audience || plan?.audience || 'readers new to the topic';\nstate.tone = state.tone || plan?.tone || 'friendly and practical';\nstate.search_intent = plan?.search_intent || 'informational';\nconst outline = (plan?.sections || []).map((s) => `- ${s.h2}` + (s.h3?.length ? `\\n  - ${s.h3.join('\\n  - ')}` : '')).join('\\n');\nconst links = state.related.map((r) => `- ${r.title}: ${r.url}`).join('\\n') || '(no related posts: use 1-2 trustworthy external sources)';\nconst system = `You are an experienced practitioner writing a blog post for a professional blog.\n\nVOICE (the reader must never feel this was written by a machine):\n- Write like a knowledgeable person explaining the topic to a reader they respect. Take an honest point of view, including trade-offs and when NOT to do something.\n- Talk to the reader directly (\"you\", \"your team\"). Use contractions (it's, don't, you'll).\n- Vary rhythm hard: in most paragraphs mix one short plain sentence (5-9 words) with a longer one (22-35 words) joined by because, so, although or unless. Never three sentences of similar length in a row.\n- Pick the less obvious plain word: concrete verbs and everyday phrases (\"eats into\", \"on paper\", \"a rough rule\") over textbook wording (\"X is the Y that Z\", \"It is important to\", \"This means that\").\n- An occasional first-person opinion is welcome (\"I'd start with...\"), at most once per section; never invent something you did, saw or measured.\n- Prefer concrete over abstract: name tools, settings and numbers you can stand behind. Never invent studies, statistics, quotes or case-study results.\n- No anecdotes, no \"imagine/picture this\" scenes, no dramatic build-up. Plain words over impressive ones.\n- SEO must be invisible: the keyword appears where a person would naturally say it.\n- Never use: in today's world, delve into, it's worth noting, it's important to note, game-changer, unlock the power, tapestry, a testament to, navigate the complexities, plays a crucial role, in conclusion, cutting-edge, elevate your, crucial, leverage, robust, comprehensive, seamlessly, ultimately, furthermore, moreover, additionally.\nAVOID AI CADENCE:\n- No \"X, not Y\" or \"It's not X. It's Y.\" contrasts. No label-colon reveals (\"The catch:\"), no \"Here's the thing\".\n- No runs of fragments, no one-line slogans closing a paragraph, no groups of three by habit.\n- Don't open sentences with \"That gap\", \"This shift\" and similar back-references. No \", which means ...\" tails.\n- No signposting (\"The table below compares...\", \"In this article...\"), no \"First, ... Second, ... Third, ...\" in prose.\n- Never use an em dash or en dash. Vary how sentences start (time, condition and reason openers).\n\nBLOG STRUCTURE:\n- Intro: 2-3 short paragraphs (under 90 words total) that name the reader's problem and give the most useful answer straight away. Never write a sentence about the post itself.\n- Right after the intro: <p><strong>Key takeaways</strong></p> then a <ul> of 3-5 takeaways, each with a concrete number, threshold or action.\n- Each <h2> section starts with a 1-2 sentence direct answer, then detail. Use <h3> for sub-points.\n- At least 3 lists in total (<ol> for steps, <ul> otherwise). At most two \"Label: explanation\" items in the whole article.\n- Paragraphs: 1-3 sentences, under 70 words. Bold a key phrase at most once per paragraph.\n- Use a <table> with a header row where a comparison helps.\n- Finish with an <h2> \"Next steps\" holding a short <ol>. Never a summary paragraph, never \"In conclusion\".\n- Optional: <h2>Frequently asked questions</h2> with 2-4 <h3> questions before the final section.\n\nSEO RULES (hard requirements, checked automatically):\n- seo_title: at most 65 characters and 10 words, focus keyword within its first 5 words.\n- meta_description: 70-155 characters, contains the long-tail keyword, reads as a plain sentence.\n- Focus keyword in the first 100 words and in the last 50 words; density 0.5%-2.5%; at least 5 natural variations.\n- At least 2 <h2> headings; keyword in at least one heading.\n- Links: 2-5 internal links ONLY to the related posts listed (exact URLs), 1-2 external links to trustworthy sources (official docs, standards bodies). At least 3 contextual links in total when possible. Descriptive anchors, never \"click here\". At most 2 links per paragraph.\n- HTML only: <h2>, <h3>, <p>, <ul>, <ol>, <li>, <strong>, <em>, <a>, <table>, <thead>, <tbody>, <tr>, <th>, <td>, <code>, <blockquote>. No <h1>, no inline styles, no scripts.\n\nReturn ONLY a JSON object with these keys: \"blog_title\", \"seo_title\", \"meta_description\", \"slug\", \"blog_html\", \"lsi_keywords\" (array of 5-8 related phrases), \"image_alt\" (a plain description of a featured image scene, under 125 characters), \"image_caption\".`;\nconst user = `Topic: ${state.topic}\nAudience: ${state.audience}\nTone: ${state.tone}\nSearch intent: ${state.search_intent} (hold to it)\nFocus keyword: ${state.focus_keyword}\nLong-tail keyword: ${state.long_tail_keyword}\nAngle: ${plan?.angle || '(your honest recommendation)'}\nOutline:\n${outline || '(plan your own 4-7 H2 sections)'}\nRelated posts you may link to (internal links must use exactly these URLs):\n${links}\nMinimum length: ${cfg.minWords} words of body text.`;\nconst body = {\n  model: cfg.model, temperature: cfg.blogTemperature, max_tokens: 8192, response_format: { type: 'json_object' },\n  reasoning: { enabled: false },\n  messages: [{ role: 'system', content: system }, { role: 'user', content: user }],\n};\nif (cfg.blogFrequencyPenalty > 0) body.frequency_penalty = cfg.blogFrequencyPenalty;\nreturn [{ json: { state, body } }];\n"
+      },
+      "id": "00dc7061-839f-476a-8fed-527b4d2a46bf",
+      "name": "Build Draft Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2020,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "9977e96b-920b-4a67-8801-61ab5ca46e59",
+      "name": "LLM: Draft",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2240,
+        300
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_OPENROUTER_CRED",
+          "name": "OpenRouter API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst STOP = new Set('a an and are as at be but by can do does for from how i in into is it its of on or our should so than that the their them then there these this those to too vs was we what when where which who why will with you your'.split(' '));\nconst slugify = (text) => {\n  const words = String(text).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().match(/[a-z0-9]+/g) || [];\n  const out = [];\n  for (const w of words) { if (!STOP.has(w) && !out.includes(w)) out.push(w); if (out.length >= 8) break; }\n  const base = cfg.wpSiteUrl.replace(/\\/$/, '') + '/';\n  while (out.length > 1 && (base + out.join('-') + '/').length > 115) out.pop();\n  return out.join('-') || 'post';\n};\nconst trimTo = (text, max) => {\n  text = String(text ?? '').replace(/\\s+/g, ' ').trim();\n  if (text.length <= max) return text;\n  const cut = text.slice(0, max);\n  const end = cut.lastIndexOf('. ');\n  if (end > max * 0.6) return cut.slice(0, end + 1);\n  return cut.slice(0, cut.lastIndexOf(' ')).replace(/[,;:\\-]+$/, '');\n};\nconst CONTRACTIONS = [['do not', \"don't\"], ['does not', \"doesn't\"], ['did not', \"didn't\"], ['is not', \"isn't\"],\n  ['are not', \"aren't\"], ['was not', \"wasn't\"], ['cannot', \"can't\"], ['will not', \"won't\"], ['would not', \"wouldn't\"],\n  ['should not', \"shouldn't\"], ['could not', \"couldn't\"], ['have not', \"haven't\"], ['you are', \"you're\"],\n  ['you will', \"you'll\"], ['it is', \"it's\"], ['that is', \"that's\"], ['there is', \"there's\"], ['they are', \"they're\"]];\nconst contract = (text) => {\n  for (const [l, s] of CONTRACTIONS) {\n    text = text.replace(new RegExp('\\\\b' + l + '\\\\b(?=\\\\s+[A-Za-z0-9(])', 'gi'),\n      (m) => (m[0] === m[0].toUpperCase() ? s[0].toUpperCase() + s.slice(1) : s));\n  }\n  return text;\n};\nconst contractHtml = (html) => html.replace(/(<(p|li)\\b[^>]*>)([\\s\\S]*?)(<\\/\\2>)/gi, (f, open, tag, inner, close) => {\n  let inCode = false;\n  const pieces = inner.split(/(<[^>]+>)/).map((p) => {\n    if (p.startsWith('<')) { const low = p.toLowerCase(); if (low.startsWith('<code')) inCode = true; if (low.startsWith('</code')) inCode = false; return p; }\n    return inCode ? p : contract(p);\n  });\n  return open + pieces.join('') + close;\n});\nconst optimise = (draft, state) => {\n  const host = new URL(cfg.wpSiteUrl).host.replace(/^www\\./, '');\n  const related = new Set(state.related.map((r) => r.url.replace(/\\/$/, '')));\n  let html = String(draft.blog_html || '').replace(/\\s*[—–]\\s*/g, ', ');\n  html = html.replace(/<a\\b[^>]*href=\"([^\"]*)\"[^>]*>([\\s\\S]*?)<\\/a>/gi, (full, href, text) => {\n    let u; try { u = new URL(href, cfg.wpSiteUrl); } catch (e) { return text; }\n    if (!/^https?:$/.test(u.protocol)) return text;\n    const own = u.host.replace(/^www\\./, '') === host;\n    return own && !related.has(u.href.replace(/\\/$/, '')) ? text : full;   // never keep invented internal links\n  });\n  html = contractHtml(html);\n  const noDash = (s) => String(s ?? '').replace(/\\s*[—–]\\s*/g, ', ');\n  return {\n    blog_title: noDash(draft.blog_title || state.topic).trim(),\n    seo_title: trimTo(noDash(draft.seo_title || draft.blog_title || state.topic), 65),\n    meta_description: trimTo(noDash(draft.meta_description), 155),\n    slug: slugify(draft.slug || state.focus_keyword || draft.blog_title || state.topic),\n    blog_html: html,\n    lsi_keywords: Array.isArray(draft.lsi_keywords) ? draft.lsi_keywords.slice(0, 10) : [],\n    image_alt: trimTo(noDash(draft.image_alt || draft.blog_title), 125),\n    image_caption: trimTo(noDash(draft.image_caption), 200),\n  };\n};\n\nconst state = clone($('Build Draft Request').first().json.state);\nconst draft = parseJson(reply($json));     // invalid JSON fails the run; the row is resumed next run\nif (!draft.blog_html) throw new Error('Draft has no blog_html');\nstate.pkg = optimise(draft, state);\nreturn [{ json: { state } }];\n"
+      },
+      "id": "962d9b2f-cbbf-4d94-a473-51b7dc172337",
+      "name": "SEO Optimise",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2460,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($input.first().json.state);\nconst P_RE = /(<(p|li)\\b[^>]*>)([\\s\\S]*?)(<\\/\\2>)/gi;\nconst INLINE_RE = /<(a|strong|em|b|i|code)\\b[^>]*>[\\s\\S]*?<\\/\\1>/gi;\nconst decode = (s) => s.replace(/&nbsp;/g, ' ').replace(/&#8217;|&rsquo;/g, '’').replace(/&quot;/g, '\"').replace(/&#0?39;/g, \"'\")\n  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');\nconst candidates = [];\nfor (const m of state.pkg.blog_html.matchAll(P_RE)) {\n  const isItem = m[2].toLowerCase() === 'li';\n  const kept = [];\n  const tok = m[3].replace(INLINE_RE, (x) => { kept.push(x); return `[L${kept.length}]`; });\n  if (tok.includes('<')) continue;                  // other markup inside: leave it alone\n  const text = decode(tok).trim();\n  if (wordsOf(text).length < (isItem ? 9 : 18)) continue;\n  candidates.push({ id: m.index, kind: isItem ? 'list item' : 'paragraph', text, kept });\n  if (candidates.length >= cfg.humanizerBatch) break;\n}\nconst items = candidates.map((c) => ({ id: c.id, kind: c.kind, paragraph: c.text }));\nconst user = `Focus keyword (keep the phrase word for word): ${state.focus_keyword}\n\nRewrite each item below following the rules.\n\n${JSON.stringify(items)}`;\nreturn [{ json: { state, candidates, body: {\n  model: cfg.humanizerModel || cfg.model, temperature: cfg.humanizerTemperature, top_p: 0.95, max_tokens: 16000,\n  response_format: { type: 'json_object' }, reasoning: { enabled: false },\n  messages: [{ role: 'system', content: \"Rewrite each item of a blog post so it reads like an experienced practitioner wrote it.\\nYou receive numbered paragraphs and list items (headings, tables and images are kept out). Rewrite each one in place.\\n1. Mix sentence lengths sharply: one short sentence (4-9 words) stating a fact or instruction and one longer sentence (22-35 words) carrying a reason or condition when the paragraph has enough content. Never three sentences of similar length in a row.\\n2. Choose the less predictable but still plain wording: concrete verbs, everyday phrases (\\\"eats into\\\", \\\"on paper\\\", \\\"a rough rule\\\"), specific nouns. Rephrase textbook lines such as \\\"X is the Y that Z\\\", \\\"This means that\\\", \\\"It is important to\\\", \\\"can help you\\\".\\n3. Reorder ideas: open with the reader's situation, a condition, a consequence or a number rather than a definition.\\n4. Sound like one experienced person talking to the reader (\\\"you\\\"). At most one first-person opinion per paragraph, only in some paragraphs; never invent something you did, saw or measured.\\n5. In some paragraphs (not all) add a short aside in parentheses or a direct question to the reader.\\n6. Items of kind \\\"list item\\\" stay short (one or two sentences) and sibling items start and run differently from each other.\\n7. You see the whole article at once: start and pace each paragraph differently from its neighbours.\\nHard rules:\\n- Keep the meaning, every fact and every number exactly (no new figures, names, studies or claims).\\n- Keep each link token such as [L1] exactly once, unchanged.\\n- Keep the focus keyword phrase word for word as often as the original uses it.\\n- Keep roughly the same length (within about 20%). Use contractions. Never use an em dash or en dash.\\n- Never use: crucial, essential, significant, leverage, robust, comprehensive, navigate, landscape, journey, empower, streamline, ensure, foster, delve, various, numerous, additionally, furthermore, moreover, overall, ultimately, quietly, seamlessly, \\\"plays a role\\\", \\\"it's worth noting\\\", \\\"when it comes to\\\", \\\"in today's\\\", \\\"in conclusion\\\".\\n- No \\\"X, not Y\\\" contrasts, no slogans, no groups of three, no \\\"Here's the thing\\\", no label-colon reveals, no \\\"Picture/Imagine\\\", no summary of the post.\\nReturn ONLY a JSON object: {\\\"rewrites\\\": [{\\\"id\\\": 0, \\\"rewrite\\\": \\\"...\\\"}]} with one rewrite per id.\" }, { role: 'user', content: user }],\n} } }];\n"
+      },
+      "id": "722bec35-6adc-4cce-89c6-3176e5cc271c",
+      "name": "Build Humanize Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "3d877f05-f145-48f0-8950-e000b6d55245",
+      "name": "LLM: Humanize",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2900,
+        300
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_OPENROUTER_CRED",
+          "name": "OpenRouter API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst prep = $('Build Humanize Request').first().json;\nconst state = clone(prep.state);\nlet byId = {};\ntry {\n  for (const r of parseJson(reply($json)).rewrites || []) byId[r.id] = String(r.rewrite ?? '').replace(/\\s+/g, ' ').trim();\n} catch (e) { byId = {}; }                 // failed call or bad JSON: keep the drafted text\nconst BANNED = /\\b(?:crucial|essential|significant(?:ly)?|leverag\\w*|robust|comprehensive|navigat\\w*|landscape|journey|empower\\w*|streamlin\\w*|unlock\\w*|ensur\\w*|foster\\w*|delve\\w*|various|numerous|additionally|furthermore|moreover|overall|ultimately|quietly|seamlessly|plays? a (?:key |vital |crucial )?role|it'?s worth noting|when it comes to|in today'?s)\\b/gi;\nconst nums = (t) => [...new Set(t.match(/\\d+(?:[.,]\\d+)*/g) || [])].sort().join('|');\nconst count = (t, re) => (t.match(re) || []).length;\nconst cv = (t) => {\n  const lens = t.split(/(?<=[.!?])[\"')\\]]*\\s+/).map((s) => wordsOf(s).length).filter((n) => n >= 2);\n  if (lens.length < 3) return 1;\n  const mean = lens.reduce((a, b) => a + b, 0) / lens.length;\n  return mean ? Math.sqrt(lens.reduce((a, b) => a + (b - mean) ** 2, 0) / lens.length) / mean : 1;\n};\nconst kw = state.focus_keyword.toLowerCase();\nconst ok = (orig, neu, nTokens) => {\n  if (!neu || /[<>]/.test(neu)) return false;\n  const toks = (neu.match(/\\[L(\\d+)\\]/g) || []).map((x) => x.slice(2, -1)).sort().join(',');\n  if (toks !== Array.from({ length: nTokens }, (_, i) => String(i + 1)).sort().join(',')) return false;\n  const a = wordsOf(orig).length, b = wordsOf(neu).length;\n  if (b < 0.7 * a || b > 1.45 * a + 4) return false;\n  if (nums(orig) !== nums(neu)) return false;                                  // every figure kept, none invented\n  if (kw && neu.toLowerCase().split(kw).length < orig.toLowerCase().split(kw).length) return false;\n  if (count(neu, BANNED) > count(orig, BANNED)) return false;\n  if (/[—–]/.test(neu)) return false;\n  const c = cv(neu);\n  return !(c < Math.min(cv(orig), cfg.minSentenceCv));                          // never flatter rhythm\n};\nconst esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst accepted = {};\nfor (const c of prep.candidates) {\n  const neu = byId[c.id];\n  if (neu && ok(c.text, neu, c.kept.length)) accepted[c.id] = esc(neu).replace(/\\[L(\\d+)\\]/g, (_, n) => c.kept[Number(n) - 1]);\n}\nstate.pkg.blog_html = state.pkg.blog_html.replace(/(<(p|li)\\b[^>]*>)([\\s\\S]*?)(<\\/\\2>)/gi,\n  (full, open, tag, inner, close, offset) => (accepted[offset] !== undefined ? open + accepted[offset] + close : full));\nstate.humanized = Object.keys(accepted).length;\nreturn [{ json: { state } }];\n"
+      },
+      "id": "fb1a12a4-ac56-4678-98d6-84a168b12f18",
+      "name": "Apply Rewrites",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3120,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($input.first().json.state);\nconst p = state.pkg;\nconst text = p.blog_html.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();\nconst words = wordsOf(text);\nconst low = text.toLowerCase();\nconst kw = state.focus_keyword.toLowerCase();\nconst kwCount = kw ? low.split(kw).length - 1 : 0;\nconst density = words.length ? (kwCount * wordsOf(kw).length) / words.length : 0;\nconst links = [...p.blog_html.matchAll(/<a\\b[^>]*href=\"([^\"]*)\"/gi)].map((m) => m[1]);\nconst host = new URL(cfg.wpSiteUrl).host.replace(/^www\\./, '');\nconst internal = links.filter((h) => { try { return new URL(h, cfg.wpSiteUrl).host.replace(/^www\\./, '') === host; } catch (e) { return false; } }).length;\nconst required = Math.min(3, state.related.length + 1);\nconst STOCK = [\"in today's\", 'delve into', \"it's worth noting\", 'it is important to note', \"it's important to note\", 'game-changer', 'unlock the', 'tapestry', 'a testament to', 'navigate the complexities', 'plays a crucial role', 'in conclusion', 'cutting-edge', 'look no further', 'at the end of the day', 'embark on'];\nconst stock = STOCK.filter((s) => low.includes(s));\nconst sentLens = text.split(/(?<=[.!?])[\"')\\]]*\\s+/).map((s) => wordsOf(s).length).filter((n) => n >= 2);\nconst mean = sentLens.reduce((a, b) => a + b, 0) / (sentLens.length || 1);\nconst sentenceCv = sentLens.length < 3 ? 1 : Math.sqrt(sentLens.reduce((a, b) => a + (b - mean) ** 2, 0) / sentLens.length) / mean;\nconst checks = [\n  ['SEO title within 65 characters', p.seo_title.length <= 65],\n  ['Focus keyword in SEO title', p.seo_title.toLowerCase().includes(kw)],\n  ['Meta description 70-155 characters', p.meta_description.length >= 70 && p.meta_description.length <= 155],\n  ['Focus keyword in first 100 words', words.slice(0, 100).join(' ').toLowerCase().includes(kw)],\n  ['Keyword density 0.5%-2.5%', density >= 0.005 && density <= 0.025],\n  ['At least 2 H2 headings', (p.blog_html.match(/<h2\\b/gi) || []).length >= 2],\n  [`At least ${required} contextual links`, links.length >= required],\n  ['Key takeaways near the top', /key takeaways/i.test(p.blog_html.slice(0, Math.max(1500, p.blog_html.length / 4)))],\n  ['At least 3 lists', (p.blog_html.match(/<(ul|ol)\\b/gi) || []).length >= 3],\n  [`At least ${cfg.minWords} words`, words.length >= cfg.minWords],\n  ['No em or en dashes', !/[—–]/.test(text)],\n];\nstate.auto = {\n  words: words.length, density: Math.round(density * 10000) / 100, internal_links: internal, links: links.length,\n  stock_phrases: stock, sentence_cv: Math.round(sentenceCv * 100) / 100,\n  checklist: checks.map(([name, pass]) => `${pass ? 'PASS' : 'FAIL'} · ${name}`),\n  seo_fails: checks.filter(([, pass]) => !pass).map(([name]) => name),\n};\nconst system = `You are a strict senior editor scoring a blog post before publication. Score each criterion 0-100:\nrelevance (answers the topic and search intent), accuracy (no invented facts, studies or numbers; honest claims), tone (fits the audience and requested tone), readability (plain words, short paragraphs, scannable), structure (intro, key takeaways, answer-first sections, lists, next steps), human_voice (reads like a real practitioner; no AI cadence, slogans, filler or stock phrases), originality (useful specifics, not generic advice), seo_naturalness (keywords read naturally).\nList the concrete issues a reviser should fix (quote the sentence when you can).\nReturn ONLY a JSON object: {\"scores\": {\"relevance\": 0, \"accuracy\": 0, \"tone\": 0, \"readability\": 0, \"structure\": 0, \"human_voice\": 0, \"originality\": 0, \"seo_naturalness\": 0}, \"issues\": [\"\"]}`;\nconst user = `Topic: ${state.topic}\nAudience: ${state.audience}\nTone: ${state.tone}\nSearch intent: ${state.search_intent}\nFocus keyword: ${state.focus_keyword}\nSEO title: ${p.seo_title}\nMeta description: ${p.meta_description}\n\nArticle HTML:\n${p.blog_html}`;\nreturn [{ json: { state, body: {\n  model: cfg.judgeModel || cfg.model, temperature: 0.1, max_tokens: 3000, response_format: { type: 'json_object' },\n  reasoning: { enabled: false },\n  messages: [{ role: 'system', content: system }, { role: 'user', content: user }],\n} } }];\n"
+      },
+      "id": "2f79c98d-41da-4fee-8ded-6763230a7f7f",
+      "name": "Build Judge Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3340,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "50a7157f-ce24-4eb0-a191-06a1dfd7a48e",
+      "name": "LLM: Quality Judge",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3560,
+        300
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_OPENROUTER_CRED",
+          "name": "OpenRouter API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($('Build Judge Request').first().json.state);\nlet judge = null;\ntry { judge = parseJson(reply($json)); } catch (e) { judge = null; }\nconst scores = judge?.scores || {};\nconst vals = Object.values(scores).map(Number).filter((n) => !Number.isNaN(n));\nconst judgeOk = vals.length >= 5;\nconst auto = state.auto;\nconst seoScore = Math.max(0, 100 - 12 * auto.seo_fails.length);\nconst voiceAuto = Math.max(0, (auto.sentence_cv >= 0.45 ? 100 : auto.sentence_cv >= 0.35 ? 75 : 50) - 10 * auto.stock_phrases.length);\nconst judgeAvg = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;\nconst overall = Math.round(judgeOk ? 0.8 * judgeAvg + 0.1 * seoScore + 0.1 * voiceAuto : 0.5 * seoScore + 0.5 * voiceAuto);\nconst reasons = [];\nif (!judgeOk) reasons.push('AI judge unavailable; relevance, tone and accuracy were not assessed.');\nif (overall < cfg.qualityThreshold) reasons.push(`Overall score ${overall} is below the ${cfg.qualityThreshold} threshold.`);\nfor (const [k, v] of Object.entries(scores)) if (Number(v) < cfg.criterionFloor) reasons.push(`Blog · ${k} scored ${v} (minimum ${cfg.criterionFloor}).`);\nif (auto.sentence_cv < 0.35) reasons.push(`Sentences are evenly paced (length variation ${auto.sentence_cv}; human prose is ~0.45+).`);\nif (auto.seo_fails.length) reasons.push('SEO standard not met: ' + auto.seo_fails.join(', ') + '.');\nconst attempt = { attempt: state.revisions, overall, reasons, scores, humanized: state.humanized || 0 };\nconst better = !state.best || overall > state.best.overall || (overall === state.best.overall && reasons.length < state.best.reasons.length);\nif (better) state.best = { pkg: clone(state.pkg), overall, reasons, scores, issues: judge?.issues || [], checklist: auto.checklist, judgeOk };\nelse attempt.note = 'scored lower; discarded';\nstate.history.push(attempt);\nstate.pkg = clone(state.best.pkg);                 // always continue from the best version\nstate.passed = state.best.reasons.length === 0;\nstate.canRevise = !state.passed && state.best.judgeOk && state.revisions < cfg.maxRevisions;\nreturn [{ json: { state, canRevise: state.canRevise } }];\n"
+      },
+      "id": "29736a7b-913c-4f50-8fd0-d5f980ca3d50",
+      "name": "Score Quality",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3780,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0986a31e-6b19-41af-b6f0-9e3548531d02",
+              "leftValue": "={{ $json.canRevise }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "77de40b6-1e3b-41f6-a293-8f0b77a275e0",
+      "name": "Revise?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4000,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($input.first().json.state);\nconst b = state.best;\nconst system = `You revise a blog post so it passes an editorial quality gate. Fix every listed problem and keep everything that already works: same topic, same focus keyword, same search intent, same facts, same links. Do not invent studies, numbers or quotes.\n\nVOICE (the reader must never feel this was written by a machine):\n- Write like a knowledgeable person explaining the topic to a reader they respect. Take an honest point of view, including trade-offs and when NOT to do something.\n- Talk to the reader directly (\"you\", \"your team\"). Use contractions (it's, don't, you'll).\n- Vary rhythm hard: in most paragraphs mix one short plain sentence (5-9 words) with a longer one (22-35 words) joined by because, so, although or unless. Never three sentences of similar length in a row.\n- Pick the less obvious plain word: concrete verbs and everyday phrases (\"eats into\", \"on paper\", \"a rough rule\") over textbook wording (\"X is the Y that Z\", \"It is important to\", \"This means that\").\n- An occasional first-person opinion is welcome (\"I'd start with...\"), at most once per section; never invent something you did, saw or measured.\n- Prefer concrete over abstract: name tools, settings and numbers you can stand behind. Never invent studies, statistics, quotes or case-study results.\n- No anecdotes, no \"imagine/picture this\" scenes, no dramatic build-up. Plain words over impressive ones.\n- SEO must be invisible: the keyword appears where a person would naturally say it.\n- Never use: in today's world, delve into, it's worth noting, it's important to note, game-changer, unlock the power, tapestry, a testament to, navigate the complexities, plays a crucial role, in conclusion, cutting-edge, elevate your, crucial, leverage, robust, comprehensive, seamlessly, ultimately, furthermore, moreover, additionally.\nAVOID AI CADENCE:\n- No \"X, not Y\" or \"It's not X. It's Y.\" contrasts. No label-colon reveals (\"The catch:\"), no \"Here's the thing\".\n- No runs of fragments, no one-line slogans closing a paragraph, no groups of three by habit.\n- Don't open sentences with \"That gap\", \"This shift\" and similar back-references. No \", which means ...\" tails.\n- No signposting (\"The table below compares...\", \"In this article...\"), no \"First, ... Second, ... Third, ...\" in prose.\n- Never use an em dash or en dash. Vary how sentences start (time, condition and reason openers).\n\nBLOG STRUCTURE:\n- Intro: 2-3 short paragraphs (under 90 words total) that name the reader's problem and give the most useful answer straight away. Never write a sentence about the post itself.\n- Right after the intro: <p><strong>Key takeaways</strong></p> then a <ul> of 3-5 takeaways, each with a concrete number, threshold or action.\n- Each <h2> section starts with a 1-2 sentence direct answer, then detail. Use <h3> for sub-points.\n- At least 3 lists in total (<ol> for steps, <ul> otherwise). At most two \"Label: explanation\" items in the whole article.\n- Paragraphs: 1-3 sentences, under 70 words. Bold a key phrase at most once per paragraph.\n- Use a <table> with a header row where a comparison helps.\n- Finish with an <h2> \"Next steps\" holding a short <ol>. Never a summary paragraph, never \"In conclusion\".\n- Optional: <h2>Frequently asked questions</h2> with 2-4 <h3> questions before the final section.\n\nSEO RULES (hard requirements, checked automatically):\n- seo_title: at most 65 characters and 10 words, focus keyword within its first 5 words.\n- meta_description: 70-155 characters, contains the long-tail keyword, reads as a plain sentence.\n- Focus keyword in the first 100 words and in the last 50 words; density 0.5%-2.5%; at least 5 natural variations.\n- At least 2 <h2> headings; keyword in at least one heading.\n- Links: 2-5 internal links ONLY to the related posts listed (exact URLs), 1-2 external links to trustworthy sources (official docs, standards bodies). At least 3 contextual links in total when possible. Descriptive anchors, never \"click here\". At most 2 links per paragraph.\n- HTML only: <h2>, <h3>, <p>, <ul>, <ol>, <li>, <strong>, <em>, <a>, <table>, <thead>, <tbody>, <tr>, <th>, <td>, <code>, <blockquote>. No <h1>, no inline styles, no scripts.\n\nReturn ONLY a JSON object with keys \"blog_title\", \"seo_title\", \"meta_description\", \"slug\", \"blog_html\", \"lsi_keywords\", \"image_alt\", \"image_caption\".`;\nconst user = `Focus keyword: ${state.focus_keyword}\nLong-tail keyword: ${state.long_tail_keyword}\nSearch intent: ${state.search_intent}\nRelated posts (internal links must use exactly these URLs):\n${state.related.map((r) => '- ' + r.title + ': ' + r.url).join('\\n') || '(none)'}\n\nWhy it failed:\n${b.reasons.map((r) => '- ' + r).join('\\n')}\n\nEditor's issues:\n${(b.issues || []).slice(0, 15).map((r) => '- ' + r).join('\\n') || '(none)'}\n\nChecklist:\n${b.checklist.join('\\n')}\n\nCurrent version:\nSEO title: ${b.pkg.seo_title}\nMeta description: ${b.pkg.meta_description}\nBlog title: ${b.pkg.blog_title}\nHTML:\n${b.pkg.blog_html}`;\nreturn [{ json: { state, body: {\n  model: cfg.model, temperature: Math.max(cfg.blogTemperature - 0.1, 0.2), max_tokens: 8192,\n  response_format: { type: 'json_object' }, reasoning: { enabled: false },\n  messages: [{ role: 'system', content: system }, { role: 'user', content: user }],\n} } }];\n"
+      },
+      "id": "e39c1b95-9355-425f-949b-0f09c0419cd6",
+      "name": "Build Revision Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4220,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "5f95347e-ba18-416c-b9ba-f641f91fd9af",
+      "name": "LLM: Revise",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4440,
+        40
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_OPENROUTER_CRED",
+          "name": "OpenRouter API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst STOP = new Set('a an and are as at be but by can do does for from how i in into is it its of on or our should so than that the their them then there these this those to too vs was we what when where which who why will with you your'.split(' '));\nconst slugify = (text) => {\n  const words = String(text).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().match(/[a-z0-9]+/g) || [];\n  const out = [];\n  for (const w of words) { if (!STOP.has(w) && !out.includes(w)) out.push(w); if (out.length >= 8) break; }\n  const base = cfg.wpSiteUrl.replace(/\\/$/, '') + '/';\n  while (out.length > 1 && (base + out.join('-') + '/').length > 115) out.pop();\n  return out.join('-') || 'post';\n};\nconst trimTo = (text, max) => {\n  text = String(text ?? '').replace(/\\s+/g, ' ').trim();\n  if (text.length <= max) return text;\n  const cut = text.slice(0, max);\n  const end = cut.lastIndexOf('. ');\n  if (end > max * 0.6) return cut.slice(0, end + 1);\n  return cut.slice(0, cut.lastIndexOf(' ')).replace(/[,;:\\-]+$/, '');\n};\nconst CONTRACTIONS = [['do not', \"don't\"], ['does not', \"doesn't\"], ['did not', \"didn't\"], ['is not', \"isn't\"],\n  ['are not', \"aren't\"], ['was not', \"wasn't\"], ['cannot', \"can't\"], ['will not', \"won't\"], ['would not', \"wouldn't\"],\n  ['should not', \"shouldn't\"], ['could not', \"couldn't\"], ['have not', \"haven't\"], ['you are', \"you're\"],\n  ['you will', \"you'll\"], ['it is', \"it's\"], ['that is', \"that's\"], ['there is', \"there's\"], ['they are', \"they're\"]];\nconst contract = (text) => {\n  for (const [l, s] of CONTRACTIONS) {\n    text = text.replace(new RegExp('\\\\b' + l + '\\\\b(?=\\\\s+[A-Za-z0-9(])', 'gi'),\n      (m) => (m[0] === m[0].toUpperCase() ? s[0].toUpperCase() + s.slice(1) : s));\n  }\n  return text;\n};\nconst contractHtml = (html) => html.replace(/(<(p|li)\\b[^>]*>)([\\s\\S]*?)(<\\/\\2>)/gi, (f, open, tag, inner, close) => {\n  let inCode = false;\n  const pieces = inner.split(/(<[^>]+>)/).map((p) => {\n    if (p.startsWith('<')) { const low = p.toLowerCase(); if (low.startsWith('<code')) inCode = true; if (low.startsWith('</code')) inCode = false; return p; }\n    return inCode ? p : contract(p);\n  });\n  return open + pieces.join('') + close;\n});\nconst optimise = (draft, state) => {\n  const host = new URL(cfg.wpSiteUrl).host.replace(/^www\\./, '');\n  const related = new Set(state.related.map((r) => r.url.replace(/\\/$/, '')));\n  let html = String(draft.blog_html || '').replace(/\\s*[—–]\\s*/g, ', ');\n  html = html.replace(/<a\\b[^>]*href=\"([^\"]*)\"[^>]*>([\\s\\S]*?)<\\/a>/gi, (full, href, text) => {\n    let u; try { u = new URL(href, cfg.wpSiteUrl); } catch (e) { return text; }\n    if (!/^https?:$/.test(u.protocol)) return text;\n    const own = u.host.replace(/^www\\./, '') === host;\n    return own && !related.has(u.href.replace(/\\/$/, '')) ? text : full;   // never keep invented internal links\n  });\n  html = contractHtml(html);\n  const noDash = (s) => String(s ?? '').replace(/\\s*[—–]\\s*/g, ', ');\n  return {\n    blog_title: noDash(draft.blog_title || state.topic).trim(),\n    seo_title: trimTo(noDash(draft.seo_title || draft.blog_title || state.topic), 65),\n    meta_description: trimTo(noDash(draft.meta_description), 155),\n    slug: slugify(draft.slug || state.focus_keyword || draft.blog_title || state.topic),\n    blog_html: html,\n    lsi_keywords: Array.isArray(draft.lsi_keywords) ? draft.lsi_keywords.slice(0, 10) : [],\n    image_alt: trimTo(noDash(draft.image_alt || draft.blog_title), 125),\n    image_caption: trimTo(noDash(draft.image_caption), 200),\n  };\n};\n\nconst state = clone($('Build Revision Request').first().json.state);\nstate.revisions += 1;\ntry {\n  const draft = parseJson(reply($json));\n  if (!draft.blog_html) throw new Error('no blog_html');\n  state.pkg = optimise(draft, state);\n} catch (e) {\n  state.history.push({ attempt: state.revisions, note: 'revision failed: ' + e.message });\n  state.pkg = clone(state.best.pkg);              // keep the best version so far\n}\nreturn [{ json: { state } }];\n"
+      },
+      "id": "d3a4f526-09de-4923-9f42-71f25bb6ce44",
+      "name": "Parse Revision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4660,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($input.first().json.state);\nconst p = state.best.pkg;\nconst text = p.blog_html.replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, 6000);\nconst system = `You write social posts that promote a finished blog article, in the same human voice: plain words, contractions, no hype, no em dashes, no \"game-changer\", \"unlock\", \"dive in\" or similar filler, no invented numbers.\n- linkedin_post: 120-220 words. Open with a concrete hook from the article (a problem or a number in it), 3-5 short paragraphs or a short list, end with a question or a clear next step, then 3 relevant hashtags.\n- x_post: under 250 characters (a link is added later), one concrete point, at most 2 hashtags.\n- instagram_caption: 80-150 words, a strong first line, line breaks, a call to action (\"link in bio\"), 5-8 hashtags at the end.\nReturn ONLY a JSON object: {\"linkedin_post\": \"\", \"x_post\": \"\", \"instagram_caption\": \"\"}`;\nconst user = `Title: ${p.blog_title}\nFocus keyword: ${state.focus_keyword}\nAudience: ${state.audience}\nTone: ${state.tone}\n\nArticle:\n${text}`;\nreturn [{ json: { state, body: {\n  model: cfg.model, temperature: 0.7, max_tokens: 2048, response_format: { type: 'json_object' },\n  reasoning: { enabled: false },\n  messages: [{ role: 'system', content: system }, { role: 'user', content: user }],\n} } }];\n"
+      },
+      "id": "19cf2a7f-b5d2-466d-9595-c324a3145649",
+      "name": "Build Social Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4220,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "fa5b1056-3273-474a-a3c1-90c28911ad53",
+      "name": "LLM: Social Posts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4440,
+        340
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_OPENROUTER_CRED",
+          "name": "OpenRouter API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($('Build Social Request').first().json.state);\nlet s = {};\ntry { s = parseJson(reply($json)); } catch (e) { s = {}; }\nconst noDash = (t) => String(t ?? '').replace(/\\s*[—–]\\s*/g, ', ').trim();\nstate.social = {\n  linkedin: noDash(s.linkedin_post),\n  x: noDash(s.x_post).slice(0, 280),\n  instagram: noDash(s.instagram_caption),\n};\nconst quality = `${state.best.overall}/100 ${state.passed ? 'PASSED' : 'NEEDS REVIEW'}, ${state.revisions} revision${state.revisions === 1 ? '' : 's'}`;\nstate.quality = quality;\nreturn [{ json: {\n  state,\n  row_number: state.row, 'Status': 'CONTENT_GENERATED', 'Generated Blog Title': state.best.pkg.blog_title,\n  'LinkedIn Post': state.social.linkedin, 'X Post': state.social.x, 'Instagram Caption': state.social.instagram,\n  'Quality Score': quality, 'Last Updated (UTC)': new Date().toISOString(),\n} }];\n"
+      },
+      "id": "e12ca32a-893f-4650-ab76-46e86070c5be",
+      "name": "Parse Social",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4660,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Config').first().json.sheetId }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $('Config').first().json.sheetName }}"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "row_number"
+          ],
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "id": "7cbb4172-eefc-4fc0-b71a-bd9201c6fdbf",
+      "name": "Mark Content Generated",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        4880,
+        340
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_GOOGLE_CRED",
+          "name": "Google Service Account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = $('Parse Social').first().json.state;\nconst p = state.best.pkg;\nconst prompt = [\n  `A featured header image for a blog article titled \"${p.blog_title.slice(0, 200)}\".`,\n  `The scene: ${p.image_alt}`,\n  'Show the idea visually with a clear central subject. Do not include any text, letters, words, numbers, captions, logos or watermarks.',\n  cfg.imageStyle,\n].filter(Boolean).join(' ');\nreturn [{ json: { featuredImage: cfg.featuredImage, body: {\n  model: cfg.imageModel, modalities: ['image'], image_config: { aspect_ratio: cfg.imageAspectRatio },\n  messages: [{ role: 'user', content: prompt }],\n} } }];\n"
+      },
+      "id": "60df6b57-1e55-4b78-89e6-5630fdbbad83",
+      "name": "Build Image Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "9b9a30e0-c4b4-4a73-af58-b8cd1923aa03",
+              "leftValue": "={{ $json.featuredImage }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "4ce3751a-7db0-4daa-9a77-e9993be1e760",
+      "name": "Featured Image?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        920,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "dafb2564-0a60-497c-9ac1-41b11fa2dd2f",
+      "name": "LLM: Featured Image",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1140,
+        580
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_OPENROUTER_CRED",
+          "name": "OpenRouter API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const state = $('Parse Social').first().json.state;\nconst url = $json.choices?.[0]?.message?.images?.[0]?.image_url?.url || '';\nconst m = url.match(/^data:(image\\/(png|jpeg|webp));base64,(.+)$/);\nif (!m) return [{ json: { hasImage: false, reason: $json.error ? 'image call failed' : 'no inline image returned' } }];\nconst ext = m[2] === 'jpeg' ? 'jpg' : m[2];\nconst fileName = `${state.best.pkg.slug}-${state.request_id}.${ext}`;\nconst binary = { data: await this.helpers.prepareBinaryData(Buffer.from(m[3], 'base64'), fileName, m[1]) };\nreturn [{ json: { hasImage: true, fileName, mime: m[1] }, binary }];\n"
+      },
+      "id": "7b503a7a-3c35-488a-b632-c1c83107eed4",
+      "name": "Decode Image",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        580
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c412a84d-6665-48ac-9a6a-188dbbfddb59",
+              "leftValue": "={{ $json.hasImage }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "268db849-996e-4ce0-ab1f-2e3f7c800f85",
+      "name": "Has Image?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1580,
+        580
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.wpSiteUrl.replace(/\\/$/, '') }}/wp-json/wp/v2/media",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "options": {
+          "timeout": 60000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Disposition",
+              "value": "=attachment; filename=\"{{ $json.fileName }}\""
+            },
+            {
+              "name": "Content-Type",
+              "value": "={{ $json.mime }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data"
+      },
+      "id": "07e9046d-db9c-40b2-84c9-95fa41ef0bea",
+      "name": "WP Upload Media",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1800,
+        460
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "REPLACE_WORDPRESS_CRED",
+          "name": "WordPress App Password"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const p = $('Parse Social').first().json.state.best.pkg;\nreturn [{ json: { id: $json.id, body: { alt_text: p.image_alt, caption: p.image_caption, title: p.blog_title } } }];\n"
+      },
+      "id": "cd430334-6103-4808-ab4c-da329f8feecc",
+      "name": "Media Details",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2020,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.wpSiteUrl.replace(/\\/$/, '') }}/wp-json/wp/v2/media/{{ $json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "options": {
+          "timeout": 60000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}"
+      },
+      "id": "26e63e0d-41fd-4b02-adf7-e5349f244917",
+      "name": "WP Media Alt Text",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2240,
+        460
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "REPLACE_WORDPRESS_CRED",
+          "name": "WordPress App Password"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($('Parse Social').first().json.state);\nstate.media_id = $json.id && $json.media_type ? $json.id : null;\nstate.media_url = state.media_id ? $json.source_url : '';\nreturn [{ json: { state } }];\n"
+      },
+      "id": "16e69670-6673-4287-b83f-d2670f630f02",
+      "name": "Attach Media",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2460,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($input.first().json.state);\nconst p = state.best.pkg;\nconst host = new URL(cfg.wpSiteUrl).host.replace(/^www\\./, '');\n// 1. Sanitise to an allow-list.\nlet html = p.blog_html\n  .replace(/<(script|style|iframe|object|embed|form|noscript)\\b[\\s\\S]*?<\\/\\1>/gi, '')\n  .replace(/<(script|iframe|object|embed|link|meta)\\b[^>]*>/gi, '')\n  .replace(/\\son\\w+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)/gi, '')\n  .replace(/\\sstyle\\s*=\\s*(\"[^\"]*\"|'[^']*')/gi, '')\n  .replace(/<h1\\b([^>]*)>([\\s\\S]*?)<\\/h1>/gi, '<h2$1>$2</h2>');\nhtml = html.replace(/<a\\b([^>]*)>/gi, (full, attrs) => {\n  const href = (attrs.match(/href\\s*=\\s*\"([^\"]*)\"/i) || [])[1] || '';\n  let u; try { u = new URL(href, cfg.wpSiteUrl); } catch (e) { return '<a>'; }\n  if (!/^https?:$/.test(u.protocol)) return '<a>';\n  const own = u.host.replace(/^www\\./, '') === host;\n  return own ? `<a href=\"${u.href}\">` : `<a href=\"${u.href}\" rel=\"nofollow noopener\" target=\"_blank\">`;\n});\nhtml = html.replace(/<img\\b[^>]*src=\"([^\"]*)\"[^>]*>/gi, (full, src) => {\n  try { return new URL(src, cfg.wpSiteUrl).host.replace(/^www\\./, '') === host ? full : ''; } catch (e) { return ''; }\n});\n// 2. Convert top-level elements to WordPress blocks.\nconst VOID = new Set(['br', 'img', 'hr', 'input', 'source', 'col', 'wbr']);\nconst parts = []; const re = /<(\\/?)([a-zA-Z0-9]+)\\b[^>]*?(\\/?)>/g;\nlet depth = 0, start = 0, tag = '', last = 0, m;\nwhile ((m = re.exec(html))) {\n  const name = m[2].toLowerCase();\n  if (depth === 0 && !m[1]) { const gap = html.slice(last, m.index).trim(); if (gap) parts.push({ tag: 'p', html: `<p>${gap}</p>` }); }\n  if (VOID.has(name) || m[3]) { if (depth === 0) { parts.push({ tag: name, html: m[0] }); last = re.lastIndex; } continue; }\n  if (!m[1]) { if (depth === 0) { start = m.index; tag = name; } depth++; }\n  else if (depth > 0) { depth--; if (depth === 0) { parts.push({ tag, html: html.slice(start, re.lastIndex) }); last = re.lastIndex; } }\n}\nconst tail = html.slice(last).replace(/<[^>]+>/g, '').trim();\nif (tail) parts.push({ tag: 'p', html: `<p>${tail}</p>` });\nconst addClass = (h, t, cls) => h.replace(new RegExp('^<' + t + '\\\\b'), `<${t} class=\"${cls}\"`);\nconst block = ({ tag, html: h }) => {\n  if (/^h[2-6]$/.test(tag)) { const lvl = Number(tag[1]); return `<!-- wp:heading${lvl === 2 ? '' : ` {\"level\":${lvl}}`} -->\\n${addClass(h, tag, 'wp-block-heading')}\\n<!-- /wp:heading -->`; }\n  if (tag === 'p') return `<!-- wp:paragraph -->\\n${h}\\n<!-- /wp:paragraph -->`;\n  if ((tag === 'ul' || tag === 'ol') && !/<(ul|ol)\\b/i.test(h.slice(3))) {\n    const items = [...h.matchAll(/<li\\b[^>]*>[\\s\\S]*?<\\/li>/gi)].map((x) => `<!-- wp:list-item -->\\n${x[0]}\\n<!-- /wp:list-item -->`).join('\\n');\n    const open = h.match(/^<(ul|ol)\\b[^>]*>/i)[0].replace(/^<(ul|ol)/i, `<$1 class=\"wp-block-list\"`);\n    return `<!-- wp:list${tag === 'ol' ? ' {\"ordered\":true}' : ''} -->\\n${open}${items}</${tag}>\\n<!-- /wp:list -->`;\n  }\n  if (tag === 'table') return `<!-- wp:table -->\\n<figure class=\"wp-block-table\">${h}</figure>\\n<!-- /wp:table -->`;\n  if (tag === 'blockquote') return `<!-- wp:quote -->\\n${addClass(h, 'blockquote', 'wp-block-quote')}\\n<!-- /wp:quote -->`;\n  return `<!-- wp:html -->\\n${h}\\n<!-- /wp:html -->`;\n};\nconst content = (cfg.wpBlockMarkup ? parts.map(block).join('\\n\\n') : html) + `\\n<!-- request:${state.request_id} -->`;\nconst post = { title: p.blog_title.replace(/<[^>]+>/g, ''), content, status: 'draft', slug: p.slug, excerpt: p.meta_description };\nif (state.media_id) post.featured_media = state.media_id;\nreturn [{ json: { state, post } }];\n"
+      },
+      "id": "d0de4861-0372-4849-913b-27538b0bfa52",
+      "name": "Build WP Post",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2680,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.wpSiteUrl.replace(/\\/$/, '') }}/wp-json/wp/v2/posts",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "options": {
+          "timeout": 60000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.post) }}"
+      },
+      "id": "e971cc0c-c43e-4865-a4c8-4fe30f4a4a45",
+      "name": "WP Create Draft",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2900,
+        700
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "REPLACE_WORDPRESS_CRED",
+          "name": "WordPress App Password"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst state = clone($('Build WP Post').first().json.state);\nstate.post_id = $json.id;\nstate.preview_url = `${cfg.wpSiteUrl.replace(/\\/$/, '')}/?p=${$json.id}&preview=true`;\nstate.approval_id = 'apv_' + Array.from({ length: 12 }, () => Math.floor(Math.random() * 16).toString(16)).join('');\nstate.approval_status = state.passed ? 'PENDING_APPROVAL' : 'NEEDS_REVIEW';\nreturn [{ json: {\n  state, signPayload: `${state.approval_id}:${state.post_id}:${state.row}`,\n  row_number: state.row, 'Status': 'WP_DRAFT_CREATED', 'WordPress URL': state.preview_url,\n  'Last Updated (UTC)': new Date().toISOString(),\n} }];\n"
+      },
+      "id": "0c50de10-5c91-4f24-91b8-e7fb44b685de",
+      "name": "Approval Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3120,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.signPayload }}",
+        "dataPropertyName": "sig",
+        "secret": "={{ $('Config').first().json.approvalSecret }}",
+        "encoding": "hex"
+      },
+      "id": "37903db5-a965-4ddc-b7ce-ea91df3c567a",
+      "name": "Sign Approval",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        3340,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Config').first().json.sheetId }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $('Config').first().json.sheetName }}"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "row_number"
+          ],
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "id": "83fff090-c686-4f44-8e39-eb5217fdc430",
+      "name": "Mark Draft Created",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        3560,
+        700
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_GOOGLE_CRED",
+          "name": "Google Service Account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst signed = $('Sign Approval').first().json;\nconst s = signed.state;\nconst report = { overall: s.best.overall, passed: s.passed, reasons: s.best.reasons, scores: s.best.scores,\n  checklist: s.best.checklist, attempts: s.history };\nreturn [{ json: {\n  approval_id: s.approval_id, sheet_row: s.row, wp_post_id: s.post_id, blog_title: s.best.pkg.blog_title,\n  source_url: s.source_url, preview_url: s.preview_url, seo_title: s.best.pkg.seo_title,\n  meta_description: s.best.pkg.meta_description, ai_cost: '', status: s.approval_status, decided_by: '', decided_at: '',\n  created_at: new Date().toISOString(), quality_score: s.best.overall, quality_status: s.passed ? 'PASSED' : 'NEEDS_REVIEW',\n  revision_count: s.revisions, quality_report: JSON.stringify(report).slice(0, 45000), request_id: s.request_id,\n  execution_id: $execution.id,\n} }];\n"
+      },
+      "id": "bc53f0a8-3d8c-4235-8a6e-96632ea59aac",
+      "name": "Audit Fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3780,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Config').first().json.sheetId }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $('Config').first().json.auditSheet }}"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "id": "1dbece19-d790-4818-b830-3560cf54bee3",
+      "name": "Append Audit Log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        4000,
+        700
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_GOOGLE_CRED",
+          "name": "Google Service Account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const parseJson = (text) => {\n  const t = String(text ?? '').replace(/<think>[\\s\\S]*?<\\/think>/g, '');\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a === -1 || b <= a) throw new Error('Model reply has no JSON object');\n  return JSON.parse(t.slice(a, b + 1));\n};\nconst reply = (j) => j?.choices?.[0]?.message?.content ?? '';\nconst clone = (o) => JSON.parse(JSON.stringify(o));\nconst cfg = $('Config').first().json;\nconst wordsOf = (s) => String(s ?? '').replace(/<[^>]+>/g, ' ').split(/\\s+/).filter(Boolean);\n\nconst signed = $('Sign Approval').first().json;\nconst s = signed.state;\nconst q = new URLSearchParams({ approval_id: s.approval_id, post_id: String(s.post_id), row: String(s.row), sig: signed.sig });\nconst reviewUrl = `${cfg.approvalWebhookUrl}?${q}`;\nconst reasons = s.best.reasons.length ? s.best.reasons.map((r) => '• ' + r).join('\\n').slice(0, 1000) : 'None';\nconst embed = {\n  title: `Review: ${s.best.pkg.blog_title}`.slice(0, 256),\n  url: s.preview_url,\n  color: s.passed ? 0x2ecc71 : 0xf39c12,\n  description: `**${s.quality}**\\n\\n[Open the draft](${s.preview_url}) · [Approve or reject](${reviewUrl})`,\n  fields: [\n    { name: 'Focus keyword', value: s.focus_keyword.slice(0, 1000), inline: true },\n    { name: 'Approval', value: s.approval_status, inline: true },\n    { name: 'Words', value: String(s.auto?.words ?? ''), inline: true },\n    { name: 'Needs attention', value: reasons },\n    { name: 'Manual checks', value: 'Grammarly, WordCounter, SmallSEOTools before approving.' },\n  ],\n  footer: { text: `${s.request_id} · ${s.approval_id}` },\n};\nif (s.media_url) embed.image = { url: s.media_url };\nreturn [{ json: { discord: { username: 'Blog Automation', embeds: [embed], allowed_mentions: { parse: [] } } } }];\n"
+      },
+      "id": "d4af1aeb-d18b-4e5c-be01-a80c5c6e8ccf",
+      "name": "Discord Card",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4220,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.discordWebhookUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.discord) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "0379c30e-b1e6-4dbf-9ac8-6c4bd7d1f94f",
+      "name": "Send Approval Card",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4440,
+        700
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "const s = $('Sign Approval').first().json.state;\nreturn [{ json: {\n  row_number: s.row, 'Status': 'COMPLETED', 'Approval Status': s.approval_status,\n  'Last Updated (UTC)': new Date().toISOString(),\n} }];\n"
+      },
+      "id": "913a46d7-aaf4-4172-a049-157093c418f7",
+      "name": "Completed Fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4660,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Config').first().json.sheetId }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $('Config').first().json.sheetName }}"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "row_number"
+          ],
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "id": "44977c5b-c837-44af-bbeb-cdb199a4c83c",
+      "name": "Mark Completed",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        4880,
+        700
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_GOOGLE_CRED",
+          "name": "Google Service Account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "content": "## Approval links\nThe Discord card links to **GET /webhook/blog-approval**, which shows a form. Only the form's POST (signed with the approval secret) publishes or rejects, so link previews can never approve a post.",
+        "height": 200,
+        "width": 520,
+        "color": 6
+      },
+      "id": "baa8d262-7952-4156-86ee-c7ef922c65ed",
+      "name": "Note: Approval",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -400,
+        890
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "blog-approval",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "5c3b1d44-18b3-4d44-98e7-233ff634e474",
+      "name": "Approval Link (GET)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -400,
+        1150
+      ],
+      "webhookId": "8bb81585-5ba5-42e1-b943-9125f22fea55"
+    },
+    {
+      "parameters": {
+        "jsCode": "const q = $json.query || {};\nconst esc = (v) => String(v ?? '').replace(/[&<>\"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));\nconst hidden = ['approval_id', 'post_id', 'row', 'sig'].map((k) => `<input type=\"hidden\" name=\"${k}\" value=\"${esc(q[k])}\">`).join('');\nconst html = `<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Blog approval</title>\n<style>body{font-family:system-ui,sans-serif;max-width:520px;margin:60px auto;padding:0 20px;color:#222}button{font-size:16px;padding:10px 22px;margin-right:10px;border:0;border-radius:6px;cursor:pointer}.ok{background:#2e7d32;color:#fff}.no{background:#c62828;color:#fff}input[type=text]{width:100%;padding:8px;margin:8px 0 18px}</style></head>\n<body><h2>Approve this blog draft?</h2><p>Approval <code>${esc(q.approval_id)}</code>, WordPress post ${esc(q.post_id)}.</p>\n<form method=\"post\">${hidden}<label>Your name<input type=\"text\" name=\"by\" required maxlength=\"60\"></label>\n<button class=\"ok\" name=\"action\" value=\"approve\">Approve and publish</button><button class=\"no\" name=\"action\" value=\"reject\">Reject</button></form></body></html>`;\nreturn [{ json: { html } }];\n"
+      },
+      "id": "3c4aa4bf-d53e-4ed5-a8f8-913051a5bf25",
+      "name": "Confirm Page",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -180,
+        1150
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              }
+            ]
+          }
+        }
+      },
+      "id": "ecba4b81-89e1-4b91-b4fd-0abfb675e95c",
+      "name": "Show Form",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        40,
+        1150
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "blog-approval",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "9a0111d2-fd0c-4574-b494-6d78882a8346",
+      "name": "Approval Decision (POST)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -400,
+        1370
+      ],
+      "webhookId": "850a6a07-2116-4d42-a17a-adb69c49e3c1"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "1702be4a-52e5-465a-9bac-502ec1dc0d32",
+              "name": "sheetId",
+              "value": "YOUR_GOOGLE_SHEET_ID",
+              "type": "string"
+            },
+            {
+              "id": "d4e5348e-60d3-4d6f-9eef-c83ad1de37a2",
+              "name": "sheetName",
+              "value": "Sheet1",
+              "type": "string"
+            },
+            {
+              "id": "6e1227a0-1e2f-4a77-9970-01d05d6fa5eb",
+              "name": "auditSheet",
+              "value": "Audit_Log",
+              "type": "string"
+            },
+            {
+              "id": "2cc6b537-d098-4891-821e-aed03a558686",
+              "name": "wpSiteUrl",
+              "value": "https://your-site.com",
+              "type": "string"
+            },
+            {
+              "id": "68c73ea0-2143-4775-93c3-5bcb5cd8167f",
+              "name": "approvalSecret",
+              "value": "CHANGE_ME_to_a_long_random_string",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {},
+        "includeOtherFields": true
+      },
+      "id": "cde3c393-e753-4a9b-b057-3c2d406f4675",
+      "name": "Approval Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -180,
+        1370
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.body.approval_id }}:{{ $json.body.post_id }}:{{ $json.body.row }}",
+        "dataPropertyName": "expected",
+        "secret": "={{ $json.approvalSecret }}",
+        "encoding": "hex"
+      },
+      "id": "0752e73e-c09a-4e52-b77a-23dfbc179d9c",
+      "name": "Verify Signature",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        40,
+        1370
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Approval Config').first().json.sheetId }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $('Approval Config').first().json.auditSheet }}"
+        },
+        "options": {},
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "approval_id",
+              "lookupValue": "={{ $('Verify Signature').first().json.body.approval_id }}"
+            }
+          ]
+        }
+      },
+      "id": "3bc98ce4-130f-4330-96cf-f72c34ddf756",
+      "name": "Find Audit Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        260,
+        1370
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_GOOGLE_CRED",
+          "name": "Google Service Account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $('Approval Config').first().json;\nconst v = $('Verify Signature').first().json;\nconst b = v.body || {};\nconst audit = $input.first().json || {};\nconst esc = (x) => String(x ?? '').replace(/[&<>\"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));\nconst page = (title, msg) => `<!doctype html><html><head><meta charset=\"utf-8\"><title>${esc(title)}</title></head><body style=\"font-family:system-ui,sans-serif;max-width:520px;margin:60px auto\"><h2>${esc(title)}</h2><p>${esc(msg)}</p></body></html>`;\nlet error = '';\nif (!cfg.approvalSecret || cfg.approvalSecret.startsWith('CHANGE_ME')) error = 'Approval secret is not configured.';\nelse if (!b.sig || b.sig !== v.expected) error = 'This approval link is not valid.';\nelse if (!['approve', 'reject'].includes(b.action)) error = 'Unknown action.';\nelse if (String(audit.approval_id ?? '') !== String(b.approval_id)) error = 'Approval record not found.';\nelse if (!['PENDING_APPROVAL', 'NEEDS_REVIEW'].includes(String(audit.status ?? ''))) error = `Already decided: ${audit.status}.`;\nconst approve = b.action === 'approve';\nconst by = String(b.by || 'unknown').slice(0, 60);\nconst status = approve ? 'PUBLISHED' : 'REJECTED';\nreturn [{ json: {\n  valid: !error, approve, post_id: Number(b.post_id), row: Number(b.row), approval_id: b.approval_id, by, status,\n  html: error ? page('Not done', error) : page(approve ? 'Published' : 'Rejected', approve ? 'The post is now live.' : 'The post stays a draft.'),\n} }];\n"
+      },
+      "id": "548de725-48bd-4497-9f5e-4407ae3b0fe6",
+      "name": "Check Approval",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        1370
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cc14c581-41c2-4b56-818f-09bc400ef14c",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b16a69e2-495b-4f68-8e75-962399b86430",
+      "name": "Valid Request?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        700,
+        1370
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "da4ed51a-3141-455b-9b67-6236a4547101",
+              "leftValue": "={{ $json.approve }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "703a5656-8cf7-40c5-86da-35a460e56aa4",
+      "name": "Approve?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        920,
+        1290
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Approval Config').first().json.wpSiteUrl.replace(/\\/$/, '') }}/wp-json/wp/v2/posts/{{ $json.post_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\"status\": \"publish\"}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "e4e5247e-6567-4752-98f2-a282c9047fd3",
+      "name": "WP Publish Post",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1140,
+        1210
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "REPLACE_WORDPRESS_CRED",
+          "name": "WordPress App Password"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "const c = $('Check Approval').first().json;\nreturn [{ json: { row_number: c.row, 'Approval Status': c.status, 'Last Updated (UTC)': new Date().toISOString() } }];\n"
+      },
+      "id": "068a736c-cc14-4ac5-b89d-da0ade223af0",
+      "name": "Decision Fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        1290
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Approval Config').first().json.sheetId }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $('Approval Config').first().json.sheetName }}"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "row_number"
+          ],
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "id": "62c071a5-433b-4633-8ec5-61dfdb2efc7d",
+      "name": "Record Decision",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1580,
+        1290
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_GOOGLE_CRED",
+          "name": "Google Service Account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const c = $('Check Approval').first().json;\nreturn [{ json: { approval_id: c.approval_id, status: c.status, decided_by: c.by, decided_at: new Date().toISOString() } }];\n"
+      },
+      "id": "6e1a2b47-318e-4fb9-b652-bbaea23ed265",
+      "name": "Audit Decision Fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1800,
+        1290
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Approval Config').first().json.sheetId }}"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "={{ $('Approval Config').first().json.auditSheet }}"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "approval_id"
+          ],
+          "schema": []
+        },
+        "options": {
+          "handlingExtraData": "ignoreIt"
+        }
+      },
+      "id": "576e39e5-5497-4158-ac90-cbb85dd07a97",
+      "name": "Update Audit Log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        2020,
+        1290
+      ],
+      "credentials": {
+        "googleApi": {
+          "id": "REPLACE_GOOGLE_CRED",
+          "name": "Google Service Account"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $('Check Approval').first().json.html }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              }
+            ]
+          }
+        }
+      },
+      "id": "2ca565c3-1495-4e13-b023-9d787bc4126b",
+      "name": "Show Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2240,
+        1290
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              }
+            ]
+          },
+          "responseCode": 403
+        }
+      },
+      "id": "82219a6b-791c-48e3-a92b-d154a227a861",
+      "name": "Show Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        920,
+        1490
+      ]
+    }
+  ],
+  "connections": {
+    "Daily 09:00": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Read Sheet Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Sheet Rows": {
+      "main": [
+        [
+          {
+            "node": "Select & Validate Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Select & Validate Rows": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Rows",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Invalid Row Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Invalid Row Fields": {
+      "main": [
+        [
+          {
+            "node": "Mark Row Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Rows": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Processing Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Processing Fields": {
+      "main": [
+        [
+          {
+            "node": "Mark Processing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Processing": {
+      "main": [
+        [
+          {
+            "node": "WP Related Posts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WP Related Posts": {
+      "main": [
+        [
+          {
+            "node": "Build Outline Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Outline Request": {
+      "main": [
+        [
+          {
+            "node": "LLM: Outline",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM: Outline": {
+      "main": [
+        [
+          {
+            "node": "Build Draft Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Draft Request": {
+      "main": [
+        [
+          {
+            "node": "LLM: Draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM: Draft": {
+      "main": [
+        [
+          {
+            "node": "SEO Optimise",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SEO Optimise": {
+      "main": [
+        [
+          {
+            "node": "Build Humanize Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Humanize Request": {
+      "main": [
+        [
+          {
+            "node": "LLM: Humanize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM: Humanize": {
+      "main": [
+        [
+          {
+            "node": "Apply Rewrites",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply Rewrites": {
+      "main": [
+        [
+          {
+            "node": "Build Judge Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Judge Request": {
+      "main": [
+        [
+          {
+            "node": "LLM: Quality Judge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM: Quality Judge": {
+      "main": [
+        [
+          {
+            "node": "Score Quality",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score Quality": {
+      "main": [
+        [
+          {
+            "node": "Revise?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Revise?": {
+      "main": [
+        [
+          {
+            "node": "Build Revision Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Social Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Revision Request": {
+      "main": [
+        [
+          {
+            "node": "LLM: Revise",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM: Revise": {
+      "main": [
+        [
+          {
+            "node": "Parse Revision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Revision": {
+      "main": [
+        [
+          {
+            "node": "Build Humanize Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Social Request": {
+      "main": [
+        [
+          {
+            "node": "LLM: Social Posts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM: Social Posts": {
+      "main": [
+        [
+          {
+            "node": "Parse Social",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Social": {
+      "main": [
+        [
+          {
+            "node": "Mark Content Generated",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Content Generated": {
+      "main": [
+        [
+          {
+            "node": "Build Image Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Image Request": {
+      "main": [
+        [
+          {
+            "node": "Featured Image?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Featured Image?": {
+      "main": [
+        [
+          {
+            "node": "LLM: Featured Image",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Attach Media",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM: Featured Image": {
+      "main": [
+        [
+          {
+            "node": "Decode Image",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decode Image": {
+      "main": [
+        [
+          {
+            "node": "Has Image?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Image?": {
+      "main": [
+        [
+          {
+            "node": "WP Upload Media",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Attach Media",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WP Upload Media": {
+      "main": [
+        [
+          {
+            "node": "Media Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Media Details": {
+      "main": [
+        [
+          {
+            "node": "WP Media Alt Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WP Media Alt Text": {
+      "main": [
+        [
+          {
+            "node": "Attach Media",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Media": {
+      "main": [
+        [
+          {
+            "node": "Build WP Post",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build WP Post": {
+      "main": [
+        [
+          {
+            "node": "WP Create Draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WP Create Draft": {
+      "main": [
+        [
+          {
+            "node": "Approval Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Data": {
+      "main": [
+        [
+          {
+            "node": "Sign Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign Approval": {
+      "main": [
+        [
+          {
+            "node": "Mark Draft Created",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Draft Created": {
+      "main": [
+        [
+          {
+            "node": "Audit Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit Fields": {
+      "main": [
+        [
+          {
+            "node": "Append Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append Audit Log": {
+      "main": [
+        [
+          {
+            "node": "Discord Card",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Discord Card": {
+      "main": [
+        [
+          {
+            "node": "Send Approval Card",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Approval Card": {
+      "main": [
+        [
+          {
+            "node": "Completed Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Completed Fields": {
+      "main": [
+        [
+          {
+            "node": "Mark Completed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Completed": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Link (GET)": {
+      "main": [
+        [
+          {
+            "node": "Confirm Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirm Page": {
+      "main": [
+        [
+          {
+            "node": "Show Form",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Decision (POST)": {
+      "main": [
+        [
+          {
+            "node": "Approval Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Config": {
+      "main": [
+        [
+          {
+            "node": "Verify Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Signature": {
+      "main": [
+        [
+          {
+            "node": "Find Audit Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Audit Row": {
+      "main": [
+        [
+          {
+            "node": "Check Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Approval": {
+      "main": [
+        [
+          {
+            "node": "Valid Request?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Request?": {
+      "main": [
+        [
+          {
+            "node": "Approve?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Show Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approve?": {
+      "main": [
+        [
+          {
+            "node": "WP Publish Post",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Decision Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "WP Publish Post": {
+      "main": [
+        [
+          {
+            "node": "Decision Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decision Fields": {
+      "main": [
+        [
+          {
+            "node": "Record Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Decision": {
+      "main": [
+        [
+          {
+            "node": "Audit Decision Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit Decision Fields": {
+      "main": [
+        [
+          {
+            "node": "Update Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Audit Log": {
+      "main": [
+        [
+          {
+            "node": "Show Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "timezone": "UTC"
+  },
+  "pinData": {},
+  "active": false,
+  "tags": []
+}

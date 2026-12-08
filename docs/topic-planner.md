@@ -1,0 +1,146 @@
+# Site topic planner
+
+Give the agent a website URL and it decides what to publish: the title, audience, tone and keywords of each article, plus its SEO plan and internal links. It then queues the topics as normal `NEW` rows, so the existing pipeline (generation, quality gate, WordPress draft, Discord approval) runs end to end with no title typed by hand.
+
+```
+URL ─▶ crawl ─▶ site profile ─▶ topic research ─▶ de-duplicate ─▶ SEO + link plan ─▶ NEW rows ─▶ existing pipeline
+       site_crawler.py           topic_planner.py                                      sheets_client.py   runner.py / pipeline.py
+```
+
+## Running it
+
+Two sites, two jobs, both in `.env`:
+
+| `.env` | Job |
+|--------|-----|
+| `RESEARCH_SITE_URL` | The website to **research** (e.g. the client's site). Topics, audience, tone and keywords come **only** from here. |
+| `WP_SITE_URL` + `WP_USERNAME` + `WP_APP_PASSWORD` | WordPress, which **only publishes** the blog. It is never researched; its existing posts are only checked so a topic already published there is not repeated, and they are the internal-link targets. |
+
+A URL on the command line overrides `RESEARCH_SITE_URL` for that run.
+
+```bash
+# See what it would plan for the .env site (crawls and calls the LLM; writes nothing)
+python src/runner.py --plan-topics --count 5 --dry-run
+
+# Queue 5 topics as NEW rows (picked up by the next scheduled run)
+python src/runner.py --plan-topics --count 5
+
+# Queue and process them now
+python src/runner.py --plan-topics --count 3 --then-run
+
+# Another site, preview only
+python src/runner.py --plan-topics https://other-site.com --dry-run
+```
+
+**Fully automatic:** set `RESEARCH_SITE_URL` in `.env` and run the scheduler (`python src/runner.py --mode daily`). Before each scheduled batch, when fewer than `TOPIC_PLANNER_MIN_QUEUE` rows (default 3) are waiting for that site, the planner adds enough to refill the queue, never more than `TOPIC_PLANNER_MAX_PER_DAY` (default 10) per 24 hours. If planning fails, a Discord alert is sent and the batch carries on with the rows it already has.
+
+### Research one site, publish to another
+
+| `.env` | Role |
+|--------|------|
+| `RESEARCH_SITE_URL` | The site to **research**, e.g. the client's website. Its business, audience, brand tone and existing posts shape the topics. |
+| `WP_SITE_URL` (+ `WP_USERNAME`, `WP_APP_PASSWORD`) | The WordPress site the articles are **published** to. |
+
+If the research site and the WordPress site are the same, put the same URL in both.
+
+When the two differ:
+
+- The site profile (business purpose, audience, tone, conversion goal) comes from the researched site; queued rows carry the publishing site in their Website cell, so they pass the usual validation.
+- Repeats are checked against **both** sites' existing posts, plus the sheet and every earlier plan for either site. The publishing site is crawled too (posts only); if that crawl fails, nothing is planned, so a topic already live there is never repeated.
+- **Internal links** only point at the publishing site. The researched business's own pages (services, about...) become **business links** (`business_links`, max 2): the writer may cite one where it fits, counted as an external link.
+- The plan records `research_site`, shown in the `Topic_Plans` worksheet.
+
+For several clients that each publish to their own WordPress site, run one `.env` and sheet per client.
+
+## 1. Crawl (`src/site_crawler.py`)
+
+| Collected | From |
+|-----------|------|
+| Key pages (home, about, services/products, solutions, pricing, industries, case studies): title, meta description, H1, headings, a 1,500-character text extract | Menu links and the sitemap / WordPress pages, ranked by how business-like the path and link text are |
+| Every existing blog post (title + URL) | WordPress REST API (`/wp-json/wp/v2/posts`), the XML sitemap (incl. sitemap indexes and `post-sitemap.xml`), or links on `/blog/`, `/news/`, ... |
+| Site name and language | `og:site_name`, `<title>`, `<html lang>` |
+
+Limits and safety: robots.txt is respected; only the given host is fetched; at most `CRAWL_MAX_PAGES` (12) pages, 2 MB each, with timeouts; login, cart, legal, tag/author pages are skipped. The URL is user input, so a host that resolves to a private, loopback or link-local address is refused, and every redirect is re-checked.
+
+Posts are refreshed on every run. Key pages are only re-crawled when the saved profile is older than `TOPIC_PLANNER_PROFILE_DAYS` (14) or with `--refresh-profile`.
+
+## 2. Site profile
+
+One LLM call turns the key pages into: business purpose, offerings, target audience and segments, brand tone, niche, region, the conversion goal (what a reader should do next) and 3-6 content pillars, plus topics to avoid. It is saved in the registry and reused until it is stale.
+
+Page text is scraped content: it is fenced as data in the prompt and the model is told never to follow instructions found in it.
+
+## 3. Topic research
+
+The model gets the profile, every existing and planned title for the site ("never repeat or reword these"), and a numbered list of the site's pages and posts. It returns twice as many ideas as needed, each with:
+
+- **title** (focus keyword first, ≤ 65 chars), **audience**, **tone** (brand voice adapted to the article)
+- **focus keyword** and 3-6 **secondary keywords**
+- search intent, content pillar, angle, why it matters to the business
+- meta title, meta description, 4-7 H2 outline with H3s
+- which of the numbered pages/posts it should link to
+
+Ideas are spread across pillars and intents (how-to, comparison, checklist, commercial). If too many are rejected as repeats, up to 3 rounds are run, telling the model which ideas were rejected.
+
+## 4. No repetition
+
+Every candidate is compared with everything known for the site:
+
+| Source | What |
+|--------|------|
+| The live site | every published post found by the crawl |
+| Main sheet | every row's topic (A), generated title (E) and first keyword (M) for this site |
+| Earlier plans | local registry (`logs/topic_plans/<host>.json`) and the `Topic_Plans` worksheet |
+| The same batch | ideas already accepted in this run |
+
+A candidate is a **near-duplicate**, and dropped, when any of these holds (words are compared after removing stop/generic words and light stemming, so "Choosing the Right CRMs" matches "choose CRM"):
+
+- same focus keyword (keyword cannibalisation)
+- title word overlap ≥ 60%
+- one title's words fully contained in the other's, with at most 2 extra words
+- nearly identical wording (≥ 85% character similarity)
+- the candidate's keyword is the whole subject of an existing title, or the reverse
+
+Narrower follow-ups stay allowed: "Lead scoring guide" and "Lead scoring models for small sales teams explained" are different articles. Plans are recorded locally **before** rows are written, so a topic counts as taken even if the sheet write fails. Skipped ideas and their reasons are printed by the CLI.
+
+## 5. SEO plan
+
+Each plan carries (see `docs/seo-standard.md`, same numbers as `src/seo.py`):
+
+- focus keyword, secondary keywords
+- meta title (≤ 65 chars) and meta description (70-155 chars)
+- slug built from the focus keyword, sized so the URL stays under 115 chars
+- H1 and an H2/H3 outline
+- keyword placement: title within the first 5 words, first 100 and last 50 words, at least one H2, density 0.5-2.5%, secondary keywords in headings and body, image alt text
+- `seo_notes`: anything the plan already misses (the writer and quality gate fix it)
+
+## 6. Interlinking
+
+| Direction | How |
+|-----------|-----|
+| New → existing | 2-5 links per plan: the model's picks from the site's pages/posts (kept only when related, or a service page) plus the most related posts by keyword overlap. Passed to the writer as allowed internal links, merged with the pipeline's usual related-post lookup |
+| New → new | Sibling plans in the same batch (same pillar or shared keywords) are listed in `related_planned`. Once a sibling is published, the related-post lookup finds it and later articles link to it |
+| Existing → new | `inbound_link_suggestions`: up to 3 existing posts that should link to the new article once it is live. These are suggestions in `Topic_Plans` and the CLI output; the agent never edits published posts |
+
+The writer may only link to URLs on the list; invented links to the site are removed (`finalize_links`).
+
+## 7. Hand-off
+
+For each plan the planner appends a row: **A** title, **B** audience, **C** tone, **D** `NEW`, **M** focus keyword + secondary keywords, **N** website, **T** Topic Plan ID. From there it is an ordinary request (validation, duplicate check, lifecycle, retries, approval).
+
+When a row has a Topic Plan ID, `runner._generate` loads the plan (local registry, else `Topic_Plans`) and:
+
+- adds the plan's brief to the outline stage: search intent, angle, pillar, keywords, suggested SEO title/description, outline, the business purpose, brand voice and conversion goal;
+- adds the planned internal links to the allowed link candidates.
+
+If the plan cannot be found the row is still generated from its cells, with a warning.
+
+## Files
+
+| File | Role |
+|------|------|
+| `src/site_crawler.py` | Crawl, robots, sitemaps, WordPress REST, page extraction |
+| `src/topic_planner.py` | Profile, research, de-duplication, SEO/link plan, registry, sheet sink, brief |
+| `src/sheets_client.py` | Column T, `Topic_Plans` worksheet, `append_main_rows` |
+| `src/runner.py` | `--plan-topics`, auto top-up, brief hand-off |
+| `tests/test_topic_planner.py` | Crawler, near-duplicate rules, two-run no-repeat, dry run, hand-off |

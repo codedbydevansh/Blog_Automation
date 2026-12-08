@@ -23,7 +23,8 @@ import tempfile
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -404,7 +405,9 @@ class Env:
             max_attempts=max_attempts,
             generation_attempts=2,
             step_attempts=3,
-            validation=ValidationSettings(require_keywords=True, require_website=True, wp_site_host="blog.example.com"),
+            validation=ValidationSettings(
+                require_keywords=True, require_website=True, require_full_brief=True, wp_site_host="blog.example.com"
+            ),
         )
         self.records: list = []
         self.notifier_limit = 25
@@ -413,8 +416,8 @@ class Env:
     def services(self) -> Services:
         return Services(
             generate=self.llm.generate,
-            create_draft=lambda t, h, rid, media: wp_publisher.create_wordpress_draft(
-                t, h, request_id=rid, featured_media=media
+            create_draft=lambda t, h, rid, media, **seo_fields: wp_publisher.create_wordpress_draft(
+                t, h, request_id=rid, featured_media=media, **seo_fields
             ),
             get_audit=self.audit.get,
             create_audit=self.audit.create,
@@ -431,7 +434,7 @@ class Env:
         saved_env = {k: os.environ.get(k) for k in ("WP_SITE_URL", "WP_USERNAME", "WP_APP_PASSWORD", "WP_RETRY_ATTEMPTS")}
         os.environ.update(WP_SITE_URL=SITE, WP_USERNAME="harness", WP_APP_PASSWORD="fake pass word", WP_RETRY_ATTEMPTS="3")
         real_requests = wp_publisher.requests
-        setattr(wp_publisher, "requests", self.wp)  # route WordPress HTTP calls to the fake
+        setattr(wp_publisher, "requests", self.wp)  # noqa: B010 - module swapped for a fake; setattr keeps mypy quiet
         recs: list[Any]
         try:
             recs = runner.run_batch(
@@ -451,7 +454,7 @@ class Env:
             seen = {x.execution_id for x in self.records}
             recs = [_RecordView(r) for r in self.log.read_all() if r["execution_id"] not in seen]
         finally:
-            setattr(wp_publisher, "requests", real_requests)
+            setattr(wp_publisher, "requests", real_requests)  # noqa: B010
             for k, v in saved_env.items():
                 if v is None:
                     os.environ.pop(k, None)

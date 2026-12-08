@@ -8,14 +8,24 @@ from urllib.parse import urlsplit
 import nh3
 import requests
 
+from reliability import env_flag
+
 logger = logging.getLogger("wp-publisher")
 
 # Model output is untrusted (it is steered by sheet cells). WordPress only
 # applies its own kses filter to users without unfiltered_html, so sanitise
 # here as well: keep the structural tags the generator is asked to produce
 # and drop everything else (scripts, iframes, styles, on* attributes, ...).
-_ALLOWED_TAGS = {"h2", "h3", "p", "ul", "ol", "li", "strong", "em", "a"}
-_ALLOWED_ATTRIBUTES = {"a": {"href", "title"}}
+_ALLOWED_TAGS = {
+    "h2", "h3", "p", "ul", "ol", "li", "strong", "em", "a", "code",
+    # Visuals: data tables and <figure> graphics (src/visuals.py).
+    "table", "caption", "thead", "tbody", "tr", "th", "td", "figure", "figcaption", "img",
+}
+_ALLOWED_ATTRIBUTES = {
+    "a": {"href", "title"},
+    "img": {"src", "alt", "width", "height", "loading"},
+    "th": {"scope"},
+}
 _ALLOWED_URL_SCHEMES = {"http", "https"}
 
 
@@ -28,21 +38,49 @@ def _href_filter(tag: str, attr: str, value: str) -> "str | None":
         parts = urlsplit(value)
         if parts.scheme not in _ALLOWED_URL_SCHEMES or not parts.hostname or "\\" in value or value != value.strip():
             return None
+    if tag == "img" and attr == "src":
+        # Only images from this site's own Media Library (the graphics the
+        # pipeline uploaded); never hotlinked or tracking images.
+        parts = urlsplit(value)
+        own = _site_host()
+        host = (parts.hostname or "").lower().removeprefix("www.")
+        if parts.scheme != "https" or not own or host != own or "\\" in value:
+            return None
+    if tag == "img" and attr in ("width", "height") and not value.isdigit():
+        return None
     return value
 
 
-def sanitize_post_html(html: str) -> str:
-    return nh3.clean(
+_HREF_RE = re.compile(r'<a\b[^>]*\bhref="([^"]*)"', re.IGNORECASE)
+_A_OPEN_RE = re.compile(r'<a\b([^>]*)\bhref="([^"]*)"([^>]*)>', re.IGNORECASE)
+
+
+def _site_host() -> str:
+    import seo
+
+    return seo.site_host()
+
+
+def sanitize_post_html(html: str, site_host: "str | None" = None) -> str:
+    """Allow-listed HTML. Links to other sites get rel="noopener noreferrer nofollow";
+    links to the post's own site (internal links) stay followed, so they pass
+    authority between the site's pages as the SEO standard intends."""
+    clean = nh3.clean(
         html,
         tags=_ALLOWED_TAGS,
         attributes=_ALLOWED_ATTRIBUTES,
         url_schemes=_ALLOWED_URL_SCHEMES,
         attribute_filter=_href_filter,
-        link_rel="noopener noreferrer nofollow",
+        link_rel=None,
     ).strip()
+    own = (site_host if site_host is not None else _site_host()).lower().removeprefix("www.")
 
+    def add_rel(m: re.Match) -> str:
+        host = (urlsplit(unescape(m.group(2))).hostname or "").lower().removeprefix("www.")
+        rel = "" if own and host == own else ' rel="noopener noreferrer nofollow"'
+        return f'<a{m.group(1)}href="{m.group(2)}"{m.group(3)}{rel}>'
 
-_HREF_RE = re.compile(r'<a\b[^>]*\bhref="([^"]*)"', re.IGNORECASE)
+    return _A_OPEN_RE.sub(add_rel, clean)
 
 
 def external_link_domains(html: str) -> list[str]:
@@ -214,6 +252,51 @@ def find_post_by_request_id(request_id: str) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
+# Internal-link candidates
+# ---------------------------------------------------------------------------
+def related_posts(query: str, limit: int = 8) -> list[dict]:
+    """Published posts on the site that are genuinely related to the query, for internal links.
+
+    Looks at the site's search results and its 50 most recent posts, and keeps
+    only posts whose title shares a meaningful word with the query, most
+    related first. An unrelated post is never offered: a link to it reads as
+    spam and hurts the article. Returns [{"title", "url"}]; never raises.
+    """
+    from seo import topic_terms
+
+    try:
+        site_url, auth, headers = _wp_auth_and_url()
+    except WordPressError:
+        return []
+    wanted = topic_terms(query)
+    if not wanted:
+        return []
+    endpoint = f"{site_url}/wp-json/wp/v2/posts"
+    pool: dict[str, str] = {}
+    for extra, per_page in (({"search": query}, 20), ({"orderby": "date", "order": "desc"}, 50)):
+        params: dict[str, str | int] = {"status": "publish", "per_page": per_page, "_fields": "title,link", **extra}
+        try:
+            resp = requests.get(endpoint, auth=auth, headers=headers, params=params, timeout=20)
+            items = resp.json() if resp.status_code == 200 else []
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning("Could not load published posts for internal links: %s", exc)
+            continue
+        for item in items if isinstance(items, list) else []:
+            url = str(item.get("link") or "").strip()
+            title = item.get("title") or {}
+            title = sanitize_post_title(unescape(title.get("rendered", "") if isinstance(title, dict) else str(title)))
+            if url.startswith("https://") and title:
+                pool.setdefault(url, title)
+    scored = []
+    for url, title in pool.items():
+        overlap = len(wanted & topic_terms(title))
+        if overlap:
+            scored.append((overlap, title, url))
+    scored.sort(key=lambda s: -s[0])
+    return [{"title": t, "url": u} for _, t, u in scored[:limit]]
+
+
+# ---------------------------------------------------------------------------
 # Featured image (Media Library)
 # ---------------------------------------------------------------------------
 _MEDIA_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
@@ -223,7 +306,14 @@ def image_digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:12]
 
 
-def _media_stem(request_id: str, digest: str) -> str:
+def _media_stem(request_id: str, digest: str, slug: str = "") -> str:
+    from seo import media_stem
+
+    return media_stem(slug or "featured", request_id, digest)
+
+
+def _legacy_media_stem(request_id: str, digest: str) -> str:
+    # Name used before SEO file names; still matched so in-flight retries find old uploads.
     return f"featured-{request_id}-{digest}"
 
 
@@ -231,12 +321,12 @@ def _media_marker(request_id: str, digest: str) -> str:
     return f"{request_marker(request_id)}<!-- content-agent:image={digest} -->"
 
 
-def media_filename(request_id: str, mime: str, digest: str) -> str:
-    # The request ID in the filename becomes the attachment's initial title,
-    # which is what find_media_by_request_id searches for. The digest ties the
-    # upload to these exact bytes, so a regenerated image is never confused
-    # with an earlier one for the same request.
-    return f"{_media_stem(request_id, digest)}.{_MEDIA_EXT[mime]}"
+def media_filename(request_id: str, mime: str, digest: str, slug: str = "") -> str:
+    # Keywords first, hyphen-separated (search engines read hyphens, not
+    # underscores, as word breaks). The request-id hex and digest suffix
+    # become the attachment's initial title, which find_media_by_request_id
+    # searches for; the digest ties the upload to these exact bytes.
+    return f"{_media_stem(request_id, digest, slug)}.{_MEDIA_EXT[mime]}"
 
 
 def find_media_by_request_id(request_id: str, digest: str) -> dict | None:
@@ -246,7 +336,8 @@ def find_media_by_request_id(request_id: str, digest: str) -> dict | None:
     site_url, auth, headers = _wp_auth_and_url()
     own_id = current_user_id()
     params: dict[str, str | int] = {
-        "search": request_id,
+        # The hex part matches both the new keyword file names and old "featured-req_..." ones.
+        "search": request_id.removeprefix("req_"),
         "author": own_id,
         "media_type": "image",
         "context": "edit",
@@ -274,14 +365,25 @@ def find_media_by_request_id(request_id: str, digest: str) -> dict | None:
         desc = item.get("description") or {}
         title_raw = title.get("raw", "") if isinstance(title, dict) else str(title)
         desc_raw = desc.get("raw", "") if isinstance(desc, dict) else str(desc)
-        if marker in desc_raw or title_raw.strip() == _media_stem(request_id, digest):
+        # WordPress may turn the file name's hyphens into spaces in the title.
+        title_key = "-".join(title_raw.strip().replace("-", " ").split()).lower()
+        suffix = f"{request_id.removeprefix('req_')}-{digest}".lower()
+        if (
+            marker in desc_raw
+            or title_key.endswith(suffix)
+            or title_raw.strip() == _legacy_media_stem(request_id, digest)
+        ):
             return {"media_id": int(item["id"]), "source_url": item.get("source_url", ""), "reused": True}
     return None
 
 
-def _update_media_details(media_id: int, alt_text: str, title: str, request_id: str | None, digest: str) -> None:
+def _update_media_details(
+    media_id: int, alt_text: str, title: str, request_id: str | None, digest: str, caption: str = ""
+) -> None:
     site_url, auth, headers = _wp_auth_and_url()
     payload: dict[str, str] = {"alt_text": sanitize_post_title(alt_text), "title": sanitize_post_title(title)}
+    if caption:
+        payload["caption"] = sanitize_post_title(caption)
     if request_id:
         payload["description"] = _media_marker(request_id, digest)
     endpoint = f"{site_url}/wp-json/wp/v2/media/{int(media_id)}"
@@ -308,9 +410,12 @@ def upload_featured_image(
     alt_text: str,
     title: str,
     request_id: str | None = None,
+    slug: str = "",
+    caption: str = "",
 ) -> dict:
     """Upload the image to the Media Library with its alt text, at most once per request_id.
 
+    slug: the post's keyword slug, used to start the file name.
     Returns {"media_id", "source_url", "reused"}.
     """
     if mime not in _MEDIA_EXT:
@@ -320,10 +425,15 @@ def upload_featured_image(
     if request_id:
         existing = find_media_by_request_id(request_id, digest)
         if existing:
-            _update_media_details(existing["media_id"], alt_text, title, request_id, digest)
+            _update_media_details(existing["media_id"], alt_text, title, request_id, digest, caption)
             return existing
 
-    filename = media_filename(request_id, mime, digest) if request_id else f"featured-{digest}.{_MEDIA_EXT[mime]}"
+    if request_id:
+        filename = media_filename(request_id, mime, digest, slug)
+    else:
+        from seo import make_slug
+
+        filename = f"{make_slug(slug, 50, 6) or 'featured'}-{digest}.{_MEDIA_EXT[mime]}"
     endpoint = f"{site_url}/wp-json/wp/v2/media"
     upload_headers = {
         **headers,
@@ -331,7 +441,7 @@ def upload_featured_image(
         "Content-Disposition": f'attachment; filename="{filename}"',
     }
     attempts = _attempts()
-    resp: "requests.Response | None" = None
+    resp: requests.Response | None = None
     for attempt in range(1, attempts + 1):
         try:
             resp = requests.post(endpoint, auth=auth, headers=upload_headers, data=data, timeout=120)
@@ -347,7 +457,7 @@ def upload_featured_image(
         if request_id:
             existing = find_media_by_request_id(request_id, digest)
             if existing:
-                _update_media_details(existing["media_id"], alt_text, title, request_id, digest)
+                _update_media_details(existing["media_id"], alt_text, title, request_id, digest, caption)
                 return existing
     if resp is None:  # unreachable: every attempt breaks with a response, returns or raises
         raise WordPressError("WordPress media upload produced no response")
@@ -356,7 +466,7 @@ def upload_featured_image(
         media_id = int(media["id"])
     except (ValueError, KeyError, TypeError) as exc:
         raise WordPressError(f"WordPress media upload returned no id: {resp.text[:250]}", resp.status_code) from exc
-    _update_media_details(media_id, alt_text, title, request_id, digest)
+    _update_media_details(media_id, alt_text, title, request_id, digest, caption)
     return {"media_id": media_id, "source_url": media.get("source_url", ""), "reused": False}
 
 
@@ -389,8 +499,15 @@ def create_wordpress_draft(
     html_content: str,
     request_id: str | None = None,
     featured_media: int | None = None,
+    slug: str = "",
+    excerpt: str = "",
+    table_style: str = "",
 ) -> dict:
     """Create the post as a draft, at most once per request_id.
+
+    slug sets the post URL (SEO standard: short, lowercase, hyphenated);
+    excerpt carries the meta description, which themes and SEO plugins
+    (Yoast, Rank Math) fall back to when no custom description is set.
 
     With a request_id the call is idempotent: an existing post carrying the
     request's marker is returned instead of creating another. Network errors,
@@ -407,6 +524,10 @@ def create_wordpress_draft(
             retryable=False,
             kind="content",
         )
+    if env_flag("WP_BLOCK_MARKUP", True):
+        from wp_blocks import to_blocks
+
+        clean_html = to_blocks(clean_html, table_style)
     if request_id:
         existing = find_post_by_request_id(request_id)
         if existing:
@@ -421,9 +542,17 @@ def create_wordpress_draft(
     }
     if featured_media:
         payload["featured_media"] = int(featured_media)
+    if slug:
+        from seo import make_slug
+
+        clean_slug = make_slug(slug)
+        if clean_slug:
+            payload["slug"] = clean_slug
+    if excerpt:
+        payload["excerpt"] = sanitize_post_title(excerpt)
 
     attempts = _attempts()
-    resp: "requests.Response | None" = None
+    resp: requests.Response | None = None
     for attempt in range(1, attempts + 1):
         try:
             resp = requests.post(

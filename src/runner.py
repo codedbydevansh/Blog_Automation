@@ -37,7 +37,14 @@ from execution_log import ExecutionLogger, ExecutionRecord
 from llm_client import provider_chain, reset_usage, usage_snapshot
 from notifier import Notifier
 from pipeline import Generated, GspreadSheet, PipelineConfig, RequestProcessor, Services
-from reliability import ConfigError, Status, install_log_redaction, trigger_for_status
+from reliability import (
+    ConfigError,
+    env_flag,
+    Status,
+    install_discord_voice_filter,
+    install_log_redaction,
+    trigger_for_status,
+)
 from request_store import RequestStore
 from sheets_client import (
     COLUMNS,
@@ -52,6 +59,7 @@ from image_generator import featured_image_enabled, generate_featured_image
 from wp_publisher import (
     create_wordpress_draft,
     external_link_domains,
+    related_posts,
     set_post_featured_media,
     upload_featured_image,
 )
@@ -62,6 +70,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("content-agent")
 install_log_redaction()
+install_discord_voice_filter()
 
 
 def _setup_file_logging() -> None:
@@ -177,12 +186,39 @@ def preflight_errors() -> list[str]:
 
 def _generate(req) -> Generated:
     """Generation + quality gate for one request."""
-    request = ContentRequest(topic=req.title, audience=req.audience, tone=req.tone, keywords=req.keywords_text)
+    # Only the keywords actually typed in the sheet: when there are none, the
+    # outline stage chooses a focus keyword (keywords_text would substitute the title).
+    keywords = ", ".join(req.keywords)
+    topic = req.title or keywords
+    # Published posts on the site the article may link to (SEO standard: 2-5 internal links).
+    candidates = related_posts(f"{topic} {keywords}".strip())
+    brief = ""
+    if req.plan_id:
+        # Row queued by the topic planner: its brief and planned links (key
+        # service pages + related posts) steer the outline and draft.
+        from topic_planner import brief_text, load_plan, merge_links, plan_link_candidates
+
+        plan = load_plan(req.plan_id)
+        if plan is None:
+            logger.warning("Row %d: topic plan %s not found; generating from the row alone", req.row, req.plan_id)
+        else:
+            brief = brief_text(plan)
+            candidates = merge_links(plan_link_candidates(plan, site_host(os.environ.get("WP_SITE_URL", ""))), candidates)
     pkg = generate_content_package(
-        topic=req.title,
+        topic=topic,
         audience=req.audience,
         tone=req.tone,
-        keywords=req.keywords_text,
+        keywords=keywords,
+        internal_links=candidates,
+        brief=brief,
+    )
+    # Blank audience/tone cells get the defaults the outline stage inferred from the topic.
+    request = ContentRequest(
+        topic=topic,
+        audience=req.audience or str(pkg.plan.get("audience") or ""),
+        tone=req.tone or str(pkg.plan.get("tone") or ""),
+        keywords=keywords,
+        internal_links=tuple((c["title"], c["url"]) for c in candidates),
     )
     # Quality gate: evaluate, revise a limited number of times, and flag
     # anything that still fails. A human approves either way.
@@ -195,8 +231,8 @@ def build_services() -> Services:
     images = featured_image_enabled()
     return Services(
         generate=_generate,
-        create_draft=lambda title, html, request_id, featured_media: create_wordpress_draft(
-            title, html, request_id=request_id, featured_media=featured_media
+        create_draft=lambda title, html, request_id, featured_media, **seo_fields: create_wordpress_draft(
+            title, html, request_id=request_id, featured_media=featured_media, **seo_fields
         ),
         get_audit=get_audit_record,
         create_audit=create_audit_pending,
@@ -207,7 +243,19 @@ def build_services() -> Services:
         generate_image=generate_featured_image if images else None,
         upload_image=upload_featured_image if images else None,
         set_featured_media=set_post_featured_media if images else None,
+        render_visual=_render_visual if visuals_enabled() else None,
+        upload_visual=upload_featured_image if visuals_enabled() else None,
     )
+
+
+def visuals_enabled() -> bool:
+    return env_flag("VISUALS_ENABLED", True)
+
+
+def _render_visual(spec: dict) -> tuple:
+    from visuals import VisualSpec, render
+
+    return render(VisualSpec.model_validate(spec))
 
 
 def _sheet_log_sink():
@@ -253,6 +301,9 @@ def run_batch(
             services = services or build_services()
             sheet = sheet or GspreadSheet(get_worksheet())
             rows = sheet.rows()
+            # Real sheet only: tests drive run_batch with in-memory fakes.
+            if auto_plan_enabled() and isinstance(sheet, GspreadSheet) and _auto_plan_topics(rows, notifier):
+                rows = sheet.rows()
             if len(rows) <= 1:
                 logger.info("No rows found in worksheet.")
                 return records
@@ -309,6 +360,189 @@ def run_batch(
         logger.exception("Batch execution failed")
         notifier.system_alert("Blog automation batch failed", f"{type(exc).__name__}: {exc}")
     return records
+
+
+# ---------------------------------------------------------------------------
+# Topic planner (src/topic_planner.py): website URL -> queued rows
+# ---------------------------------------------------------------------------
+def planner_site_url() -> str:
+    """The website to research: RESEARCH_SITE_URL in .env.
+
+    Only this site is researched (business, audience, tone, topics). WordPress
+    (WP_SITE_URL) is never used as a research source: it only publishes.
+    TOPIC_PLANNER_SITE_URL is still read as an older name for the same setting.
+    """
+    for name in ("RESEARCH_SITE_URL", "TOPIC_PLANNER_SITE_URL"):
+        value = os.environ.get(name, "").strip().strip('"').strip("'")
+        if value:
+            return value
+    return ""
+
+
+def auto_plan_enabled() -> bool:
+    """Plan topics automatically before each batch.
+
+    On when TOPIC_PLANNER_ENABLED=true, or when a research URL is set;
+    TOPIC_PLANNER_ENABLED=false always wins. Whether a research URL exists
+    is checked separately, so a missing one is reported instead of ignored.
+    """
+    return env_flag("TOPIC_PLANNER_ENABLED", bool(planner_site_url()))
+
+
+def _waiting_rows(rows: list[list[str]], host: str) -> int:
+    """Rows for this site that a run will still process (new, retrying or in flight)."""
+    n = 0
+    for row_idx in range(2, len(rows) + 1):
+        row = rows[row_idx - 1]
+        if is_blank(row):
+            continue
+        req = parse_row(row_idx, row)
+        if trigger_for_status(req.status) is None:
+            continue
+        if req.website and site_host(req.website) != host:
+            continue
+        n += 1
+    return n
+
+
+def _auto_plan_topics(rows: list[list[str]], notifier: Notifier) -> bool:
+    """Top the queue up to TOPIC_PLANNER_MIN_QUEUE planned topics. Returns True when rows were added.
+
+    Never fatal: a failed plan is alerted and the batch carries on with the rows it has.
+    """
+    from topic_planner import SheetsTopicSink, TopicRegistry, plan_topics, plans_in_last_day
+
+    url = planner_site_url()
+    if not url:
+        msg = "TOPIC_PLANNER_ENABLED is on but RESEARCH_SITE_URL is not set in .env: there is no website to research."
+        logger.error("Topic planner skipped: %s", msg)
+        notifier.system_alert("Topic planner is misconfigured", msg)
+        return False
+    host = site_host(url)
+    publish_url = publish_site_url()
+    min_queue = _env_int("TOPIC_PLANNER_MIN_QUEUE", 3, 0, 50)
+    per_day = _env_int("TOPIC_PLANNER_MAX_PER_DAY", 10, 0, 100)
+    # Queued rows carry the publishing site in their Website cell.
+    waiting = _waiting_rows(rows, site_host(publish_url))
+    if waiting >= min_queue:
+        return False
+    registry = TopicRegistry()
+    budget = per_day - plans_in_last_day(registry, host)
+    count = min(min_queue - waiting, budget)
+    if count <= 0:
+        logger.info("Topic planner: daily cap TOPIC_PLANNER_MAX_PER_DAY=%d reached for %s", per_day, host)
+        return False
+    problem = _plan_site_problem(url, publish_url)
+    if problem:
+        logger.error("Topic planner skipped: %s", problem)
+        notifier.system_alert("Topic planner is misconfigured", problem)
+        return False
+    logger.info("Topic planner: %d row(s) waiting, planning %d more from %s", waiting, count, host)
+    try:
+        result = plan_topics(url, count, sink=SheetsTopicSink(), registry=registry, publish_url=publish_url)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Topic planning failed")
+        notifier.system_alert("Topic planner failed", f"{type(exc).__name__}: {str(exc)[:500]}")
+        return False
+    logger.info("Topic planner queued %d topic(s) in row(s) %s", len(result.plans), result.queued_rows)
+    return bool(result.queued_rows)
+
+
+def publish_site_url() -> str:
+    """Where planned articles are published: always the configured WordPress site."""
+    return os.environ.get("WP_SITE_URL", "").strip().strip('"').strip("'")
+
+
+def _plan_site_problem(url: str, publish_url: str) -> str:
+    """Why planned rows could not be queued, or '' when they can.
+
+    The researched site may differ from the WordPress site (research one site,
+    publish to another); the rows always go to the WordPress site.
+    """
+    if not site_host(url) or "." not in site_host(url):
+        return f"{url!r} is not a website URL"
+    if not site_host(publish_url):
+        return "WP_SITE_URL is not set: there is no WordPress site to publish the planned articles to"
+    return ""
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    try:
+        return max(lo, min(hi, int(raw))) if raw else default
+    except ValueError:
+        return default
+
+
+def _cli_plan_topics(url: str, count: int, dry_run: bool, refresh_profile: bool, then_run: bool) -> int:
+    from topic_planner import SheetsTopicSink, TopicSink, plan_topics
+
+    _setup_file_logging()
+    url = url or planner_site_url()
+    if not url:
+        print("error: no website to research; set RESEARCH_SITE_URL in .env (or pass a URL)")
+        return 1
+    publish_url = publish_site_url()
+    print(f"Research website : {url}")
+    print(f"Publish to (WP)  : {publish_url or '(WP_SITE_URL not set: preview only)'}")
+    if not dry_run:
+        problem = _plan_site_problem(url, publish_url)
+        if problem:
+            print(f"error: {problem}")
+            return 1
+    lock_path = os.environ.get("LOCK_FILE_PATH", "logs/agent.lock")
+    try:
+        with run_lock(lock_path):
+            result = plan_topics(
+                url, count,
+                sink=TopicSink() if dry_run else SheetsTopicSink(),
+                dry_run=dry_run, refresh_profile=refresh_profile, publish_url=publish_url,
+            )
+    except LockHeldError as exc:
+        print(f"error: {exc}")
+        return 1
+    _print_plan(result, dry_run)
+    if then_run and result.queued_rows:
+        records = run_batch(only_rows=set(result.queued_rows))
+        for r in records:
+            print(f"row {r.sheet_row} {r.request_id}: {r.status}" + (f" ({r.error_message[:120]})" if r.error_message else ""))
+    return 0 if result.plans else 2
+
+
+def _print_plan(result, dry_run: bool) -> None:
+    p = result.profile
+    print(f"\nResearched: {result.website}  ({result.existing_posts} existing post(s) found)")
+    if result.publish_site:
+        print(f"Publishing: {result.publish_site}  ({result.published_posts} existing post(s) found)")
+    print(f"  Purpose:  {p.business_purpose}")
+    print(f"  Audience: {p.target_audience}")
+    print(f"  Tone:     {p.brand_tone}")
+    print(f"  Pillars:  {', '.join(p.content_pillars)}")
+    for note in result.crawl_notes:
+        print(f"  Note:     {note}")
+    print(f"\n{len(result.plans)} topic(s) {'planned (dry run, nothing written)' if dry_run else 'queued'}:")
+    for plan in result.plans:
+        row = f"row {plan.sheet_row}  " if plan.sheet_row else ""
+        print(f"\n- {row}{plan.plan_id}  {plan.title}")
+        print(f"    keyword: {plan.focus_keyword}  |  secondary: {', '.join(plan.secondary_keywords)}")
+        print(f"    audience: {plan.audience}  |  tone: {plan.tone}")
+        print(f"    intent: {plan.search_intent}  |  pillar: {plan.pillar}")
+        print(f"    meta: {plan.seo.get('meta_title')}  |  /{plan.seo.get('slug')}/")
+        print(f"    meta description: {plan.seo.get('meta_description')}")
+        for o in plan.seo.get("outline") or []:
+            print(f"      H2 {o['h2']}")
+        for link in plan.internal_links:
+            print(f"    links to: {link['title']} ({link['url']})")
+        for link in plan.business_links:
+            print(f"    may cite the business page: {link['title']} ({link['url']})")
+        for link in plan.inbound_links:
+            print(f"    link from (add by hand once live): {link['title']} ({link['url']})")
+        for note in plan.seo.get("notes") or []:
+            print(f"    seo note: {note}")
+    if result.skipped:
+        print(f"\n{len(result.skipped)} idea(s) skipped:")
+        for s in result.skipped:
+            print(f"  - {s['title']}: {s['reason']}" + (f" ({s['duplicate_of']})" if s["duplicate_of"] else ""))
 
 
 def _max_requests_per_run() -> int:
@@ -390,6 +624,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--retry-failed", action="store_true", help="Re-run every FAILED request, then exit")
     parser.add_argument("--list-failed", action="store_true", help="List FAILED / RETRY_REQUIRED rows and exit")
+    parser.add_argument(
+        "--plan-topics", metavar="WEBSITE_URL", nargs="?", const="",
+        help="Crawl the site, plan new non-repeating blog topics and queue them as NEW rows, then exit. "
+        "Without a URL: RESEARCH_SITE_URL from .env. Articles are always published to WP_SITE_URL",
+    )
+    parser.add_argument("--count", type=int, default=5, help="Topics to plan with --plan-topics (1-10, default 5)")
+    parser.add_argument("--dry-run", action="store_true", help="With --plan-topics: print the plan, write nothing")
+    parser.add_argument("--refresh-profile", action="store_true", help="With --plan-topics: re-crawl key pages and rebuild the site profile")
+    parser.add_argument("--then-run", action="store_true", help="With --plan-topics: process the queued rows right away")
     return parser.parse_args()
 
 
@@ -413,6 +656,8 @@ def _cli_retry(identifiers: list[str]) -> int:
 
 if __name__ == "__main__":
     args = parse_args()
+    if args.plan_topics is not None:
+        raise SystemExit(_cli_plan_topics(args.plan_topics, args.count, args.dry_run, args.refresh_profile, args.then_run))
     if args.list_failed:
         failed = list_failed()
         for f in failed:

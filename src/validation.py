@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from reliability import env_flag
 from sheets_client import COLUMNS
 
 _MAX_TITLE = 200
@@ -70,6 +71,7 @@ class RequestInput:
     status: str
     request_id: str
     attempts: int
+    plan_id: str = ""   # column T, set by the topic planner
 
     @property
     def keywords_text(self) -> str:
@@ -105,6 +107,7 @@ def parse_row(row_idx: int, row: list[str]) -> RequestInput:
         status=_cell(row, "status").upper(),
         request_id=_cell(row, "request_id"),
         attempts=int(attempts_raw) if attempts_raw.isdigit() else 0,
+        plan_id=_cell(row, "topic_plan_id"),
     )
 
 
@@ -113,11 +116,7 @@ def is_blank(row: list[str]) -> bool:
     return not any(_cell(row, k) for k in ("topic", "audience", "tone", "keywords", "website", "source_url"))
 
 
-def _env_flag(name: str, default: bool) -> bool:
-    raw = os.environ.get(name, "").strip().lower()
-    if not raw:
-        return default
-    return raw in {"1", "true", "yes", "on"}
+_env_flag = env_flag
 
 
 @dataclass(frozen=True)
@@ -128,12 +127,14 @@ class ValidationSettings:
     require_keywords: bool = False
     require_website: bool = False
     wp_site_host: str = ""   # configured WordPress host; a row's website must match it
+    require_full_brief: bool = False
 
     @classmethod
-    def from_env(cls) -> "ValidationSettings":
+    def from_env(cls) -> ValidationSettings:
         return cls(
             require_keywords=_env_flag("REQUIRE_KEYWORDS", False),
             require_website=_env_flag("REQUIRE_WEBSITE", False),
+            require_full_brief=_env_flag("REQUIRE_FULL_BRIEF", False),
             wp_site_host=site_host(os.environ.get("WP_SITE_URL", "")),
         )
 
@@ -156,19 +157,28 @@ def _is_http_url(value: str) -> bool:
 def validate_request(req: RequestInput, settings: ValidationSettings) -> list[str]:
     """Every problem with the row, so the person can fix them all at once."""
     errors: list[str] = []
-    if not req.title:
-        errors.append("Blog title (column A) cannot be empty.")
-    elif len(req.title) > _MAX_TITLE:
+    # Defaults: a row needs a topic OR keywords (the outline stage derives the
+    # other); blank audience and tone are inferred from the topic. Set
+    # REQUIRE_FULL_BRIEF=true to insist on topic, audience and tone.
+    if not req.title and (settings.require_full_brief or not req.keywords):
+        errors.append(
+            "Blog title (column A) cannot be empty."
+            if settings.require_full_brief
+            else "Give a blog topic (column A) or at least one keyword (column M)."
+        )
+    elif req.title and len(req.title) > _MAX_TITLE:
         errors.append(f"Blog title is {len(req.title)} characters; the limit is {_MAX_TITLE}.")
-    elif not re.search(r"[A-Za-z0-9]", req.title):
+    elif req.title and not re.search(r"[A-Za-z0-9]", req.title):
         errors.append("Blog title must contain letters or numbers.")
 
     if not req.audience:
-        errors.append("Audience (column B) must be provided.")
+        if settings.require_full_brief:
+            errors.append("Audience (column B) must be provided.")
     elif len(req.audience) > _MAX_AUDIENCE:
         errors.append(f"Audience is {len(req.audience)} characters; the limit is {_MAX_AUDIENCE}.")
     if not req.tone:
-        errors.append("Tone (column C) must be provided.")
+        if settings.require_full_brief:
+            errors.append("Tone (column C) must be provided.")
     elif len(req.tone) > _MAX_TONE:
         errors.append(f"Tone is {len(req.tone)} characters; the limit is {_MAX_TONE}.")
 
@@ -198,6 +208,9 @@ def validate_request(req: RequestInput, settings: ValidationSettings) -> list[st
                 f"Website {host} does not match the configured WordPress site {settings.wp_site_host}."
             )
 
+    if req.plan_id and not re.match(r"^tp_[a-f0-9]{10}$", req.plan_id):
+        errors.append(f"Topic Plan ID (column T) {req.plan_id[:40]!r} was not written by the topic planner; clear it.")
+
     if req.source_url != "N/A" and not _is_http_url(req.source_url):
         errors.append(f"Source URL (column K) {req.source_url[:80]!r} is not an http(s) URL.")
     return errors
@@ -221,7 +234,7 @@ class DuplicateIndex:
     claims: dict[int, RowClaim] = field(default_factory=dict)
 
     @classmethod
-    def from_rows(cls, rows: list[list[str]]) -> "DuplicateIndex":
+    def from_rows(cls, rows: list[list[str]]) -> DuplicateIndex:
         idx = cls()
         for row_idx in range(2, len(rows) + 1):
             raw = rows[row_idx - 1]

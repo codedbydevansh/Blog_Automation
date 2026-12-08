@@ -25,11 +25,16 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
-from typing import Callable, Literal
+from typing import Literal
+from collections.abc import Callable
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+import seo
+import style
+import visuals as vis
 from content_generator import ContentPackage
+from reliability import env_float
 
 logger = logging.getLogger("content-evaluator")
 
@@ -54,8 +59,11 @@ BLOG_CRITERIA: tuple[CriterionSpec, ...] = (
     CriterionSpec("depth_usefulness", "Depth & usefulness", 15, 0.7),
     CriterionSpec("readability", "Readability", 10, 0.3),
     CriterionSpec("originality", "Repetitive / generic content", 10, 0.5),
+    CriterionSpec("human_voice", "Human voice", 10, 0.5),
     CriterionSpec("heading_structure", "Heading structure", 7, 0.0),
     CriterionSpec("keyword_placement", "Keyword placement", 7, 0.0),
+    CriterionSpec("seo_meta", "Title, URL & meta", 6, 0.0),
+    CriterionSpec("contextual_links", "Contextual links", 6, 0.0),
     CriterionSpec("factual_accuracy", "Factual accuracy & unsupported claims", 10, 0.6),
     CriterionSpec("intro_conclusion", "Introduction & conclusion", 8, 0.6),
 )
@@ -104,14 +112,7 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, val))
 
 
-def _env_float(name: str, default: float, lo: float, hi: float) -> float:
-    raw = os.environ.get(name, "").strip()
-    try:
-        val = float(raw) if raw else default
-    except ValueError:
-        logger.warning("%s=%r is not a number; using %s", name, raw, default)
-        val = default
-    return max(lo, min(hi, val))
+_env_float = env_float
 
 
 def _local_judge_model() -> str:
@@ -158,6 +159,11 @@ class ContentRequest:
     audience: str
     tone: str
     keywords: str = ""
+    # Published posts offered as internal links: ((title, url), ...).
+    internal_links: tuple[tuple[str, str], ...] = ()
+
+    def internal_link_dicts(self) -> list[dict]:
+        return [{"title": t, "url": u} for t, u in self.internal_links]
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +217,8 @@ class QualityReport(BaseModel):
     selected_attempt: int = 0
     attempts: list[AttemptSummary] = Field(default_factory=list)
     stats: dict[str, float | int] = Field(default_factory=dict)
+    # One line per SEO-standard rule: "PASS|FAIL|MANUAL · rule · detail" (docs/seo-standard.md).
+    seo_checklist: list[str] = Field(default_factory=list)
     evaluated_at: str = ""
 
     # -- convenience --------------------------------------------------------
@@ -225,7 +233,7 @@ class QualityReport(BaseModel):
             # Without the judge the failure is not about the content.
             return []
         targets: list[str] = []
-        if _section_fails(self.blog, self.threshold, self.criterion_floor):
+        if _section_fails(self.blog, self.threshold, self.criterion_floor) or self.seo_failures():
             targets.append("blog")
         if any(
             _section_fails(sec, self.threshold, self.criterion_floor)
@@ -234,6 +242,10 @@ class QualityReport(BaseModel):
             targets.append("social")
         return targets
 
+    def seo_failures(self) -> list[str]:
+        """SEO-standard rules this content does not meet (hard requirements)."""
+        return [line.split(" · ", 1)[1] for line in self.seo_checklist if line.startswith("FAIL · ")]
+
     def feedback_for(self, section: str, limit: int = 12) -> list[str]:
         """Issues and suggestions for one section, weakest criteria first."""
         if section == "blog":
@@ -241,6 +253,9 @@ class QualityReport(BaseModel):
         else:
             sections = [(PLATFORMS[k] + ": ", v) for k, v in self.social_platforms.items()]
         rows: list[tuple[int, str]] = []
+        if section == "blog":
+            # Unmet SEO rules come first: they are hard requirements.
+            rows += [(-1, f"[SEO standard] Not met: {f}") for f in self.seo_failures()]
         for prefix, sec in sections:
             for c in sec.criteria:
                 if c.score is None or c.score >= 90:
@@ -358,11 +373,7 @@ _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]*|\d+(?:[.,]\d+)*")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])[\"')\]]*\s+(?=[A-Z0-9\"'(\[])")
 
 STOPWORDS = frozenset(
-    """a an the and or but if of to in on for with at by from as is are was were be been being it its
-    this that these those how what why when where which who whom your you our we they their them i me my
-    can could should would will shall may might must do does did done not no yes so than then too very
-    just about into over under up down out more most less least vs versus via using use guide tips ways best
-    without within across per all any each every some such own same other new get make way""".split()
+    ["a", "an", "the", "and", "or", "but", "if", "of", "to", "in", "on", "for", "with", "at", "by", "from", "as", "is", "are", "was", "were", "be", "been", "being", "it", "its", "this", "that", "these", "those", "how", "what", "why", "when", "where", "which", "who", "whom", "your", "you", "our", "we", "they", "their", "them", "i", "me", "my", "can", "could", "should", "would", "will", "shall", "may", "might", "must", "do", "does", "did", "done", "not", "no", "yes", "so", "than", "then", "too", "very", "just", "about", "into", "over", "under", "up", "down", "out", "more", "most", "less", "least", "vs", "versus", "via", "using", "use", "guide", "tips", "ways", "best", "without", "within", "across", "per", "all", "any", "each", "every", "some", "such", "own", "same", "other", "new", "get", "make", "way"]
 )
 
 
@@ -433,7 +444,7 @@ def flesch_reading_ease(text: str) -> float:
 
 
 def _clamp(v: float, lo: float = 0, hi: float = 100) -> int:
-    return int(round(max(lo, min(hi, v))))
+    return round(max(lo, min(hi, v)))
 
 
 def _excerpt(text: str, n: int = 90) -> str:
@@ -451,61 +462,47 @@ class AutoResult:
 # ---------------------------------------------------------------------------
 # Automatic blog checks
 # ---------------------------------------------------------------------------
-GENERIC_PHRASES = (
-    "in today's fast-paced world", "in today’s fast-paced world", "in today's digital age",
-    "in today’s digital age", "in the ever-evolving", "ever-changing landscape", "ever-evolving landscape",
-    "it is important to note", "it's important to note", "it’s important to note",
-    "it goes without saying", "needless to say", "at the end of the day", "game-changer", "game changer",
-    "unlock the power", "unlock the full potential", "unleash the power", "take it to the next level",
-    "look no further", "delve into", "dive deep into", "let's dive in", "let’s dive in",
-    "plays a crucial role", "plays a vital role", "a testament to", "navigate the complexities",
-    "in conclusion,", "in summary,", "last but not least", "the possibilities are endless",
-    "revolutionize the way", "harness the power", "seamlessly integrate", "a myriad of",
-    "whether you're a beginner or", "whether you’re a beginner or", "the world of",
-    "when it comes to", "elevate your", "stay ahead of the curve", "cutting-edge",
-)
-
-_STAT_RE = re.compile(r"\b\d+(?:\.\d+)?\s?(?:%|percent\b)|\b\d+(?:\.\d+)?\s?(?:x|times)\s+(?:more|faster|higher|better|likely)\b", re.I)
-_MONEY_RE = re.compile(r"\$\s?\d[\d,.]*\s?(?:k|m|bn|billion|million|trillion)\b", re.I)
+_STAT_RE = re.compile(r"\b\d+(?:\.\d+)?\s?(?:%|percent\b)|\b\d+(?:\.\d+)?\s?(?:x|times)\s+(?:more|faster|higher|better|likely)\b", re.IGNORECASE)
+_MONEY_RE = re.compile(r"\$\s?\d[\d,.]*\s?(?:k|m|bn|billion|million|trillion)\b", re.IGNORECASE)
 _VAGUE_AUTHORITY_RE = re.compile(
     r"\b(?:studies|research|experts|surveys|scientists|statistics|data|reports)\s+"
     r"(?:show|shows|showed|suggest|suggests|prove|proves|proved|found|confirm|confirms|agree|indicate|indicates)\b"
     r"|\bit(?:'s| is) (?:widely |scientifically )?(?:known|proven)\b"
     r"|\bstudies have (?:shown|proven|found)\b",
-    re.I,
+    re.IGNORECASE,
 )
 _ABSOLUTE_RE = re.compile(
     r"\bguarantee[sd]?\b|\b100% (?:effective|guaranteed|safe|accurate|success)\b|\balways works\b"
     r"|\bnever fails\b|\bproven to\b|\bscientifically proven\b|\bno risk\b|\brisk-free\b",
-    re.I,
+    re.IGNORECASE,
 )
 _SOURCE_CUE_RE = re.compile(
     r"\baccording to\b|\bsource:|\breported by\b|\bpublished by\b|\bper (?:the )?[A-Z]"
     r"|\b(?:19|20)\d{2} (?:study|report|survey|paper)\b|\b(?:study|report|survey) (?:by|from)\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 _CONCLUSION_HEADING_RE = re.compile(
     r"conclusion|final thoughts?|takeaways?|wrapping up|wrap-up|next steps?|summary|bottom line|in short|key lessons|where to start|getting started",
-    re.I,
+    re.IGNORECASE,
 )
 _CONCLUSION_TEXT_RE = re.compile(
     r"\bin conclusion\b|\bto sum up\b|\bultimately\b|\bthe bottom line\b|\bstart (?:by|with|today|small)\b"
     r"|\byour next step\b|\btakeaway\b|\bthis week\b|\btoday\b|\bremember\b",
-    re.I,
+    re.IGNORECASE,
 )
 _EXAMPLE_RE = re.compile(
     r"\bfor example\b|\bfor instance\b|\be\.g\.|\bsuch as\b|\bimagine\b|\bcase study\b|\bconsider\b|\blike when\b|\bsay you\b",
-    re.I,
+    re.IGNORECASE,
 )
 _ACTION_RE = re.compile(
     r"\bstep \d|\bstart by\b|\bstart with\b|\btry\b|\bset up\b|\bcreate\b|\bchecklist\b|\bschedule\b"
     r"|\bmeasure\b|\btrack\b|\breview\b|\bwrite down\b|\bpick\b|\bchoose\b|\bdefine\b|\bbuild\b|\btest\b",
-    re.I,
+    re.IGNORECASE,
 )
 _TECH_AUDIENCE_RE = re.compile(
     r"developer|engineer|technical|devops|architect|expert|professional|executive|cto|cio|analyst|researcher|scientist|clinician|lawyer|academic",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -518,7 +515,7 @@ class ArticleView:
     word_count: int
 
     @classmethod
-    def from_html(cls, html: str) -> "ArticleView":
+    def from_html(cls, html: str) -> ArticleView:
         blocks, lists = parse_blocks(html)
         text = " ".join(b.text for b in blocks)
         return cls(html, blocks, lists, text, len(words_of(text)))
@@ -620,14 +617,15 @@ def check_heading_structure(view: ArticleView) -> AutoResult:
     return AutoResult(_clamp(score), issues, sugg)
 
 
-def _split_keywords(request: ContentRequest) -> list[str]:
-    raw = request.keywords or request.topic
+def _split_keywords(request: ContentRequest, pkg: ContentPackage | None = None) -> list[str]:
+    # Sheet keywords first; else the focus keyword the writer chose; else the topic.
+    raw = request.keywords or (pkg.focus_keyword if pkg else "") or request.topic
     parts = [k.strip() for k in re.split(r"[,;\n]", raw) if k.strip()]
     return parts or [request.topic.strip()]
 
 
 def check_keyword_placement(view: ArticleView, pkg: ContentPackage, request: ContentRequest) -> AutoResult:
-    keyphrases = _split_keywords(request)
+    keyphrases = _split_keywords(request, pkg)
     primary = keyphrases[0]
     terms = significant_terms(primary)
     issues: list[str] = []
@@ -636,17 +634,18 @@ def check_keyword_placement(view: ArticleView, pkg: ContentPackage, request: Con
         return AutoResult(100, [], [])
 
     score = 0.0
-    intro_blocks = view.sections()[0][1]
-    intro_text = " ".join(b.text for b in intro_blocks)
-    if not intro_text:
-        intro_text = " ".join(words_of(view.text)[:100])
+    body_text = " ".join(b.text for b in view.body_blocks())
+    body_words = words_of(body_text)
+    first_text = " ".join(body_words[: seo.KEYWORD_FIRST_WORDS])
+    last_text = " ".join(body_words[-seo.KEYWORD_LAST_WORDS :])
     heading_text = " ".join(b.text for b in view.blocks if b.is_heading and b.level == 2)
 
     placements = (
-        ("blog title", pkg.blog_title, 25),
-        ("introduction", intro_text, 20),
-        ("an <h2> heading", heading_text, 15),
-        ("SEO title", pkg.seo_title, 10),
+        ("blog title", pkg.blog_title, 20),
+        (f"first {seo.KEYWORD_FIRST_WORDS} words", first_text, 15),
+        (f"last {seo.KEYWORD_LAST_WORDS} words", last_text, 10),
+        ("an <h2> heading", heading_text, 10),
+        ("SEO title", pkg.seo_title, 5),
         ("meta description", pkg.meta_description, 10),
     )
     missing: list[str] = []
@@ -666,11 +665,29 @@ def check_keyword_placement(view: ArticleView, pkg: ContentPackage, request: Con
     if cov < 1.0:
         issues.append(f"Only {round(cov * 100)}% of the keyword's key terms appear in the body.")
 
+    # Keyword variations (LSI): the generator lists the ones it used; count those really in the text.
+    if pkg.lsi_keywords:
+        used = [k for k in pkg.lsi_keywords if contains_keyphrase(k, significant_terms(k), view.text, 0.99)]
+        score += 10 * min(1.0, len(used) / seo.MIN_KEYWORD_VARIATIONS)
+        if len(used) < seo.MIN_KEYWORD_VARIATIONS:
+            issues.append(
+                f"Only {len(used)} keyword variation(s) used in the text; the standard asks for at least "
+                f"{seo.MIN_KEYWORD_VARIATIONS}."
+            )
+            sugg.append(f"Work in more synonyms and related phrases of '{_excerpt(primary, 40)}'.")
+    else:
+        score += 10  # packages made before LSI tracking: not assessed
+
     body_words = [_stem(w) for w in words_of(view.text)]
     total = max(1, len(body_words))
     stuffed = [t for t in terms if body_words.count(t) / total > 0.045]
     phrase_hits = view.text.lower().count(primary.lower()) if len(primary) > 3 else 0
     phrase_density = phrase_hits * max(1, len(words_of(primary))) / total
+    if 0 < phrase_density < seo.DENSITY_MIN and len(words_of(primary)) <= 3:
+        issues.append(
+            f"Focus keyword density is {phrase_density * 100:.2f}% (aim for "
+            f"{seo.DENSITY_MIN * 100:.1f}-{seo.DENSITY_MAX * 100:.1f}%)."
+        )
     if stuffed or phrase_density > 0.035:
         issues.append(
             "Keyword stuffing: "
@@ -687,6 +704,252 @@ def check_keyword_placement(view: ArticleView, pkg: ContentPackage, request: Con
         score -= min(15, 5 * len(missing_secondary))
         issues.append(f"Secondary keyword(s) not used: {', '.join(_excerpt(k, 40) for k in missing_secondary[:4])}.")
     return AutoResult(_clamp(score), issues, sugg)
+
+
+def check_seo_meta(pkg: ContentPackage, request: ContentRequest) -> AutoResult:
+    """Title, URL slug and meta description against the SEO standard (src/seo.py)."""
+    primary = _split_keywords(request, pkg)[0]
+    score = 100.0
+    issues: list[str] = []
+    sugg: list[str] = []
+
+    title = pkg.blog_title.strip()
+    title_words = len(title.split())
+    if len(title) > seo.TITLE_MAX_CHARS or title_words > seo.TITLE_MAX_WORDS:
+        score -= 20
+        issues.append(
+            f"Title is {len(title)} characters / {title_words} words (max {seo.TITLE_MAX_CHARS} / {seo.TITLE_MAX_WORDS})."
+        )
+        sugg.append("Shorten the title so it is not cut off in search results.")
+    if not seo.keyword_in_first_words(primary, title):
+        score -= 20
+        issues.append(
+            f"Title does not start with the focus keyword '{_excerpt(primary, 40)}' "
+            f"(within the first {seo.TITLE_KEYWORD_WITHIN_WORDS} words)."
+        )
+        sugg.append(f"Lead the title with '{_excerpt(primary, 40)}'.")
+    if not seo.has_modifier(title):
+        score -= 5
+        sugg.append(f"Consider a title modifier such as {seo.current_year()}, guide, checklist or best.")
+    if len(pkg.seo_title) > seo.TITLE_MAX_CHARS:
+        score -= 10
+        issues.append(f"SEO title is {len(pkg.seo_title)} characters (max {seo.TITLE_MAX_CHARS}).")
+
+    meta = pkg.meta_description.strip()
+    if len(meta) > seo.META_MAX_CHARS:
+        score -= 15
+        issues.append(f"Meta description is {len(meta)} characters (max {seo.META_MAX_CHARS}).")
+    elif len(meta) < seo.META_MIN_CHARS:
+        score -= 10
+        issues.append(f"Meta description is only {len(meta)} characters; use {seo.META_MIN_CHARS}-{seo.META_MAX_CHARS}.")
+        sugg.append("Write a fuller, actionable meta description that summarises the article.")
+
+    if pkg.slug:
+        url_len = seo.post_url_length(pkg.slug)
+        slug_words = pkg.slug.split("-")
+        if url_len > seo.URL_MAX_CHARS:
+            score -= 10
+            issues.append(f"Post URL would be {url_len} characters (max {seo.URL_MAX_CHARS}).")
+        if pkg.slug != pkg.slug.lower() or "_" in pkg.slug or len(set(slug_words)) != len(slug_words):
+            score -= 10
+            issues.append(f"Slug '{pkg.slug}' is not lowercase, hyphenated and free of repeated words.")
+        if any(w in seo.SLUG_STOP_WORDS for w in slug_words):
+            score -= 5
+            issues.append(f"Slug '{pkg.slug}' contains stop words.")
+    return AutoResult(_clamp(score), issues, sugg)
+
+
+def check_contextual_links(view: ArticleView, pkg: ContentPackage, request: ContentRequest) -> AutoResult:
+    """Internal / external link counts, anchor quality and spread (src/seo.py)."""
+    internal, external = seo.split_links(view.html, seo.site_host())
+    links = internal + external
+    score = 100.0
+    issues: list[str] = []
+    sugg: list[str] = []
+
+    need = seo.required_links(len(request.internal_links))
+    if len(links) < need:
+        score -= 15 * (need - len(links))
+        issues.append(f"Only {len(links)} contextual link(s); this article needs at least {need}.")
+        sugg.append("Link descriptive phrases to related pages on the site and to 1-2 trusted sources.")
+
+    lo, hi = seo.INTERNAL_LINKS
+    available = len(request.internal_links)
+    if available:
+        want = min(lo, available)
+        if len(internal) < want:
+            score -= 15
+            issues.append(f"{len(internal)} internal link(s); link {want}-{min(hi, available)} related posts from the site.")
+        elif len(internal) > hi:
+            score -= 10
+            issues.append(f"{len(internal)} internal links; keep it to {lo}-{hi}.")
+
+    elo, ehi = seo.EXTERNAL_LINKS
+    if len(external) < elo:
+        score -= 15
+        issues.append("No external link to a trusted source.")
+        sugg.append("Cite 1-2 authoritative sources (official docs, standards bodies, research).")
+    elif len(external) > ehi + 2:
+        score -= 10
+        issues.append(f"{len(external)} external links; the standard suggests {elo}-{ehi}.")
+
+    anchors = [link["anchor"].lower().strip(" .,:;") for link in links]
+    generic = [a for a in anchors if a in seo.GENERIC_ANCHORS or len(a.split()) < 1]
+    if generic:
+        score -= min(20, 10 * len(generic))
+        issues.append(f"Generic anchor text: {', '.join(repr(a) for a in generic[:3])}.")
+        sugg.append("Use descriptive anchor text that says what the linked page covers.")
+    dup_targets: dict[str, set[str]] = {}
+    for link, anchor in zip(links, anchors, strict=True):
+        dup_targets.setdefault(anchor, set()).add(seo.normalize_url(link["href"]))
+    reused = [a for a, targets in dup_targets.items() if a and len(targets) > 1]
+    if reused:
+        score -= min(20, 10 * len(reused))
+        issues.append(f"Same anchor text used for different pages: {', '.join(repr(a) for a in reused[:3])}.")
+
+    per_block: dict[int, int] = {}
+    for link in links:
+        per_block[link["block"]] = per_block.get(link["block"], 0) + 1
+    if any(n > seo.MAX_LINKS_PER_BLOCK for n in per_block.values()):
+        score -= 10
+        issues.append(f"Links are clustered (more than {seo.MAX_LINKS_PER_BLOCK} in one paragraph).")
+        sugg.append("Spread links evenly through the article.")
+    return AutoResult(_clamp(score), issues, sugg)
+
+
+def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentRequest) -> list[str]:
+    """The SEO standard as a pass/fail list, plus the final checks a person runs by hand."""
+    kws = _split_keywords(request, pkg)
+    kw = kws[0]
+    terms = significant_terms(kw)
+    out: list[str] = []
+
+    def add(ok: bool, rule: str, detail: str) -> None:
+        out.append(f"{'PASS' if ok else 'FAIL'} · {rule} · {detail}")
+
+    url_len = seo.post_url_length(pkg.slug) if pkg.slug else 0
+    slug_words = pkg.slug.split("-") if pkg.slug else []
+    add(
+        bool(pkg.slug) and url_len <= seo.URL_MAX_CHARS and len(set(slug_words)) == len(slug_words)
+        and not any(w in seo.SLUG_STOP_WORDS for w in slug_words),
+        "URL", f"/{pkg.slug}/ ({url_len} chars, lowercase, hyphenated, no stop words or repeats)",
+    )
+    t = pkg.blog_title
+    add(len(t) <= seo.TITLE_MAX_CHARS and len(t.split()) <= seo.TITLE_MAX_WORDS, "Title length",
+        f"{len(t)} chars / {len(t.split())} words (max {seo.TITLE_MAX_CHARS} / {seo.TITLE_MAX_WORDS})")
+    title_kw = seo.keyword_in_first_words(kw, t)
+    add(title_kw, "Title keyword",
+        f"'{kw}' within the first {seo.TITLE_KEYWORD_WITHIN_WORDS} words" if title_kw
+        else f"'{kw}' is not within the first {seo.TITLE_KEYWORD_WITHIN_WORDS} words of the title: move it to the front")
+    m = pkg.meta_description
+    long_tail = str(pkg.plan.get("long_tail_keyword") or "").strip()
+    lt_ok = not long_tail or contains_keyphrase(long_tail, significant_terms(long_tail), m, 0.6)
+    add(seo.META_MIN_CHARS <= len(m) <= seo.META_MAX_CHARS and contains_keyphrase(kw, terms, m) and lt_ok,
+        "Meta description",
+        f"{len(m)} chars, focus keyword {'included' if contains_keyphrase(kw, terms, m) else 'missing'}"
+        + (f", long-tail '{long_tail}' {'included' if lt_ok else 'missing'}" if long_tail else ""))
+    h1 = sum(1 for b in view.blocks if b.is_heading and b.level == 1)
+    h2 = [b for b in view.blocks if b.is_heading and b.level == 2]
+    add(h1 == 0, "One H1", "title is the only H1" if h1 == 0 else f"{h1} extra <h1> in the body")
+    kw_in_h2 = any(contains_keyphrase(kw, terms, b.text, 0.5) for b in h2)
+    if len(h2) < seo.MIN_H2:
+        h2_detail = f"only {len(h2)} H2 (need {seo.MIN_H2}+)"
+    elif not kw_in_h2:
+        h2_detail = (f"{len(h2)} H2s, but the focus keyword '{kw}' is in none of them: rewrite one H2 "
+                     "(ideally the first) to include it naturally")
+    else:
+        h2_detail = f"{len(h2)} H2s, focus keyword in a subheading"
+    add(len(h2) >= seo.MIN_H2 and kw_in_h2, "H2 headings", h2_detail)
+    body_words = words_of(" ".join(b.text for b in view.body_blocks()))
+    first = contains_keyphrase(kw, terms, " ".join(body_words[: seo.KEYWORD_FIRST_WORDS]))
+    last = contains_keyphrase(kw, terms, " ".join(body_words[-seo.KEYWORD_LAST_WORDS :]))
+    add(first and last, "Keyword prominence",
+        f"first {seo.KEYWORD_FIRST_WORDS} words: {'yes' if first else 'no'}, last {seo.KEYWORD_LAST_WORDS}: {'yes' if last else 'no'}")
+    used = [k for k in pkg.lsi_keywords if contains_keyphrase(k, significant_terms(k), view.text, 0.99)]
+    add(len(used) >= seo.MIN_KEYWORD_VARIATIONS, "LSI variations", f"{len(used)} used: {', '.join(used[:8]) or 'none'}")
+    hits = view.text.lower().count(kw.lower())
+    density = hits * max(1, len(words_of(kw))) / max(1, view.word_count)
+    add(density <= seo.DENSITY_MAX, "Keyword density",
+        f"{density * 100:.2f}% ({hits}x in {view.word_count} words; aim {seo.DENSITY_MIN * 100:.1f}-{seo.DENSITY_MAX * 100:.1f}%)")
+    internal, external = seo.split_links(view.html, seo.site_host())
+    need = seo.required_links(len(request.internal_links))
+    add(len(internal) + len(external) >= need, "Contextual links",
+        f"{len(internal)} internal + {len(external)} external (need {need}"
+        + ("" if request.internal_links else "; no related posts on the site yet") + ")")
+    anchors = [link["anchor"].lower() for link in internal + external]
+    generic = sorted({a for a in anchors if a in seo.GENERIC_ANCHORS})
+    reused = sorted({a for a in anchors if anchors.count(a) > 1})
+    add(not generic and not reused, "Anchor text",
+        ("generic anchors: " + ", ".join(generic) + ". " if generic else "")
+        + ("anchor text used twice: " + ", ".join(reused) + ". " if reused else "")
+        + ("descriptive and unique" if anchors and not generic and not reused else "" if anchors else "no links"))
+    add(seo.EXTERNAL_LINKS[0] <= len(external) <= seo.EXTERNAL_LINKS[1] + 2, "Trusted sources",
+        ", ".join(sorted({seo.host_of(link['href']) for link in external})) or "none")
+    add(bool(pkg.image_alt), "Image alt text", pkg.image_alt or "missing (title-based fallback used)")
+    graphics = vis.usable_specs(pkg.visuals)
+    tables = vis.table_count(view.html)
+    headless = vis.tables_without_header(view.html)
+    long_alt = [g.id for g in graphics if len(g.alt_text) > vis.ALT_MAX]
+    add(
+        tables + len(graphics) >= vis.MIN_VISUALS and not headless and not long_alt,
+        "Visuals",
+        f"{tables} table(s), {len(graphics)} graphic(s)"
+        + (f": {', '.join(f'{g.kind} {g.id!r}' for g in graphics)}" if graphics else "")
+        + (f"; {headless} table(s) without a header row" if headless else ""),
+    )
+    ok, detail = blog_structure(
+        view, sum(1 for g in graphics if g.kind in LIST_LIKE_GRAPHICS)
+    )
+    add(ok, "Blog structure", detail)
+    patterns = style.ai_patterns([b.text for b in view.body_blocks()])
+    add(len(patterns) <= style.MAX_AI_PATTERNS, "AI patterns",
+        f"{len(patterns)} machine-style sentence(s) (max {style.MAX_AI_PATTERNS})"
+        + ("" if len(patterns) <= style.MAX_AI_PATTERNS else
+           ". Rewrite each one plainly, stating the point once with no contrast, label or fragment: "
+           + " | ".join(f'"{sent[:110]}"' for _, sent in patterns[:10])))
+    stock = style.find_stock_phrases(view.text)
+    add(not stock, "Human voice", "no stock AI phrases" if not stock else "stock phrases: " + ", ".join(stock[:4]))
+    fre = flesch_reading_ease(" ".join(b.text for b in view.body_blocks()))
+    add(fre >= 50 or bool(_TECH_AUDIENCE_RE.search(request.audience or "")) and fre >= 40, "Readability",
+        f"Flesch reading ease {fre:.0f}")
+    out += [
+        "MANUAL · Grammar · run the draft through Grammarly (https://www.grammarly.com/)",
+        "MANUAL · Readability & density · double-check in WordCounter (https://wordcounter.net/)",
+        "MANUAL · Plagiarism · SmallSEOTools (https://smallseotools.com/plagiarism-checker/): under 10% passes, 25%+ fails",
+    ]
+    return out
+
+
+LIST_LIKE_GRAPHICS = {"flow", "checklist", "timeline", "cards"}
+
+
+def blog_structure(view: ArticleView, list_graphics: int = 0) -> tuple[bool, str]:
+    """Scannable blog layout: a Key takeaways list near the top and enough lists overall.
+
+    list_graphics: rendered graphics that present a list (steps, checklist, timeline, cards); they count too.
+    """
+    early: list[str] = []
+    h2_seen = 0
+    for b in view.blocks:
+        if b.is_heading and b.level == 2:
+            h2_seen += 1
+            if h2_seen == 2:
+                break
+        early.append(b.text)
+    takeaways = bool(style.TAKEAWAYS_RE.search(" ".join(early)))
+    longest = max((len(words_of(b.text)) for b in view.body_blocks() if b.tag == "p"), default=0)
+    tables = vis.table_count(view.html)
+    lists = view.list_count + list_graphics + tables  # tables scan as well as lists do
+    ok = takeaways and lists >= style.MIN_LISTS
+    detail = (
+        f"{view.list_count} list(s)" + (f" + {list_graphics} list graphic(s)" if list_graphics else "")
+        + (f" + {tables} table(s)" if tables else "")
+        + f" (need {style.MIN_LISTS} scannable blocks"
+        + ("" if ok or not takeaways else "; turn a set of steps, options or tips into a <ul> or <ol>") + "), "
+        + ("key takeaways near the top" if takeaways else "no key takeaways near the top")
+        + f", longest paragraph {longest} words"
+    )
+    return ok, detail
 
 
 def check_readability(view: ArticleView, request: ContentRequest) -> AutoResult:
@@ -767,12 +1030,56 @@ def check_originality(view: ArticleView) -> AutoResult:
             score -= min(20, (0.55 - mattr) * 200)
             issues.append(f"Low vocabulary variety (MATTR {mattr:.2f}).")
 
-    lower = view.text.lower()
-    found = [p for p in GENERIC_PHRASES if p in lower]
+    # Stock AI phrasing is scored under "Human voice" (check_human_voice).
+    return AutoResult(_clamp(score), issues, sugg)
+
+
+def check_human_voice(view: ArticleView) -> AutoResult:
+    """Does it read like a person wrote it? Stock phrasing, rhythm, register."""
+    score = 100.0
+    issues: list[str] = []
+    sugg: list[str] = []
+    paragraphs = [b.text for b in view.body_blocks() if b.tag == "p"]
+    body = " ".join(b.text for b in view.body_blocks())
+
+    found = style.find_stock_phrases(view.text)
     if found:
-        score -= min(30, 6 * len(found))
-        issues.append("Generic filler phrases: " + ", ".join(f"'{p.rstrip(',')}'" for p in found[:6]) + ".")
-        sugg.append("Replace stock phrases with specific, concrete statements.")
+        score -= min(40, 8 * len(found))
+        issues.append("Stock AI phrasing: " + ", ".join(f"'{p}'" for p in found[:6]) + ".")
+        sugg.append("Rewrite those sentences in plain, specific words a person would actually say.")
+
+    patterns = style.ai_patterns([b.text for b in view.body_blocks()])
+    if patterns:
+        score -= min(45, 6 * len(patterns))
+        kinds = sorted({k for k, _ in patterns})
+        issues.append(f"{len(patterns)} machine-style sentence(s) ({', '.join(kinds)}), e.g. "
+                      + "; ".join(f'"{sent[:90]}"' for _, sent in patterns[:4]) + ".")
+        sugg.append("Rewrite those sentences plainly: make the point once, positively, inside a normal sentence. "
+                    "No 'X, not Y' contrasts, label-colon reveals, fragment runs or one-line slogans.")
+
+    stiff = style.stiff_transition_count(body)
+    if stiff >= 3:
+        score -= min(15, 4 * (stiff - 2))
+        issues.append(f"{stiff} stiff transitions (furthermore, moreover, additionally...).")
+        sugg.append("Drop most connector words; let one idea lead to the next.")
+
+    m = style.voice_metrics(paragraphs)
+    if m["sentence_cv"] < 0.35:
+        score -= 15
+        issues.append(f"Sentences are evenly paced (length variation {m['sentence_cv']:.2f}; human prose is ~0.45+).")
+        sugg.append("Mix short, punchy sentences with longer ones.")
+    if len(paragraphs) >= 5 and m["paragraph_cv"] < 0.3:
+        score -= 10
+        issues.append("Every paragraph is about the same length, which reads as templated.")
+        sugg.append("Let some paragraphs be a single line and others run longer.")
+    if view.word_count >= 300 and m["you_per_100"] < 0.3:
+        score -= 10
+        issues.append("The article never speaks to the reader directly.")
+        sugg.append("Address the reader as 'you' and talk about their situation.")
+    if view.word_count >= 300 and m["contractions_per_100"] < 0.2:
+        score -= 8
+        issues.append("No contractions; the tone reads stiff and formal.")
+        sugg.append("Use natural contractions (it's, don't, you'll).")
     return AutoResult(_clamp(score), issues, sugg)
 
 
@@ -910,7 +1217,7 @@ _CTA_RE = re.compile(
     r"👇|🔗|🧵|➡️|comment|share|repost|read (?:the )?(?:full|more|article|post|guide)|link in (?:bio|comments)"
     r"|learn more|check (?:it )?out|follow|save (?:this|it)|tag (?:a|someone)|let me know|what do you think"
     r"|drop (?:a|your)|tell (?:me|us)|dm (?:me|us)|sign up|subscribe|download|join|try (?:it|this)|thread",
-    re.I,
+    re.IGNORECASE,
 )
 _EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF☀-➿⭐✅❌]")
 
@@ -947,13 +1254,13 @@ def check_platform_suitability(text: str, platform: str) -> AutoResult:
         score -= 10
         issues.append(f"{name} post is a wall of text with no line breaks.")
         sugg.append("Break the post into short lines/paragraphs.")
-    if re.search(r"</?[a-z][^>]*>", text, re.I):
+    if re.search(r"</?[a-z][^>]*>", text, re.IGNORECASE):
         score -= 15
         issues.append("Contains HTML tags that will show as raw text.")
     if "**" in text or re.search(r"(?m)^#{1,6}\s", text):
         score -= 10
         issues.append("Contains Markdown formatting the platform will not render.")
-    if re.search(r"\[(?:link|url|insert[^\]]*)\]", text, re.I):
+    if re.search(r"\[(?:link|url|insert[^\]]*)\]", text, re.IGNORECASE):
         score -= 20
         issues.append("Contains an unfilled placeholder such as [link].")
     return AutoResult(_clamp(score), issues, sugg)
@@ -990,7 +1297,7 @@ def check_engagement(text: str, platform: str, is_fallback: bool) -> AutoResult:
 
 
 def check_social_relevance(text: str, pkg: ContentPackage, request: ContentRequest, is_fallback: bool) -> AutoResult:
-    terms = significant_terms(f"{pkg.blog_title} {_split_keywords(request)[0]}")
+    terms = significant_terms(f"{pkg.blog_title} {_split_keywords(request, pkg)[0]}")
     cov = term_coverage(terms, text)
     score = 40 + 60 * min(1.0, cov / 0.5)
     issues: list[str] = []
@@ -1029,7 +1336,7 @@ class JudgeCriterion(BaseModel):
     @classmethod
     def clamp_score(cls, v):
         try:
-            v = int(round(float(v)))
+            v = round(float(v))
         except (TypeError, ValueError):
             raise ValueError("score must be a number") from None
         return max(1, min(10, v))
@@ -1051,6 +1358,8 @@ class BlogJudgement(BaseModel):
     originality: JudgeCriterion
     factual_accuracy: JudgeCriterion
     intro_conclusion: JudgeCriterion
+    # Optional so a judge that omits it does not void the whole judgement.
+    human_voice: JudgeCriterion | None = None
 
 
 class PlatformJudgement(BaseModel):
@@ -1085,11 +1394,15 @@ _BLOG_JUDGE_SYSTEM = (
     "- audience_alignment: is the depth, vocabulary and framing right for the stated audience?\n"
     "- tone_consistency: does it match the requested tone, consistently from start to end?\n"
     "- depth_usefulness: specific, actionable, non-obvious substance with real examples (not surface-level)?\n"
-    "- readability: clear sentences, logical flow, easy to scan?\n"
+    "- readability: correct grammar and spelling, clear sentences, logical flow, easy to scan? "
+    "Quote any grammar or spelling mistakes as issues.\n"
     "- originality: free of repetition, padding, cliches and generic AI-sounding filler?\n"
     "- factual_accuracy: any false, dubious, fabricated or unsupported claims (invented statistics, "
     "fake studies, guarantees)? Score low if specific numbers or studies are stated without a source.\n"
-    "- intro_conclusion: does the introduction hook and frame the topic, and does the conclusion land a clear takeaway?\n\n"
+    "- intro_conclusion: does the introduction hook and frame the topic, and does the conclusion land a clear takeaway?\n"
+    "- human_voice: does it read like a knowledgeable person wrote it (honest point of view, direct address, "
+    "varied rhythm, concrete examples), or like generic AI text? Quote any phrase that sounds machine-written, "
+    "and any sentence where the keyword sounds forced.\n\n"
     + _RUBRIC
     + "\nReturn JSON only."
 )
@@ -1318,14 +1631,18 @@ def evaluate_content(
 ) -> QualityReport:
     """Score a content package. Pass judge=None to run automatic checks only."""
     settings = settings or load_settings()
-    view = ArticleView.from_html(pkg.blog_html)
+    # Graphic placeholders become images later; they are not prose to score.
+    view = ArticleView.from_html(vis.strip_placeholders(pkg.blog_html))
 
     # -- blog ---------------------------------------------------------------
     auto_blog: dict[str, AutoResult] = {
         "heading_structure": check_heading_structure(view),
         "keyword_placement": check_keyword_placement(view, pkg, request),
+        "seo_meta": check_seo_meta(pkg, request),
+        "contextual_links": check_contextual_links(view, pkg, request),
         "readability": check_readability(view, request),
         "originality": check_originality(view),
+        "human_voice": check_human_voice(view),
         "factual_accuracy": check_unsupported_claims(view),
         "intro_conclusion": check_intro_conclusion(view),
         "depth_usefulness": check_depth(view),
@@ -1385,6 +1702,10 @@ def evaluate_content(
         for c in sec.criteria:
             if c.score is not None and c.score < settings.criterion_floor:
                 reasons.append(f"{sec_name} · {c.label} scored {c.score} (minimum {settings.criterion_floor}).")
+    checklist = seo_checklist(view, pkg, request)
+    seo_fails = [line.split(" · ")[1] for line in checklist if line.startswith("FAIL · ")]
+    if seo_fails:
+        reasons.append("SEO standard not met: " + ", ".join(seo_fails) + ".")
     passed = not reasons
 
     # Flatten issues, weakest criteria first.
@@ -1418,7 +1739,11 @@ def evaluate_content(
             "list_count": view.list_count,
             "flesch_reading_ease": round(flesch, 1),
             "x_post_chars": len(pkg.x_post),
+            "title_chars": len(pkg.blog_title),
+            "meta_chars": len(pkg.meta_description),
+            "links": len(seo.extract_links(pkg.blog_html)),
         },
+        seo_checklist=checklist,
         evaluated_at=datetime.now(timezone.utc).isoformat(),
     )
 

@@ -21,7 +21,8 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
+from collections.abc import Iterator
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _SAFE_ID = re.compile(r"^req_[A-Za-z0-9]{6,40}$")

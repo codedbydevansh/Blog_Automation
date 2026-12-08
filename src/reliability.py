@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import random
 import re
 import socket
@@ -24,11 +25,32 @@ import time
 import uuid
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, TypeVar
+from typing import TypeVar
+from collections.abc import Callable
 
 logger = logging.getLogger("reliability")
 
 T = TypeVar("T")
+
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
+
+
+def env_flag(name: str, default: bool) -> bool:
+    """On/off setting: 1/true/yes/on or 0/false/no/off; empty or unrecognised -> default."""
+    raw = os.environ.get(name, "").strip().lower()
+    return True if raw in _TRUE else False if raw in _FALSE else default
+
+
+def env_float(name: str, default: float, lo: float, hi: float) -> float:
+    """Numeric setting clamped to [lo, hi]; a non-number logs a warning and uses default."""
+    raw = os.environ.get(name, "").strip()
+    try:
+        val = float(raw) if raw else default
+    except ValueError:
+        logger.warning("%s=%r is not a number; using %s", name, raw, default)
+        val = default
+    return max(lo, min(hi, val))
 
 
 class Status(str, Enum):
@@ -145,7 +167,7 @@ class ErrorInfo:
 
 _SECRET_PATTERNS = [
     # PEM private keys (the Google service-account key)
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S), "[PRIVATE KEY REDACTED]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.DOTALL), "[PRIVATE KEY REDACTED]"),
     # OpenRouter / OpenAI-style keys
     (re.compile(r"sk-[A-Za-z0-9_\-]{8,}"), "sk-***"),
     # Discord bot tokens: <base64 user id>.<timestamp>.<hmac>
@@ -194,6 +216,24 @@ def install_log_redaction() -> None:
             handler.addFilter(RedactingFilter())
 
 
+class _DiscordVoiceFilter(logging.Filter):
+    """Drop discord.py's 'X is not installed, voice will NOT be supported' notices.
+
+    The bot only sends text messages, so missing voice libraries (PyNaCl,
+    davey) are expected; the notice looked like an error on every run.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "voice will NOT be supported" not in record.getMessage()
+
+
+def install_discord_voice_filter() -> None:
+    """Silence the voice-support notice on discord.client (safe to call repeatedly)."""
+    target = logging.getLogger("discord.client")
+    if not any(isinstance(f, _DiscordVoiceFilter) for f in target.filters):
+        target.addFilter(_DiscordVoiceFilter())
+
+
 def _status_code(exc: BaseException) -> int | None:
     for attr in ("status_code", "code"):
         val = getattr(exc, attr, None)
@@ -221,14 +261,14 @@ def _kind_for_status(code: int) -> tuple[str, bool]:
 
 
 _TEXT_RULES: list[tuple[re.Pattern, str, bool]] = [
-    (re.compile(r"\bHTTP (401|403)\b|unauthori[sz]ed|invalid api key|incorrect password", re.I), "auth", False),
-    (re.compile(r"\bHTTP 402\b|insufficient (credit|balance|funds)", re.I), "billing", False),
-    (re.compile(r"\bHTTP 429\b|rate.?limit|too many requests", re.I), "rate_limit", True),
-    (re.compile(r"\bHTTP 5\d\d\b|bad gateway|service unavailable|gateway time", re.I), "server", True),
-    (re.compile(r"timed? ?out|timeout", re.I), "timeout", True),
-    (re.compile(r"connection (refused|reset|aborted)|failed to establish|name resolution|max retries exceeded", re.I), "network", True),
-    (re.compile(r"missing required environment variable|is not set\b|must use https|must be a numeric", re.I), "config", False),
-    (re.compile(r"model .*not found|pull the model", re.I), "config", False),
+    (re.compile(r"\bHTTP (401|403)\b|unauthori[sz]ed|invalid api key|incorrect password", re.IGNORECASE), "auth", False),
+    (re.compile(r"\bHTTP 402\b|insufficient (credit|balance|funds)", re.IGNORECASE), "billing", False),
+    (re.compile(r"\bHTTP 429\b|rate.?limit|too many requests", re.IGNORECASE), "rate_limit", True),
+    (re.compile(r"\bHTTP 5\d\d\b|bad gateway|service unavailable|gateway time", re.IGNORECASE), "server", True),
+    (re.compile(r"timed? ?out|timeout", re.IGNORECASE), "timeout", True),
+    (re.compile(r"connection (refused|reset|aborted)|failed to establish|name resolution|max retries exceeded", re.IGNORECASE), "network", True),
+    (re.compile(r"missing required environment variable|is not set\b|must use https|must be a numeric", re.IGNORECASE), "config", False),
+    (re.compile(r"model .*not found|pull the model", re.IGNORECASE), "config", False),
 ]
 
 
@@ -245,7 +285,7 @@ def classify_error(exc: BaseException) -> ErrorInfo:
     if _is_instance(exc, ["google.auth.exceptions.TransportError"]):
         # google-auth marks every TransportError retryable=False, but it is
         # raised for network failures while refreshing the access token.
-        kind = "timeout" if re.search(r"timed? ?out", message, re.I) else "network"
+        kind = "timeout" if re.search(r"timed? ?out", message, re.IGNORECASE) else "network"
         return ErrorInfo(kind, True, etype, message)
 
     explicit = getattr(exc, "retryable", None)
@@ -281,7 +321,7 @@ def classify_error(exc: BaseException) -> ErrorInfo:
         if pattern.search(message):
             return ErrorInfo(kind, retryable, etype, message)
 
-    if isinstance(exc, ValueError) and re.search(r"empty output|too short|invalid json", message, re.I):
+    if isinstance(exc, ValueError) and re.search(r"empty output|too short|invalid json", message, re.IGNORECASE):
         return ErrorInfo("llm_output", True, etype, message)
 
     # Unknown Python failure: retry a bounded number of times, then escalate.

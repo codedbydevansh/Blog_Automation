@@ -31,7 +31,8 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 import requests
 
@@ -164,7 +165,12 @@ def _read_stream(resp, *, stall: float, total: float) -> dict:
     started = last_output = time.monotonic()
     parts: list[str] = []
     out: dict[str, Any] = {"choices": [{"message": {"content": ""}, "finish_reason": None}]}
-    for raw in resp.iter_lines(decode_unicode=True):
+    # Read bytes and decode each line as UTF-8 ourselves. The SSE response
+    # has no charset, so decode_unicode=True would use Latin-1: emoji become
+    # mojibake ("🚨" -> "ð¨"), and "✅" decodes to a \x85 that splitlines()
+    # treats as a line break, cutting chunks in half so they were dropped.
+    for raw_bytes in resp.iter_lines():
+        raw = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else ""
         now = time.monotonic()
         if now - last_output > stall:
             raise StreamStalled(f"no output for {now - last_output:.0f}s")
@@ -206,6 +212,10 @@ def openrouter_chat(
     max_tokens: int,
     schema_name: str = "response",
     timeout: float = 300,
+    top_p: float | None = None,
+    reasoning_effort: str | None = None,
+    attempts: int = 3,
+    frequency_penalty: float | None = None,
 ) -> str | None:
     """One OpenRouter chat call returning the message text (JSON when schema is given)."""
     body: dict = {
@@ -215,7 +225,11 @@ def openrouter_chat(
         "max_tokens": max_tokens,
         "usage": {"include": True},
     }
-    effort = os.environ.get("OPENROUTER_REASONING", "off").strip().lower()
+    if top_p is not None:
+        body["top_p"] = top_p
+    if frequency_penalty:
+        body["frequency_penalty"] = frequency_penalty
+    effort = (reasoning_effort if reasoning_effort is not None else os.environ.get("OPENROUTER_REASONING", "off")).strip().lower()
     body["reasoning"] = {"enabled": False} if effort in ("", "off", "none", "false") else {"effort": effort, "exclude": True}
     if schema is not None:
         body["response_format"] = {
@@ -228,12 +242,12 @@ def openrouter_chat(
     if "effort" in body["reasoning"]:
         stall = max(stall, 180.0)  # hidden reasoning sends no output while the model thinks
     last_err = ""
-    for attempt in range(1, 4):
+    for attempt in range(1, attempts + 1):
         try:
             # Logged before the call: a long wait now shows what it is waiting on.
             logger.info(
-                "OpenRouter %s call to %s (attempt %d/3, gives up after %.0fs without output)...",
-                schema_name, model, attempt, stall,
+                "OpenRouter %s call to %s (attempt %d/%d, gives up after %.0fs without output)...",
+                schema_name, model, attempt, attempts, stall,
             )
             started = time.monotonic()
             resp = requests.post(
@@ -285,13 +299,14 @@ def openrouter_chat(
             else:
                 last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
         logger.warning(
-            "OpenRouter %s attempt %d/3 failed: %s%s",
-            schema_name, attempt, last_err[:200], "; retrying" if attempt < 3 else "",
+            "OpenRouter %s attempt %d/%d failed: %s%s",
+            schema_name, attempt, attempts, last_err[:200], "; retrying" if attempt < attempts else "",
         )
-        if attempt < 3:
+        if attempt < attempts:
             from reliability import _sleep
 
-            _sleep(backoff_delay(attempt, 2.0, 20.0))
+            # Rate limited (free models): wait longer instead of hammering.
+            _sleep(20.0 * attempt if last_err.startswith("HTTP 429") else backoff_delay(attempt, 2.0, 20.0))
     raise RuntimeError(f"OpenRouter call failed after retries ({last_err})")
 
 
@@ -327,7 +342,7 @@ def _ollama_skipped() -> bool:
     return time.monotonic() < _ollama_down_until
 
 
-def call_with_fallback(kind: str, calls: dict[str, Callable[[], "str | None"]]) -> str | None:
+def call_with_fallback(kind: str, calls: dict[str, Callable[[], str | None]]) -> str | None:
     """Try each provider in provider_chain(kind); move on when one errors or returns nothing."""
     global _ollama_down_until
     chain = provider_chain(kind)

@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 import requests
 
 from llm_client import OPENROUTER_URL, _headers, record_usage
+from reliability import env_flag
 
 logger = logging.getLogger("image-generator")
 
@@ -71,7 +72,7 @@ class GeneratedImage:
 
 
 def featured_image_enabled() -> bool:
-    return os.environ.get("FEATURED_IMAGE_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"}
+    return env_flag("FEATURED_IMAGE_ENABLED", True)
 
 
 def image_model() -> str:

@@ -1,9 +1,11 @@
 from datetime import datetime, timezone
+import json
 import logging
 import os
 from pathlib import Path
 import time
-from typing import Callable, TypeVar
+from typing import TypeVar
+from collections.abc import Callable
 from google.auth.exceptions import TransportError as GoogleAuthTransportError
 from google.oauth2.service_account import Credentials
 from gspread.client import Client
@@ -92,6 +94,7 @@ MAIN_COLUMNS: list[tuple[str, str]] = [
     ("attempts", "Attempts"),                 # Q
     ("updated_at", "Last Updated (UTC)"),     # R
     ("approval_status", "Approval Status"),   # S  PENDING_APPROVAL / NEEDS_REVIEW / PUBLISHED / REJECTED / EXPIRED
+    ("topic_plan_id", "Topic Plan ID"),       # T  set by the topic planner (tp_...); blank for typed-in rows
 ]
 COLUMNS: dict[str, int] = {key: i for i, (key, _) in enumerate(MAIN_COLUMNS)}
 
@@ -141,6 +144,13 @@ def _retry_sheets(fn: Callable[[], T], attempts: int = 3, base_delay: float = 0.
             last_exc = exc
             if attempt == attempts:
                 raise
+            if attempt == 1 and isinstance(exc, (RequestsConnectionError, ProtocolError, ConnectionResetError)):
+                # Google closes keep-alive connections left idle during long
+                # LLM/image steps; the first call after that fails once and the
+                # reconnect succeeds. Expected, so not a warning.
+                logger.info("Google Sheets connection was closed while idle; reconnecting")
+                time.sleep(base_delay)
+                continue
             logger.warning(
                 "Google Sheets call failed (attempt %d/%d): %s; retrying...",
                 attempt,
@@ -319,6 +329,142 @@ def append_execution_log(record: dict) -> None:
         _exec_ws_cache["ws"] = ws
     row = [str(record.get(h, "") if record.get(h) is not None else "")[:5000] for h in EXECUTION_LOG_HEADERS]
     _retry_sheets(lambda: ws.append_row(row))
+
+
+# ---------------------------------------------------------------------------
+# Topic planner: queued rows + the Topic_Plans record of every planned topic
+# ---------------------------------------------------------------------------
+TOPIC_PLAN_HEADERS = [
+    "plan_id",
+    "website",
+    "created_at",
+    "status",
+    "sheet_row",
+    "title",
+    "focus_keyword",
+    "secondary_keywords",
+    "audience",
+    "tone",
+    "search_intent",
+    "pillar",
+    "meta_title",
+    "meta_description",
+    "slug",
+    "outline",
+    "internal_links",
+    "inbound_link_suggestions",
+    "related_planned",
+    "seo_notes",
+    "plan_json",
+    # Appended later; existing sheets get them added (see get_topic_plan_worksheet).
+    "research_site",
+    "business_links",
+]
+
+
+def get_topic_plan_worksheet() -> Worksheet:
+    tab = os.environ.get("GOOGLE_TOPIC_PLAN_WORKSHEET_NAME", "Topic_Plans").strip()
+    _, spreadsheet = _get_client_and_spreadsheet()
+    try:
+        ws = _retry_sheets(lambda: spreadsheet.worksheet(tab))
+    except Exception:
+        ws = _retry_sheets(lambda: spreadsheet.add_worksheet(title=tab, rows=200, cols=len(TOPIC_PLAN_HEADERS)))
+        _retry_sheets(lambda: ws.append_row(TOPIC_PLAN_HEADERS, value_input_option=ValueInputOption.raw))
+        return ws
+    header = _retry_sheets(lambda: ws.row_values(1))
+    if not header:
+        _retry_sheets(lambda: ws.append_row(TOPIC_PLAN_HEADERS, value_input_option=ValueInputOption.raw))
+    elif len(header) < len(TOPIC_PLAN_HEADERS) and header == TOPIC_PLAN_HEADERS[: len(header)]:
+        if ws.col_count < len(TOPIC_PLAN_HEADERS):
+            _retry_sheets(lambda: ws.add_cols(len(TOPIC_PLAN_HEADERS) - ws.col_count))
+        _retry_sheets(lambda: ws.update(range_name="A1", values=[TOPIC_PLAN_HEADERS], value_input_option=ValueInputOption.raw))
+    return ws
+
+
+def topic_plan_row(plan: dict) -> list[str]:
+    seo = plan.get("seo") or {}
+    outline = " | ".join(
+        o.get("h2", "") + (f" > {'; '.join(o.get('h3') or [])}" if o.get("h3") else "")
+        for o in seo.get("outline") or []
+    )
+    values = {
+        "plan_id": plan.get("plan_id", ""),
+        "website": plan.get("website", ""),
+        "created_at": plan.get("created_at", ""),
+        "status": plan.get("status", ""),
+        "sheet_row": str(plan.get("sheet_row") or ""),
+        "title": plan.get("title", ""),
+        "focus_keyword": plan.get("focus_keyword", ""),
+        "secondary_keywords": ", ".join(plan.get("secondary_keywords") or []),
+        "audience": plan.get("audience", ""),
+        "tone": plan.get("tone", ""),
+        "search_intent": plan.get("search_intent", ""),
+        "pillar": plan.get("pillar", ""),
+        "meta_title": seo.get("meta_title", ""),
+        "meta_description": seo.get("meta_description", ""),
+        "slug": seo.get("slug", ""),
+        "outline": outline,
+        "internal_links": "\n".join(f"{l.get('anchor') or l.get('title')} -> {l.get('url')}" for l in plan.get("internal_links") or []),
+        "inbound_link_suggestions": "\n".join(f"{l.get('title')} -> {l.get('url')}" for l in plan.get("inbound_links") or []),
+        "related_planned": "\n".join(f"{l.get('plan_id')}: {l.get('title')}" for l in plan.get("related_planned") or []),
+        "seo_notes": " ".join(seo.get("notes") or []),
+        "plan_json": json.dumps(plan, ensure_ascii=False, separators=(",", ":")),
+        "research_site": plan.get("research_site", ""),
+        "business_links": "\n".join(f"{l.get('title')} -> {l.get('url')}" for l in plan.get("business_links") or []),
+    }
+    return [str(values[h])[:49000] for h in TOPIC_PLAN_HEADERS]
+
+
+def append_topic_plans(plans: list[dict]) -> None:
+    if not plans:
+        return
+    ws = get_topic_plan_worksheet()
+    rows = [topic_plan_row(p) for p in plans]
+    _retry_sheets(lambda: ws.append_rows(rows, value_input_option=ValueInputOption.raw))
+
+
+def list_topic_plans() -> list[dict[str, str]]:
+    ws = get_topic_plan_worksheet()
+    rows = _retry_sheets(lambda: ws.get_all_values())
+    if len(rows) <= 1:
+        return []
+    headers = rows[0]
+    return [{headers[c]: (raw[c] if c < len(raw) else "") for c in range(len(headers))} for raw in rows[1:]]
+
+
+def find_topic_plan(plan_id: str) -> dict | None:
+    for rec in list_topic_plans():
+        if rec.get("plan_id") == plan_id:
+            try:
+                data = json.loads(rec.get("plan_json") or "")
+            except ValueError:
+                return None
+            return data if isinstance(data, dict) else None
+    return None
+
+
+def append_main_rows(rows: list[dict[str, str]], worksheet: Worksheet | None = None) -> list[int]:
+    """Write new request rows (named fields, RAW) after the last used row. Returns their row numbers.
+
+    Callers hold the run lock, so no batch is reading row positions meanwhile.
+    """
+    if not rows:
+        return []
+    ws = worksheet or get_worksheet()
+    existing = read_rows(ws)
+    ensure_main_headers(ws, existing)
+    start = max(len(existing), 1) + 1
+    end = start + len(rows) - 1
+    if ws.row_count < end:
+        _retry_sheets(lambda: ws.add_rows(end - ws.row_count))
+    if ws.col_count < len(MAIN_COLUMNS):
+        _retry_sheets(lambda: ws.add_cols(len(MAIN_COLUMNS) - ws.col_count))
+    values = [[str(r.get(key, ""))[:49000] for key, _ in MAIN_COLUMNS] for r in rows]
+    last = col_letter(MAIN_COLUMNS[-1][0])
+    _retry_sheets(
+        lambda: ws.update(range_name=f"A{start}:{last}{end}", values=values, value_input_option=ValueInputOption.raw)
+    )
+    return list(range(start, end + 1))
 
 
 def create_audit_pending(

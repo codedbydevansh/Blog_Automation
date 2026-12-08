@@ -176,7 +176,7 @@ def test_retry_call_retries_transient_only():
 
 
 # --- validation --------------------------------------------------------------
-SETTINGS = ValidationSettings(require_keywords=True, require_website=True, wp_site_host="blog.example.com")
+SETTINGS = ValidationSettings(require_keywords=True, require_website=True, require_full_brief=True, wp_site_host="blog.example.com")
 
 
 def _req(**kw):

@@ -26,13 +26,15 @@ process() never raises: one failing request cannot stop the batch.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
 import time
 import traceback
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
+from collections.abc import Callable
 
 from content_evaluator import QualityReport
 from content_generator import ContentPackage
@@ -53,6 +55,7 @@ from reliability import (
 )
 from request_store import RequestStore
 from validation import DuplicateIndex, RequestInput, ValidationSettings, validate_request
+import visuals as vis
 
 logger = logging.getLogger("pipeline")
 
@@ -75,7 +78,7 @@ class PipelineConfig:
     validation: ValidationSettings = field(default_factory=ValidationSettings)
 
     @classmethod
-    def from_env(cls) -> "PipelineConfig":
+    def from_env(cls) -> PipelineConfig:
         return cls(
             max_attempts=_env_int("MAX_EXECUTION_ATTEMPTS", 3, 1, 10),
             generation_attempts=_env_int("GENERATION_STEP_ATTEMPTS", 2, 1, 5),
@@ -126,7 +129,7 @@ class Services:
     the reliability tests wire in-memory fakes."""
 
     generate: Callable[[RequestInput], Generated]
-    create_draft: Callable[[str, str, str, "int | None"], dict]  # title, html, request_id, featured_media -> {post_id, preview_url, featured_media, reused}
+    create_draft: Callable[..., dict]  # title, html, request_id, featured_media, *, slug, excerpt -> {post_id, preview_url, featured_media, reused}
     get_audit: Callable[[str], Any]                        # approval_id -> record | None
     create_audit: Callable[..., None]
     send_card: Callable[..., str]                          # -> "sent" | "already_sent"
@@ -134,9 +137,12 @@ class Services:
     usage_reset: Callable[[], Any]
     usage_snapshot: Callable[[], dict]
     # Featured image. None disables the image stages (FEATURED_IMAGE_ENABLED=false).
-    generate_image: "Callable[[str, str], Any] | None" = None   # title, summary -> GeneratedImage
-    upload_image: "Callable[..., dict] | None" = None           # data, mime, alt_text, title, request_id -> {media_id, source_url}
-    set_featured_media: "Callable[[int, int], None] | None" = None  # post_id, media_id
+    generate_image: Callable[[str, str], Any] | None = None   # title, summary -> GeneratedImage
+    upload_image: Callable[..., dict] | None = None           # data, mime, alt_text, title, request_id -> {media_id, source_url}
+    set_featured_media: Callable[[int, int], None] | None = None  # post_id, media_id
+    # In-article graphics (src/visuals.py). None disables them: placeholders are removed, tables stay.
+    render_visual: Callable[[dict], tuple] | None = None      # spec -> (bytes, mime, width, height)
+    upload_visual: Callable[..., dict] | None = None          # same signature as upload_image
 
 
 def _now_iso() -> str:
@@ -346,12 +352,19 @@ class RequestProcessor:
             image_path, media_id = self._featured_image(req, rec, state, pkg, enter)
             ai_cost = _combined_cost_label(state, pkg.estimated_ai_cost)
 
+            # -- in-article graphics ------------------------------------------------
+            article_html = self._visuals(rec, state, pkg, enter)
+
             # -- WordPress draft ------------------------------------------------
             enter("wordpress_draft")
             if state.get("wp"):
                 rec.reused_checkpoints.append("wordpress_draft")
             else:
-                draft = self.s.create_draft(pkg.blog_title, pkg.blog_html, request_id, media_id)
+                draft = self.s.create_draft(
+                    pkg.blog_title, article_html, request_id, media_id,
+                    slug=pkg.slug, excerpt=pkg.meta_description,
+                    table_style=pkg.design.get("table_style", ""),
+                )
                 if draft.get("reused"):
                     rec.reused_checkpoints.append("wordpress_draft(found by marker)")
                 state["wp"] = {
@@ -468,7 +481,7 @@ class RequestProcessor:
         return rec
 
     # ------------------------------------------------------------------
-    def _featured_image(self, req, rec, state, pkg, enter) -> "tuple[str | None, int | None]":
+    def _featured_image(self, req, rec, state, pkg, enter) -> tuple[str | None, int | None]:
         """Generate (once) and upload (once) the featured image.
 
         Returns (local image path or None, Media Library id or None). Skipped
@@ -485,7 +498,8 @@ class RequestProcessor:
             rec.reused_checkpoints.append("featured_image")
         else:
             generated = retry_call(
-                lambda: self.s.generate_image(pkg.blog_title, pkg.meta_description),  # type: ignore[misc]
+                # The scene the alt text describes is what the image shows, so alt text and image match.
+                lambda: self.s.generate_image(pkg.blog_title, pkg.image_alt or pkg.meta_description),  # type: ignore[misc]
                 attempts=self.cfg.generation_attempts,
                 base_delay=5.0,
                 label=f"featured image for {request_id}",
@@ -495,7 +509,7 @@ class RequestProcessor:
             state["image"] = {
                 "file": name,
                 "mime": generated.mime,
-                "alt_text": generated.alt_text,
+                "alt_text": pkg.image_alt or generated.alt_text,
                 "model": generated.model,
                 "cost_usd": round(float(generated.cost_usd or 0.0), 6),
                 "prompt": generated.prompt,
@@ -509,7 +523,8 @@ class RequestProcessor:
             rec.reused_checkpoints.append("wordpress_media")
         else:
             media = self.s.upload_image(
-                path.read_bytes(), img["mime"], img["alt_text"], pkg.blog_title, request_id  # type: ignore[union-attr]
+                path.read_bytes(), img["mime"], img["alt_text"], pkg.blog_title, request_id,  # type: ignore[union-attr]
+                slug=pkg.slug or pkg.blog_title, caption=pkg.image_caption or pkg.meta_description,
             )
             if media.get("reused"):
                 rec.reused_checkpoints.append("wordpress_media(found by request id)")
@@ -517,8 +532,58 @@ class RequestProcessor:
             self.store.save(state)
         return (str(path) if path is not None and path.exists() else None), int(state["media"]["media_id"])
 
+    def _visuals(self, rec, state, pkg, enter) -> str:
+        """Render and upload each graphic once (checkpointed per graphic), then place them.
+
+        Returns the article HTML with <figure> elements in place of the
+        [[visual:id]] placeholders. A graphic that still fails after retries
+        is skipped, never fatal: its placeholder is removed and the article
+        ships without it (recorded as a 'skipped' stage).
+        """
+        specs = vis.usable_specs(pkg.visuals)
+        if not specs or self.s.render_visual is None or self.s.upload_visual is None:
+            return vis.strip_placeholders(pkg.blog_html)
+        enter("visuals")
+        request_id = state["request_id"]
+        done: dict[str, Any] = state.setdefault("visuals", {})
+        figures: dict[str, str] = {}
+        for spec in specs:
+            spec = vis.styled(spec, pkg.design)
+            t0 = time.monotonic()
+            # Keyed by content, so a regenerated article never reuses a stale graphic with the same id.
+            key = f"{spec.id}-{hashlib.sha256(spec.model_dump_json().encode()).hexdigest()[:10]}"
+            if key in done:
+                rec.reused_checkpoints.append(f"visual:{spec.id}")
+            else:
+                try:
+                    data, mime, width, height = self.s.render_visual(spec.model_dump())
+                    media = retry_call(
+                        # Defaults bind this iteration's values (the call runs now, but stays correct if deferred).
+                        lambda data=data, mime=mime, spec=spec: self.s.upload_visual(  # type: ignore[misc]
+                            data, mime, spec.alt_text, spec.title, request_id,
+                            slug=vis.file_slug(spec, pkg.focus_keyword), caption=spec.caption,
+                        ),
+                        attempts=self.cfg.step_attempts,
+                        label=f"upload graphic {spec.id}",
+                    )
+                except Exception as exc:  # noqa: BLE001 - one graphic never sinks the article
+                    logger.warning("[%s] graphic %r skipped: %s", rec.execution_id, spec.id, str(exc)[:200])
+                    rec.stages.append({"stage": f"visual:{spec.id}", "seconds": round(time.monotonic() - t0, 3), "result": "skipped"})
+                    continue
+                done[key] = {
+                    "media_id": int(media["media_id"]),
+                    "url": media.get("source_url", ""),
+                    "width": width,
+                    "height": height,
+                }
+                self.store.save(state)
+            v = done[key]
+            if v.get("url"):
+                figures[spec.id] = vis.figure_html(v["url"], spec.alt_text, spec.caption, v["width"], v["height"])
+        return vis.insert_figures(pkg.blog_html, figures)
+
     @staticmethod
-    def _card_image(state: dict[str, Any], image_path: "str | None") -> "dict | None":
+    def _card_image(state: dict[str, Any], image_path: str | None) -> dict | None:
         img, media = state.get("image"), state.get("media")
         if not img or not media:
             return None
