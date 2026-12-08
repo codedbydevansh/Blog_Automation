@@ -3,6 +3,8 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
+from urllib.parse import urlsplit
 import time
 from typing import TypeVar
 from collections.abc import Callable
@@ -10,7 +12,7 @@ from google.auth.exceptions import TransportError as GoogleAuthTransportError
 from google.oauth2.service_account import Credentials
 from gspread.client import Client
 from gspread.exceptions import APIError
-from gspread.utils import ValueInputOption
+from gspread.utils import ValueInputOption, rowcol_to_a1
 from gspread.worksheet import Worksheet
 from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
 from urllib3.exceptions import ProtocolError
@@ -362,12 +364,42 @@ TOPIC_PLAN_HEADERS = [
 ]
 
 
-def get_topic_plan_worksheet() -> Worksheet:
-    tab = os.environ.get("GOOGLE_TOPIC_PLAN_WORKSHEET_NAME", "Topic_Plans").strip()
+def _topic_plan_base() -> str:
+    return os.environ.get("GOOGLE_TOPIC_PLAN_WORKSHEET_NAME", "Topic_Plans").strip() or "Topic_Plans"
+
+
+def _host(url: str) -> str:
+    value = (url or "").strip()
+    try:
+        host = (urlsplit(value if "://" in value else f"https://{value}").hostname or "").lower()
+    except ValueError:
+        return ""
+    return host.removeprefix("www.")
+
+
+def topic_plan_tab_name(site: str = "") -> str:
+    """The worksheet holding one researched website's plans: "Topic_Plans - letmecheck.ai".
+
+    No site: the shared "Topic_Plans" tab (older plans were all written there).
+    """
+    host = re.sub(r"[\[\]:*?/\']", "_", _host(site))
+    return f"{_topic_plan_base()} - {host}"[:100] if host else _topic_plan_base()
+
+
+def plan_site(plan: dict) -> str:
+    """The website a plan was researched from (its research_site, else the site it was planned for)."""
+    return str(plan.get("research_site") or plan.get("website") or "")
+
+
+def get_topic_plan_worksheet(site: str = "", create: bool = True) -> Worksheet | None:
+    """The topic-plan tab of one website (see topic_plan_tab_name); None when missing and create=False."""
+    tab = topic_plan_tab_name(site)
     _, spreadsheet = _get_client_and_spreadsheet()
     try:
         ws = _retry_sheets(lambda: spreadsheet.worksheet(tab))
     except Exception:
+        if not create:
+            return None
         ws = _retry_sheets(lambda: spreadsheet.add_worksheet(title=tab, rows=200, cols=len(TOPIC_PLAN_HEADERS)))
         _retry_sheets(lambda: ws.append_row(TOPIC_PLAN_HEADERS, value_input_option=ValueInputOption.raw))
         return ws
@@ -416,15 +448,19 @@ def topic_plan_row(plan: dict) -> list[str]:
 
 
 def append_topic_plans(plans: list[dict]) -> None:
-    if not plans:
-        return
-    ws = get_topic_plan_worksheet()
-    rows = [topic_plan_row(p) for p in plans]
-    _retry_sheets(lambda: ws.append_rows(rows, value_input_option=ValueInputOption.raw))
+    """Write each plan to its website's own tab (created the first time)."""
+    by_tab: dict[str, list[dict]] = {}
+    for plan in plans:
+        by_tab.setdefault(plan_site(plan), []).append(plan)
+    for site, group in by_tab.items():
+        ws = get_topic_plan_worksheet(site)
+        rows = [topic_plan_row(p) for p in group]
+        _retry_sheets(lambda ws=ws, rows=rows: ws.append_rows(rows, value_input_option=ValueInputOption.raw))
 
 
-def list_topic_plans() -> list[dict[str, str]]:
-    ws = get_topic_plan_worksheet()
+def _records(ws: Worksheet | None) -> list[dict[str, str]]:
+    if ws is None:
+        return []
     rows = _retry_sheets(lambda: ws.get_all_values())
     if len(rows) <= 1:
         return []
@@ -432,15 +468,106 @@ def list_topic_plans() -> list[dict[str, str]]:
     return [{headers[c]: (raw[c] if c < len(raw) else "") for c in range(len(headers))} for raw in rows[1:]]
 
 
+def list_topic_plans(site: str = "") -> list[dict[str, str]]:
+    """The plans of one website: its own tab, plus its plans in the shared tab from before
+    plans were split per website. No site: the shared tab only."""
+    legacy = _records(get_topic_plan_worksheet(create=False))
+    if not site:
+        return legacy
+    host = _host(site)
+    own = _records(get_topic_plan_worksheet(site, create=False))
+    return own + [r for r in legacy if host in {_host(r.get("website", "")), _host(r.get("research_site", ""))}]
+
+
 def find_topic_plan(plan_id: str) -> dict | None:
-    for rec in list_topic_plans():
-        if rec.get("plan_id") == plan_id:
-            try:
-                data = json.loads(rec.get("plan_json") or "")
-            except ValueError:
-                return None
-            return data if isinstance(data, dict) else None
+    """A plan by id, searched in every topic-plan tab (shared and per website)."""
+    _, spreadsheet = _get_client_and_spreadsheet()
+    base = _topic_plan_base()
+    tabs = [ws for ws in _retry_sheets(lambda: spreadsheet.worksheets())
+            if ws.title == base or ws.title.startswith(f"{base} - ")]
+    for ws in tabs:
+        for rec in _records(ws):
+            if rec.get("plan_id") == plan_id:
+                try:
+                    data = json.loads(rec.get("plan_json") or "")
+                except ValueError:
+                    return None
+                return data if isinstance(data, dict) else None
     return None
+
+
+# ---------------------------------------------------------------------------
+# Sites: the websites the topic planner researches, one row each
+# ---------------------------------------------------------------------------
+# Edited by hand in the sheet: add a row to research a new site, set enabled to
+# "no" to pause it. The agent only writes last_planned_at and last_result.
+SITES_HEADERS = [
+    "website_url",      # the site to research, e.g. https://letmecheck.ai
+    "enabled",          # yes (blank = yes) / no
+    "min_queue",        # optional: keep this many planned rows waiting (default TOPIC_PLANNER_MIN_QUEUE)
+    "max_per_day",      # optional: cap on topics planned per 24 h (default TOPIC_PLANNER_MAX_PER_DAY)
+    "notes",            # free text for people; never read by the agent
+    "last_planned_at",  # written by the agent
+    "last_result",      # written by the agent
+]
+
+
+def get_sites_worksheet() -> Worksheet:
+    """The Sites tab, created with its header row the first time."""
+    tab = os.environ.get("GOOGLE_SITES_WORKSHEET_NAME", "Sites").strip() or "Sites"
+    _, spreadsheet = _get_client_and_spreadsheet()
+    try:
+        ws = _retry_sheets(lambda: spreadsheet.worksheet(tab))
+    except Exception:
+        ws = _retry_sheets(lambda: spreadsheet.add_worksheet(title=tab, rows=50, cols=len(SITES_HEADERS)))
+        _retry_sheets(lambda: ws.append_row(SITES_HEADERS, value_input_option=ValueInputOption.raw))
+        return ws
+    if not _retry_sheets(lambda: ws.row_values(1)):
+        _retry_sheets(lambda: ws.append_row(SITES_HEADERS, value_input_option=ValueInputOption.raw))
+    return ws
+
+
+def list_sites(worksheet: Worksheet | None = None) -> list[dict[str, str]]:
+    """Every non-empty row of the Sites tab, keyed by header, plus "row" (its sheet row number).
+
+    Columns are found by header name, so people may reorder them or add their own.
+    """
+    ws = worksheet or get_sites_worksheet()
+    rows = _retry_sheets(lambda: ws.get_all_values())
+    if len(rows) <= 1:
+        return []
+    headers = [h.strip().lower() for h in rows[0]]
+    out = []
+    for i, raw in enumerate(rows[1:], start=2):
+        rec = {h: (raw[c].strip() if c < len(raw) else "") for c, h in enumerate(headers) if h}
+        if rec.get("website_url"):
+            rec["row"] = str(i)
+            out.append(rec)
+    return out
+
+
+def add_site(url: str, notes: str = "") -> int:
+    """Append a site to the Sites tab (enabled). Returns its row number."""
+    ws = get_sites_worksheet()
+    headers = [h.strip().lower() for h in _retry_sheets(lambda: ws.row_values(1))] or SITES_HEADERS
+    values = {"website_url": url, "enabled": "yes", "notes": notes}
+    row = [values.get(h, "") for h in headers]
+    result = _retry_sheets(lambda: ws.append_row(row, value_input_option=ValueInputOption.raw))
+    updated = ((result or {}).get("updates") or {}).get("updatedRange", "") if isinstance(result, dict) else ""
+    match = re.search(r"(\d+)(?::[A-Z]+\d+)?$", updated)
+    return int(match.group(1)) if match else 0
+
+
+def update_site_fields(row: int, fields: dict[str, str], worksheet: Worksheet | None = None) -> None:
+    """Write agent-owned cells (last_planned_at, last_result) on one Sites row, by header name."""
+    ws = worksheet or get_sites_worksheet()
+    headers = [h.strip().lower() for h in _retry_sheets(lambda: ws.row_values(1))]
+    for key, value in fields.items():
+        if key in headers:
+            a1 = rowcol_to_a1(row, headers.index(key) + 1)
+            _retry_sheets(lambda a1=a1, value=value: ws.update(
+                range_name=a1, values=[[str(value)[:1000]]], value_input_option=ValueInputOption.raw
+            ))
 
 
 def append_main_rows(rows: list[dict[str, str]], worksheet: Worksheet | None = None) -> list[int]:

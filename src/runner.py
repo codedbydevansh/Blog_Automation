@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 import schedule
 
@@ -302,7 +303,9 @@ def run_batch(
             sheet = sheet or GspreadSheet(get_worksheet())
             rows = sheet.rows()
             # Real sheet only: tests drive run_batch with in-memory fakes.
-            if auto_plan_enabled() and isinstance(sheet, GspreadSheet) and _auto_plan_topics(rows, notifier):
+            real_sheet = isinstance(sheet, GspreadSheet)
+            sites = research_sites() if real_sheet else []
+            if auto_plan_enabled() and real_sheet and _auto_plan_topics(rows, notifier, sites):
                 rows = sheet.rows()
             if len(rows) <= 1:
                 logger.info("No rows found in worksheet.")
@@ -365,11 +368,27 @@ def run_batch(
 # ---------------------------------------------------------------------------
 # Topic planner (src/topic_planner.py): website URL -> queued rows
 # ---------------------------------------------------------------------------
-def planner_site_url() -> str:
-    """The website to research: RESEARCH_SITE_URL in .env.
+@dataclass
+class ResearchSite:
+    """One website to research: a row of the Sites tab (row > 0) or RESEARCH_SITE_URL (row 0)."""
 
-    Only this site is researched (business, audience, tone, topics). WordPress
-    (WP_SITE_URL) is never used as a research source: it only publishes.
+    url: str
+    min_queue: int
+    max_per_day: int
+    row: int = 0
+
+    @property
+    def host(self) -> str:
+        return site_host(self.url)
+
+
+_OFF = {"no", "n", "false", "0", "off", "paused", "pause", "disabled"}
+
+
+def planner_site_url() -> str:
+    """RESEARCH_SITE_URL in .env: the older single-site setting, used when the Sites tab has no site.
+
+    WordPress (WP_SITE_URL) is never used as a research source: it only publishes.
     TOPIC_PLANNER_SITE_URL is still read as an older name for the same setting.
     """
     for name in ("RESEARCH_SITE_URL", "TOPIC_PLANNER_SITE_URL"):
@@ -379,18 +398,68 @@ def planner_site_url() -> str:
     return ""
 
 
-def auto_plan_enabled() -> bool:
-    """Plan topics automatically before each batch.
+def _cell_int(value: str, default: int, lo: int, hi: int) -> int:
+    value = (value or "").strip()
+    return max(lo, min(hi, int(value))) if value.isdigit() else default
 
-    On when TOPIC_PLANNER_ENABLED=true, or when a research URL is set;
-    TOPIC_PLANNER_ENABLED=false always wins. Whether a research URL exists
-    is checked separately, so a missing one is reported instead of ignored.
+
+# Set by --site on the command line: research only these sites in this process.
+_cli_sites: list[str] = []
+
+
+def research_sites(read_sheet=None) -> list[ResearchSite]:
+    """The sites to research: --site on the command line, else every enabled row of
+    the Sites tab, else RESEARCH_SITE_URL.
+
+    Sites are added, paused and removed in the sheet (or passed per command), so
+    .env never has to change. A Sites tab that cannot be read falls back to .env.
     """
-    return env_flag("TOPIC_PLANNER_ENABLED", bool(planner_site_url()))
+    min_queue = _env_int("TOPIC_PLANNER_MIN_QUEUE", 3, 0, 50)
+    per_day = _env_int("TOPIC_PLANNER_MAX_PER_DAY", 10, 0, 100)
+    if _cli_sites:
+        return [ResearchSite(url, min_queue, per_day) for url in _cli_sites]
+    if read_sheet is None:
+        from sheets_client import list_sites as read_sheet
+    sites: list[ResearchSite] = []
+    try:
+        records = read_sheet()
+    except Exception as exc:  # noqa: BLE001 - planning must never stop a batch
+        logger.warning("Could not read the Sites tab (%s); using RESEARCH_SITE_URL from .env", exc)
+        records = []
+    seen: set[str] = set()
+    for rec in records:
+        url = (rec.get("website_url") or "").strip()
+        if not url or (rec.get("enabled") or "").strip().lower() in _OFF:
+            continue
+        host = site_host(url)
+        if host in seen:
+            continue
+        seen.add(host)
+        sites.append(ResearchSite(
+            url=url,
+            min_queue=_cell_int(rec.get("min_queue", ""), min_queue, 0, 50),
+            max_per_day=_cell_int(rec.get("max_per_day", ""), per_day, 0, 100),
+            row=int(rec.get("row") or 0),
+        ))
+    if not sites and planner_site_url():
+        sites.append(ResearchSite(planner_site_url(), min_queue, per_day))
+    return sites
 
 
-def _waiting_rows(rows: list[list[str]], host: str) -> int:
-    """Rows for this site that a run will still process (new, retrying or in flight)."""
+def auto_plan_enabled() -> bool:
+    """Plan topics automatically before each batch (TOPIC_PLANNER_ENABLED, default on).
+
+    With no site in the Sites tab (or RESEARCH_SITE_URL) there is simply nothing
+    to plan; that is only reported when TOPIC_PLANNER_ENABLED=true is set explicitly.
+    """
+    return env_flag("TOPIC_PLANNER_ENABLED", True)
+
+
+def _waiting_rows(rows: list[list[str]], host: str, plan_ids: set[str] | None = None) -> int:
+    """Rows a run will still process (new, retrying or in flight) for the publishing site `host`.
+
+    plan_ids: count only rows planned from one research site (several sites share the sheet).
+    """
     n = 0
     for row_idx in range(2, len(rows) + 1):
         row = rows[row_idx - 1]
@@ -401,51 +470,74 @@ def _waiting_rows(rows: list[list[str]], host: str) -> int:
             continue
         if req.website and site_host(req.website) != host:
             continue
+        if plan_ids is not None and req.plan_id not in plan_ids:
+            continue
         n += 1
     return n
 
 
-def _auto_plan_topics(rows: list[list[str]], notifier: Notifier) -> bool:
-    """Top the queue up to TOPIC_PLANNER_MIN_QUEUE planned topics. Returns True when rows were added.
+def _site_note(site: ResearchSite, result: str) -> None:
+    """Record the outcome on the site's Sites row (best effort)."""
+    if not site.row:
+        return
+    try:
+        from sheets_client import update_site_fields, utc_now_iso
+
+        update_site_fields(site.row, {"last_planned_at": utc_now_iso(), "last_result": result})
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not update the Sites tab row %d: %s", site.row, exc)
+
+
+def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[ResearchSite] | None = None) -> bool:
+    """Top each site's queue up to its min_queue planned topics. Returns True when rows were added.
 
     Never fatal: a failed plan is alerted and the batch carries on with the rows it has.
     """
     from topic_planner import SheetsTopicSink, TopicRegistry, plan_topics, plans_in_last_day
 
-    url = planner_site_url()
-    if not url:
-        msg = "TOPIC_PLANNER_ENABLED is on but RESEARCH_SITE_URL is not set in .env: there is no website to research."
-        logger.error("Topic planner skipped: %s", msg)
-        notifier.system_alert("Topic planner is misconfigured", msg)
+    sites = research_sites() if sites is None else sites
+    if not sites:
+        if os.environ.get("TOPIC_PLANNER_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+            msg = "TOPIC_PLANNER_ENABLED is on but there is no website to research: add one to the Sites tab of the sheet."
+            logger.error("Topic planner skipped: %s", msg)
+            notifier.system_alert("Topic planner is misconfigured", msg)
+        else:
+            logger.info("Topic planner: no site in the Sites tab, nothing to plan")
         return False
-    host = site_host(url)
     publish_url = publish_site_url()
-    min_queue = _env_int("TOPIC_PLANNER_MIN_QUEUE", 3, 0, 50)
-    per_day = _env_int("TOPIC_PLANNER_MAX_PER_DAY", 10, 0, 100)
-    # Queued rows carry the publishing site in their Website cell.
-    waiting = _waiting_rows(rows, site_host(publish_url))
-    if waiting >= min_queue:
-        return False
     registry = TopicRegistry()
-    budget = per_day - plans_in_last_day(registry, host)
-    count = min(min_queue - waiting, budget)
-    if count <= 0:
-        logger.info("Topic planner: daily cap TOPIC_PLANNER_MAX_PER_DAY=%d reached for %s", per_day, host)
-        return False
-    problem = _plan_site_problem(url, publish_url)
-    if problem:
-        logger.error("Topic planner skipped: %s", problem)
-        notifier.system_alert("Topic planner is misconfigured", problem)
-        return False
-    logger.info("Topic planner: %d row(s) waiting, planning %d more from %s", waiting, count, host)
-    try:
-        result = plan_topics(url, count, sink=SheetsTopicSink(), registry=registry, publish_url=publish_url)
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("Topic planning failed")
-        notifier.system_alert("Topic planner failed", f"{type(exc).__name__}: {str(exc)[:500]}")
-        return False
-    logger.info("Topic planner queued %d topic(s) in row(s) %s", len(result.plans), result.queued_rows)
-    return bool(result.queued_rows)
+    added = False
+    for site in sites:
+        host = site.host
+        problem = _plan_site_problem(site.url, publish_url)
+        if problem:
+            logger.error("Topic planner skipped %s: %s", site.url, problem)
+            notifier.system_alert("Topic planner is misconfigured", problem)
+            _site_note(site, f"skipped: {problem}")
+            continue
+        # Queued rows carry the publishing site in their Website cell. With one
+        # site every waiting row counts; with several, only the rows planned from it.
+        plan_ids = {p.plan_id for p in registry.plans(host)} if len(sites) > 1 else None
+        waiting = _waiting_rows(rows, site_host(publish_url), plan_ids)
+        if waiting >= site.min_queue:
+            continue
+        budget = site.max_per_day - plans_in_last_day(registry, host)
+        count = min(site.min_queue - waiting, budget)
+        if count <= 0:
+            logger.info("Topic planner: daily cap of %d reached for %s", site.max_per_day, host)
+            continue
+        logger.info("Topic planner: %d row(s) waiting, planning %d more from %s", waiting, count, host)
+        try:
+            result = plan_topics(site.url, count, sink=SheetsTopicSink(), registry=registry, publish_url=publish_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Topic planning failed for %s", host)
+            notifier.system_alert("Topic planner failed", f"{host}: {type(exc).__name__}: {str(exc)[:500]}")
+            _site_note(site, f"failed: {type(exc).__name__}: {str(exc)[:200]}")
+            continue
+        logger.info("Topic planner queued %d topic(s) for %s in row(s) %s", len(result.plans), host, result.queued_rows)
+        _site_note(site, f"queued {len(result.queued_rows)} topic(s) in row(s) {', '.join(map(str, result.queued_rows)) or '-'}")
+        added = added or bool(result.queued_rows)
+    return added
 
 
 def publish_site_url() -> str:
@@ -475,38 +567,77 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 
 
 def _cli_plan_topics(url: str, count: int, dry_run: bool, refresh_profile: bool, then_run: bool) -> int:
+    """Plan for `url`, else for every enabled site of the Sites tab (else RESEARCH_SITE_URL)."""
     from topic_planner import SheetsTopicSink, TopicSink, plan_topics
 
     _setup_file_logging()
-    url = url or planner_site_url()
-    if not url:
-        print("error: no website to research; set RESEARCH_SITE_URL in .env (or pass a URL)")
+    sites = [ResearchSite(url, 0, 0)] if url else research_sites()
+    if not sites:
+        print("error: no website to research; add one with --add-site URL (the Sites tab of the sheet), or pass a URL")
         return 1
     publish_url = publish_site_url()
-    print(f"Research website : {url}")
-    print(f"Publish to (WP)  : {publish_url or '(WP_SITE_URL not set: preview only)'}")
-    if not dry_run:
-        problem = _plan_site_problem(url, publish_url)
-        if problem:
-            print(f"error: {problem}")
+    queued: list[int] = []
+    planned = 0
+    for site in sites:
+        print(f"Research website : {site.url}")
+        print(f"Publish to (WP)  : {publish_url or '(WP_SITE_URL not set: preview only)'}")
+        if not dry_run:
+            problem = _plan_site_problem(site.url, publish_url)
+            if problem:
+                print(f"error: {problem}")
+                _site_note(site, f"skipped: {problem}")
+                continue
+        lock_path = os.environ.get("LOCK_FILE_PATH", "logs/agent.lock")
+        try:
+            with run_lock(lock_path):
+                result = plan_topics(
+                    site.url, count,
+                    sink=TopicSink() if dry_run else SheetsTopicSink(),
+                    dry_run=dry_run, refresh_profile=refresh_profile, publish_url=publish_url,
+                )
+        except LockHeldError as exc:
+            print(f"error: {exc}")
             return 1
-    lock_path = os.environ.get("LOCK_FILE_PATH", "logs/agent.lock")
-    try:
-        with run_lock(lock_path):
-            result = plan_topics(
-                url, count,
-                sink=TopicSink() if dry_run else SheetsTopicSink(),
-                dry_run=dry_run, refresh_profile=refresh_profile, publish_url=publish_url,
-            )
-    except LockHeldError as exc:
-        print(f"error: {exc}")
-        return 1
-    _print_plan(result, dry_run)
-    if then_run and result.queued_rows:
-        records = run_batch(only_rows=set(result.queued_rows))
+        _print_plan(result, dry_run)
+        if not dry_run:
+            _site_note(site, f"queued {len(result.queued_rows)} topic(s) by hand")
+        planned += len(result.plans)
+        queued += result.queued_rows
+        print()
+    if then_run and queued:
+        records = run_batch(only_rows=set(queued))
         for r in records:
             print(f"row {r.sheet_row} {r.request_id}: {r.status}" + (f" ({r.error_message[:120]})" if r.error_message else ""))
-    return 0 if result.plans else 2
+    return 0 if planned else 2
+
+
+def _cli_list_sites() -> int:
+    sites = research_sites()
+    if not sites:
+        print("No site to research. Add one: python src/runner.py --add-site https://example.com")
+        return 1
+    for site in sites:
+        where = "--site" if _cli_sites else f"Sites row {site.row}" if site.row else "RESEARCH_SITE_URL in .env"
+        print(f"{site.url:<45} min_queue={site.min_queue:<3} max_per_day={site.max_per_day:<3} ({where})")
+    return 0
+
+
+def _cli_add_site(url: str) -> int:
+    from sheets_client import add_site, list_sites
+    from site_crawler import CrawlError, normalize_site_url
+
+    try:
+        url = normalize_site_url(url)
+    except CrawlError as exc:
+        print(f"error: {exc}")
+        return 1
+    for rec in list_sites():
+        if site_host(rec.get("website_url", "")) == site_host(url):
+            print(f"{url} is already in the Sites tab (row {rec['row']}, enabled={rec.get('enabled') or 'yes'})")
+            return 0
+    row = add_site(url)
+    print(f"Added {url} to the Sites tab" + (f" (row {row})" if row else "") + "; it is researched from the next run")
+    return 0
 
 
 def _print_plan(result, dry_run: bool) -> None:
@@ -627,8 +758,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--plan-topics", metavar="WEBSITE_URL", nargs="?", const="",
         help="Crawl the site, plan new non-repeating blog topics and queue them as NEW rows, then exit. "
-        "Without a URL: RESEARCH_SITE_URL from .env. Articles are always published to WP_SITE_URL",
+        "Without a URL: every enabled site in the Sites tab of the sheet. Articles are always published to WP_SITE_URL",
     )
+    parser.add_argument(
+        "--site", metavar="WEBSITE_URL", action="append",
+        help="Website to research for this run only (repeatable), with any command. "
+        "Overrides the Sites tab and RESEARCH_SITE_URL",
+    )
+    parser.add_argument("--add-site", metavar="WEBSITE_URL", help="Add a website to research to the Sites tab, then exit")
+    parser.add_argument("--list-sites", action="store_true", help="List the websites the topic planner researches, then exit")
     parser.add_argument("--count", type=int, default=5, help="Topics to plan with --plan-topics (1-10, default 5)")
     parser.add_argument("--dry-run", action="store_true", help="With --plan-topics: print the plan, write nothing")
     parser.add_argument("--refresh-profile", action="store_true", help="With --plan-topics: re-crawl key pages and rebuild the site profile")
@@ -656,6 +794,18 @@ def _cli_retry(identifiers: list[str]) -> int:
 
 if __name__ == "__main__":
     args = parse_args()
+    if args.site:
+        from site_crawler import CrawlError, normalize_site_url
+
+        try:
+            _cli_sites[:] = list(dict.fromkeys(normalize_site_url(u) for u in args.site))
+        except CrawlError as exc:
+            raise SystemExit(f"error: {exc}") from None
+        print("Research website(s) for this run: " + ", ".join(_cli_sites))
+    if args.add_site:
+        raise SystemExit(_cli_add_site(args.add_site))
+    if args.list_sites:
+        raise SystemExit(_cli_list_sites())
     if args.plan_topics is not None:
         raise SystemExit(_cli_plan_topics(args.plan_topics, args.count, args.dry_run, args.refresh_profile, args.then_run))
     if args.list_failed:

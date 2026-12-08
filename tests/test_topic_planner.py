@@ -312,18 +312,16 @@ PUB = "https://blog.publisher.example"
 
 
 # ---------------------------------------------------------------------------
-# Site URL taken from .env
+# Sites to research: the Sites tab of the sheet, else RESEARCH_SITE_URL
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("env,enabled,url", [
-    ({"WP_SITE_URL": PUB}, False, ""),                                              # off by default
-    # WordPress only publishes: it is never used as the research site
-    ({"WP_SITE_URL": PUB, "TOPIC_PLANNER_ENABLED": "true"}, True, ""),
-    ({"WP_SITE_URL": PUB, "RESEARCH_SITE_URL": SITE}, True, SITE),                   # research URL turns it on
+    ({"WP_SITE_URL": PUB}, True, ""),                                               # on by default, nothing to plan
+    ({"WP_SITE_URL": PUB, "RESEARCH_SITE_URL": SITE}, True, SITE),
     ({"WP_SITE_URL": PUB, "RESEARCH_SITE_URL": SITE, "TOPIC_PLANNER_ENABLED": "false"}, False, SITE),
     ({"WP_SITE_URL": PUB, "TOPIC_PLANNER_SITE_URL": SITE}, True, SITE),              # older name still works
     ({"RESEARCH_SITE_URL": SITE, "TOPIC_PLANNER_SITE_URL": "https://old.example"}, True, SITE),
 ])
-def test_research_site_comes_from_env(monkeypatch, env, enabled, url):
+def test_env_site_is_the_fallback(monkeypatch, env, enabled, url):
     import runner
 
     for k in ("WP_SITE_URL", "RESEARCH_SITE_URL", "TOPIC_PLANNER_SITE_URL", "TOPIC_PLANNER_ENABLED"):
@@ -331,7 +329,119 @@ def test_research_site_comes_from_env(monkeypatch, env, enabled, url):
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     assert runner.auto_plan_enabled() is enabled
-    assert runner.planner_site_url() == url
+    assert [s.url for s in runner.research_sites(lambda: [])] == ([url] if url else [])
+
+
+def test_sites_tab_wins_over_env(monkeypatch):
+    import runner
+
+    monkeypatch.setenv("RESEARCH_SITE_URL", "https://env-site.example")
+    monkeypatch.setenv("TOPIC_PLANNER_MIN_QUEUE", "3")
+    monkeypatch.setenv("TOPIC_PLANNER_MAX_PER_DAY", "10")
+    rows = [
+        {"website_url": "https://a.example", "enabled": "", "row": "2"},                       # blank = enabled
+        {"website_url": "b.example", "enabled": "yes", "min_queue": "5", "max_per_day": "2", "row": "3"},
+        {"website_url": "https://c.example", "enabled": "No", "row": "4"},                    # paused
+        {"website_url": "https://www.a.example/about", "enabled": "yes", "row": "5"},         # same site twice
+    ]
+    sites = runner.research_sites(lambda: rows)
+    assert [(s.url, s.min_queue, s.max_per_day, s.row) for s in sites] == [
+        ("https://a.example", 3, 10, 2), ("b.example", 5, 2, 3),
+    ]
+    # An unreadable Sites tab falls back to .env instead of stopping the batch.
+    def broken():
+        raise RuntimeError("quota")
+    assert [s.url for s in runner.research_sites(broken)] == ["https://env-site.example"]
+
+
+def test_site_on_the_command_line_wins(monkeypatch):
+    import runner
+
+    monkeypatch.setattr(runner, "_cli_sites", ["https://cli-site.example"])
+    sheet = lambda: [{"website_url": "https://a.example", "row": "2"}]  # noqa: E731
+    assert [(s.url, s.row) for s in runner.research_sites(sheet)] == [("https://cli-site.example", 0)]
+
+
+def test_no_site_alerts_only_when_planning_was_asked_for(monkeypatch):
+    import runner
+
+    alerts = []
+
+    class N:
+        def system_alert(self, title, msg):
+            alerts.append(msg)
+
+    monkeypatch.setattr("topic_planner.plan_topics", lambda *a, **k: pytest.fail("must not plan"))
+    monkeypatch.delenv("TOPIC_PLANNER_ENABLED", raising=False)
+    assert runner._auto_plan_topics([["header"]], N(), sites=[]) is False and not alerts
+    monkeypatch.setenv("TOPIC_PLANNER_ENABLED", "true")
+    assert runner._auto_plan_topics([["header"]], N(), sites=[]) is False
+    assert alerts and "Sites tab" in alerts[0]
+
+
+def test_each_site_is_planned_and_counted_on_its_own(monkeypatch, tmp_path):
+    import runner
+
+    monkeypatch.setenv("WP_SITE_URL", PUB)
+    monkeypatch.setenv("TOPIC_PLAN_DIR", str(tmp_path))
+    reg = tp.TopicRegistry(tmp_path)
+    # Site A already has 2 planned rows waiting; site B has none.
+    a_plans = [tp.TopicPlan(plan_id=tp.new_plan_id(), website=PUB, title=f"A {i}", audience="", tone="",
+                            focus_keyword=f"a{i}", secondary_keywords=[], created_at="2000-01-01T00:00:00+00:00") for i in range(2)]
+    reg.add_plans("a.example", a_plans)
+    header = [h for _, h in MAIN_COLUMNS]
+    rows = [header]
+    for p in a_plans:
+        row = [""] * len(MAIN_COLUMNS)
+        row[COLUMNS["topic"]], row[COLUMNS["status"]] = p.title, "NEW"
+        row[COLUMNS["website"]], row[COLUMNS["topic_plan_id"]] = PUB, p.plan_id
+        rows.append(row)
+    calls = []
+
+    def fake_plan(url, count, **k):
+        calls.append((url, count))
+        return tp.PlanResult(url, None, [], [], 0)
+
+    monkeypatch.setattr("topic_planner.plan_topics", fake_plan)
+    monkeypatch.setattr(runner, "_site_note", lambda site, result: None)
+    sites = [runner.ResearchSite("https://a.example", 2, 10, 2), runner.ResearchSite("https://b.example", 2, 10, 3)]
+
+    class N:
+        def system_alert(self, title, msg):
+            pytest.fail(msg)
+
+    runner._auto_plan_topics(rows, N(), sites)
+    assert calls == [("https://b.example", 2)]   # A's queue is full; B is topped up on its own
+
+
+def test_topic_plans_get_one_tab_per_website(monkeypatch):
+    import sheets_client
+
+    monkeypatch.delenv("GOOGLE_TOPIC_PLAN_WORKSHEET_NAME", raising=False)
+    assert sheets_client.topic_plan_tab_name("https://www.LetMeCheck.ai/blog") == "Topic_Plans - letmecheck.ai"
+    assert sheets_client.topic_plan_tab_name("") == "Topic_Plans"
+    # A plan's tab is its research site, else the site it was planned for.
+    assert sheets_client.plan_site({"website": PUB, "research_site": SITE}) == SITE
+    assert sheets_client.plan_site({"website": PUB, "research_site": ""}) == PUB
+
+    written = {}
+
+    class WS:
+        def __init__(self, site):
+            self.site = site
+
+        def append_rows(self, rows, **k):
+            written.setdefault(sheets_client.topic_plan_tab_name(self.site), []).extend(rows)
+
+    monkeypatch.setattr(sheets_client, "get_topic_plan_worksheet", lambda site="", create=True: WS(site))
+    sheets_client.append_topic_plans([
+        {"plan_id": "tp_1", "website": PUB, "research_site": "https://a.example"},
+        {"plan_id": "tp_2", "website": PUB, "research_site": "https://b.example"},
+        {"plan_id": "tp_3", "website": PUB, "research_site": "https://a.example"},
+    ])
+    assert {k: [r[0] for r in v] for k, v in written.items()} == {
+        "Topic_Plans - a.example": ["tp_1", "tp_3"], "Topic_Plans - b.example": ["tp_2"],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -395,24 +505,6 @@ def test_research_one_site_publish_to_another(tmp_path):
     assert again.research_site == SITE and again.business_links == plan.business_links
     row = topic_plan_row(plan.to_dict())
     assert row[TOPIC_PLAN_HEADERS.index("research_site")] == SITE
-
-
-def test_missing_research_url_alerts_instead_of_researching_wordpress(monkeypatch):
-    import runner
-
-    monkeypatch.setenv("WP_SITE_URL", PUB)
-    monkeypatch.setenv("TOPIC_PLANNER_ENABLED", "true")
-    for k in ("RESEARCH_SITE_URL", "TOPIC_PLANNER_SITE_URL"):
-        monkeypatch.delenv(k, raising=False)
-    alerts = []
-
-    class N:
-        def system_alert(self, title, msg):
-            alerts.append(msg)
-
-    monkeypatch.setattr("topic_planner.plan_topics", lambda *a, **k: pytest.fail("must not plan"))
-    assert runner._auto_plan_topics([["header"]], N()) is False
-    assert alerts and "RESEARCH_SITE_URL" in alerts[0]
 
 
 def test_publish_site_problem_allows_a_different_research_site(monkeypatch):

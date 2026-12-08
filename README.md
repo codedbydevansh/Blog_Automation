@@ -338,8 +338,8 @@ How the providers behave:
 | `EXECUTION_LOG_TO_SHEET` | `true` | Mirror execution records to the `Execution_Log` worksheet |
 | `GOOGLE_EXECUTION_LOG_WORKSHEET_NAME` | `Execution_Log` | |
 | `LOG_FILE_PATH` | `logs/agent.log` | Rotating application log (5 MB × 5) |
-| `RESEARCH_SITE_URL` | — | The website to **research** (e.g. the client's site): topics, audience and tone come only from here. WordPress (`WP_SITE_URL`) only **publishes**. Setting it turns planning on. (`TOPIC_PLANNER_SITE_URL` is accepted as an older name.) See [docs/topic-planner.md](docs/topic-planner.md) |
-| `TOPIC_PLANNER_ENABLED` | on when `RESEARCH_SITE_URL` is set | `false` pauses automatic planning. `true` without `RESEARCH_SITE_URL` sends a misconfiguration alert |
+| `RESEARCH_SITE_URL` | — | Older single-site setting, used only while the **`Sites` tab** of the sheet has no enabled site. Sites to research now live in that tab, one per row (`--add-site URL`), so `.env` never changes per client. WordPress (`WP_SITE_URL`) only **publishes**. See [docs/topic-planner.md](docs/topic-planner.md) |
+| `TOPIC_PLANNER_ENABLED` | `true` | `false` pauses automatic planning. Set explicitly to `true`, a missing site sends a misconfiguration alert |
 | `TOPIC_PLANNER_MIN_QUEUE` | `3` | Plan more topics when fewer rows than this are waiting for the site |
 | `TOPIC_PLANNER_MAX_PER_DAY` | `10` | Hard cap on topics planned per site per 24 hours |
 | `TOPIC_PLANNER_PROFILE_DAYS` | `14` | Re-crawl key pages and rebuild the site profile after this many days |
@@ -479,13 +479,16 @@ python src/runner.py --mode interval --interval-minutes 30 --run-on-start
 | `--list-failed` | List `FAILED` / `RETRY_REQUIRED` rows with Request ID, attempts and error | — |
 | `--retry ID_OR_ROW` | Re-run a failed request on its existing row (repeatable), then exit | — |
 | `--retry-failed` | Re-run every `FAILED` request, then exit | — |
-| `--plan-topics [URL]` | Research a site (default: `RESEARCH_SITE_URL`) and publish to `WP_SITE_URL`. Crawl the site, plan new non-repeating topics (title, audience, tone, keywords, SEO, internal links) and queue them as `NEW` rows, then exit | — |
+| `--plan-topics [URL]` | Research a site (default: every enabled site in the `Sites` tab) and publish to `WP_SITE_URL`. Crawl the site, plan new non-repeating topics (title, audience, tone, keywords, SEO, internal links), queue them as `NEW` rows and record them in the site's own `Topic_Plans - <host>` tab, then exit | — |
+| `--site URL` | Research this website for this run only, with any command (repeatable). Overrides the `Sites` tab and `RESEARCH_SITE_URL` | — |
+| `--add-site URL` | Add a website to research to the `Sites` tab | — |
+| `--list-sites` | List the websites the planner researches | — |
 | `--count N` | Topics to plan with `--plan-topics` (1-10) | `5` |
 | `--dry-run` | With `--plan-topics`: print the plan, write nothing | — |
 | `--refresh-profile` | With `--plan-topics`: re-crawl key pages and rebuild the site profile | — |
 | `--then-run` | With `--plan-topics`: process the queued rows right away | — |
 
-**No titles to type: plan from the website.** `python src/runner.py --plan-topics --count 5 --dry-run` researches `RESEARCH_SITE_URL` and shows what it would queue; drop `--dry-run` to add the rows. With `RESEARCH_SITE_URL` set, every scheduled run keeps the queue full and WordPress only publishes. See [docs/topic-planner.md](docs/topic-planner.md).
+**No titles to type: plan from the website.** Add the site once (`python src/runner.py --add-site https://client.com`, or type it into the `Sites` tab), then `python src/runner.py --plan-topics --count 5 --dry-run` shows what it would queue; drop `--dry-run` to add the rows. Every scheduled run keeps each site's queue full, each site's plans go to its own `Topic_Plans - <host>` tab, and WordPress only publishes. See [docs/topic-planner.md](docs/topic-planner.md).
 
 **Retrying a failed request** (same row, same Request ID, nothing new in the sheet). Pick one:
 

@@ -2,7 +2,7 @@
 
     URL -> crawl (site_crawler) -> site profile (LLM) -> topic research (LLM)
         -> de-duplicate (existing posts, sheet rows, earlier plans, this batch)
-        -> SEO + interlinking plan -> registry + Topic_Plans sheet
+        -> SEO + interlinking plan -> registry + the site's own "Topic_Plans - <host>" tab
         -> NEW rows in the main sheet (title, audience, tone, keywords, website, plan id)
 
 The existing pipeline then processes those rows like any other request; when
@@ -18,9 +18,10 @@ when it targets the same focus keyword or its title covers the same ground
 (see is_near_duplicate).
 
 Settings (.env), all optional:
-  RESEARCH_SITE_URL           website to research (topics, audience, tone); WP_SITE_URL only publishes.
-                              Set = automatic planning on every run (TOPIC_PLANNER_SITE_URL: older name)
-  TOPIC_PLANNER_ENABLED       false pauses automatic planning
+  Sites to research: the "Sites" tab of the Google Sheet, one website per row
+                              (python src/runner.py --add-site URL). WP_SITE_URL only publishes.
+  RESEARCH_SITE_URL           older single-site setting, used only when the Sites tab is empty
+  TOPIC_PLANNER_ENABLED       false pauses automatic planning (default on)
   TOPIC_PLANNER_MIN_QUEUE     plan more when fewer rows than this are waiting (default 3)
   TOPIC_PLANNER_MAX_PER_DAY   hard cap on topics planned per site per 24h (default 10)
   TOPIC_PLANNER_PROFILE_DAYS  re-crawl key pages and rebuild the profile after this many days (default 14)
@@ -963,15 +964,15 @@ def load_plan(plan_id: str, registry: TopicRegistry | None = None) -> TopicPlan 
 
 
 class SheetsTopicSink(TopicSink):
-    """The real sink: main worksheet rows + the Topic_Plans worksheet."""
+    """The real sink: main worksheet rows + one topic-plan worksheet per researched website
+    ("Topic_Plans - <host>", see sheets_client.topic_plan_tab_name)."""
 
     def known_topics(self, host: str) -> list[KnownTopic]:
         from sheets_client import COLUMNS, get_worksheet, list_topic_plans, read_rows
 
         out: list[KnownTopic] = []
-        for rec in list_topic_plans():
-            if host_key(rec.get("website", "")) == host:
-                out.append(KnownTopic(rec.get("title", ""), rec.get("focus_keyword", ""), "plan", rec.get("plan_id", "")))
+        for rec in list_topic_plans(host):   # this website's own plan tab (+ older shared-tab plans)
+            out.append(KnownTopic(rec.get("title", ""), rec.get("focus_keyword", ""), "plan", rec.get("plan_id", "")))
         rows = read_rows(get_worksheet())
         for i, row in enumerate(rows[1:], start=2):
             def cell(key: str, row=row) -> str:

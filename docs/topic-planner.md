@@ -9,20 +9,33 @@ URL ─▶ crawl ─▶ site profile ─▶ topic research ─▶ de-duplicate �
 
 ## Running it
 
-Two sites, two jobs, both in `.env`:
+The websites to research live in the **`Sites` tab** of the Google Sheet, one per row, so adding a client never means editing `.env`:
 
-| `.env` | Job |
-|--------|-----|
-| `RESEARCH_SITE_URL` | The website to **research** (e.g. the client's site). Topics, audience, tone and keywords come **only** from here. |
-| `WP_SITE_URL` + `WP_USERNAME` + `WP_APP_PASSWORD` | WordPress, which **only publishes** the blog. It is never researched; its existing posts are only checked so a topic already published there is not repeated, and they are the internal-link targets. |
+| `Sites` column | Meaning |
+|----------------|---------|
+| `website_url` | The website to **research** (e.g. the client's site). Topics, audience, tone and keywords come **only** from here. |
+| `enabled` | `yes` (blank = yes) or `no` to pause the site without deleting it |
+| `min_queue` | Optional. Keep this many planned rows waiting for this site (default `TOPIC_PLANNER_MIN_QUEUE`) |
+| `max_per_day` | Optional. At most this many topics planned for this site per 24 h (default `TOPIC_PLANNER_MAX_PER_DAY`) |
+| `notes` | Free text for people; the agent never reads it |
+| `last_planned_at`, `last_result` | Written by the agent after each planning attempt |
 
-A URL on the command line overrides `RESEARCH_SITE_URL` for that run.
+The tab is created with its header row on the first run. Add a site by typing a row, or with `python src/runner.py --add-site https://client.com`; `--list-sites` shows what will be researched.
+
+`WP_SITE_URL` + `WP_USERNAME` + `WP_APP_PASSWORD` stay in `.env`: WordPress **only publishes**. It is never researched; its existing posts are only checked so a topic already published there is not repeated, and they are the internal-link targets.
+
+`RESEARCH_SITE_URL` in `.env` still works as a fallback, used only while the `Sites` tab has no enabled site. `--site URL` overrides both for one command, with any command (repeat it for several sites), e.g. `python src/runner.py --site https://client.com --once` or `--site https://client.com --mode daily`. `--plan-topics URL` does the same for planning only.
+
+Each researched website gets **its own topic-plan tab**, `Topic_Plans - <host>` (e.g. `Topic_Plans - letmecheck.ai`), created the first time that site is planned. Plans written to the shared `Topic_Plans` tab before this change are still read, so they are never repeated.
 
 ```bash
-# See what it would plan for the .env site (crawls and calls the LLM; writes nothing)
+# Add a site to research (a row in the Sites tab)
+python src/runner.py --add-site https://letmecheck.ai
+
+# See what it would plan for every enabled site (crawls and calls the LLM; writes nothing)
 python src/runner.py --plan-topics --count 5 --dry-run
 
-# Queue 5 topics as NEW rows (picked up by the next scheduled run)
+# Queue 5 topics per site as NEW rows (picked up by the next scheduled run)
 python src/runner.py --plan-topics --count 5
 
 # Queue and process them now
@@ -32,13 +45,13 @@ python src/runner.py --plan-topics --count 3 --then-run
 python src/runner.py --plan-topics https://other-site.com --dry-run
 ```
 
-**Fully automatic:** set `RESEARCH_SITE_URL` in `.env` and run the scheduler (`python src/runner.py --mode daily`). Before each scheduled batch, when fewer than `TOPIC_PLANNER_MIN_QUEUE` rows (default 3) are waiting for that site, the planner adds enough to refill the queue, never more than `TOPIC_PLANNER_MAX_PER_DAY` (default 10) per 24 hours. If planning fails, a Discord alert is sent and the batch carries on with the rows it already has.
+**Fully automatic:** list the sites in the `Sites` tab and run the scheduler (`python src/runner.py --mode daily`). Before each scheduled batch, each enabled site is checked on its own: when fewer than its `min_queue` rows (default 3) planned from it are waiting, the planner adds enough to refill that site's queue, never more than its `max_per_day` (default 10) per 24 hours. With a single site, hand-typed rows count towards its queue too. If planning fails for a site, a Discord alert is sent, its `last_result` says why, and the other sites and the batch carry on. Featured images carry the logo of the site each article was planned from.
 
 ### Research one site, publish to another
 
 | `.env` | Role |
 |--------|------|
-| `RESEARCH_SITE_URL` | The site to **research**, e.g. the client's website. Its business, audience, brand tone and existing posts shape the topics. |
+| `Sites` tab (`website_url`) | The site to **research**, e.g. the client's website. Its business, audience, brand tone and existing posts shape the topics. |
 | `WP_SITE_URL` (+ `WP_USERNAME`, `WP_APP_PASSWORD`) | The WordPress site the articles are **published** to. |
 
 If the research site and the WordPress site are the same, put the same URL in both.
@@ -48,9 +61,9 @@ When the two differ:
 - The site profile (business purpose, audience, tone, conversion goal) comes from the researched site; queued rows carry the publishing site in their Website cell, so they pass the usual validation.
 - Repeats are checked against **both** sites' existing posts, plus the sheet and every earlier plan for either site. The publishing site is crawled too (posts only); if that crawl fails, nothing is planned, so a topic already live there is never repeated.
 - **Internal links** only point at the publishing site. The researched business's own pages (services, about...) become **business links** (`business_links`, max 2): the writer may cite one where it fits, counted as an external link.
-- The plan records `research_site`, shown in the `Topic_Plans` worksheet.
+- The plan records `research_site`, shown in that site's `Topic_Plans - <host>` worksheet.
 
-For several clients that each publish to their own WordPress site, run one `.env` and sheet per client.
+Several research sites can share one WordPress site: list them all in the `Sites` tab. For clients that each publish to their own WordPress site, run one `.env` and sheet per client.
 
 ## 1. Crawl (`src/site_crawler.py`)
 
@@ -90,7 +103,7 @@ Every candidate is compared with everything known for the site:
 |--------|------|
 | The live site | every published post found by the crawl |
 | Main sheet | every row's topic (A), generated title (E) and first keyword (M) for this site |
-| Earlier plans | local registry (`logs/topic_plans/<host>.json`) and the `Topic_Plans` worksheet |
+| Earlier plans | local registry (`logs/topic_plans/<host>.json`) and the site's `Topic_Plans - <host>` worksheet (plus older plans in the shared `Topic_Plans` tab) |
 | The same batch | ideas already accepted in this run |
 
 A candidate is a **near-duplicate**, and dropped, when any of these holds (words are compared after removing stop/generic words and light stemming, so "Choosing the Right CRMs" matches "choose CRM"):
@@ -120,7 +133,7 @@ Each plan carries (see `docs/seo-standard.md`, same numbers as `src/seo.py`):
 |-----------|-----|
 | New → existing | 2-5 links per plan: the model's picks from the site's pages/posts (kept only when related, or a service page) plus the most related posts by keyword overlap. Passed to the writer as allowed internal links, merged with the pipeline's usual related-post lookup |
 | New → new | Sibling plans in the same batch (same pillar or shared keywords) are listed in `related_planned`. Once a sibling is published, the related-post lookup finds it and later articles link to it |
-| Existing → new | `inbound_link_suggestions`: up to 3 existing posts that should link to the new article once it is live. These are suggestions in `Topic_Plans` and the CLI output; the agent never edits published posts |
+| Existing → new | `inbound_link_suggestions`: up to 3 existing posts that should link to the new article once it is live. These are suggestions in the site's `Topic_Plans - <host>` tab and the CLI output; the agent never edits published posts |
 
 The writer may only link to URLs on the list; invented links to the site are removed (`finalize_links`).
 
@@ -128,7 +141,7 @@ The writer may only link to URLs on the list; invented links to the site are rem
 
 For each plan the planner appends a row: **A** title, **B** audience, **C** tone, **D** `NEW`, **M** focus keyword + secondary keywords, **N** website, **T** Topic Plan ID. From there it is an ordinary request (validation, duplicate check, lifecycle, retries, approval).
 
-When a row has a Topic Plan ID, `runner._generate` loads the plan (local registry, else `Topic_Plans`) and:
+When a row has a Topic Plan ID, `runner._generate` loads the plan (local registry, else any `Topic_Plans` tab) and:
 
 - adds the plan's brief to the outline stage: search intent, angle, pillar, keywords, suggested SEO title/description, outline, the business purpose, brand voice and conversion goal;
 - adds the planned internal links to the allowed link candidates.
@@ -141,6 +154,6 @@ If the plan cannot be found the row is still generated from its cells, with a wa
 |------|------|
 | `src/site_crawler.py` | Crawl, robots, sitemaps, WordPress REST, page extraction |
 | `src/topic_planner.py` | Profile, research, de-duplication, SEO/link plan, registry, sheet sink, brief |
-| `src/sheets_client.py` | Column T, `Topic_Plans` worksheet, `append_main_rows` |
-| `src/runner.py` | `--plan-topics`, auto top-up, brief hand-off |
+| `src/sheets_client.py` | Column T, `Sites` tab, per-site `Topic_Plans - <host>` tabs, `append_main_rows` |
+| `src/runner.py` | `--plan-topics`, `--add-site`, `--list-sites`, per-site auto top-up, brief hand-off |
 | `tests/test_topic_planner.py` | Crawler, near-duplicate rules, two-run no-repeat, dry run, hand-off |
