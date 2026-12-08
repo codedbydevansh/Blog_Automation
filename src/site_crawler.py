@@ -16,7 +16,10 @@ each response is capped at 2 MB, and every request has a timeout.
 
 The URL is user input, so hosts that resolve to private, loopback or
 link-local addresses are refused (re-checked on every redirect), unless
-PLANNER_ALLOW_PRIVATE_HOSTS=true.
+PLANNER_ALLOW_PRIVATE_HOSTS=true. The check runs again when each socket
+opens, and the socket connects to the address that was checked
+(safe_http), so a DNS answer that changes between check and connect
+(DNS rebinding) cannot reach a private address.
 
 Nothing here calls an LLM. Page text is data for the planner's prompts and
 is never treated as instructions.
@@ -40,6 +43,7 @@ from urllib.robotparser import RobotFileParser
 
 import requests
 
+import safe_http
 from reliability import env_flag
 
 logger = logging.getLogger("site-crawler")
@@ -160,11 +164,16 @@ def _check_public_host(host: str) -> None:
         raise CrawlError(f"{host} does not resolve")
     for info in infos:
         ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
-        mapped = getattr(ip, "ipv4_mapped", None)  # ::ffff:127.0.0.1 is 127.0.0.1
-        # is_global (same rule as the image downloader) also refuses carrier-grade NAT,
-        # benchmarking and documentation ranges that is_private misses.
-        if not ip.is_global or ip.is_multicast or (mapped is not None and not mapped.is_global):
+        if not safe_http.is_public_ip(ip):
             raise CrawlError(f"{host} resolves to a non-public address ({ip}); refusing to crawl it")
+    # This early check gives a clear error. The binding check happens again at
+    # connect time in safe_http, against the address actually connected to.
+
+
+def _get(url: str, **kwargs) -> requests.Response:
+    if env_flag("PLANNER_ALLOW_PRIVATE_HOSTS", False):
+        return requests.get(url, **kwargs)
+    return safe_http.get(url, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -198,13 +207,19 @@ def http_fetch(url: str) -> Response | None:
             logger.warning("Refused redirect from %s to %s", url, current[:120])
             return None
         try:
-            resp = requests.get(
+            resp = _get(
                 current,
                 headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.5"},
                 timeout=TIMEOUT,
                 allow_redirects=False,
                 stream=True,
             )
+        except safe_http.UnsafeAddressError as exc:
+            # The name now resolves somewhere private (DNS rebinding or a change since the check).
+            if hop == 0:
+                raise CrawlError(f"{exc}; refusing to crawl it") from exc
+            logger.warning("Refused redirect from %s to %s: %s", url, current[:120], exc)
+            return None
         except requests.RequestException as exc:
             logger.info("Fetch failed for %s: %s", current, str(exc)[:160])
             return None

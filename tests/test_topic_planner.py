@@ -104,7 +104,7 @@ def test_redirect_into_private_network_is_skipped_not_followed(monkeypatch):
         return Resp(302, "http://169.254.169.254/latest/meta-data/")
 
     monkeypatch.setattr(sc, "_check_public_host", lambda h: (_ for _ in ()).throw(sc.CrawlError("private")) if h.startswith("169.") else None)
-    monkeypatch.setattr(sc.requests, "get", fake_get)
+    monkeypatch.setattr(sc.safe_http, "get", fake_get)
     assert sc.http_fetch("https://public.example/page") is None
     assert calls == ["https://public.example/page"]   # the metadata address was never requested
 

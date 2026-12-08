@@ -31,6 +31,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+import safe_http
 from llm_client import OPENROUTER_URL, _headers, record_usage
 from reliability import env_flag
 
@@ -129,7 +130,7 @@ def _require_public_host(host: str, port: int) -> None:
         raise ImageGenerationError(f"Image host {host!r} could not be resolved: {exc}") from exc
     for info in infos:
         addr = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
-        if not addr.is_global:
+        if not safe_http.is_public_ip(addr):
             raise ImageGenerationError(
                 f"Image URL points to a non-public address ({addr}); refusing to download it",
                 retryable=False,
@@ -154,7 +155,9 @@ def _decode_image_url(url: str) -> bytes:
     _require_public_host(parts.hostname, parts.port or 443)
     try:
         # No redirects: a redirect could lead to an address the check above refused.
-        resp = requests.get(url, timeout=60, stream=True, allow_redirects=False)
+        # safe_http repeats the check when the socket opens and connects to the
+        # checked address, so DNS rebinding between check and connect is refused.
+        resp = safe_http.get(url, timeout=60, stream=True, allow_redirects=False)
         resp.raise_for_status()
         buf = io.BytesIO()
         for chunk in resp.iter_content(64 * 1024):
@@ -162,6 +165,10 @@ def _decode_image_url(url: str) -> bytes:
             if buf.tell() > _MAX_DOWNLOAD_BYTES:
                 raise ImageGenerationError("Generated image is larger than 25 MB", retryable=False)
         return buf.getvalue()
+    except safe_http.UnsafeAddressError as exc:
+        raise ImageGenerationError(
+            f"Image URL points to a non-public address ({exc}); refusing to download it", retryable=False,
+        ) from exc
     except requests.RequestException as exc:
         raise ImageGenerationError(f"Downloading the generated image failed: {exc}") from exc
 
