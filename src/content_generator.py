@@ -95,8 +95,10 @@ class BlogDraft(BaseModel):
     )
     image_alt: str = Field(
         default="",
-        description="Alt text for the featured image: describe a concrete scene that illustrates the article "
-        "(under 125 characters, focus keyword at most once, no 'image of')",
+        description="Alt text for the featured image, which is also the scene the image is drawn from: a "
+        "concrete scene that shows the article's main idea at a glance, so someone who sees only the picture "
+        "can tell the topic (the specific tool, task, problem or outcome, not a generic person at a laptop; no "
+        "words or text in the scene; under 125 characters, focus keyword at most once, no 'image of')",
     )
     image_caption: str = Field(default="", description="One short, human caption for the featured image")
     visuals: list[VisualDraft] = Field(
@@ -300,8 +302,11 @@ def blog_seo_rules(
         "(official documentation, standards bodies such as OWASP or NIST, government or research sites, major "
         "publications), placed where you rely on them. Only use URLs you are certain exist; prefer a site's main "
         "documentation page over a guessed deep link.",
-        "- Image: write image_alt (a concrete scene that illustrates the article, under 125 characters, focus "
-        "keyword at most once) and a short image_caption.",
+        "- Image: write image_alt, the scene the featured image is drawn from. It must show the article's main "
+        "idea at a glance to someone who has not read it: the specific tool, task, problem or outcome the focus "
+        "keyword names, shown through objects, actions and setting, not a generic person at a laptop, and with "
+        "no words, signs or screen text in it. Under 125 characters, focus keyword at most once. Also write a "
+        "short image_caption.",
     ]
     if internal_links:
         lines.append(

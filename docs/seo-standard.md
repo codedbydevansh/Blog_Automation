@@ -125,10 +125,11 @@ Why external links matter:
 | # | Rule | Auto |
 |---|------|------|
 | 7.1 | **File name**: descriptive keywords first, lowercase, hyphen-separated, no underscores (`ai-code-review-guide-….jpg`). | ✅ |
-| 7.2 | **Alt text** on every image. It describes the image in more detail than the file name, includes the keyword once, and never stuffs keywords. | ✅ |
+| 7.2 | **Alt text** on every image. It describes the image in more detail than the file name, includes the keyword once, and never stuffs keywords. For the featured image, the writer describes a scene, the image model draws exactly that scene, and the same text is the alt text, so alt text and picture match. | ✅ |
 | 7.3 | **Image title**: short and descriptive (the post title or the file name). | ✅ |
 | 7.4 | *Guideline:* a **caption** where it adds to the reading experience. | ✅ (set in Media Library) |
-| 7.5 | Images are compressed for the web. | ✅ |
+| 7.5 | Images are compressed for the web. **Featured image: WebP, 16:9, 2K: 2048×1152, never larger (never under 1200 px, Google Discover's minimum), at most 200 KB, with the site logo in a corner the image keeps clear, inside the area that survives a 4:3 or 2:1 crop. The picture shows the focus keyword's meaning without any words on it.** If WordPress refuses WebP, a JPEG copy is uploaded. | ✅ (`IMAGE_FORMAT`, `IMAGE_MAX_WIDTH`, `IMAGE_MAX_KB`, `LOGO_*`, `IMAGE_SAFE_RATIOS`) |
+| 7.6 | Every `<img>` has `width` and `height` (no layout shift). In-article graphics load lazily; the featured image is not lazy-loaded by the pipeline. | ✅ |
 
 Why alt text matters: search engines read it instead of the image, screen readers read it to visually impaired users, and it shows when an image fails to load.
 

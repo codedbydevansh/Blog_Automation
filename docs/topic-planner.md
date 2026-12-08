@@ -155,5 +155,5 @@ If the plan cannot be found the row is still generated from its cells, with a wa
 | `src/site_crawler.py` | Crawl, robots, sitemaps, WordPress REST, page extraction |
 | `src/topic_planner.py` | Profile, research, de-duplication, SEO/link plan, registry, sheet sink, brief |
 | `src/sheets_client.py` | Column T, `Sites` tab, per-site `Topic_Plans - <host>` tabs, `append_main_rows` |
-| `src/runner.py` | `--plan-topics`, `--add-site`, `--list-sites`, per-site auto top-up, brief hand-off |
+| `src/runner.py` | `--plan-topics`, `--add-site`, `--list-sites`, per-site auto top-up, brief and logo hand-off |
 | `tests/test_topic_planner.py` | Crawler, near-duplicate rules, two-run no-repeat, dry run, hand-off |

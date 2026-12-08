@@ -52,7 +52,7 @@ A Python automation pipeline that reads blog topics from Google Sheets and uses 
 - 📣 **Social posts for LinkedIn, X and Instagram.** X posts are trimmed to ≤280 chars, and template posts are used if generation fails.
 - 🧪 **Automated quality gate.** Every article is scored on 10 blog criteria and 5 social criteria. Content under 75/100 is revised automatically (at most 3 times) and flagged `NEEDS_REVIEW` if it still fails. See [docs/quality-evaluation.md](docs/quality-evaluation.md).
 - 🗂️ **WordPress drafts** created through the REST API using Application Passwords.
-- 🖼️ **Generated featured image** for every draft (OpenRouter, default `bytedance-seed/seedream-5-0-flash`). It is uploaded to the Media Library with alt text taken from the title, set as the draft's featured image, and shown on the approval card.
+- 🖼️ **Generated featured image** for every draft (OpenRouter, default `bytedance-seed/seedream-5-0-flash`, a realistic editorial photo with the site logo in a corner). It is uploaded to the Media Library with alt text describing the scene it shows, set as the draft's featured image, and shown on the approval card.
 - 🧾 **Full audit trail** in an `Audit_Log` worksheet, which is created automatically.
 - ✅ **One-click Discord approval** with an approver allow-list.
 - ⏳ **Auto-expiry.** Drafts nobody reviews expire after 72 hours (configurable).
@@ -275,12 +275,22 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | Variable | Default | Notes |
 |----------|---------|-------|
 | `FEATURED_IMAGE_ENABLED` | `true` | When on, every draft gets a generated featured image and needs `OPENROUTER_API_KEY` (checked before each run). `false` skips the image stages |
-| `IMAGE_MODEL` | `bytedance-seed/seedream-5-0-flash` | Any OpenRouter model with image output |
+| `IMAGE_MODEL` | `bytedance-seed/seedream-5-0-flash` | Any OpenRouter model with image output. Seedream 5.0 Flash is the default (about $0.018 per image). `bytedance-seed/seedream-5-5` gave the best lighting and realism in a side-by-side test (2026-12-08), 2560×1440, at about $0.035 per image |
 | `IMAGE_ASPECT_RATIO` | `16:9` | Sent as `image_config.aspect_ratio` |
-| `IMAGE_STYLE` | modern editorial illustration | One sentence appended to the prompt, e.g. your brand's visual style |
-| `IMAGE_MAX_WIDTH` | `1600` | The image is resized to this width and saved as JPEG (needs Pillow) |
+| `IMAGE_STYLE` | editorial photograph | One sentence appended to the prompt, e.g. your brand's visual style. The default asks for a realistic 35mm editorial photo; the prompt also asks for correct hands and faces, sharp focus and no text anywhere in the image |
+| `IMAGE_MAX_WIDTH` | `2048` | Seedream returns 2560×1440; it is downscaled to 2K (2048×1152) and lightly sharpened (needs Pillow). 2048 is also the ceiling: higher values are ignored and no side is ever over 2048 px. Lower it if you like, but keep it at 1200 or more for Google Discover |
+| `LOGO_WATERMARK` | `true` | Stamps the site logo in a corner of every featured image, on a soft plate that contrasts with the logo. The prompt asks the model to keep that corner plain. No logo found = image published without one and a warning logged |
+| `LOGO_PATH` | blank | A PNG/JPEG/WebP logo file (transparent PNG works best). Blank = found automatically and cached in `logs/brand/` for a day: first from the brand's website (`LOGO_SITE_URL`, else the site the article was planned from in the `Sites` tab, else `RESEARCH_SITE_URL`): its schema.org logo, else its header logo, else its apple-touch-icon; then the WordPress site logo or site icon. A logo on a white canvas gets the white made transparent. SVG logos are skipped |
+| `LOGO_SITE_URL` | blank | The website to take the logo from for every article, overriding the article's own research site |
+| `LOGO_POSITION` | `bottom-right` | `bottom-right`, `bottom-left`, `top-right` or `top-left` |
+| `LOGO_WIDTH_PCT` | `12` | Logo width as a percentage of the image width (5–30); very tall logos are capped at 9% of the height |
+| `IMAGE_SAFE_RATIOS` | `4:3,2:1` | Crops the logo must survive. Themes often show a 16:9 header at 3:2 or 4:3, which cuts off the sides, and social cards crop to about 2:1. The logo stays inside the area every listed crop keeps |
+| `IMAGE_FORMAT` | `webp` | `webp` or `jpeg`. If WordPress refuses the WebP upload (file type not allowed), a JPEG copy is uploaded instead |
+| `IMAGE_MAX_KB` | `200` | File size budget. Quality steps down until the image fits; if even the lowest step is over, it is kept and a warning is logged |
 
-The image is generated after the quality gate and before the draft. Its cost is added to the article's cost (e.g. `$0.0050 (OpenRouter, 4 calls) + $0.0180 image`). The file is kept in `logs/requests/assets/` and uploaded once to the Media Library as `featured-<request id>-<image hash>.jpg`, with the blog title as its title and `Illustration for <blog title>` as its alt text. The WordPress user needs the `upload_files` capability; the **Author** role has it.
+To compare image models on one of your own articles, run `python tools/compare_image_models.py --request <req_id> --models a,b,c`. Each model costs one real image; it writes the images, `results.json` (seconds, cost, native size) and a labelled side-by-side `sheet.jpg` to `logs/image_compare/`. Gemini and GPT-5 image models are called with text+image output automatically. OpenAI's `gpt-image-*` models are not supported: OpenRouter only serves them on its separate images endpoint. The n8n workflow does not stamp the logo (its Code nodes can't edit images).
+
+The image is generated after the quality gate and before the draft. Its cost is added to the article's cost (e.g. `$0.0050 (OpenRouter, 4 calls) + $0.0180 image`). The writer describes the featured image scene (`image_alt`); the image model is told to draw exactly that scene, and the same text becomes the alt text, so the two match (`Illustration for <blog title>` is only the fallback when the draft has no scene). The file is kept in `logs/requests/assets/` and uploaded once to the Media Library with a keyword-first file name, the blog title as its title and the scene as its alt text. The WordPress user needs the `upload_files` capability; the **Author** role has it.
 
 How the providers behave:
 - **Cost:** OpenRouter returns the real cost of every call; it is added up per article and shown as e.g. `$0.0050 (OpenRouter, 4 calls)` on the approval card, and logged per execution with prompt/completion tokens and the `provider:model` used. Ollama calls are logged with tokens at `$0.00`.
@@ -588,7 +598,7 @@ Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md
 | Too many drafts flagged `NEEDS_REVIEW` | Read the attached quality report; tune `QUALITY_THRESHOLD` / `QUALITY_CRITERION_FLOOR`, or use a stronger generation model. Run `python tests/quality_benchmark.py samples` after any change. |
 | Row `FAILED` at `featured_image` | The image model refused the prompt or the model ID is wrong. Check `IMAGE_MODEL`, then retry the row; or set `FEATURED_IMAGE_ENABLED=false` to draft without images. Timeouts and 5xx are retried automatically. |
 | WordPress `HTTP 401`/`403` at `wordpress_media` | The WordPress user cannot upload files. Give it the Author role (which has `upload_files`), or check that a security plugin allows `POST /wp/v2/media`. |
-| WordPress `HTTP 413` on the image upload | The server's upload limit is too small. Lower `IMAGE_MAX_WIDTH` or raise `upload_max_filesize` / `client_max_body_size`. |
+| WordPress `HTTP 413` on the image upload | The server's upload limit is too small. Lower `IMAGE_MAX_KB` or `IMAGE_MAX_WIDTH`, or raise `upload_max_filesize` / `client_max_body_size`. |
 | Discord buttons do nothing | Make sure `discord_approval_bot.py` is running and your user ID is in `DISCORD_APPROVER_IDS`. |
 | `DISCORD_APPROVAL_CHANNEL_ID must be numeric` | Enable Developer Mode in Discord, right-click the channel and choose **Copy Channel ID**. |
  

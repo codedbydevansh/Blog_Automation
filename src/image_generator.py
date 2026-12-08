@@ -9,7 +9,14 @@ Settings (.env):
                            (default bytedance-seed/seedream-5-0-flash)
   IMAGE_ASPECT_RATIO       default 16:9 (a wide blog header)
   IMAGE_STYLE              optional style sentence appended to the prompt
-  IMAGE_MAX_WIDTH          resize to at most this many pixels wide (default 1600)
+  IMAGE_MAX_WIDTH          resize to at most this many pixels wide (default and
+                           ceiling 2048: 2K, 2048x1152 at 16:9; no side is ever
+                           over 2048), then sharpen lightly
+  LOGO_*                   site logo watermark: see branding.py
+  IMAGE_FORMAT             webp (default) or jpeg. WordPress sites that refuse
+                           WebP uploads get a JPEG copy automatically.
+  IMAGE_MAX_KB             file size budget (default 200). Quality steps down
+                           until the image fits; it is never cropped or shrunk.
   OPENROUTER_API_KEY       shared with the text models
 
 The image costs money on OpenRouter; its tokens and cost are added to the
@@ -31,6 +38,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+import branding
 import safe_http
 from llm_client import OPENROUTER_URL, _headers, record_usage
 from reliability import env_flag
@@ -42,10 +50,15 @@ _MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 # Decoding is refused above this many pixels (a 4K image is ~8.3M): a tiny
 # compressed file can otherwise expand to gigabytes in memory.
 _MAX_PIXELS = 40_000_000
+# 2K: the largest featured image published. Bigger files only slow the page down;
+# no theme shows a header wider than this.
+MAX_SIDE = 2048
 
+# Photographic by default: an editorial photo reads as more believable than stock
+# illustration. IMAGE_STYLE replaces this sentence (e.g. a brand illustration style).
 DEFAULT_STYLE = (
-    "Modern editorial illustration, clean composition, soft natural lighting, "
-    "professional colour palette, high detail."
+    "Style: professional editorial photograph, full-frame camera with a 35mm lens, soft natural window "
+    "light, true-to-life colours and skin texture, gentle depth of field, high detail, magazine quality."
 )
 
 
@@ -87,26 +100,72 @@ def _plain(text: str) -> str:
     return " ".join(_TAG_RE.sub(" ", text or "").split())
 
 
-def alt_text_for(title: str) -> str:
-    """Alt text built from the blog title: plain text, at most 125 characters."""
+def alt_text_for(title: str, scene: str = "") -> str:
+    """Alt text, plain and at most 125 characters.
+
+    scene: what the image was asked to show (the article's image_alt). It is the
+    best alt text, because the picture was drawn from it. Without one, the title
+    is the fallback.
+    """
+    scene = _plain(scene)
+    if scene:
+        return scene if len(scene) <= 125 else scene[:124].rsplit(" ", 1)[0].rstrip(",;:-") + "…"
     title = _plain(title)
     if len(title) > 110:
         title = title[:109].rsplit(" ", 1)[0].rstrip(",;:-") + "…"
     return f"Illustration for {title}" if title else "Blog featured image"
 
 
-def build_prompt(title: str, summary: str = "") -> str:
+# Chat models that can also draw (Gemini image, GPT-5 image) answer with text and an image;
+# image-only models (Seedream, FLUX, gpt-image, ...) take "image" alone.
+_TEXT_AND_IMAGE_PREFIXES = ("google/gemini", "openai/gpt-5")
+
+
+def output_modalities(model: str) -> list[str]:
+    return ["image", "text"] if model.lower().startswith(_TEXT_AND_IMAGE_PREFIXES) else ["image"]
+
+
+def build_prompt(title: str, summary: str = "", scene: str = "", keyword: str = "") -> str:
+    """scene: the exact scene to draw, which is also the image's alt text, so the two match.
+    keyword: the article's focus keyword. The picture must show its meaning without any
+    words, so a reader who sees only the image can tell what the article is about.
+    """
     title = _plain(title)[:200]
     summary = _plain(summary)[:300]
+    scene = _plain(scene)[:300]
+    keyword = _plain(keyword)[:80]
     style = os.environ.get("IMAGE_STYLE", "").strip() or DEFAULT_STYLE
     parts = [
         f'A featured header image for a blog article titled "{title}".',
     ]
+    if keyword:
+        parts.append(
+            f'The topic is "{keyword}". Someone who sees only this picture, without reading the article, '
+            "must understand that topic at a glance: show the specific product, task, problem or outcome it "
+            "names through objects, actions and setting, not a generic office or stock scene."
+        )
     if summary:
-        parts.append(f"The article is about: {summary}")
+        parts.append(f"The article's main point: {summary}")
+    if scene:
+        parts.append(f"Depict exactly this scene: {scene}")
+    composition = (
+        "Composition: one clear focal subject, uncluttered background, wide 16:9 framing, the subject "
+        "kept in the centre of the frame (the edges may be cropped)."
+    )
+    if branding.watermark_enabled():
+        corner = branding.position().replace("-", " ")
+        composition += (
+            f" Keep the {corner} corner calm, plain background with no faces, hands or important objects, "
+            "because a small logo is placed there."
+        )
+    parts.append(composition)
     parts.append(
-        "Show the idea visually with a clear central subject. "
-        "Do not include any text, letters, words, numbers, captions, logos or watermarks."
+        "Quality: sharp focus on the subject, natural proportions, realistic hands with five fingers, natural "
+        "faces and eyes, clean edges, no distortion, no motion blur."
+    )
+    parts.append(
+        "Strictly no text: no letters, words, numbers, captions, signs or labels, no readable writing on "
+        "papers or screens, and no logos or watermarks."
     )
     parts.append(style)
     return " ".join(parts)
@@ -173,16 +232,73 @@ def _decode_image_url(url: str) -> bytes:
         raise ImageGenerationError(f"Downloading the generated image failed: {exc}") from exc
 
 
-def optimise_for_web(data: bytes, mime: str) -> tuple[bytes, str]:
-    """Resize to IMAGE_MAX_WIDTH and re-encode as JPEG. Without Pillow the original is kept."""
+# Quality steps tried in order until the file fits IMAGE_MAX_KB.
+_QUALITY_STEPS = {"WEBP": (82, 76, 70, 64, 58, 52), "JPEG": (85, 80, 74, 68, 62, 56)}
+_FORMAT_MIME = {"WEBP": "image/webp", "JPEG": "image/jpeg"}
+
+
+def _output_format() -> str:
+    raw = os.environ.get("IMAGE_FORMAT", "").strip().lower()
+    return "JPEG" if raw in {"jpeg", "jpg"} else "WEBP"
+
+
+def _max_bytes() -> int:
+    raw = os.environ.get("IMAGE_MAX_KB", "").strip()
+    return (max(30, min(int(raw), 5000)) if raw.isdigit() else 200) * 1024
+
+
+def _encode(img, fmt: str, quality: int) -> bytes:
+    out = io.BytesIO()
+    if fmt == "WEBP":
+        img.save(out, format="WEBP", quality=quality, method=6)
+    else:
+        img.save(out, format="JPEG", quality=quality, optimize=True, progressive=True)
+    return out.getvalue()
+
+
+def _encode_within_budget(img, fmt: str) -> bytes:
+    """The highest quality step that fits the size budget; the lowest step if none does."""
+    budget = _max_bytes()
+    out = b""
+    for quality in _QUALITY_STEPS[fmt]:
+        out = _encode(img, fmt, quality)
+        if len(out) <= budget:
+            return out
+    logger.warning(
+        "Featured image is %d KB at the lowest quality step; over the %d KB budget", len(out) // 1024, budget // 1024
+    )
+    return out
+
+
+def to_jpeg(data: bytes) -> bytes:
+    """A JPEG copy within the size budget, for sites that refuse WebP uploads."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data)) as src:
+        if src.width * src.height > _MAX_PIXELS:
+            raise ImageGenerationError(f"Image is {src.width}x{src.height} pixels; refusing to decode it", retryable=False)
+        img = src.convert("RGB")
+    return _encode_within_budget(img, "JPEG")
+
+
+def optimise_for_web(data: bytes, mime: str, logo=None) -> tuple[bytes, str]:
+    """Resize to IMAGE_MAX_WIDTH, sharpen, stamp the logo, and re-encode as WebP (or
+    IMAGE_FORMAT=jpeg) within IMAGE_MAX_KB.
+
+    logo: an RGBA PIL image (branding.load_logo()), or None for no watermark.
+    Without Pillow the original is kept.
+    """
     try:
         from PIL import Image
     except ImportError:
         logger.warning("Pillow is not installed; uploading the image without resizing")
         return data, mime
     raw = os.environ.get("IMAGE_MAX_WIDTH", "").strip()
-    max_width = max(320, min(int(raw), 4096)) if raw.isdigit() else 1600
+    max_width = max(320, min(int(raw), MAX_SIDE)) if raw.isdigit() else MAX_SIDE
+    fmt = _output_format()
     try:
+        from PIL import ImageFilter
+
         with Image.open(io.BytesIO(data)) as src:
             # open() only reads the header, so the size is known before decoding.
             if src.width * src.height > _MAX_PIXELS:
@@ -191,35 +307,50 @@ def optimise_for_web(data: bytes, mime: str) -> tuple[bytes, str]:
                     retryable=False,
                 )
             src.load()
+            logger.info("Image model returned %dx%d", src.width, src.height)
             img: Image.Image = src
-            if img.width > max_width:
-                img = img.resize(
-                    (max_width, round(img.height * max_width / img.width)), Image.Resampling.LANCZOS
-                )
             if img.mode != "RGB":
                 img = img.convert("RGB")
-            out = io.BytesIO()
-            img.save(out, format="JPEG", quality=85, optimize=True, progressive=True)
+            # Within max_width, and no side over MAX_SIDE (a tall or square image too).
+            scale = min(max_width / img.width, MAX_SIDE / img.height)
+            if scale < 1:
+                img = img.resize(
+                    (round(img.width * scale), round(img.height * scale)), Image.Resampling.LANCZOS
+                )
+                # Downscaling softens fine detail; a light unsharp mask restores crisp edges
+                # without halos (threshold 3 leaves smooth skin and sky alone).
+                img = img.filter(ImageFilter.UnsharpMask(radius=1.2, percent=60, threshold=3))
+            if logo is not None:
+                img = branding.apply_watermark(img, logo)
+            out = _encode_within_budget(img, fmt)
     except ImageGenerationError:
         raise
     except Exception as exc:  # noqa: BLE001 - a corrupt image is a bad generation
         raise ImageGenerationError(f"Generated image could not be read: {exc}") from exc
-    return out.getvalue(), "image/jpeg"
+    return out, _FORMAT_MIME[fmt]
 
 
-def generate_featured_image(title: str, summary: str = "", *, timeout: float = 180) -> GeneratedImage:
-    """Generate one featured image for the post. Raises ImageGenerationError."""
+def generate_featured_image(
+    title: str, summary: str = "", *, scene: str = "", keyword: str = "", timeout: float = 180
+) -> GeneratedImage:
+    """Generate one featured image for the post. Raises ImageGenerationError.
+
+    scene: the scene to draw (the article's image_alt). The image is drawn from it and it
+    becomes the alt text, so the two describe the same picture. summary is used without one.
+    keyword: the focus keyword. The picture is drawn to show its meaning; the keyword
+    itself is never written on the image.
+    """
     if not os.environ.get("OPENROUTER_API_KEY", "").strip():
         raise ImageGenerationError(
             "Featured images need OPENROUTER_API_KEY (or set FEATURED_IMAGE_ENABLED=false)",
             retryable=False, kind="config",
         )
     model = image_model()
-    prompt = build_prompt(title, summary)
+    prompt = build_prompt(title, summary, scene, keyword)
     body: dict = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
-        "modalities": ["image"],
+        "modalities": output_modalities(model),
         "usage": {"include": True},
     }
     aspect = os.environ.get("IMAGE_ASPECT_RATIO", "16:9").strip()
@@ -278,8 +409,8 @@ def generate_featured_image(title: str, summary: str = "", *, timeout: float = 1
     mime = _sniff_mime(raw)
     if mime is None:
         raise ImageGenerationError("Image model returned data that is not a PNG, JPEG or WebP image")
-    out, mime = optimise_for_web(raw, mime)
+    out, mime = optimise_for_web(raw, mime, branding.load_logo())
     logger.info("Featured image generated by %s (%d KB, $%.4f)", served_model, len(out) // 1024, cost)
     return GeneratedImage(
-        data=out, mime=mime, alt_text=alt_text_for(title), prompt=prompt, model=served_model, cost_usd=cost,
+        data=out, mime=mime, alt_text=alt_text_for(title, scene), prompt=prompt, model=served_model, cost_usd=cost,
     )

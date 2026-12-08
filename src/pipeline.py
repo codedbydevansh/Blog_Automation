@@ -137,7 +137,7 @@ class Services:
     usage_reset: Callable[[], Any]
     usage_snapshot: Callable[[], dict]
     # Featured image. None disables the image stages (FEATURED_IMAGE_ENABLED=false).
-    generate_image: Callable[[str, str], Any] | None = None   # title, summary -> GeneratedImage
+    generate_image: Callable[..., Any] | None = None          # title, summary, scene=, keyword= -> GeneratedImage
     upload_image: Callable[..., dict] | None = None           # data, mime, alt_text, title, request_id -> {media_id, source_url}
     set_featured_media: Callable[[int, int], None] | None = None  # post_id, media_id
     # In-article graphics (src/visuals.py). None disables them: placeholders are removed, tables stay.
@@ -499,8 +499,10 @@ class RequestProcessor:
             rec.reused_checkpoints.append("featured_image")
         else:
             generated = retry_call(
-                # The scene the alt text describes is what the image shows, so alt text and image match.
-                lambda: self.s.generate_image(pkg.blog_title, pkg.image_alt or pkg.meta_description),  # type: ignore[misc]
+                # The image is drawn from the scene its alt text describes, so alt text and image match.
+                lambda: self.s.generate_image(  # type: ignore[misc]
+                    pkg.blog_title, pkg.meta_description, scene=pkg.image_alt, keyword=pkg.focus_keyword
+                ),
                 attempts=self.cfg.generation_attempts,
                 base_delay=5.0,
                 label=f"featured image for {request_id}",

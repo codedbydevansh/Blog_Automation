@@ -1,0 +1,506 @@
+"""The site logo, stamped as a small watermark in a corner of every featured image.
+
+Settings (.env):
+  LOGO_WATERMARK   true | false (default true). Off: images are left unbranded.
+  LOGO_PATH        a PNG/JPEG/WebP logo file. Blank: the logo is found automatically,
+                   downloaded once a day and cached in logs/brand/, from
+                   1. The brand's own website: LOGO_SITE_URL, else the site the
+                      article was planned from (a row of the Sites tab, set per
+                      article by the runner with for_site()), else RESEARCH_SITE_URL.
+                      Its logo is read the way search engines read it: the
+                      schema.org "logo" in its structured data, else the header
+                      <img> marked as the logo, else its apple-touch-icon.
+                   2. WordPress (WP_SITE_URL): the site logo set under
+                      Appearance > Customize > Site Identity, else its site icon.
+  LOGO_POSITION    bottom-right (default), bottom-left, top-right or top-left.
+  LOGO_WIDTH_PCT   logo width as a percentage of the image width (default 12).
+
+A transparent PNG works best. The logo sits on a soft rounded plate that
+contrasts with the logo itself, so it stays legible on any background. The
+image prompt asks the model to keep that corner free of important detail, so
+the logo never covers the subject.
+
+No logo is never fatal: the image is published without one and a warning is
+logged, because a missing logo should not hold back an article.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import contextvars
+import hashlib
+import os
+import time
+from contextlib import contextmanager
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import parse_qs, urljoin, urlsplit
+
+import requests
+
+from reliability import env_flag
+
+logger = logging.getLogger("branding")
+
+POSITIONS = ("bottom-right", "bottom-left", "top-right", "top-left")
+_MAX_LOGO_BYTES = 5 * 1024 * 1024
+_MAX_LOGO_PIXELS = 16_000_000
+_CACHE_TTL_S = 24 * 3600   # a logo changed in WordPress is picked up within a day
+_RASTER = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+
+_memo: dict[str, object] = {}
+# The website of the article being made (its row's research site), set by the runner.
+_current_site: contextvars.ContextVar[str] = contextvars.ContextVar("brand_site", default="")
+
+
+@contextmanager
+def for_site(url: str):
+    """Use `url`'s logo for the featured images made inside this block ('' = the default lookup)."""
+    token = _current_site.set((url or "").strip())
+    try:
+        yield
+    finally:
+        _current_site.reset(token)
+
+
+def watermark_enabled() -> bool:
+    return env_flag("LOGO_WATERMARK", True)
+
+
+def position() -> str:
+    raw = os.environ.get("LOGO_POSITION", "").strip().lower()
+    return raw if raw in POSITIONS else "bottom-right"
+
+
+def _width_fraction() -> float:
+    raw = os.environ.get("LOGO_WIDTH_PCT", "").strip()
+    try:
+        pct = float(raw) if raw else 12.0
+    except ValueError:
+        pct = 12.0
+    return max(5.0, min(pct, 30.0)) / 100
+
+
+def _cache_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / "logs" / "brand"
+
+
+# ---------------------------------------------------------------------------
+# Finding the logo
+# ---------------------------------------------------------------------------
+def _site_base() -> str:
+    import seo
+
+    base = seo.site_url().rstrip("/")
+    if base and "://" not in base:
+        base = f"https://{base}"
+    return base
+
+
+def _download(url: str, site_host: str) -> bytes:
+    """Logo bytes from the WordPress site itself (same host, https only)."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower().removeprefix("www.")
+    if parts.scheme != "https" or host != site_host:
+        raise ValueError(f"logo URL {url!r} is not on the WordPress site")
+    resp = requests.get(url, timeout=30, stream=True, allow_redirects=False)
+    resp.raise_for_status()
+    buf = io.BytesIO()
+    for chunk in resp.iter_content(64 * 1024):
+        buf.write(chunk)
+        if buf.tell() > _MAX_LOGO_BYTES:
+            raise ValueError("logo file is larger than 5 MB")
+    return buf.getvalue()
+
+
+def fetch_wordpress_logo() -> tuple[bytes, str] | None:
+    """(bytes, source url) of the site logo, else the site icon; None when the site has neither.
+
+    Both are public: the REST index lists their media ids and the media endpoint their files.
+    """
+    base = _site_base()
+    if not base:
+        return None
+    site_host = (urlsplit(base).hostname or "").lower().removeprefix("www.")
+    index = requests.get(f"{base}/wp-json/", params={"_fields": "site_logo,site_icon"}, timeout=30)
+    index.raise_for_status()
+    ids = index.json() or {}
+    for key in ("site_logo", "site_icon"):
+        media_id = int(ids.get(key) or 0)
+        if not media_id:
+            continue
+        media = requests.get(
+            f"{base}/wp-json/wp/v2/media/{media_id}", params={"_fields": "source_url,mime_type"}, timeout=30
+        )
+        media.raise_for_status()
+        info = media.json() or {}
+        if info.get("mime_type") not in _RASTER:
+            logger.warning(
+                "WordPress %s is %s, which can't be drawn onto images; upload a PNG logo or set LOGO_PATH",
+                key, info.get("mime_type"),
+            )
+            continue
+        url = str(info.get("source_url") or "")
+        return _download(url, site_host), url
+    return None
+
+
+def brand_site_url() -> str:
+    """The brand's own website: LOGO_SITE_URL, else the current article's site (for_site),
+    else RESEARCH_SITE_URL (the older single-site setting)."""
+    values = [os.environ.get("LOGO_SITE_URL", ""), _current_site.get()]
+    values += [os.environ.get(n, "") for n in ("RESEARCH_SITE_URL", "TOPIC_PLANNER_SITE_URL")]
+    for raw in values:
+        value = raw.strip().strip('"').strip("'")
+        if value:
+            return value if "://" in value else f"https://{value}"
+    return ""
+
+
+class _LogoParser(HTMLParser):
+    """Logo candidates in a page, best first: schema.org logo, header logo <img>, apple-touch-icon."""
+
+    def __init__(self, site_name: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.site_name = site_name.lower()
+        self.schema: list[str] = []
+        self.imgs: list[str] = []
+        self.touch: list[str] = []
+        self._ld = False
+        self._ld_text: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        if tag == "script" and "ld+json" in a.get("type", "").lower():
+            self._ld, self._ld_text = True, []
+        elif tag == "link" and "apple-touch-icon" in a.get("rel", "").lower() and a.get("href"):
+            self.touch.append(a["href"])
+        elif tag == "img":
+            src = a.get("src") or (a.get("srcset") or "").split(" ")[0]
+            hint = " ".join((src, a.get("class", ""), a.get("id", ""), a.get("alt", ""))).lower()
+            alt = a.get("alt", "").lower().strip()
+            if src and ("logo" in hint or (alt and self.site_name and alt.startswith(self.site_name))):
+                self.imgs.append(src)
+
+    def handle_data(self, data):
+        if self._ld:
+            self._ld_text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self._ld:
+            self._ld = False
+            self.schema.extend(_schema_logos("".join(self._ld_text)))
+
+    def candidates(self) -> list[str]:
+        return self.schema + self.imgs + self.touch
+
+
+def _schema_logos(raw: str) -> list[str]:
+    """Every "logo" URL in a JSON-LD block (string, ImageObject url, or list of them)."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    found: list[str] = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "logo":
+                    if isinstance(value, str):
+                        found.append(value)
+                    elif isinstance(value, dict) and isinstance(value.get("url"), str):
+                        found.append(value["url"])
+                    elif isinstance(value, list):
+                        found.extend(v if isinstance(v, str) else v.get("url", "") for v in value if isinstance(v, (str, dict)))
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(data)
+    return [u for u in found if u]
+
+
+def _unwrap_image_proxy(url: str) -> str:
+    """Next.js and similar optimisers wrap the real file: /_next/image?url=%2Fassets%2Flogo.png&w=..."""
+    parts = urlsplit(url)
+    if parts.path.endswith("/_next/image"):
+        inner = parse_qs(parts.query).get("url", [""])[0]
+        if inner:
+            return urljoin(url, inner)
+    return url
+
+
+def _download_public(url: str) -> bytes:
+    """A logo image from any public https host (SSRF-checked, no redirects, size-capped)."""
+    from site_crawler import CrawlError, _check_public_host
+
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        raise ValueError(f"logo URL {url!r} is not https")
+    try:
+        _check_public_host(parts.hostname)
+    except CrawlError as exc:
+        raise ValueError(str(exc)) from exc
+    import safe_http
+
+    # The site's own crawler setting decides whether private hosts are allowed;
+    # otherwise the address is re-checked at connect time (no DNS-rebinding window).
+    getter = requests.get if env_flag("PLANNER_ALLOW_PRIVATE_HOSTS", False) else safe_http.get
+    try:
+        resp = getter(url, timeout=30, stream=True, allow_redirects=False,
+                      headers={"User-Agent": "Mozilla/5.0 (compatible; BlogAutomation logo fetch)"})
+    except safe_http.UnsafeAddressError as exc:
+        raise ValueError(str(exc)) from exc
+    resp.raise_for_status()
+    buf = io.BytesIO()
+    for chunk in resp.iter_content(64 * 1024):
+        buf.write(chunk)
+        if buf.tell() > _MAX_LOGO_BYTES:
+            raise ValueError("logo file is larger than 5 MB")
+    return buf.getvalue()
+
+
+def _is_raster(data: bytes) -> bool:
+    return data.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8")) or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+
+
+def fetch_website_logo(site: str) -> tuple[bytes, str] | None:
+    """(bytes, url) of the logo a website declares, or None. SVG candidates are skipped."""
+    from site_crawler import CrawlError, http_fetch
+
+    try:
+        page = http_fetch(site)
+    except CrawlError as exc:
+        raise ValueError(str(exc)) from exc
+    if page is None or page.status >= 400:
+        raise ValueError(f"{site} could not be loaded")
+    host = (urlsplit(page.url).hostname or "").removeprefix("www.")
+    parser = _LogoParser(host.split(".")[0])
+    parser.feed(page.text)
+    seen: set[str] = set()
+    for raw in parser.candidates():
+        url = _unwrap_image_proxy(urljoin(page.url, raw.strip()))
+        if url in seen or urlsplit(url).path.lower().endswith(".svg"):
+            continue
+        seen.add(url)
+        try:
+            data = _download_public(url)
+        except (requests.RequestException, ValueError) as exc:
+            logger.info("Logo candidate %s skipped: %s", url[:120], exc)
+            continue
+        if _is_raster(data):
+            return data, url
+    return None
+
+
+def _find_logo() -> tuple[bytes, str] | None:
+    """The brand website's logo, else the WordPress logo. Raises nothing."""
+    site = brand_site_url()
+    if site:
+        try:
+            found = fetch_website_logo(site)
+            if found:
+                return found
+            logger.warning("No raster logo found on %s; trying the WordPress site logo", site)
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning("Could not read the logo from %s (%s); trying the WordPress site logo", site, exc)
+    try:
+        return fetch_wordpress_logo()
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("Could not fetch the site logo from WordPress: %s", exc)
+        return None
+
+
+def _cached_wordpress_logo() -> bytes | None:
+    """The automatically found logo, cached for a day per source (brand site or WordPress)."""
+    cache = _cache_dir()
+    source = brand_site_url() or "wordpress"
+    # One cached logo per source, so articles for different sites never swap logos.
+    tag = "" if source == "wordpress" else "-" + hashlib.sha1(source.encode()).hexdigest()[:10]
+    file, meta = cache / f"site-logo{tag}.img", cache / f"site-logo{tag}.json"
+    try:
+        cached_source = json.loads(meta.read_text(encoding="utf-8")).get("site") if meta.exists() else None
+    except ValueError:
+        cached_source = None
+    fresh = file.exists() and time.time() - file.stat().st_mtime < _CACHE_TTL_S
+    if fresh and cached_source == source:
+        return file.read_bytes()
+    found = _find_logo()
+    if found is None:
+        if file.exists() and cached_source == source:
+            return file.read_bytes()  # a stale logo beats none
+        logger.warning(
+            "No logo found (set LOGO_PATH or LOGO_SITE_URL, or research a site that declares one, "
+            "or a site logo in WordPress); featured images are published without a logo"
+        )
+        return None
+    data, url = found
+    cache.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(data)
+    meta.write_text(json.dumps({"site": source, "source_url": url, "fetched_at": int(time.time())}), encoding="utf-8")
+    logger.info("Logo for featured images: %s", url)
+    return data
+
+
+def load_logo():
+    """The logo as an RGBA PIL image, or None (watermark off, no logo, unreadable file).
+
+    Looked up once per process.
+    """
+    if not watermark_enabled():
+        return None
+    path = os.environ.get("LOGO_PATH", "").strip().strip('"')
+    key = f"path:{path}" if path else f"site:{brand_site_url() or 'wordpress'}"
+    if key in _memo:
+        return _memo[key]
+    logo = None
+    try:
+        from PIL import Image
+
+        if path:
+            data = Path(path).read_bytes()
+        else:
+            data = _cached_wordpress_logo()
+        if data:
+            with Image.open(io.BytesIO(data)) as src:
+                if src.width * src.height > _MAX_LOGO_PIXELS:
+                    raise ValueError(f"logo is {src.width}x{src.height} pixels; use a smaller file")
+                logo = _trim(_clear_white_background(src.convert("RGBA")))
+    except ImportError:
+        logger.warning("Pillow is not installed; featured images are published without a logo")
+    except Exception as exc:  # noqa: BLE001 - a bad logo file must never stop an article
+        logger.warning("Logo %s could not be read (%s); featured images are published without a logo", path or "from WordPress", exc)
+        logo = None
+    _memo[key] = logo
+    return logo
+
+
+def _clear_white_background(logo):
+    """An opaque logo on a white canvas (common for schema.org logos) gets that white made transparent.
+
+    Only when the logo has no transparency at all and its corners are near-white;
+    logos that already have an alpha channel in use are left exactly as they are.
+    """
+    alpha = logo.getchannel("A")
+    if alpha.getextrema()[0] < 250:
+        return logo
+    w, h = logo.size
+    corners = [logo.getpixel(p) for p in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))]
+    if not all(min(c[:3]) >= 240 for c in corners):
+        return logo
+    from PIL import Image
+
+    rgb = logo.convert("RGB")
+    # Lightness distance from white -> alpha: pure white disappears, anti-aliased edges fade.
+    light = rgb.convert("L").point(lambda v: 0 if v >= 250 else 255 if v <= 215 else round((250 - v) * 255 / 35))
+    sat = Image.eval(Image.merge("RGB", rgb.split()).convert("HSV").getchannel("S"), lambda s: 255 if s > 40 else 0)
+    from PIL import ImageChops
+
+    out = logo.copy()
+    out.putalpha(ImageChops.lighter(light, sat))  # coloured pixels stay opaque even when light
+    return out
+
+
+def _trim(logo):
+    """Crop transparent margins, so the size setting applies to the visible mark."""
+    box = logo.getchannel("A").getbbox()
+    return logo.crop(box) if box else logo
+
+
+# ---------------------------------------------------------------------------
+# Stamping
+# ---------------------------------------------------------------------------
+def _luminance(img) -> float:
+    """Mean perceived brightness 0-255 of the opaque pixels."""
+    from PIL import ImageStat
+
+    rgb = img.convert("RGB")
+    mask = img.getchannel("A") if img.mode == "RGBA" else None
+    stat = ImageStat.Stat(rgb, mask)
+    if not stat.count or not stat.count[0]:
+        return 128.0
+    r, g, b = stat.mean[:3]
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
+_DEFAULT_SAFE_RATIOS = ((4, 3), (2, 1))
+
+
+def _safe_ratios() -> list[float]:
+    """IMAGE_SAFE_RATIOS: the crops themes and social cards apply, e.g. "4:3,2:1"."""
+    raw = os.environ.get("IMAGE_SAFE_RATIOS", "").strip()
+    pairs: list[tuple[float, float]] = []
+    for part in raw.split(","):
+        a, sep, b = part.strip().partition(":")
+        try:
+            if sep and float(a) > 0 and float(b) > 0:
+                pairs.append((float(a), float(b)))
+        except ValueError:
+            continue
+    return [a / b for a, b in (pairs or _DEFAULT_SAFE_RATIOS)]
+
+
+def safe_box(w: int, h: int) -> tuple[int, int, int, int]:
+    """The part of a w x h image that stays visible under every centre crop in
+    IMAGE_SAFE_RATIOS (left, top, right, bottom).
+
+    Blog themes rarely show a featured image at its own shape: many crop a 16:9
+    header to 3:2 or 4:3 (cutting the sides) and social cards crop it to about
+    2:1 (cutting top and bottom). Anything stamped outside this box gets cut off.
+    """
+    left = top = 0
+    for ratio in _safe_ratios():
+        if w / h > ratio:           # narrower crop: the sides go
+            left = max(left, round((w - h * ratio) / 2))
+        elif w / h < ratio:         # wider crop: top and bottom go
+            top = max(top, round((h - w / ratio) / 2))
+    return left, top, w - left, h - top
+
+
+def apply_watermark(img, logo=None, where: str | None = None):
+    """img with the logo in a corner on a contrasting rounded plate. Returns an RGB image.
+
+    The corner is the corner of safe_box(), so a theme that crops the image never
+    cuts the logo off.
+    logo: an RGBA image (load_logo() when None); with no logo the image is returned unchanged.
+    """
+    from PIL import Image, ImageDraw
+
+    logo = load_logo() if logo is None else logo
+    if logo is None:
+        return img
+    base = img.convert("RGBA")
+    w, h = base.size
+    s_left, s_top, s_right, s_bottom = safe_box(w, h)
+    target_w = max(96, round(w * _width_fraction()))
+    scale = target_w / logo.width
+    # Wide wordmarks are capped by width, tall marks by height (at most 9% of the image).
+    max_h = max(48, round(h * 0.09))
+    if logo.height * scale > max_h:
+        scale = max_h / logo.height
+    mark = logo.resize((max(1, round(logo.width * scale)), max(1, round(logo.height * scale))), Image.Resampling.LANCZOS)
+
+    pad = max(8, round(mark.height * 0.28))
+    margin = max(12, round(w * 0.022))
+    plate_w, plate_h = mark.width + 2 * pad, mark.height + 2 * pad
+    where = where or position()
+    x = s_right - margin - plate_w if where.endswith("right") else s_left + margin
+    y = s_bottom - margin - plate_h if where.startswith("bottom") else s_top + margin
+
+    # Dark logo -> light plate, light logo -> dark plate: legible on any photo.
+    dark_logo = _luminance(mark) < 140
+    plate_rgba = (255, 255, 255, 214) if dark_logo else (17, 17, 17, 170)
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    draw.rounded_rectangle((x, y, x + plate_w, y + plate_h), radius=round(plate_h * 0.22), fill=plate_rgba)
+    overlay.alpha_composite(mark, (x + pad, y + pad))
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
+def clear_cache() -> None:
+    """Forget the logo looked up in this process (tests, or after changing LOGO_PATH)."""
+    _memo.clear()

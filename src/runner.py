@@ -30,6 +30,8 @@ _load_env_override(_ENV_PATH)
 
 import logging.handlers
 
+import branding
+
 from content_evaluator import ContentRequest
 from content_generator import generate_content_package
 from content_reviser import run_quality_gate
@@ -346,7 +348,8 @@ def run_batch(
                     deferred += 1
                     continue
                 try:
-                    records.append(processor.process(req, trigger, index))
+                    with branding.for_site(brand_site_for(req, sites)):
+                        records.append(processor.process(req, trigger, index))
                 except Exception:
                     # process() records its own failures; this only guards the loop.
                     logger.exception("Unexpected error escaped row %d; continuing with the next row", row_idx)
@@ -540,6 +543,24 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
         _site_note(site, f"queued {len(result.queued_rows)} topic(s) in row(s) {', '.join(map(str, result.queued_rows)) or '-'}")
         added = added or bool(result.queued_rows)
     return added
+
+
+def brand_site_for(req, sites: list[ResearchSite]) -> str:
+    """The website whose logo goes on this row's featured image.
+
+    A planned row: the site it was planned from. Otherwise: the only research
+    site, when there is exactly one ('' = the usual LOGO_SITE_URL / WordPress lookup).
+    """
+    if req.plan_id:
+        from topic_planner import load_plan
+
+        try:
+            plan = load_plan(req.plan_id)
+        except Exception:  # noqa: BLE001 - the logo is never worth failing a row for
+            plan = None
+        if plan is not None:
+            return plan.research_site or plan.website
+    return sites[0].url if len(sites) == 1 else ""
 
 
 def publish_site_url() -> str:

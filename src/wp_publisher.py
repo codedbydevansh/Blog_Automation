@@ -404,6 +404,16 @@ def _update_media_details(
         _backoff(attempt)
 
 
+_TYPE_REFUSED_RE = re.compile(
+    r"file type|not allowed to upload|rest_upload_sideload_error|rest_upload_invalid_type|unsupported media", re.IGNORECASE
+)
+
+
+def _file_type_refused(resp: requests.Response) -> bool:
+    """True when WordPress refused the upload because of its file type."""
+    return resp.status_code in (400, 403, 415, 500) and bool(_TYPE_REFUSED_RE.search(resp.text or ""))
+
+
 def upload_featured_image(
     data: bytes,
     mime: str,
@@ -450,6 +460,13 @@ def upload_featured_image(
         else:
             if resp.status_code in (200, 201):
                 break
+            if mime == "image/webp" and _file_type_refused(resp):
+                # Some hosts (older WordPress, security plugins, missing server WebP
+                # support) refuse WebP uploads. A JPEG copy is the next best thing.
+                from image_generator import to_jpeg
+
+                logger.warning("WordPress refused the WebP upload (HTTP %s); uploading a JPEG copy", resp.status_code)
+                return upload_featured_image(to_jpeg(data), "image/jpeg", alt_text, title, request_id, slug, caption)
             error = WordPressError(f"WordPress media upload HTTP {resp.status_code}: {resp.text[:250]}", resp.status_code)
         if not error.retryable or attempt >= attempts:
             raise error
