@@ -446,6 +446,8 @@ python -c "import hashlib, getpass; print(hashlib.sha256(getpass.getpass().encod
 
 Give each approver a long passcode of their own. Turn off saving successful executions for this workflow, or prune them, because n8n's execution log keeps the submitted form, passcode included. Approval links sent before this change carry no expiry and are now refused. Review those drafts in WordPress directly.
 
+**One decision per draft.** Every approve or reject first appends a row to the **Approval_Ledger** tab (`ledgerSheet` in Approval Config). Create that tab with the header row `approval_id, claim_id, action, decided_by, claimed_at`, and don't edit or reorder its rows. The earliest row for an approval is the decision. Every later request, including a retry after an error, carries out that first decision instead of its own, so two people clicking at once can't leave a post live while the audit says `REJECTED`. An approval sets the audit status to `PUBLISHING` before WordPress publishes the post, then to `PUBLISHED` afterwards. A post that is live is therefore never shown as `PENDING_APPROVAL` or `REJECTED`. If a run stops between those steps, the audit stays at `PUBLISHING`. Open the approval link again while it's still valid, and the run completes the original decision. A reject also sets the post back to draft in WordPress.
+
 Regenerate the JSON after editing the builder with `python n8n/build_workflow.py n8n`. The builder reuses node and webhook IDs from the existing files in that folder, so webhook URLs stay the same.
 ---
  

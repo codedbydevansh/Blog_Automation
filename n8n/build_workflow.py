@@ -742,23 +742,67 @@ else if (!/^\d+$/.test(String(b.exp ?? '')) || Date.now() / 1000 > Number(b.exp)
 else if (!approver) error = 'Approver passcode not recognised.';
 else if (!['approve', 'reject'].includes(b.action)) error = 'Unknown action.';
 else if (String(audit.approval_id ?? '') !== String(b.approval_id)) error = 'Approval record not found.';
-else if (!['PENDING_APPROVAL', 'NEEDS_REVIEW'].includes(String(audit.status ?? ''))) error = `Already decided: ${audit.status}.`;
+// PUBLISHING means an approval was claimed but not finished: let it through so it gets completed.
+else if (!['PENDING_APPROVAL', 'NEEDS_REVIEW', 'PUBLISHING'].includes(String(audit.status ?? ''))) error = `Already decided: ${audit.status}.`;
 const approve = b.action === 'approve';
 const by = approver ? approver.name : '';
-const status = approve ? 'PUBLISHED' : 'REJECTED';
 return [{ json: {
-  valid: !error, approve, post_id: Number(b.post_id), row: Number(b.row), approval_id: b.approval_id, by, status,
-  html: error ? page('Not done', error) : page(approve ? 'Published' : 'Rejected', approve ? 'The post is now live.' : 'The post stays a draft.'),
+  valid: !error, approve, post_id: Number(b.post_id), row: Number(b.row), approval_id: b.approval_id, by,
+  html: error ? page('Not done', error) : '',
 } }];
 """
 
-DECISION_FIELDS = r"""
+# Decisions are serialised through an append-only Approval_Ledger tab. Sheets has no
+# compare-and-set, but values:append (useAppend) puts concurrent requests in distinct
+# rows, so "the lowest row wins" gives every execution the same answer. Each execution
+# then applies the WINNER's decision (idempotent), so a losing or retried request
+# completes the original decision instead of contradicting it. An approval writes
+# PUBLISHING to the audit before WordPress publishes: a live post's audit row is
+# always PUBLISHING or PUBLISHED, never PENDING or REJECTED.
+CLAIM_FIELDS = r"""
 const c = $('Check Approval').first().json;
+const claim_id = 'clm_' + Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+return [{ json: { approval_id: c.approval_id, claim_id, action: c.approve ? 'approve' : 'reject',
+  decided_by: c.by, claimed_at: new Date().toISOString() } }];
+"""
+
+RESOLVE_DECISION = r"""
+const c = $('Check Approval').first().json;
+const mine = $('Claim Fields').first().json;
+const esc = (x) => String(x ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+const page = (title, msg) => `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:60px auto"><h2>${esc(title)}</h2><p>${esc(msg)}</p></body></html>`;
+const claims = $input.all().map((i) => i.json)
+  .filter((r) => r.claim_id && String(r.approval_id ?? '') === String(mine.approval_id))
+  .sort((a, b) => Number(a.row_number) - Number(b.row_number));
+const first = claims[0];
+let error = '';
+// Our own claim must be visible, or we cannot know whether an earlier one exists.
+if (!claims.some((r) => String(r.claim_id) === mine.claim_id)) error = 'Could not confirm this decision in the approval ledger. Nothing was changed; please try again.';
+else if (!['approve', 'reject'].includes(String(first.action)) || !String(first.decided_by ?? '').trim())
+  error = 'The first Approval_Ledger entry for this approval is not valid. Nothing was changed; check the Approval_Ledger tab.';
+const approve = !error && first.action === 'approve';
+const by = error ? '' : String(first.decided_by).slice(0, 60);
+const won = !error && String(first.claim_id) === mine.claim_id;
+const outcome = approve ? 'The post is now live.' : 'The post stays a draft.';
+const html = error ? page('Not done', error)
+  : won ? page(approve ? 'Published' : 'Rejected', outcome)
+  : page('Already decided', `This draft was already ${approve ? 'approved' : 'rejected'} by ${by}. ${outcome}`);
+return [{ json: { ok: !error, won, approve, by, status: approve ? 'PUBLISHED' : 'REJECTED',
+  approval_id: c.approval_id, post_id: c.post_id, row: c.row, html } }];
+"""
+
+INTENT_FIELDS = r"""
+const d = $('Resolve Decision').first().json;
+return [{ json: { approval_id: d.approval_id, status: 'PUBLISHING', decided_by: d.by, decided_at: new Date().toISOString() } }];
+"""
+
+DECISION_FIELDS = r"""
+const c = $('Resolve Decision').first().json;
 return [{ json: { row_number: c.row, 'Approval Status': c.status, 'Last Updated (UTC)': new Date().toISOString() } }];
 """
 
 AUDIT_DECISION_FIELDS = r"""
-const c = $('Check Approval').first().json;
+const c = $('Resolve Decision').first().json;
 return [{ json: { approval_id: c.approval_id, status: c.status, decided_by: c.by, decided_at: new Date().toISOString() } }];
 """
 
@@ -889,7 +933,7 @@ CONFIG = [
 ]
 
 Y0, Y1 = 300, 700
-sticky("Note: Setup", "## Blog automation (from the Python pipeline)\n1. Fill **Config** and **Approval Config** (same sheet ID, site URL and secret; add **approvers** or nobody can approve).\n2. Credentials: Google service account, OpenRouter (Header Auth: `Authorization` = `Bearer sk-or-...`), WordPress (Basic Auth: user + application password).\n3. Set this workflow's error workflow to *Blog Automation - Error Alerts*.\n4. Activate. Runs daily at 09:00; the approval link in Discord opens the approval form.",
+sticky("Note: Setup", "## Blog automation (from the Python pipeline)\n1. Fill **Config** and **Approval Config** (same sheet ID, site URL and secret; add **approvers** or nobody can approve). Create an **Approval_Ledger** tab with headers `approval_id, claim_id, action, decided_by, claimed_at`.\n2. Credentials: Google service account, OpenRouter (Header Auth: `Authorization` = `Bearer sk-or-...`), WordPress (Basic Auth: user + application password).\n3. Set this workflow's error workflow to *Blog Automation - Error Alerts*.\n4. Activate. Runs daily at 09:00; the approval link in Discord opens the approval form.",
        -400, -60, 520, 300, 4)
 node("Daily 09:00", "n8n-nodes-base.scheduleTrigger", 1.2, {"rule": {"interval": [{"triggerAtHour": 9}]}}, -400, Y0)
 node("Run manually", "n8n-nodes-base.manualTrigger", 1, {}, -400, Y0 + 180)
@@ -1022,7 +1066,9 @@ node("Approval Decision (POST)", "n8n-nodes-base.webhook", 2, {"httpMethod": "PO
 APPROVAL_CFG = [("sheetId", "YOUR_GOOGLE_SHEET_ID"), ("sheetName", "Sheet1"), ("auditSheet", "Audit_Log"),
                 ("wpSiteUrl", "https://your-site.com"), ("approvalSecret", "CHANGE_ME_to_a_long_random_string"),
                 # "Name=<sha256 hex of passcode>", comma separated. Empty = nobody can approve.
-                ("approvers", "")]
+                ("approvers", ""),
+                # Append-only decision ledger (approval_id, claim_id, action, decided_by, claimed_at).
+                ("ledgerSheet", "Approval_Ledger")]
 ac = cfg_assign(APPROVAL_CFG)
 ac["includeOtherFields"] = True
 node("Approval Config", "n8n-nodes-base.set", 3.4, ac, -180, YA + 220)
@@ -1042,33 +1088,61 @@ node("Valid Request?", "n8n-nodes-base.if", 2.2, {"conditions": {
     "conditions": [{"id": str(uuid.uuid4()), "leftValue": "={{ $json.valid }}", "rightValue": "",
                     "operator": {"type": "boolean", "operation": "true", "singleValue": True}}],
     "combinator": "and"}, "options": {}}, 700, YA + 220)
+code("Claim Fields", CLAIM_FIELDS, 920, YA + 140)
+sheet("Append Claim", "append", "ledgerSheet", 1140, YA + 140, cfg_node="Approval Config",
+      params={"options": {"useAppend": True, "cellFormat": "RAW", "handlingExtraData": "insertInNewColumn"}})
+sheet("Read Claims", "read", "ledgerSheet", 1360, YA + 140, cfg_node="Approval Config", alwaysOutputData=True,
+      params={"filtersUI": {"values": [{"lookupColumn": "approval_id",
+                                        "lookupValue": "={{ $('Claim Fields').first().json.approval_id }}"}]},
+              "options": {"returnFirstMatch": False}})
+code("Resolve Decision", RESOLVE_DECISION, 1580, YA + 140)
+node("Decision Confirmed?", "n8n-nodes-base.if", 2.2, {"conditions": {
+    "options": {"caseSensitive": True, "leftValue": "", "typeValidation": "strict", "version": 2},
+    "conditions": [{"id": str(uuid.uuid4()), "leftValue": "={{ $json.ok }}", "rightValue": "",
+                    "operator": {"type": "boolean", "operation": "true", "singleValue": True}}],
+    "combinator": "and"}, "options": {}}, 1800, YA + 140)
 node("Approve?", "n8n-nodes-base.if", 2.2, {"conditions": {
     "options": {"caseSensitive": True, "leftValue": "", "typeValidation": "strict", "version": 2},
     "conditions": [{"id": str(uuid.uuid4()), "leftValue": "={{ $json.approve }}", "rightValue": "",
                     "operator": {"type": "boolean", "operation": "true", "singleValue": True}}],
-    "combinator": "and"}, "options": {}}, 920, YA + 140)
+    "combinator": "and"}, "options": {}}, 2020, YA + 60)
+code("Intent Fields", INTENT_FIELDS, 2240, YA - 40)
+sheet("Mark Publishing", "update", "auditSheet", 2460, YA - 40, match="approval_id", cfg_node="Approval Config")
+WP_POST_URL = ("={{ $('Approval Config').first().json.wpSiteUrl.replace(/\\/$/, '') }}"
+               "/wp-json/wp/v2/posts/{{ $('Resolve Decision').first().json.post_id }}")
 node("WP Publish Post", "n8n-nodes-base.httpRequest", 4.2, {
-    "method": "POST",
-    "url": "={{ $('Approval Config').first().json.wpSiteUrl.replace(/\\/$/, '') }}/wp-json/wp/v2/posts/{{ $json.post_id }}",
+    "method": "POST", "url": WP_POST_URL,
     "authentication": "genericCredentialType", "genericAuthType": "httpBasicAuth",
     "sendBody": True, "specifyBody": "json", "jsonBody": "={\"status\": \"publish\"}", "options": {"timeout": 60000}},
-    1140, YA + 60, credentials=CRED_WP, retryOnFail=True, maxTries=3, waitBetweenTries=3000)
-code("Decision Fields", DECISION_FIELDS, 1360, YA + 140)
-sheet("Record Decision", "update", "sheetName", 1580, YA + 140, match="row_number", cfg_node="Approval Config")
-code("Audit Decision Fields", AUDIT_DECISION_FIELDS, 1800, YA + 140)
-sheet("Update Audit Log", "update", "auditSheet", 2020, YA + 140, match="approval_id", cfg_node="Approval Config")
+    2680, YA - 40, credentials=CRED_WP, retryOnFail=True, maxTries=3, waitBetweenTries=3000)
+node("WP Keep Draft", "n8n-nodes-base.httpRequest", 4.2, {
+    "method": "POST", "url": WP_POST_URL,
+    "authentication": "genericCredentialType", "genericAuthType": "httpBasicAuth",
+    "sendBody": True, "specifyBody": "json", "jsonBody": "={\"status\": \"draft\"}", "options": {"timeout": 60000}},
+    2680, YA + 160, credentials=CRED_WP, retryOnFail=True, maxTries=3, waitBetweenTries=3000)
+code("Decision Fields", DECISION_FIELDS, 2900, YA + 60)
+sheet("Record Decision", "update", "sheetName", 3120, YA + 60, match="row_number", cfg_node="Approval Config")
+code("Audit Decision Fields", AUDIT_DECISION_FIELDS, 3340, YA + 60)
+sheet("Update Audit Log", "update", "auditSheet", 3560, YA + 60, match="approval_id", cfg_node="Approval Config")
 node("Show Result", "n8n-nodes-base.respondToWebhook", 1.1,
-     {**RESPOND_HTML, "responseBody": "={{ $('Check Approval').first().json.html }}"}, 2240, YA + 140)
+     {**RESPOND_HTML, "responseBody": "={{ $('Resolve Decision').first().json.html }}"}, 3780, YA + 60)
 node("Show Error", "n8n-nodes-base.respondToWebhook", 1.1,
      {**RESPOND_HTML, "options": {**RESPOND_HTML["options"], "responseCode": 403}}, 920, YA + 340)
+node("Show Conflict", "n8n-nodes-base.respondToWebhook", 1.1,
+     {**RESPOND_HTML, "options": {**RESPOND_HTML["options"], "responseCode": 409}}, 2020, YA + 340)
 
 chain("Approval Link (GET)", "Confirm Page", "Show Form")
 chain("Approval Decision (POST)", "Approval Config", "Verify Signature", "Hash Passcode", "Find Audit Row", "Check Approval", "Valid Request?")
-link("Valid Request?", "Approve?", 0)
+link("Valid Request?", "Claim Fields", 0)
 link("Valid Request?", "Show Error", 1)
-link("Approve?", "WP Publish Post", 0)
-link("Approve?", "Decision Fields", 1)
-chain("WP Publish Post", "Decision Fields", "Record Decision", "Audit Decision Fields", "Update Audit Log", "Show Result")
+chain("Claim Fields", "Append Claim", "Read Claims", "Resolve Decision", "Decision Confirmed?")
+link("Decision Confirmed?", "Approve?", 0)
+link("Decision Confirmed?", "Show Conflict", 1)
+link("Approve?", "Intent Fields", 0)
+link("Approve?", "WP Keep Draft", 1)
+chain("Intent Fields", "Mark Publishing", "WP Publish Post", "Decision Fields")
+chain("WP Keep Draft", "Decision Fields")
+chain("Decision Fields", "Record Decision", "Audit Decision Fields", "Update Audit Log", "Show Result")
 
 main = {"name": "Blog Automation - Sheet to WordPress", "nodes": nodes, "connections": conns,
         "settings": {"executionOrder": "v1", "saveManualExecutions": True, "timezone": "UTC"},
