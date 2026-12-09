@@ -665,5 +665,19 @@ def _key_score(url: str, anchor: str) -> int:
     return score + (1 if len(words) == 1 else 0)
 
 
+def is_key_page(url: str, title: str) -> bool:
+    """True when the URL path or title names a business page (about, services, pricing...).
+
+    Unlike _key_score there is no bonus for short URLs, so leftovers such as
+    "/mcp-testing/" or "/sample-page/" do not count.
+    """
+    words = _path_words(url)
+    if any(w in _SKIP_WORDS for w in words[:1]) or (words and words[0] in _BLOG_DIRS):
+        return False
+    t = (title or "").lower()
+    return any(w in _KEY_PAGE_WORDS for w in words) or any(
+        re.search(rf"\b{re.escape(k.replace('-', ' '))}\b", t) for k in _KEY_PAGE_WORDS)
+
+
 def crawl_site(url: str, *, deep: bool = True, fetch: Fetcher | None = None) -> SiteSnapshot:
     return Crawler(fetch=fetch).crawl(url, deep=deep)

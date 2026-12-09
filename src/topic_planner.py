@@ -47,7 +47,7 @@ from collections.abc import Callable, Iterable
 from pydantic import BaseModel, Field, ValidationError
 
 import seo
-from site_crawler import SiteSnapshot, crawl_site, host_key, normalize_site_url
+from site_crawler import SiteSnapshot, crawl_site, host_key, is_key_page, normalize_site_url
 
 logger = logging.getLogger("topic-planner")
 
@@ -682,12 +682,16 @@ def plan_links(
     for i in idea.internal_link_ids:
         if 1 <= i <= len(prompt_targets):
             t = prompt_targets[i - 1]
-            # The model's pick must be related, or a key service page.
-            if t["kind"] == "page" or is_related(want, focus, t["title"]):
+            # The model's pick must be related, or a real key page (about, services...).
+            # On the publishing site a page with neither ("MCP Testing") is not linked:
+            # no internal link is better than a wrong one.
+            if is_related(want, focus, t["title"]) or (
+                    t["kind"] == "page" and (not on_publish_site(t) or is_key_page(t["url"], t["title"]))):
                 (chosen if on_publish_site(t) else business).setdefault(t["url"], t)
             else:
                 _trace("skip", f"Link not used in \"{title}\": {t['title']}",
-                       {"url": t["url"], "reason": _unrelated_reason(want, t["title"], "the model picked it, but")})
+                       {"url": t["url"], "reason": _unrelated_reason(want, t["title"], "the model picked it, but")
+                        + ("; and it is not a key page (about, services...)" if t["kind"] == "page" else "")})
         else:
             _trace("skip", f"Link not used in \"{title}\": #{i}", {"reason": "the model gave a link number that is not on the list"})
     scored = sorted(((_relevance(want, t["title"]), t) for t in targets), key=lambda x: -x[0])
@@ -1105,8 +1109,9 @@ def brief_text(plan: TopicPlan, limit: int = 2800) -> str:
 def plan_link_candidates(plan: TopicPlan, wp_host: str) -> list[dict]:
     """Planned internal links on the WordPress site, as generator link candidates [{title, url}].
 
-    Posts are checked with is_related again, so plans saved before that rule was
-    tightened cannot carry an unrelated post into the article.
+    Links are checked with is_related again (pages may instead be real key pages),
+    so plans saved before that rule was tightened cannot carry an unrelated post
+    or a leftover page ("MCP Testing") into the article.
     """
     want = terms(" ".join([plan.title, *plan.keywords]))
     out = []
@@ -1115,7 +1120,8 @@ def plan_link_candidates(plan: TopicPlan, wp_host: str) -> list[dict]:
         title = link.get("title") or link.get("anchor") or url
         if not (url.startswith("https://") and seo.host_of(url) == wp_host):
             continue
-        if link.get("kind") != "page" and not is_related(want, plan.focus_keyword, title):
+        if not is_related(want, plan.focus_keyword, title) and not (
+                link.get("kind") == "page" and is_key_page(url, title)):
             logger.info("Plan %s: dropping unrelated internal link %s", plan.plan_id, url)
             continue
         out.append({"title": title, "url": url})
