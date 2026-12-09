@@ -19,7 +19,9 @@
 </div>
 ---
  
-A Python automation pipeline that reads blog topics from Google Sheets and uses a local **Ollama** model, a hosted **OpenRouter** model, or both (Ollama first with automatic OpenRouter fallback) to write an SEO-ready article plus **LinkedIn, X and Instagram** posts. An **automated quality gate** scores every article and social post out of 100, revises content that falls short a limited number of times, and flags anything that still fails for manual review. It then generates a **featured image** for the post, saves the article as a **WordPress draft** with that image attached, logs everything to an audit sheet and sends a **Discord approval card**. One click on **Approve & Publish** makes the post live. If someone clicks **Reject**, or nobody responds within 72 hours, the post stays a draft.
+A Python automation pipeline that turns blog topics into reviewed WordPress posts. Topics come from Google Sheets: typed by you, or planned automatically by the **site topic planner**, which crawls a client's website and queues new, non-repeating, SEO-planned briefs. A local **Ollama** model, a hosted **OpenRouter** model, or both (Ollama first with automatic OpenRouter fallback) outline and write a ~1,500-word SEO article plus **LinkedIn, X and Instagram** posts. A **humanizer** rewrites machine-sounding sentences, and an **automated quality gate** scores every article and social post out of 100, revises content that falls short a limited number of times, and flags anything that still fails for manual review. The pipeline then generates a **featured image** with the brand's logo and draws **in-article graphics and charts**. It saves the article as a **WordPress draft** in block-editor markup, logs everything to an audit sheet and sends a **Discord approval card**. One click on **Approve & Publish** makes the post live. If someone clicks **Reject**, or nobody responds within 72 hours, the post stays a draft.
+
+Design documents: [content workflow](docs/content-workflow.md) · [SEO standard](docs/seo-standard.md) · [site topic planner](docs/topic-planner.md) · [reliability test report](docs/reliability-test-report.md) · [sample article](docs/samples/review-ai-generated-code-sample.md) · [sample planning decision log](docs/samples/site-run-poshworkplace.com.md)
  
 ## 📑 Table of Contents
  
@@ -43,16 +45,20 @@ A Python automation pipeline that reads blog topics from Google Sheets and uses 
  
 ## ✨ Highlights
  
-- 📊 **Google Sheets is the control panel.** Add a topic row and the agent picks it up.
+- 📊 **Google Sheets is the control panel.** Add a topic row (or just keywords) and the agent picks it up.
+- 🧭 **Plans its own topics.** Give it a website in the `Sites` tab (or `--site URL`) and it crawls the site, builds a business profile, and queues new topics with keywords, audience, tone, outline, SEO fields and internal links, never repeating what the site, the sheet or earlier plans already cover. Every planning run writes a readable decision log. See [docs/topic-planner.md](docs/topic-planner.md).
 - 🤖 **Local or hosted AI.** Ollama (default `qwen3.5:4b`, **$0.00**), OpenRouter (any hosted model), or `auto`: Ollama first, OpenRouter when Ollama is down or returns nothing.
 - 💰 **Real AI cost per article.** Every OpenRouter call's tokens and dollar cost are recorded and shown on the approval card and in the execution log.
 - 🧱 **Structured output** enforced with Pydantic JSON schemas.
 - 🔁 **Self-healing generation.** Separate retries for empty output, failed JSON validation and articles that are too short.
-- 📝 **800–1,200 word SEO article** in clean HTML, with an SEO title (≤60 chars) and meta description (≤155 chars).
+- 🗺️ **Outline first.** One call fixes the search intent, focus and long-tail keywords, the angle, 4–7 H2s and the planned visuals before the article is written. Blank audience and tone are inferred.
+- 📝 **~1,500-word SEO article** (`BLOG_TARGET_WORDS`) in a blog layout: short intro, Key takeaways, question-led H2s with direct answers, lists, FAQs and next steps. SEO title, meta description and slug follow the [SEO standard](docs/seo-standard.md). Your own data (column U) is built in and every figure kept exactly.
+- ✍️ **Humanizer.** Sentences with machine cadence are rewritten before every quality check; a rewrite is kept only if every number, link and keyword survives.
+- 📈 **In-article visuals.** HTML tables plus graphics drawn with Pillow (flow, timeline, checklist, comparison, cards, rating, bar/donut/stat charts) from exact text in the article, never invented data. Each post's colour theme and layouts differ from the last few posts.
 - 📣 **Social posts for LinkedIn, X and Instagram.** X posts are trimmed to ≤280 chars, and template posts are used if generation fails.
-- 🧪 **Automated quality gate.** Every article is scored on 10 blog criteria and 5 social criteria. Content under 75/100 is revised automatically (at most 3 times) and flagged `NEEDS_REVIEW` if it still fails. See [docs/quality-evaluation.md](docs/quality-evaluation.md).
-- 🗂️ **WordPress drafts** created through the REST API using Application Passwords.
-- 🖼️ **Generated featured image** for every draft (OpenRouter, default `bytedance-seed/seedream-5-0-flash`, a realistic editorial photo with the site logo in a corner). It is uploaded to the Media Library with alt text describing the scene it shows, set as the draft's featured image, and shown on the approval card.
+- 🧪 **Automated quality gate.** Every article is scored on 13 blog criteria and 5 social criteria, plus a PASS/FAIL SEO checklist. Content under 75/100 is revised automatically (default 2 times, hard cap 3) and flagged `NEEDS_REVIEW` if it still fails.
+- 🗂️ **WordPress drafts** created through the REST API using Application Passwords, converted to block-editor markup with an "In this article" contents list.
+- 🖼️ **Generated featured image** for every draft (OpenRouter, default `bytedance-seed/seedream-5-0-flash`, a realistic editorial photo with the brand's logo in a corner, WebP under 200 KB). It is uploaded to the Media Library with alt text describing the scene it shows, set as the draft's featured image, and shown on the approval card.
 - 🧾 **Full audit trail** in an `Audit_Log` worksheet, which is created automatically.
 - ✅ **One-click Discord approval** with an approver allow-list.
 - ⏳ **Auto-expiry.** Drafts nobody reviews expire after 72 hours (configurable).
@@ -65,15 +71,19 @@ A Python automation pipeline that reads blog topics from Google Sheets and uses 
  
 ```mermaid
 flowchart LR
-    A[📊 Google Sheets<br/>topic rows] --> B[🐍 runner.py<br/>scheduler + lock]
-    B --> C[🧠 content_generator.py<br/>Ollama / OpenRouter + Pydantic]
-    C --> Q{🧪 Quality gate<br/>content_evaluator.py}
+    S[🌐 Sites tab / --site URL] --> P[🧭 topic_planner.py<br/>crawl + profile + plan]
+    P --> A[📊 Google Sheets<br/>topic rows]
+    A --> B[🐍 runner.py + pipeline.py<br/>scheduler, lock, checkpoints]
+    B --> C[🧠 content_generator.py<br/>outline + draft + social]
+    C --> H[✍️ humanizer.py]
+    H --> Q{🧪 Quality gate<br/>content_evaluator.py}
     Q -- below 75 --> R[✏️ content_reviser.py<br/>limited revisions]
-    R --> Q
-    Q --> M[🖼️ image_generator.py<br/>featured image via OpenRouter]
-    M --> D[📝 wp_publisher.py<br/>Media Library + WordPress DRAFT]
-    Q --> E[🧾 sheets_client.py<br/>Audit_Log: PENDING + quality report]
-    D --> F{💬 Discord Approval Bot}
+    R --> H
+    Q --> M[🖼️ image_generator.py + branding.py<br/>featured image + logo]
+    M --> V[📈 visuals.py<br/>graphics + charts]
+    V --> D[📝 wp_publisher.py + wp_blocks.py<br/>Media Library + WordPress DRAFT]
+    D --> E[🧾 sheets_client.py<br/>Audit_Log: PENDING + quality report]
+    E --> F{💬 Discord Approval Bot}
     F -- Approve & Publish --> G[🚀 Publish LIVE<br/>status: PUBLISHED]
     F -- Reject --> H[📄 Stays a WordPress draft<br/>status: REJECTED]
     E -. 72h timeout .-> I[⏳ Stays a draft<br/>status: EXPIRED]
@@ -83,14 +93,19 @@ flowchart LR
  
 ## 🔄 Workflow Stages
  
+The full design (data passed between stages, defaults for an incomplete brief, duplicate protection, failure handling per stage) is in [docs/content-workflow.md](docs/content-workflow.md).
+
 | # | Stage | Component | What happens |
 |---|-------|-----------|--------------|
-| 1 | **Trigger** | Google Sheets | Each row holds a title, audience, tone, keywords, website and an optional source URL. Rows that are `NEW` (or empty), `RETRY_REQUIRED`, `RETRY`, or left mid-flight by a crashed run are picked up. |
-| 2 | **Validation & Execution** | `runner.py` + `pipeline.py` | Checks the configuration once, takes a run lock, then runs each eligible row in isolation. Every row is validated (required fields, website, duplicates) before any AI call, gets a stable **Request ID**, and every attempt gets a unique **Execution ID**. See [Reliability](#%EF%B8%8F-reliability--safety). |
-| 3 | **Content Generation** | `content_generator.py` + `llm_client.py` | Calls the configured LLM provider (Ollama, OpenRouter, or Ollama with OpenRouter fallback) with a Pydantic JSON schema to write the title, SEO title, meta description, HTML article and three social posts. It retries on empty output, invalid JSON and articles that are too short. |
-| 3b | **Quality Gate** | `content_evaluator.py` + `content_reviser.py` | Scores the article and social posts (automatic checks + an AI judge on Ollama or OpenRouter) and builds a quality report. Content below the threshold is revised and re-evaluated, up to `QUALITY_MAX_REVISIONS` times. If it still fails it is flagged `NEEDS_REVIEW`. It is never discarded or silently marked complete. |
-| 3c | **Featured Image** | `image_generator.py` + `wp_publisher.py` | Generates a 16:9 header image from the blog title and meta description (no text in the image), resizes it to a ≤1600px JPEG, uploads it to the WordPress **Media Library** with alt text built from the title (`Illustration for <title>`), and keeps it as a checkpoint so a retry never generates or uploads it twice. If the image cannot be generated, the request is retried; no draft is created without one. |
-| 4 | **Drafting & Logging** | `wp_publisher.py` + `sheets_client.py` | Creates a WordPress draft (status `draft`, `featured_media` set to the uploaded image) and writes a `PENDING` audit record with a unique ID (`apr_xxxxxxxxxx`). The quality score, status, revision count and full report are stored with the audit record. The content is saved back to the sheet as `PENDING_APPROVAL`, or as `NEEDS_REVIEW` if the quality gate failed, with the score in column **L**. |
+| 0 | **Topic planning** (optional) | `topic_planner.py` + `site_crawler.py` | For each enabled site in the `Sites` tab (or `--site URL`): crawls key pages and existing posts, builds a site profile, researches topics, drops near-duplicates of anything already published, queued or planned, and appends `NEW` rows with title, audience, tone, keywords and a Topic Plan ID (column **T**). Runs before each scheduled batch when a site's queue is low, or on demand with `--plan-topics`. Each run writes a decision log to `logs/site_runs/`. |
+| 1 | **Trigger** | Google Sheets | Each row holds a topic and/or keywords, plus optional audience, tone, website, source URL and your own experience/data. Rows that are `NEW` (or empty), `RETRY_REQUIRED`, `RETRY`, or left mid-flight by a crashed run are picked up. |
+| 2 | **Validation & Execution** | `runner.py` + `pipeline.py` | Checks the configuration once, takes a run lock, then runs each eligible row in isolation. Every row is validated (fields, website, duplicates) before any AI call, gets a stable **Request ID**, and every attempt gets a unique **Execution ID**. Related WordPress posts are loaded as internal-link candidates. See [Reliability](#%EF%B8%8F-reliability--safety). |
+| 3 | **Outline** | `content_generator.py` | One LLM call fixes one search intent, the focus and long-tail keywords, audience and tone defaults, the angle, 4–7 H2s with H3s, and 1–3 planned visuals. Rows from the planner add the plan's brief and planned links. If the outline fails, drafting continues from the brief alone. |
+| 3a | **Draft & SEO** | `content_generator.py` + `llm_client.py` + `seo.py` | Writes the title, SEO title, meta description, HTML article with tables and visual placeholders, featured-image scene (alt text) and graphic specs, then the three social posts from the finished article. Builds the slug, trims SEO fields at word boundaries and removes invented internal links. Retries on empty output, invalid JSON and articles that are too short. |
+| 3b | **Humanize & Quality Gate** | `humanizer.py` + `content_evaluator.py` + `content_reviser.py` + `seo_autofix.py` | Rewrites machine-cadence sentences, then scores the article and social posts (automatic checks + an AI judge on Ollama or OpenRouter) and builds the quality report and SEO checklist. Content below the threshold is revised and re-evaluated, up to `QUALITY_MAX_REVISIONS` times; the best version is kept. If it still fails it is flagged `NEEDS_REVIEW`. It is never discarded or silently marked complete. |
+| 3c | **Featured Image** | `image_generator.py` + `branding.py` + `wp_publisher.py` | Generates a 16:9 photo of the scene the writer described (no text in the image), stamps the brand's logo in a crop-safe corner, saves it as WebP within `IMAGE_MAX_KB`, and uploads it to the WordPress **Media Library** with that scene as alt text. It is kept as a checkpoint so a retry never generates or uploads it twice. If the image cannot be generated, the request is retried; no draft is created without one. |
+| 3d | **Visuals** | `visuals.py` + `design.py` | Draws each planned graphic with Pillow in the post's colour theme, uploads it with alt text and caption, and replaces its placeholder with a `<figure>`. A graphic that fails to upload is skipped; the article still ships. |
+| 4 | **Drafting & Logging** | `wp_publisher.py` + `wp_blocks.py` + `sheets_client.py` | Sanitises the HTML to an allow-list, converts it to WordPress blocks with a contents list, and creates a WordPress draft (status `draft`, `featured_media` set, meta description as excerpt). Writes a `PENDING` audit record with a unique ID (`apr_xxxxxxxxxx`) including the quality score, status, revision count, full report and SEO checklist. The content is saved back to the sheet as `PENDING_APPROVAL`, or as `NEEDS_REVIEW` if the quality gate failed, with the score in column **L**. |
 | 5 | **Approval** | `discord_approval_bot.py` | Posts an embed showing the **featured image inline** (with its alt text and Media Library ID), the title, preview URL, a link to the sheet row with the social posts, SEO fields, AI cost (including the image), the **overall quality score** and, if it failed, why it was flagged. Per-criterion blog and social scores, issues and suggestions are in the attached full quality report. Failed content gets an orange **Manual Review Required** card. Both have **Approve & Publish** / **Reject** buttons; a human always decides. Only allow-listed users can act. |
 | 6 | **Publishing & Status Update** | `wp_publisher.py` + `sheets_client.py` | **Approve** publishes the post, saves the live URL and sets Approval Status (column **S**) to `PUBLISHED`. **Reject** or a timeout keeps the post as a draft and sets it to `REJECTED` or `EXPIRED`. |
  
@@ -127,7 +142,7 @@ A row is only "left behind" in an in-flight status when a run was killed mid-req
  
 **Audit log:** `PENDING → APPROVED | REJECTED | EXPIRED`. The `decided_by` column records the Discord user, or `SYSTEM_TIMEOUT` for expired drafts. All timestamps are UTC ISO-8601.
 
-> **Upgrading:** rows from before this lifecycle keep their old column-D values (`PUBLISHED`, `PENDING_APPROVAL`, ...) and are left alone. Rows only need Topic, Audience and Tone; Keywords (M) and Website (N) are optional.
+> **Upgrading:** rows from before this lifecycle keep their old column-D values (`PUBLISHED`, `PENDING_APPROVAL`, ...) and are left alone. A row only needs a Topic (A) or Keywords (M); everything else is optional unless you set `REQUIRE_FULL_BRIEF`, `REQUIRE_KEYWORDS` or `REQUIRE_WEBSITE`.
  
 ---
  
@@ -136,11 +151,13 @@ A row is only "left behind" in an in-flight status when a run was killed mid-req
 | Layer | Technology |
 |-------|------------|
 | Runtime | Python 3.10+ |
-| LLM | Ollama (local, `qwen3.5:4b` by default) and/or OpenRouter (hosted, any model) via the REST API |
+| LLM | Ollama (local, `qwen3.5:4b` by default, `ollama` 0.4.4) and/or OpenRouter (hosted, any model, streamed) via the REST API |
+| Images | OpenRouter image models (default Seedream 5.0 Flash); `Pillow` 13.0.0 for resizing, logo stamping, WebP and in-article graphics |
 | Validation | `pydantic` 2.10.3 |
+| HTML sanitising | `nh3` 0.3.8 |
 | Google Sheets | `gspread` 6.1.2 + `google-auth` 2.36.0 (service account) |
-| CMS | WordPress REST API via `requests` 2.32.3 |
-| Approval | `discord.py` (buttons + embeds) |
+| CMS | WordPress REST API via `requests` 2.34.2 |
+| Approval | `discord.py` 2.7.1 (buttons + embeds) |
 | Scheduler | `schedule` 1.2.2 |
  
 ---
@@ -150,36 +167,59 @@ A row is only "left behind" in an in-flight status when a run was killed mid-req
 > The scripts load `.env` from the folder **one level above them**, so keep them in a subfolder such as `src/`.
  
 ```
-ai-content-agent/
+Blog_Automation/
 ├── .env                        # your secrets and settings (never commit)
 ├── credentials.json            # Google service-account key (never commit)
 ├── requirements.txt
-├── logs/
+├── logs/                       # created at runtime (not committed)
 │   ├── agent.lock              # run lock (file persists; PID of current holder)
 │   ├── decisions.jsonl         # bot's append-only approval ledger — do not delete
-│   ├── requests/               # per-request checkpoints (req_*.json) — keep for safe retries
+│   ├── requests/               # per-request checkpoints (req_*.json) + assets/ — keep for safe retries
 │   ├── executions.jsonl        # one record per execution, with tracebacks
 │   ├── agent.log               # rotating application log
-│   └── quality_benchmark/      # benchmark outputs (tests/quality_benchmark.py)
+│   ├── topic_plans/            # planner registry: site profiles, plans, idea backlog per host
+│   ├── site_runs/<host>/       # decision log of every planning run (.md + .jsonl)
+│   ├── brand/                  # cached site logos (refreshed daily)
+│   ├── design_history.json     # recent posts' themes, so consecutive posts look different
+│   └── image_compare/          # outputs of tools/compare_image_models.py
 ├── docs/
-│   ├── quality-evaluation.md   # quality gate design + testing results
-│   └── reliability-test-report.md  # reliability scenarios + execution log
-├── tests/                      # pytest suite + quality benchmark samples
+│   ├── content-workflow.md     # stage-by-stage design of one article
+│   ├── seo-standard.md         # on-page SEO rules the pipeline enforces
+│   ├── topic-planner.md        # site topic planner design
+│   ├── reliability-test-report.md  # reliability scenarios + execution log
+│   ├── test-evidence/          # raw execution records behind the report
+│   ├── images/                 # README workflow image
+│   └── samples/                # a generated article and a planning decision log
+├── tools/
+│   └── compare_image_models.py # side-by-side test of image models on one article
+├── tests/                      # pytest suite + reliability harness (no network)
 └── src/
-    ├── runner.py               # entry point, scheduler, batch loop, retry CLI
+    ├── runner.py               # entry point, scheduler, batch loop, retry + planner CLI
     ├── pipeline.py             # one request through the lifecycle, with checkpoints
     ├── validation.py           # row parsing, validation, duplicate detection
     ├── reliability.py          # statuses, IDs, error classification, retry/backoff
     ├── request_store.py        # per-request checkpoints (logs/requests/)
     ├── execution_log.py        # execution records (logs/executions.jsonl + sheet)
     ├── notifier.py             # Discord failure / manual-intervention alerts
-    ├── llm_client.py           # provider routing, usage + cost tracking
-    ├── content_generator.py    # Ollama + Pydantic content generation
+    ├── llm_client.py           # provider routing, streaming, usage + cost tracking
+    ├── topic_planner.py        # site profile, topic research, de-duplication, SEO + link plans
+    ├── site_crawler.py         # robots.txt, sitemaps, WordPress REST, key pages, posts
+    ├── run_trace.py            # decision log of each planning run (logs/site_runs/)
+    ├── safe_http.py            # SSRF-safe HTTP GET (no DNS-rebinding window)
+    ├── content_generator.py    # outline, article and social generation (Pydantic schemas)
+    ├── seo.py                  # SEO rules: slug, title, meta, keyword placement
+    ├── seo_autofix.py          # mechanical fixes for missed keyword placement
+    ├── style.py                # human-voice and blog-structure rules + checks
+    ├── humanizer.py            # rewrites machine-cadence sentences
     ├── content_evaluator.py    # quality scoring: automatic checks + AI judge
     ├── content_reviser.py      # bounded revise -> re-evaluate workflow
-    ├── image_generator.py      # featured image via OpenRouter + alt text
+    ├── image_generator.py      # featured image via OpenRouter, resize, WebP
+    ├── branding.py             # finds the brand logo and stamps it on the image
+    ├── visuals.py              # in-article graphics and charts (Pillow)
+    ├── design.py               # per-post colour theme and layouts
+    ├── wp_blocks.py            # HTML -> WordPress block markup + contents list
     ├── wp_publisher.py         # WordPress media upload, draft + publish
-    ├── sheets_client.py        # Sheets read/write, audit log, expiry
+    ├── sheets_client.py        # Sheets read/write, Sites + Topic_Plans tabs, audit log, expiry
     └── discord_approval_bot.py # approval embed, buttons, expiry loop
 ```
  
@@ -193,9 +233,9 @@ Blank header cells for the agent's columns are named automatically.
 
 | Col | Field | Filled by | Validation |
 |-----|-------|-----------|------------|
-| A | Blog Title / Topic | **You** | Required, ≤ 200 characters |
-| B | Audience | **You** | Required |
-| C | Tone | **You** | Required |
+| A | Blog Title / Topic | **You** or planner | A topic **or** keywords (M) is required; ≤ 200 characters. Blank = built from the keywords |
+| B | Audience | **You** or planner | Optional; blank = inferred from the topic (`REQUIRE_FULL_BRIEF=true` makes A–C mandatory) |
+| C | Tone | **You** or planner | Optional; blank = chosen to fit the topic and audience |
 | D | Status (lifecycle, see above) | Agent (you may type `RETRY`) | — |
 | E | Generated Blog Title | Agent | — |
 | F | WordPress URL (preview → live) | Agent | — |
@@ -223,9 +263,13 @@ Blank header cells for the agent's columns are named automatically.
 
 Existing Audit_Log sheets get the new columns added automatically. The `approval_id` is derived from the Request ID, so a retried request can never get a second audit record.
 
-### Topic plans worksheet (default: `Topic_Plans`, created automatically)
+### Sites worksheet (default: `Sites`, created automatically)
 
-One row per topic the [site topic planner](docs/topic-planner.md) planned: `plan_id` · `website` · `created_at` · `status` · `sheet_row` · `title` · `focus_keyword` · `secondary_keywords` · `audience` · `tone` · `search_intent` · `pillar` · `meta_title` · `meta_description` · `slug` · `outline` · `internal_links` · `inbound_link_suggestions` · `related_planned` · `seo_notes` · `plan_json`. It is also the planner's memory: nothing listed here is ever proposed again.
+The websites the topic planner researches, one per row: `website_url` · `enabled` (`yes`/blank or `no`) · `min_queue` · `max_per_day` · `notes` · `last_planned_at` · `last_result` (the last two are written by the agent). Add a row by hand or with `--add-site URL`. `--site URL` on any command overrides this tab for that run.
+
+### Topic plans worksheets (`Topic_Plans - <host>`, one per researched site, created automatically)
+
+One row per topic the [site topic planner](docs/topic-planner.md) planned for that site: `plan_id` · `website` · `created_at` · `status` · `sheet_row` · `title` · `focus_keyword` · `secondary_keywords` · `audience` · `tone` · `search_intent` · `pillar` · `meta_title` · `meta_description` · `slug` · `outline` · `internal_links` · `inbound_link_suggestions` · `related_planned` · `seo_notes` · `plan_json`. It is also the planner's memory: nothing listed here is ever proposed again. Plans in the older shared `Topic_Plans` tab are still read for de-duplication.
 
 ### Execution log worksheet (default: `Execution_Log`, created automatically)
 
@@ -250,6 +294,8 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | `GOOGLE_SHEET_ID` | ✅ | — | ID from the spreadsheet URL |
 | `GOOGLE_WORKSHEET_NAME` | | `Sheet1` | |
 | `GOOGLE_AUDIT_WORKSHEET_NAME` | | `Audit_Log` | |
+| `GOOGLE_SITES_WORKSHEET_NAME` | | `Sites` | Websites the topic planner researches |
+| `SHEETS_TIMEOUT_SECONDS` | | `20` | Timeout for each Google Sheets request, so a stalled call fails fast instead of hanging a run |
  
 #### WordPress
 | Variable | Required | Default | Notes |
@@ -269,6 +315,7 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | `OPENROUTER_JUDGE_MODEL` | `OPENROUTER_MODEL` | Model for the quality judge |
 | `OPENROUTER_REASONING` | `off` | `off`, `low`, `medium` or `high`. Reasoning costs more tokens; reasoning text is never returned |
 | `OPENROUTER_SITE_URL` / `OPENROUTER_APP_NAME` | — | Optional attribution headers shown in your OpenRouter dashboard |
+| `OPENROUTER_STALL_SECONDS` | `45` | A streamed reply that sends nothing for this long (10–600) is cut off and retried |
 | `OLLAMA_HOST` | `localhost:11434` | Ollama server address |
 
 #### Featured image
@@ -317,8 +364,29 @@ How the providers behave:
 | `QUALITY_MAX_REVISIONS` | `2` | Automatic revision attempts; clamped to 0-3 |
 | `QUALITY_BLOG_WEIGHT` | `0.75` | Blog share of the overall score (social = the rest) |
 | `QUALITY_JUDGE_MODEL` | `OLLAMA_MODEL` | Model for the AI judge; a larger model (e.g. `gemma4:12b`) grades more reliably |
+| `QUALITY_JUDGE_NUM_CTX` | `OLLAMA_NUM_CTX` | Context window for an Ollama judge |
 | `QUALITY_JUDGE_NUM_PREDICT` | `3072` | |
 | `QUALITY_JUDGE_TEMPERATURE` | `0.1` | |
+
+#### Article writing, humanizer and layout
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `BLOG_TARGET_WORDS` | `1500` | Article length target (600–4000); the writer aims for 87–127% of it and the depth check scores against it |
+| `BLOG_TEMPERATURE` | `0.85` | Temperature of the article draft |
+| `BLOG_FREQUENCY_PENALTY` | `0` | Off by default; try 0.2–0.3 and watch the SEO/keyword checks |
+| `HUMANIZER_ENABLED` | `true` | Rewrite machine-cadence sentences before every quality check |
+| `HUMANIZER_MODELS` | `OPENROUTER_MODEL` | Comma-separated OpenRouter models used for rewrites |
+| `HUMANIZER_VOICE` | `true` | Also rewrite each body paragraph of 18+ words once for uneven, human sentence rhythm; kept only if every number, link and keyword use survives |
+| `HUMANIZER_VOICE_BATCH` | `30` | Paragraphs per rewrite call |
+| `HUMANIZER_PARALLEL` | `3` | Rewrite calls sent at once (1–8) |
+| `HUMANIZER_TEMPERATURE` | `0.9` | |
+| `HUMANIZER_REASONING` | `off` | |
+| `HUMANIZER_MIN_SENTENCE_CV` | `0.45` | Sentence-length variation a voice rewrite must reach or not lower |
+| `HUMANIZER_FALLBACK` | none | `draft` rewrites with the main model when the humanize model is down; default leaves the text as drafted and skips that model for 15 minutes |
+| `VISUALS_ENABLED` | `true` | Draw and upload in-article graphics |
+| `DESIGN_HISTORY_PATH` | `logs/design_history.json` | Recent posts' designs, so the next post looks different |
+| `WP_BLOCK_MARKUP` | `true` | Convert the article to WordPress block markup |
+| `WP_TOC` | `true` | "In this article" jump-link list on posts with 4+ H2s |
 
 #### Discord
 | Variable | Required | Default | Notes |
@@ -342,6 +410,7 @@ How the providers behave:
 | `MAX_REQUESTS_PER_RUN` | `25` | Requests executed per batch (`0` = unlimited). Bounds LLM spend if the sheet is flooded; the rest wait for the next run |
 | `MAX_ALERTS_PER_RUN` | `25` | Discord alerts per batch; any beyond it are logged and summarised in one message |
 | `ALERT_ON_RETRY` | `false` | Post a Discord alert when a request fails and will be **retried automatically**. Off by default: those are only logged. Requests that end `FAILED` and need a person always alert |
+| `REQUIRE_FULL_BRIEF` | `false` | Make Topic, Audience and Tone (columns A–C) mandatory instead of inferring them |
 | `REQUIRE_KEYWORDS` | `false` | Make Keywords (column M) mandatory |
 | `REQUIRE_WEBSITE` | `false` | Make Website (column N) mandatory |
 | `REQUEST_STATE_DIR` | `logs/requests` | Per-request checkpoints. Keep with the server: they make retries skip finished stages |
@@ -495,11 +564,11 @@ Fix the cause first (the alert's **Next Step** says what). A retry gets a fresh 
 **Tests**
 
 ```bash
-python -m pytest tests                                   # unit + reliability tests (no network)
-python tests/reliability_harness.py                      # reliability scenarios -> docs/reliability-test-report.md
-python tests/quality_benchmark.py samples                # 18 labelled samples, live AI judge
-python tests/quality_benchmark.py live --topics tests/quality_samples/live_topics.csv
+python -m pytest tests                    # unit + reliability tests (no network)
+python tests/reliability_harness.py       # reliability scenarios -> docs/reliability-test-report.md
 ```
+
+The suite covers the topic planner (de-duplication, backlog, internal links, planning speed, Sheets reads, decision logs), the LLM stream retries, SEO rules, visuals, WordPress blocks and publishing, branding, image generation, the SSRF guard and the reliability lifecycle.
  
 ---
  
@@ -552,10 +621,12 @@ Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md
  
 | Field | Format |
 |-------|--------|
-| `blog_title` | Compelling, specific title |
-| `seo_title` | ≤ 60 characters |
-| `meta_description` | ≤ 155 characters |
-| `blog_html` | 800–1,200 words; `<h2>`, `<h3>`, `<p>`, `<ul>`, `<ol>`, `<li>` (no `<h1>`) |
+| `blog_title` | Focus keyword in the first 5 words, ≤ 65 characters |
+| `seo_title` | ≤ 65 characters |
+| `meta_description` | 70–155 characters, with the focus keyword |
+| `slug` | Lowercase, hyphenated, no stop words or repeats; full URL under 115 characters |
+| `blog_html` | ~1,500 words (`BLOG_TARGET_WORDS`); intro, Key takeaways, question-led `<h2>`s with numbered `<h3>`s, lists, tables, `<figure>` graphics, FAQs, next steps (no `<h1>`) |
+| `featured image` | 16:9 editorial photo with the brand logo, WebP ≤ 200 KB, scene-matching alt text |
 | `linkedin_post` | Emoji hook, ✅ bullets, 👇 CTA, 4–5 hashtags |
 | `x_post` | Question hook, 1️⃣ 2️⃣ 3️⃣ points, 🧵 CTA, ≤ 280 chars |
 | `instagram_caption` | ✍️✨ hook, ✅/❌ bullets, question CTA, 6–8 hashtags |
@@ -579,7 +650,9 @@ Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md
 | `OpenRouter HTTP 402` | The OpenRouter account is out of credit. Add credit, then retry the row. |
 | `LLM provider is openrouter but OPENROUTER_API_KEY is not set` | Add the key to `.env`, or set `LLM_PROVIDER=ollama`. |
 | Cost on the card says `$0.00 (Local Ollama)` with `auto` | Ollama served every call, so nothing was spent on OpenRouter. |
-| Too many drafts flagged `NEEDS_REVIEW` | Read the attached quality report; tune `QUALITY_THRESHOLD` / `QUALITY_CRITERION_FLOOR`, or use a stronger generation model. Run `python tests/quality_benchmark.py samples` after any change. |
+| Too many drafts flagged `NEEDS_REVIEW` | Read the attached quality report and SEO checklist; tune `QUALITY_THRESHOLD` / `QUALITY_CRITERION_FLOOR`, or use a stronger generation model. |
+| Planner warns the publishing site "shares almost no topics" | `WP_SITE_URL` is a different niche from the researched site (expected on the test site). Point it at the client's real WordPress site before publishing for real. |
+| Planner queues nothing or fewer topics than asked | Read the run's decision log (`logs/site_runs/<host>/…md`, path printed at the end): the **skipped** section lists ideas dropped as repeats, off-limits or without business relevance, and robots.txt or crawl problems. Good leftovers are kept as a backlog for the next run. |
 | Row `FAILED` at `featured_image` | The image model refused the prompt or the model ID is wrong. Check `IMAGE_MODEL`, then retry the row; or set `FEATURED_IMAGE_ENABLED=false` to draft without images. Timeouts and 5xx are retried automatically. |
 | WordPress `HTTP 401`/`403` at `wordpress_media` | The WordPress user cannot upload files. Give it the Author role (which has `upload_files`), or check that a security plugin allows `POST /wp/v2/media`. |
 | WordPress `HTTP 413` on the image upload | The server's upload limit is too small. Lower `IMAGE_MAX_KB` or `IMAGE_MAX_WIDTH`, or raise `upload_max_filesize` / `client_max_body_size`. |
@@ -593,7 +666,10 @@ Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md
 - [x] **OpenRouter API** as an automatic fallback when Ollama fails
 - [ ] Push `seo_title` / `meta_description` to Yoast or Rank Math
 - [ ] Auto-post approved social content to LinkedIn, X and Instagram
-- [x] Featured-image generation
+- [x] Featured-image generation with the brand logo
+- [x] Site topic planner with per-site queues and decision logs
+- [x] In-article graphics and charts
+- [x] Humanizer pass for machine-sounding sentences
 - [ ] Docker Compose setup for the runner, bot and Ollama
 ---
  
@@ -607,3 +683,7 @@ Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md
 > ⚠️ **Never commit** `.env`, `credentials.json` or any tokens. Add them to `.gitignore`.
  
 ---
+
+## 📄 License
+
+MIT.
