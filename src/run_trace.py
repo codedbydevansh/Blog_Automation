@@ -26,6 +26,8 @@ import logging
 import os
 import re
 import secrets
+import threading
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -42,7 +44,52 @@ SECTIONS = {
 # Log records from these loggers become "step" events while a trace is active.
 TRACED_LOGGERS = ("site-crawler", "topic-planner", "llm-client", "reliability", "content-generator", "sheets-client")
 
-_current: contextvars.ContextVar[RunTrace | None] = contextvars.ContextVar("run_trace", default=None)
+_current: contextvars.ContextVar[RunTrace | _Buffer | None] = contextvars.ContextVar("run_trace", default=None)
+
+
+class _Buffer:
+    """What a worker thread records for a run, kept apart and replayed in one block (see in_worker)."""
+
+    def __init__(self, parent: RunTrace):
+        self.parent = parent
+        self.events: list[dict] = []
+
+    def add(self, section: str, title: str, detail: Any = None, level: str = "info") -> None:
+        self.events.append({"ts": _iso(_now()), "section": section, "title": title, "detail": detail, "level": level})
+
+
+def in_worker(fn: Callable[[], Any]) -> Callable[[], tuple[Any, BaseException | None, list[dict]]]:
+    """Wrap `fn` to run in a worker thread: returns (value, error, events) instead of raising.
+
+    Call it on the run's own thread (it captures the active trace there); run
+    the returned function in the worker.
+
+    A worker thread does not see the run's trace, and two jobs logging into it
+    at once would interleave their entries. So the worker records into its own
+    buffer; the caller hands the events to replay() when the job is done, and
+    the decision log reads as if the job had run on its own.
+    """
+    parent = _current.get()
+
+    def run() -> tuple[Any, BaseException | None, list[dict]]:
+        buf = _Buffer(parent) if isinstance(parent, RunTrace) else None
+        token = _current.set(buf)
+        try:
+            return fn(), None, buf.events if buf else []
+        except Exception as exc:  # noqa: BLE001 - handed back to the caller
+            return None, exc, buf.events if buf else []
+        finally:
+            _current.reset(token)
+
+    return run
+
+
+def replay(events: list[dict]) -> None:
+    """Add a worker's events (from in_worker) to the active trace, with their original times."""
+    trace = current()
+    if trace is not None:
+        for e in events:
+            trace.add(e["section"], e["title"], e["detail"], e["level"], ts=e["ts"])
 
 
 def default_dir() -> Path:
@@ -71,14 +118,17 @@ class _Capture(logging.Handler):
         self.trace = trace
 
     def emit(self, record: logging.LogRecord) -> None:
-        if not record.name.startswith(TRACED_LOGGERS) or _current.get() is not self.trace:
+        cur = _current.get()
+        if not record.name.startswith(TRACED_LOGGERS):
+            return
+        if cur is not self.trace and not (isinstance(cur, _Buffer) and cur.parent is self.trace):
             return
         try:
             msg = record.getMessage()
         except Exception:  # noqa: BLE001 - a bad log call must not break the run
             msg = str(record.msg)
         level = "error" if record.levelno >= logging.ERROR else "warning" if record.levelno >= logging.WARNING else "info"
-        self.trace.add("step", msg[:500], {"logger": record.name}, level=level)
+        cur.add("step", msg[:500], {"logger": record.name}, level=level)
 
 
 class RunTrace:
@@ -100,17 +150,19 @@ class RunTrace:
         self._write_ok = True
         self._handler: _Capture | None = None
         self._token: contextvars.Token | None = None
+        self._lock = threading.Lock()
         self.add("step", f"Run started for {site}", {"run_id": self.run_id, "kind": kind})
 
     # -- recording ---------------------------------------------------------------
-    def add(self, section: str, title: str, detail: Any = None, level: str = "info") -> None:
+    def add(self, section: str, title: str, detail: Any = None, level: str = "info", ts: str = "") -> None:
         if section not in SECTIONS:
             section = "step"
-        event = {"ts": _iso(_now()), "run_id": self.run_id, "section": section, "level": level, "title": title}
+        event = {"ts": ts or _iso(_now()), "run_id": self.run_id, "section": section, "level": level, "title": title}
         if detail not in (None, {}, []):
             event["detail"] = detail
-        self.events.append(event)
-        self._append(event)
+        with self._lock:
+            self.events.append(event)
+            self._append(event)
 
     def _append(self, event: dict) -> None:
         if not self._write_ok:
@@ -164,7 +216,8 @@ class RunTrace:
 
 
 def current() -> RunTrace | None:
-    return _current.get()
+    cur = _current.get()
+    return cur if isinstance(cur, RunTrace) else None
 
 
 def record(section: str, title: str, detail: Any = None, level: str = "info") -> None:

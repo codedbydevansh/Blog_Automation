@@ -68,7 +68,11 @@ def _page_detail(p: PageSummary) -> dict:
 
 USER_AGENT = "ContentAgent/1.0 (site topic planner)"
 MAX_BYTES = 2_000_000
-TIMEOUT = (10, 20)
+# (connect, read). The connect part also covers the TLS handshake, which takes well under a
+# second when the network is healthy: a stalled one is abandoned after 5 s and tried once more
+# (a fresh connection usually goes straight through), instead of waiting 10-20 s.
+TIMEOUT = (5, 15)
+FETCH_ATTEMPTS = 2
 MAX_REDIRECTS = 5
 PAGE_TEXT_CHARS = 1500
 MAX_SITEMAPS = 8
@@ -213,6 +217,26 @@ class Response:
 Fetcher = Callable[[str], "Response | None"]
 
 
+def _get_once_more(url: str) -> requests.Response:
+    """GET one URL (no redirects followed); a timeout or dropped connection is tried once more."""
+    for attempt in range(1, FETCH_ATTEMPTS + 1):
+        try:
+            return _get(
+                url,
+                headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.5"},
+                timeout=TIMEOUT,
+                allow_redirects=False,
+                stream=True,
+            )
+        except safe_http.UnsafeAddressError:
+            raise
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if attempt == FETCH_ATTEMPTS:
+                raise
+            logger.info("Fetch of %s stalled (%s); trying once more", url, str(exc)[:120])
+    raise AssertionError("unreachable")
+
+
 def http_fetch(url: str) -> Response | None:
     """GET with manual redirects (each hop re-checked), a size cap and a timeout. None on network failure."""
     current = url
@@ -230,13 +254,7 @@ def http_fetch(url: str) -> Response | None:
             logger.warning("Refused redirect from %s to %s", url, current[:120])
             return None
         try:
-            resp = _get(
-                current,
-                headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.5"},
-                timeout=TIMEOUT,
-                allow_redirects=False,
-                stream=True,
-            )
+            resp = _get_once_more(current)
         except safe_http.UnsafeAddressError as exc:
             # The name now resolves somewhere private (DNS rebinding or a change since the check).
             if hop == 0:
@@ -627,7 +645,10 @@ class Crawler:
             candidates.pop(post_url, None)
 
         # A blog index whose posts are not in a sitemap or the REST API.
-        if not posts and not self.limited:
+        if not posts and sitemap:
+            _trace("step", f"Blog index URLs not guessed on {host}",
+                   {"reason": "its sitemap lists the site's pages and no posts, so there is no hidden blog to find"})
+        elif not posts and not self.limited:
             for d in ("blog", "news", "articles", "insights"):
                 idx = self._get(f"{base}/{d}/", probe=True)
                 if idx is None or not _same_site(idx.url, host):

@@ -37,6 +37,7 @@ import os
 import re
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
@@ -47,6 +48,7 @@ from collections.abc import Callable, Iterable
 from pydantic import BaseModel, Field, ValidationError
 
 import seo
+from run_trace import in_worker, replay
 from site_crawler import CrawlError, SiteSnapshot, crawl_site, host_key, is_key_page, normalize_site_url
 
 logger = logging.getLogger("topic-planner")
@@ -860,6 +862,7 @@ class PlanResult:
     existing_posts: int
     queued_rows: list[int] = field(default_factory=list)
     crawl_notes: list[str] = field(default_factory=list)
+    timings: dict[str, float] = field(default_factory=dict)   # seconds per phase
     publish_site: str = ""        # set when it differs from the researched site
     published_posts: int = 0
     log_path: str = ""            # this run's decision log (run_trace), Markdown
@@ -867,6 +870,9 @@ class PlanResult:
 
 class TopicSink:
     """Where plans go besides the local registry. The runner wires the real sheet; tests use fakes."""
+
+    def prefetch(self) -> None:
+        """Read what known_topics needs ahead of time (while the sites are crawled). Never raises."""
 
     def known_topics(self, host: str) -> list[KnownTopic]:   # pragma: no cover - interface
         return []
@@ -971,6 +977,7 @@ def plan_topics(url: str, count: int = 5, **kwargs) -> PlanResult:
                 "Sheet rows queued": ", ".join(map(str, result.queued_rows)) or "none",
                 "LLM calls / cost": f"{usage['calls'] - usage_before['calls']} / "
                                     f"${usage['cost_usd'] - usage_before['cost_usd']:.4f}",
+                "Time by phase": ", ".join(f"{k} {v:.1f} s" for k, v in result.timings.items()) or "n/a",
             })
             trace.status = "FINISHED" if len(result.plans) >= max(1, min(int(count), MAX_BATCH)) else "PARTIAL"
     finally:
@@ -1011,7 +1018,25 @@ def _plan_topics(
 
     reg = registry.load(host)
     fresh = _profile_is_fresh(reg) and not refresh_profile
-    snap = crawl(base, deep=not fresh)
+    timings: dict[str, float] = {}
+
+    # The two crawls and the sheet read do not depend on each other: they run side by side.
+    # The crawls run in worker threads; their decision-log entries are replayed afterwards
+    # in the usual order (research site, then publishing site). The sheet is read here, on
+    # this thread, so its client is reused for the sheet writes at the end of the run.
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="crawl") as pool:
+        research_job = pool.submit(in_worker(lambda: crawl(base, deep=not fresh)))
+        publish_job = pool.submit(in_worker(lambda: crawl(publish_base, deep=False))) if separate else None
+        sheet_started = time.monotonic()
+        sink.prefetch()
+        timings["sheet read (during the crawl)"] = time.monotonic() - sheet_started
+        snap, error, events = research_job.result()
+        replay(events)
+        if error is not None:
+            raise error
+        publish_result = publish_job.result() if publish_job else None
+    timings["crawl (both sites at once)"] = time.monotonic() - started
 
     if fresh:
         profile = SiteProfile.model_validate(reg["profile"])
@@ -1021,7 +1046,9 @@ def _plan_topics(
             "max age (TOPIC_PLANNER_PROFILE_DAYS)": _env_int("TOPIC_PLANNER_PROFILE_DAYS", 14, 0, 365),
             "to rebuild it": "run with --refresh-profile"})
     else:
+        profile_started = time.monotonic()
         profile = build_profile(snap, ask)
+        timings["site profile"] = time.monotonic() - profile_started
         if not dry_run:
             registry.save_profile(host, profile)
     _trace("read", f"Site profile: what {profile.site_name or host} is" + (" (saved earlier)" if fresh else " (built in this run)"), {
@@ -1036,7 +1063,12 @@ def _plan_topics(
     # The publishing site's own posts: a topic it already covers is never planned
     # again, and its posts are the internal-link targets. A failed crawl stops the
     # run: planning blind could repeat an article that is already live there.
-    publish_snap = crawl(publish_base, deep=False) if separate else snap
+    publish_snap = snap
+    if publish_result is not None:
+        publish_snap, error, events = publish_result
+        replay(events)
+        if error is not None:
+            raise error
     if publish_snap.robots == "unreadable":
         # Only its home page was crawled, so most of its live posts are unknown.
         _trace("skip", f"Run stopped: robots.txt of {publish_host} could not be read", {
@@ -1189,6 +1221,7 @@ def _plan_topics(
             "SEO notes": plan.seo.get("notes") or [],
         })
 
+    ideas_started = time.monotonic()
     # -- backlog: good leftover ideas from earlier runs, used before asking the model --
     target_ids = {t["url"]: i for i, t in enumerate(prompt_targets, 1)}
     backlog_kept: list[dict] = []        # what stays in the backlog after this run
@@ -1249,6 +1282,8 @@ def _plan_topics(
                           "next run for this site uses it before asking the model",
                 "focus keyword": focus})
 
+    timings["topic ideas"] = time.monotonic() - ideas_started
+
     # Sibling articles: each links to the related ones once they are published
     # (the pipeline's related-post lookup finds them by then).
     for plan in accepted:
@@ -1270,9 +1305,11 @@ def _plan_topics(
     result = PlanResult(
         base, profile, accepted, skipped, len(snap.posts), crawl_notes=list(snap.notes) + run_notes,
         publish_site=publish_base if separate else "", published_posts=len(publish_snap.posts) if separate else 0,
+        timings=timings,
     )
     if dry_run or not accepted:
         return result
+    writes_started = time.monotonic()
 
     # Registry first: if the sheet write fails, the topics still count as taken
     # and are never proposed again.
@@ -1295,6 +1332,7 @@ def _plan_topics(
         sink.record_plans(accepted)
     except Exception as exc:  # noqa: BLE001 - the local registry already holds them
         logger.warning("Could not mirror topic plans to the Topic_Plans sheet: %s", exc)
+    timings["saving (registry and sheet)"] = time.monotonic() - writes_started
     return result
 
 
@@ -1394,12 +1432,24 @@ class SheetsTopicSink(TopicSink):
 
     def __init__(self) -> None:
         self._sources: tuple[list[dict], list[dict]] | None = None
+        self._error: Exception | None = None
+
+    def prefetch(self) -> None:
+        from sheets_client import read_planning_sources
+
+        if self._sources is None and self._error is None:
+            try:
+                self._sources = read_planning_sources()
+            except Exception as exc:  # noqa: BLE001 - known_topics reports it where it is used
+                self._error = exc
 
     def known_topics(self, host: str) -> list[KnownTopic]:
         from sheets_client import read_planning_sources, topic_plan_tab_name
 
         # One read per run, shared by every website the run looks at (research + publishing site).
         if self._sources is None:
+            if self._error is not None:
+                raise self._error
             self._sources = read_planning_sources()
         main_rows, plans = self._sources
 
