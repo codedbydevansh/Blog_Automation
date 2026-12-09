@@ -288,7 +288,7 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | `IMAGE_FORMAT` | `webp` | `webp` or `jpeg`. If WordPress refuses the WebP upload (file type not allowed), a JPEG copy is uploaded instead |
 | `IMAGE_MAX_KB` | `200` | File size budget. Quality steps down until the image fits; if even the lowest step is over, it is kept and a warning is logged |
 
-To compare image models on one of your own articles, run `python tools/compare_image_models.py --request <req_id> --models a,b,c`. Each model costs one real image; it writes the images, `results.json` (seconds, cost, native size) and a labelled side-by-side `sheet.jpg` to `logs/image_compare/`. Gemini and GPT-5 image models are called with text+image output automatically. OpenAI's `gpt-image-*` models are not supported: OpenRouter only serves them on its separate images endpoint. The n8n workflow does not stamp the logo (its Code nodes can't edit images).
+To compare image models on one of your own articles, run `python tools/compare_image_models.py --request <req_id> --models a,b,c`. Each model costs one real image; it writes the images, `results.json` (seconds, cost, native size) and a labelled side-by-side `sheet.jpg` to `logs/image_compare/`. Gemini and GPT-5 image models are called with text+image output automatically. OpenAI's `gpt-image-*` models are not supported: OpenRouter only serves them on its separate images endpoint.
 
 The image is generated after the quality gate and before the draft. Its cost is added to the article's cost (e.g. `$0.0050 (OpenRouter, 4 calls) + $0.0180 image`). The writer describes the featured image scene (`image_alt`); the image model is told to draw exactly that scene, and the same text becomes the alt text, so the two match (`Illustration for <blog title>` is only the fallback when the draft has no scene). The file is kept in `logs/requests/assets/` and uploaded once to the Media Library with a keyword-first file name, the blog title as its title and the scene as its alt text. The WordPress user needs the `upload_files` capability; the **Author** role has it.
 
@@ -433,44 +433,6 @@ ollama pull qwen3.5:4b
 5. Put `credentials.json` in the project root and share your sheet with the service-account email.
 6. Create `.env` from the example above and fill in your values.
 
-### n8n workflow (optional)
-
-`n8n/blog_automation.workflow.json` sanitises the article HTML with the [`sanitize-html`](https://www.npmjs.com/package/sanitize-html) library before it creates the WordPress draft. On a self-hosted n8n, install the package where n8n can load it (`npm install -g sanitize-html`, or add it to your n8n Docker image) and allow it in Code nodes:
-
-```bash
-NODE_FUNCTION_ALLOW_EXTERNAL=sanitize-html
-```
-
-Without that setting the **Build WP Post** node fails and no draft is created. The workflow never falls back to unsanitised HTML.
-
-**Approvers.** The Discord card has an **Approve** link and a **Reject** link. Each opens a form, and the form only acts when all of these hold:
-
-- the link's signature is valid (compared with `crypto.timingSafeEqual`). The action is part of the signed data, so an Approve link can't reject and a Reject link can't publish,
-- the link hasn't expired (`approvalTtlHours` in **Config**, 72 by default, at most 720),
-- the submission is among the first `maxPasscodeAttempts` for that link (5 by default, at most 20),
-- the visitor enters a passcode that belongs to an approver.
-
-The approval Code nodes use Node's `crypto` module, so allow it next to `sanitize-html`:
-
-```bash
-NODE_FUNCTION_ALLOW_BUILTIN=crypto
-```
-
-List approvers in **Approval Config → approvers** as `Name=scrypt$<salt>$<key>` entries, separated by commas. The decision is recorded under that name. If the list is empty, nobody can approve. An entry in any other format, including the old `Name=<sha256>` one, stops all approvals until it is replaced. To make an entry (the passcode is asked for twice and not shown):
-
-```bash
-python tools/approver_hash.py "Alice"
-```
-
-Each entry is a salted scrypt hash (N=16384, r=8, p=1), so a leaked approvers list is slow to brute-force and two approvers with the same passcode get different entries. Give each approver a long passcode of their own (the tool asks for 12 to 200 characters).
-
-**Attempt limit.** Every submission on a valid, unexpired link is appended to the **Approval_Attempts** tab (`attemptsSheet` in Approval Config) *before* its passcode is checked. Create that tab with the header row `approval_id, attempt_id, attempted_at`. Only the first `maxPasscodeAttempts` rows for an approval are checked at all. After that the link is locked, even for the right passcode: review the draft in WordPress directly, or re-run the row to get a new link. The position comes from the appended row, so a burst of parallel guesses can't get past the limit. Requests with a bad or expired link are refused before anything is written, so they can't lock a link.
-
-Turn off saving successful executions for this workflow, or prune them, because n8n's execution log keeps the submitted form, passcode included. Links sent before this change carry no expiry or no signed action and are now refused. Review those drafts in WordPress directly.
-
-**One decision per draft.** Every approve or reject first appends a row to the **Approval_Ledger** tab (`ledgerSheet` in Approval Config). Create that tab with the header row `approval_id, claim_id, action, decided_by, claimed_at`, and don't edit or reorder its rows. The earliest row for an approval is the decision. Every later request, including a retry after an error, carries out that first decision instead of its own, so two people clicking at once can't leave a post live while the audit says `REJECTED`. An approval sets the audit status to `PUBLISHING` before WordPress publishes the post, then to `PUBLISHED` afterwards. A post that is live is therefore never shown as `PENDING_APPROVAL` or `REJECTED`. If a run stops between those steps, the audit stays at `PUBLISHING`. Open the approval link again while it's still valid, and the run completes the original decision. A reject also sets the post back to draft in WordPress.
-
-Regenerate the JSON after editing the builder with `python n8n/build_workflow.py n8n`. The builder reuses node and webhook IDs from the existing files in that folder, so webhook URLs stay the same.
 ---
  
 ## 🚀 Usage
