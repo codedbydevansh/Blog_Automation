@@ -642,6 +642,7 @@ if (!/^[0-9a-f]{32}$/.test(rnd)) throw new Error('Approval Nonce did not return 
 state.approval_id = 'apv_' + rnd;
 state.approval_status = state.passed ? 'PENDING_APPROVAL' : 'NEEDS_REVIEW';
 // The expiry is part of the signed payload, so it cannot be extended by editing the link.
+// Sign Approval / Sign Rejection append ':approve' / ':reject', so each link does one thing.
 const ttlHours = Math.min(Math.max(Number(cfg.approvalTtlHours) || 72, 1), 720);
 state.approval_exp = Math.floor(Date.now() / 1000) + Math.round(ttlHours * 3600);
 return [{ json: {
@@ -667,17 +668,19 @@ return [{ json: {
 """
 
 DISCORD_CARD = H + r"""
-const signed = $('Sign Approval').first().json;
+const signed = $('Sign Rejection').first().json;
 const s = signed.state;
-const q = new URLSearchParams({ approval_id: s.approval_id, post_id: String(s.post_id), row: String(s.row),
-  exp: String(s.approval_exp), sig: signed.sig });
-const reviewUrl = `${cfg.approvalWebhookUrl}?${q}`;
+// One link per action: the action is part of the signed payload.
+const linkFor = (action, sig) => `${cfg.approvalWebhookUrl}?${new URLSearchParams({ approval_id: s.approval_id,
+  post_id: String(s.post_id), row: String(s.row), exp: String(s.approval_exp), action, sig })}`;
+const approveUrl = linkFor('approve', signed.sigApprove);
+const rejectUrl = linkFor('reject', signed.sigReject);
 const reasons = s.best.reasons.length ? s.best.reasons.map((r) => '• ' + r).join('\n').slice(0, 1000) : 'None';
 const embed = {
   title: `Review: ${s.best.pkg.blog_title}`.slice(0, 256),
   url: s.preview_url,
   color: s.passed ? 0x2ecc71 : 0xf39c12,
-  description: `**${s.quality}**\n\n[Open the draft](${s.preview_url}) · [Approve or reject](${reviewUrl})`,
+  description: `**${s.quality}**\n\n[Open the draft](${s.preview_url}) · [Approve](${approveUrl}) · [Reject](${rejectUrl})`,
   fields: [
     { name: 'Focus keyword', value: s.focus_keyword.slice(0, 1000), inline: true },
     { name: 'Approval', value: s.approval_status, inline: true },
@@ -703,54 +706,103 @@ return [{ json: {
 CONFIRM_PAGE = r"""
 const q = $json.query || {};
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const hidden = ['approval_id', 'post_id', 'row', 'exp', 'sig'].map((k) => `<input type="hidden" name="${k}" value="${esc(q[k])}">`).join('');
-// Early, friendly notice only: the POST handler re-checks the signed expiry.
+const page = (title, msg) => `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:60px auto"><h2>${esc(title)}</h2><p>${esc(msg)}</p></body></html>`;
+const hidden = ['approval_id', 'post_id', 'row', 'exp', 'action', 'sig'].map((k) => `<input type="hidden" name="${k}" value="${esc(q[k])}">`).join('');
+// Early, friendly notices only: the POST handler re-checks the signature, action and expiry.
+const approve = q.action === 'approve';
 const expired = !/^\d+$/.test(String(q.exp ?? '')) || Date.now() / 1000 > Number(q.exp);
-const html = expired ? `<!doctype html><html><head><meta charset="utf-8"><title>Link expired</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:60px auto"><h2>This approval link has expired</h2><p>Review the draft in WordPress directly, or re-run the row to get a new link.</p></body></html>` :`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Blog approval</title>
+const html = !['approve', 'reject'].includes(q.action) ? page('This approval link is not valid', 'Use the Approve or Reject link from the Discord card.')
+  : expired ? page('This approval link has expired', 'Review the draft in WordPress directly, or re-run the row to get a new link.')
+  : `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Blog approval</title>
 <style>body{font-family:system-ui,sans-serif;max-width:520px;margin:60px auto;padding:0 20px;color:#222}button{font-size:16px;padding:10px 22px;margin-right:10px;border:0;border-radius:6px;cursor:pointer}.ok{background:#2e7d32;color:#fff}.no{background:#c62828;color:#fff}input[type=password]{width:100%;padding:8px;margin:8px 0 18px}</style></head>
-<body><h2>Approve this blog draft?</h2><p>Approval <code>${esc(q.approval_id)}</code>, WordPress post ${esc(q.post_id)}.</p>
+<body><h2>${approve ? 'Approve and publish this blog draft?' : 'Reject this blog draft?'}</h2><p>Approval <code>${esc(q.approval_id)}</code>, WordPress post ${esc(q.post_id)}.</p>
 <form method="post">${hidden}<label>Your approver passcode<input type="password" name="passcode" required maxlength="200" autocomplete="off"></label>
-<button class="ok" name="action" value="approve">Approve and publish</button><button class="no" name="action" value="reject">Reject</button></form></body></html>`;
+<button class="${approve ? 'ok' : 'no'}" type="submit">${approve ? 'Approve and publish' : 'Reject'}</button></form></body></html>`;
 return [{ json: { html } }];
 """
 
-CHECK_APPROVAL = r"""
+# Shared by the approval POST's Code nodes. Needs NODE_FUNCTION_ALLOW_BUILTIN=crypto.
+APPROVAL_H = r"""
+const crypto = require('crypto');
+const esc = (x) => String(x ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const page = (title, msg) => `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:60px auto"><h2>${esc(title)}</h2><p>${esc(msg)}</p></body></html>`;
+// crypto.timingSafeEqual needs equal lengths, so compare SHA-256 digests of both sides:
+// always 32 bytes, and the time taken says nothing about either value.
+const safeEqual = (x, y) => {
+  x = String(x ?? ''); y = String(y ?? '');
+  const d = (s) => crypto.createHash('sha256').update(s, 'utf8').digest();
+  return crypto.timingSafeEqual(d(x), d(y)) && x.length > 0;
+};
+"""
+
+# Runs before anything is written: only a request with a valid, unexpired link for a
+# known action reaches the attempt log, so strangers cannot fill the sheet or lock a link.
+CHECK_LINK = APPROVAL_H + r"""
 const cfg = $('Approval Config').first().json;
 const v = $('Verify Signature').first().json;
 const b = v.body || {};
-const audit = $input.first().json || {};
-const esc = (x) => String(x ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const page = (title, msg) => `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:60px auto"><h2>${esc(title)}</h2><p>${esc(msg)}</p></body></html>`;
-// Constant-time string comparison: the loop always runs over the full input,
-// so response timing does not reveal how many leading characters matched.
-const safeEqual = (x, y) => {
-  x = String(x ?? ''); y = String(y ?? '');
-  let diff = x.length ^ y.length;
-  for (let i = 0; i < x.length; i++) diff |= x.charCodeAt(i) ^ (y.charCodeAt(i % (y.length || 1)) || 0);
-  return diff === 0 && x.length > 0;
-};
-// Approvers: "Name=<sha256 hex of passcode>" entries separated by commas or newlines.
-// The decision is recorded under the configured name, never under text the visitor typed.
-const approvers = String(cfg.approvers ?? '').split(/[,\n]/).map((e) => e.trim()).filter(Boolean)
-  .map((e) => { const i = e.lastIndexOf('='); return { name: e.slice(0, i).trim().slice(0, 60), hash: e.slice(i + 1).trim().toLowerCase() }; })
-  .filter((a) => a.name && /^[0-9a-f]{64}$/.test(a.hash));
-const submitted = String($('Hash Passcode').first().json.passcodeHash ?? '').toLowerCase();
-let approver = null;
-for (const a of approvers) if (safeEqual(submitted, a.hash) && b.passcode) approver = approver || a;   // no early exit
 let error = '';
 if (!cfg.approvalSecret || cfg.approvalSecret.startsWith('CHANGE_ME')) error = 'Approval secret is not configured.';
-else if (!approvers.length) error = 'No approvers are configured.';                 // fail closed
+else if (!['approve', 'reject'].includes(b.action)) error = 'This approval link is not valid.';
 else if (!safeEqual(b.sig, v.expected)) error = 'This approval link is not valid.';
 else if (!/^\d+$/.test(String(b.exp ?? '')) || Date.now() / 1000 > Number(b.exp)) error = 'This approval link has expired.';
-else if (!approver) error = 'Approver passcode not recognised.';
-else if (!['approve', 'reject'].includes(b.action)) error = 'Unknown action.';
-else if (String(audit.approval_id ?? '') !== String(b.approval_id)) error = 'Approval record not found.';
-// PUBLISHING means an approval was claimed but not finished: let it through so it gets completed.
-else if (!['PENDING_APPROVAL', 'NEEDS_REVIEW', 'PUBLISHING'].includes(String(audit.status ?? ''))) error = `Already decided: ${audit.status}.`;
-const approve = b.action === 'approve';
-const by = approver ? approver.name : '';
+return [{ json: { valid: !error, html: error ? page('Not done', error) : '' } }];
+"""
+
+ATTEMPT_FIELDS = r"""
+const b = $('Verify Signature').first().json.body || {};
+const rnd = String($('Attempt Nonce').first().json.nonce ?? '');
+if (!/^[0-9a-f]{32}$/.test(rnd)) throw new Error('Attempt Nonce did not return 32 hex characters');
+return [{ json: { approval_id: String(b.approval_id), attempt_id: 'att_' + rnd, attempted_at: new Date().toISOString() } }];
+"""
+
+CHECK_APPROVAL = APPROVAL_H + r"""
+const cfg = $('Approval Config').first().json;
+const b = $('Verify Signature').first().json.body || {};
+const audit = $input.first().json || {};
+const mine = $('Attempt Fields').first().json;
+// Attempt limit. Every submission on a valid link is appended to Approval_Attempts BEFORE
+// its passcode is checked. values:append gives concurrent requests distinct rows, so a
+// submission's position among this approval's rows is race-free: only the first
+// maxPasscodeAttempts are checked at all, and a correct passcode after that is refused too.
+const maxAttempts = Math.min(Math.max(Math.floor(Number(cfg.maxPasscodeAttempts)) || 5, 1), 20);
+const attempts = $('Read Attempts').all().map((i) => i.json)
+  .filter((r) => r.attempt_id && String(r.approval_id ?? '') === mine.approval_id)
+  .sort((x, y) => Number(x.row_number) - Number(y.row_number));
+const position = attempts.findIndex((r) => String(r.attempt_id) === mine.attempt_id) + 1;
+// Approvers: "Name=scrypt$<salt hex>$<key hex>" entries separated by commas or newlines
+// (tools/approver_hash.py makes them). The decision is recorded under the configured
+// name, never under text the visitor typed. Any other entry stops all approvals.
+const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const entries = String(cfg.approvers ?? '').split(/[,\n]/).map((e) => e.trim()).filter(Boolean);
+const approvers = entries.map((e) => {
+  const i = e.lastIndexOf('=');
+  const m = /^scrypt\$([0-9a-f]{32})\$([0-9a-f]{64})$/.exec(e.slice(i + 1).trim().toLowerCase());
+  const name = e.slice(0, Math.max(i, 0)).trim().slice(0, 60);
+  return i > 0 && m && name ? { name, salt: Buffer.from(m[1], 'hex'), key: Buffer.from(m[2], 'hex') } : null;
+});
+const passcode = String(b.passcode ?? '');
+let error = '';
+let approver = null;
+if (!entries.length) error = 'No approvers are configured.';                          // fail closed
+else if (approvers.includes(null)) error = 'An approver entry is not in the Name=scrypt$<salt>$<key> format. Make entries with tools/approver_hash.py.';
+else if (!position) error = 'Could not record this attempt. Nothing was changed; please try again.';
+else if (position > maxAttempts) error = `This link is locked after ${maxAttempts} passcode attempts. Review the draft in WordPress directly, or re-run the row to get a new link.`;
+else {
+  // scrypt for every approver, no early exit, so timing does not say which one matched.
+  const ok = passcode.length > 0 && passcode.length <= 200;
+  for (const a of approvers) {
+    const key = crypto.scryptSync(ok ? passcode : '-', a.salt, 32, SCRYPT);
+    if (crypto.timingSafeEqual(key, a.key) && ok) approver = approver || a;
+  }
+  if (!approver) error = `Approver passcode not recognised (attempt ${position} of ${maxAttempts}).`;
+  else if (String(audit.approval_id ?? '') !== String(b.approval_id)) error = 'Approval record not found.';
+  // PUBLISHING means an approval was claimed but not finished: let it through so it gets completed.
+  else if (!['PENDING_APPROVAL', 'NEEDS_REVIEW', 'PUBLISHING'].includes(String(audit.status ?? ''))) error = `Already decided: ${audit.status}.`;
+}
 return [{ json: {
-  valid: !error, approve, post_id: Number(b.post_id), row: Number(b.row), approval_id: b.approval_id, by,
+  valid: !error, approve: b.action === 'approve', post_id: Number(b.post_id), row: Number(b.row),
+  approval_id: b.approval_id, by: error ? '' : approver.name,
   html: error ? page('Not done', error) : '',
 } }];
 """
@@ -938,7 +990,7 @@ CONFIG = [
 ]
 
 Y0, Y1 = 300, 700
-sticky("Note: Setup", "## Blog automation (from the Python pipeline)\n1. Fill **Config** and **Approval Config** (same sheet ID, site URL and secret; add **approvers** or nobody can approve). Create an **Approval_Ledger** tab with headers `approval_id, claim_id, action, decided_by, claimed_at`.\n2. Credentials: Google service account, OpenRouter (Header Auth: `Authorization` = `Bearer sk-or-...`), WordPress (Basic Auth: user + application password).\n3. Set this workflow's error workflow to *Blog Automation - Error Alerts*.\n4. Activate. Runs daily at 09:00; the approval link in Discord opens the approval form.",
+sticky("Note: Setup", "## Blog automation (from the Python pipeline)\n1. Fill **Config** and **Approval Config** (same sheet ID, site URL and secret; add **approvers** or nobody can approve). Create an **Approval_Ledger** tab with headers `approval_id, claim_id, action, decided_by, claimed_at` and an **Approval_Attempts** tab with headers `approval_id, attempt_id, attempted_at`. Set `NODE_FUNCTION_ALLOW_BUILTIN=crypto` on the n8n server.\n2. Credentials: Google service account, OpenRouter (Header Auth: `Authorization` = `Bearer sk-or-...`), WordPress (Basic Auth: user + application password).\n3. Set this workflow's error workflow to *Blog Automation - Error Alerts*.\n4. Activate. Runs daily at 09:00; the approval link in Discord opens the approval form.",
        -400, -60, 520, 300, 4)
 node("Daily 09:00", "n8n-nodes-base.scheduleTrigger", 1.2, {"rule": {"interval": [{"triggerAtHour": 9}]}}, -400, Y0)
 node("Run manually", "n8n-nodes-base.manualTrigger", 1, {}, -400, Y0 + 180)
@@ -1015,9 +1067,12 @@ wp("WP Create Draft", "POST", "/wp-json/wp/v2/posts", 2900, Y1, body_expr="={{ J
 NONCE = {"action": "generate", "dataPropertyName": "nonce", "encodingType": "hex", "stringLength": 32}
 node("Approval Nonce", "n8n-nodes-base.crypto", 1, NONCE, 3010, Y1 + 160)
 code("Approval Data", APPROVAL_DATA, 3120, Y1)
-node("Sign Approval", "n8n-nodes-base.crypto", 1, {
-    "action": "hmac", "type": "SHA256", "value": "={{ $json.signPayload }}", "dataPropertyName": "sig",
-    "secret": "={{ $('Config').first().json.approvalSecret }}", "encoding": "hex"}, 3340, Y1)
+# One signature per action, so an Approve link cannot be used to reject and vice versa.
+for _name, _action, _x, _y in (("Sign Approval", "approve", 3340, Y1), ("Sign Rejection", "reject", 3450, Y1 + 160)):
+    node(_name, "n8n-nodes-base.crypto", 1, {
+        "action": "hmac", "type": "SHA256", "value": "={{ $json.signPayload }}:" + _action,
+        "dataPropertyName": "sig" + _action.capitalize(),
+        "secret": "={{ $('Config').first().json.approvalSecret }}", "encoding": "hex"}, _x, _y)
 sheet("Mark Draft Created", "update", "sheetName", 3560, Y1, match="row_number")
 code("Audit Fields", AUDIT_FIELDS, 3780, Y1)
 sheet("Append Audit Log", "append", "auditSheet", 4000, Y1)
@@ -1056,13 +1111,13 @@ chain("LLM: Featured Image", "Decode Image", "Has Image?")
 link("Has Image?", "WP Upload Media", 0)
 link("Has Image?", "Attach Media", 1)
 chain("WP Upload Media", "Media Details", "WP Media Alt Text", "Attach Media")
-chain("Attach Media", "Build WP Post", "WP Create Draft", "Approval Nonce", "Approval Data", "Sign Approval", "Mark Draft Created",
+chain("Attach Media", "Build WP Post", "WP Create Draft", "Approval Nonce", "Approval Data", "Sign Approval", "Sign Rejection", "Mark Draft Created",
       "Audit Fields", "Append Audit Log", "Discord Card", "Send Approval Card", "Completed Fields", "Mark Completed",
       "Loop Over Rows")
 
 # --------------------------------------------------------------------------- approval branch (same workflow)
 YA = 1150
-sticky("Note: Approval", "## Approval links\nThe Discord card links to **GET /webhook/blog-approval**, which shows a form. Only the form's POST publishes or rejects, so link previews can never approve a post. The POST needs a valid signature (compared in constant time), an unexpired link (**approvalTtlHours** in Config) and a passcode from **approvers** in Approval Config: `Name=<sha256 hex>` entries, comma separated. The decision is recorded under that name.",
+sticky("Note: Approval", "## Approval links\nThe Discord card links to **GET /webhook/blog-approval**, which shows a form. The card has separate Approve and Reject links; the action is signed, so each link does only one thing. Only the form's POST acts, so link previews can never approve a post. The POST needs a valid signature (crypto.timingSafeEqual), an unexpired link (**approvalTtlHours** in Config) and a passcode from **approvers** in Approval Config: `Name=scrypt$<salt>$<key>` entries from tools/approver_hash.py, comma separated. Only the first **maxPasscodeAttempts** submissions per link (logged in Approval_Attempts) are checked. The decision is recorded under the approver's name.",
        -400, YA - 340, 520, 280, 6)
 node("Approval Link (GET)", "n8n-nodes-base.webhook", 2, {"httpMethod": "GET", "path": "blog-approval",
      "responseMode": "responseNode", "options": {}}, -400, YA, webhookId=str(uuid.uuid4()))
@@ -1074,8 +1129,13 @@ node("Approval Decision (POST)", "n8n-nodes-base.webhook", 2, {"httpMethod": "PO
      "responseMode": "responseNode", "options": {}}, -400, YA + 220, webhookId=str(uuid.uuid4()))
 APPROVAL_CFG = [("sheetId", "YOUR_GOOGLE_SHEET_ID"), ("sheetName", "Sheet1"), ("auditSheet", "Audit_Log"),
                 ("wpSiteUrl", "https://your-site.com"), ("approvalSecret", "CHANGE_ME_to_a_long_random_string"),
-                # "Name=<sha256 hex of passcode>", comma separated. Empty = nobody can approve.
+                # "Name=scrypt$<salt hex>$<key hex>" (tools/approver_hash.py), comma separated.
+                # Empty = nobody can approve.
                 ("approvers", ""),
+                # Passcode submissions checked per approval link; later ones are refused.
+                ("maxPasscodeAttempts", 5),
+                # Append-only log of passcode submissions (approval_id, attempt_id, attempted_at).
+                ("attemptsSheet", "Approval_Attempts"),
                 # Append-only decision ledger (approval_id, claim_id, action, decided_by, claimed_at).
                 ("ledgerSheet", "Approval_Ledger")]
 ac = cfg_assign(APPROVAL_CFG)
@@ -1083,12 +1143,25 @@ ac["includeOtherFields"] = True
 node("Approval Config", "n8n-nodes-base.set", 3.4, ac, -180, YA + 220)
 node("Verify Signature", "n8n-nodes-base.crypto", 1, {
     "action": "hmac", "type": "SHA256",
-    "value": "={{ $json.body.approval_id }}:{{ $json.body.post_id }}:{{ $json.body.row }}:{{ $json.body.exp }}",
+    "value": "={{ $json.body.approval_id }}:{{ $json.body.post_id }}:{{ $json.body.row }}:{{ $json.body.exp }}:{{ $json.body.action }}",
     "dataPropertyName": "expected", "secret": "={{ $json.approvalSecret }}", "encoding": "hex"}, 40, YA + 220)
-node("Hash Passcode", "n8n-nodes-base.crypto", 1, {
-    "action": "hash", "type": "SHA256", "value": "={{ String($json.body.passcode ?? '') }}",
-    "dataPropertyName": "passcodeHash", "encoding": "hex"}, 150, YA + 400)
+code("Check Link", CHECK_LINK, 150, YA + 400)
+node("Link OK?", "n8n-nodes-base.if", 2.2, {"conditions": {
+    "options": {"caseSensitive": True, "leftValue": "", "typeValidation": "strict", "version": 2},
+    "conditions": [{"id": str(uuid.uuid4()), "leftValue": "={{ $json.valid }}", "rightValue": "",
+                    "operator": {"type": "boolean", "operation": "true", "singleValue": True}}],
+    "combinator": "and"}, "options": {}}, 260, YA + 560)
+node("Attempt Nonce", "n8n-nodes-base.crypto", 1, NONCE, -180, YA + 700)
+code("Attempt Fields", ATTEMPT_FIELDS, 40, YA + 700)
+sheet("Append Attempt", "append", "attemptsSheet", 260, YA + 700, cfg_node="Approval Config",
+      params={"options": {"useAppend": True, "cellFormat": "RAW", "handlingExtraData": "insertInNewColumn"}})
+sheet("Read Attempts", "read", "attemptsSheet", 480, YA + 700, cfg_node="Approval Config", alwaysOutputData=True,
+      params={"filtersUI": {"values": [{"lookupColumn": "approval_id",
+                                        "lookupValue": "={{ $('Attempt Fields').first().json.approval_id }}"}]},
+              "options": {"returnFirstMatch": False}})
+# Read Attempts outputs one item per row: read the audit row once, not once per attempt.
 sheet("Find Audit Row", "read", "auditSheet", 260, YA + 220, cfg_node="Approval Config", alwaysOutputData=True,
+      executeOnce=True,
       params={"filtersUI": {"values": [{"lookupColumn": "approval_id",
                                         "lookupValue": "={{ $('Verify Signature').first().json.body.approval_id }}"}]}})
 code("Check Approval", CHECK_APPROVAL, 480, YA + 220)
@@ -1142,7 +1215,10 @@ node("Show Conflict", "n8n-nodes-base.respondToWebhook", 1.1,
      {**RESPOND_HTML, "options": {**RESPOND_HTML["options"], "responseCode": 409}}, 2020, YA + 340)
 
 chain("Approval Link (GET)", "Confirm Page", "Show Form")
-chain("Approval Decision (POST)", "Approval Config", "Verify Signature", "Hash Passcode", "Find Audit Row", "Check Approval", "Valid Request?")
+chain("Approval Decision (POST)", "Approval Config", "Verify Signature", "Check Link", "Link OK?")
+link("Link OK?", "Attempt Nonce", 0)
+link("Link OK?", "Show Error", 1)
+chain("Attempt Nonce", "Attempt Fields", "Append Attempt", "Read Attempts", "Find Audit Row", "Check Approval", "Valid Request?")
 link("Valid Request?", "Claim Nonce", 0)
 link("Claim Nonce", "Claim Fields")
 link("Valid Request?", "Show Error", 1)
