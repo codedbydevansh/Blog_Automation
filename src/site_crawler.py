@@ -14,6 +14,12 @@ The crawl is polite and bounded: robots.txt is respected, only the given
 host is fetched, at most CRAWL_MAX_PAGES pages are downloaded (default 12),
 each response is capped at 2 MB, and every request has a timeout.
 
+robots.txt is read the way Google reads it: only a 404 or 410 means "no
+rules, every path allowed". A timeout, a 5xx, a 429 or another 4xx means the
+rules are unknown: it is tried once more, and if it still fails the crawl is
+limited to the home page and the pages it links to directly (no REST API,
+sitemaps or guessed URLs), with a warning in the decision log.
+
 The URL is user input, so hosts that resolve to private, loopback or
 link-local addresses are refused (re-checked on every redirect), unless
 PLANNER_ALLOW_PRIVATE_HOSTS=true. The check runs again when each socket
@@ -33,6 +39,7 @@ import logging
 import os
 import re
 import socket
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from html import unescape
@@ -120,6 +127,9 @@ class SiteSnapshot:
     link_targets: list[dict] = field(default_factory=list)  # [{"title", "url", "kind"}] for internal links
     sources: list[str] = field(default_factory=list)     # where posts were found (wp_rest, sitemap, ...)
     notes: list[str] = field(default_factory=list)       # crawl warnings worth showing a person
+    # robots.txt: "read" (rules applied), "none" (404/410: every path allowed) or
+    # "unreadable" (timeout, 5xx, other 4xx: only the home page and its direct links were crawled)
+    robots: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -413,7 +423,14 @@ class Crawler:
         raw = os.environ.get("CRAWL_MAX_PAGES", "").strip()
         self.max_pages = max_pages or (max(3, min(int(raw), 60)) if raw.isdigit() else 12)
         self.robots: RobotFileParser | None = None
+        self.robots_state = ""          # see SiteSnapshot.robots
+        self.robots_retry_pause = 2.0   # seconds before the one retry of robots.txt
         self.fetched = 0
+
+    @property
+    def limited(self) -> bool:
+        """robots.txt could not be read: crawl only the home page and its direct links."""
+        return self.robots_state == "unreadable"
 
     # -- low level -----------------------------------------------------------
     def _allowed(self, url: str) -> bool:
@@ -436,12 +453,25 @@ class Crawler:
             return None
         return resp
 
+    def _fetch_robots(self, url: str) -> Response | None:
+        """robots.txt, tried a second time after a timeout, a network error, a 5xx or a 429."""
+        resp = self.fetch(url)
+        if resp is None or resp.status >= 500 or resp.status == 429:
+            first = "no response (timeout or network error)" if resp is None else f"status {resp.status}"
+            logger.info("robots.txt at %s: %s; trying once more", url, first)
+            if self.robots_retry_pause:
+                time.sleep(self.robots_retry_pause)
+            resp = self.fetch(url)
+        return resp
+
     def _load_robots(self, base: str) -> list[str]:
-        resp = self.fetch(f"{base}/robots.txt")
+        url = f"{base}/robots.txt"
+        resp = self._fetch_robots(url)
         rp = RobotFileParser()
         if resp is not None and resp.status < 400 and "<html" not in resp.text[:500].lower():
             rp.parse(resp.text.splitlines())
             self.robots = rp
+            self.robots_state = "read"
             declared = [line.split(":", 1)[1].strip() for line in resp.text.splitlines()
                         if line.lower().startswith("sitemap:")]
             rules = list(dict.fromkeys(line.split(":", 1)[1].strip() for line in resp.text.splitlines()
@@ -452,12 +482,27 @@ class Crawler:
                 "paths closed to other bots only": [r for r in rules if r not in ours][:20] or "none",
                 "sitemaps declared": declared})
             return declared
-        if resp is None:
-            _trace("step", f"robots.txt of {base} could not be loaded; treating every path as allowed", level="warning")
-        else:
+        if resp is not None and resp.status in (404, 410):
             _trace("step", f"No robots.txt at {base} (status {resp.status}); every path is allowed")
-        rp.parse([])
-        self.robots = rp
+            rp.parse([])
+            self.robots, self.robots_state = rp, "none"
+            return []
+        if resp is not None and resp.status < 400:   # 200 with an HTML page: a soft 404, no rules in it
+            _trace("step", f"robots.txt of {base} is an HTML page, not robots rules; every path is allowed")
+            rp.parse([])
+            self.robots, self.robots_state = rp, "none"
+            return []
+        # Timeout, network error, 5xx, 429, 401, 403...: the rules exist but are unknown.
+        why = "no response (timeout or network error)" if resp is None else f"status {resp.status}"
+        logger.warning("robots.txt of %s could not be read (%s, tried twice); crawling only the home page "
+                       "and the pages it links to", base, why)
+        _trace("step", f"robots.txt of {base} could not be read; crawling only the home page and its direct links", {
+            "result": f"{why}, tried twice",
+            "why limited": "an unreadable robots.txt is not a missing one: it may close paths to crawlers, "
+                           "so only a 404 or 410 counts as 'every path allowed'",
+            "not fetched": "WordPress REST API, sitemaps, guessed blog index URLs, pages not linked from the home page",
+        }, level="warning")
+        self.robots, self.robots_state = None, "unreadable"
         return []
 
     # -- sources -------------------------------------------------------------
@@ -516,6 +561,9 @@ class Crawler:
             _check_public_host(urlsplit(base).hostname or "")
         snap = SiteSnapshot(url=base, host=host)
         declared = self._load_robots(base)
+        snap.robots = self.robots_state
+        if self.limited:
+            snap.notes.append("robots.txt could not be read: only the home page and the pages it links to were crawled.")
 
         home = self._get(f"{base}/")
         if home is None:
@@ -534,12 +582,12 @@ class Crawler:
 
         # -- existing posts ----------------------------------------------------
         posts: dict[str, str] = {}
-        rest_posts = self.wp_rest(base, "posts")
+        rest_posts = None if self.limited else self.wp_rest(base, "posts")
         if rest_posts is not None:
             snap.sources.append("wordpress_rest")
             for p in rest_posts:
                 posts.setdefault(_clean_url(p["url"]), _clean_title(p["title"], snap.site_name))
-        sitemap = self.sitemap_urls(base, declared)
+        sitemap = [] if self.limited else self.sitemap_urls(base, declared)
         if sitemap:
             snap.sources.append("sitemap")
         page_urls: list[str] = []
@@ -564,7 +612,7 @@ class Crawler:
             elif in_nav or anchor:
                 nav_links.append((clean, anchor, in_nav))
 
-        rest_pages = self.wp_rest(base, "pages", limit=100) if deep else None
+        rest_pages = self.wp_rest(base, "pages", limit=100) if deep and not self.limited else None
         candidates: dict[str, int] = {}
         for clean, anchor, in_nav in nav_links:
             score = _key_score(clean, anchor)
@@ -579,7 +627,7 @@ class Crawler:
             candidates.pop(post_url, None)
 
         # A blog index whose posts are not in a sitemap or the REST API.
-        if not posts:
+        if not posts and not self.limited:
             for d in ("blog", "news", "articles", "insights"):
                 idx = self._get(f"{base}/{d}/", probe=True)
                 if idx is None or not _same_site(idx.url, host):
@@ -595,10 +643,10 @@ class Crawler:
 
         snap.posts = [{"title": t, "url": u} for u, t in posts.items() if t][:MAX_POSTS]
         if not snap.posts:
-            snap.notes.append("No existing blog posts were found (no WordPress REST API, sitemap or blog index).")
-            _trace("read", f"Existing posts on {host}: none found",
-                   {"looked in": "WordPress REST API, sitemaps, home page links, /blog/ /news/ /articles/ /insights/"},
-                   level="warning")
+            looked = ("home page links only (robots.txt could not be read)" if self.limited
+                      else "WordPress REST API, sitemaps, home page links, /blog/ /news/ /articles/ /insights/")
+            snap.notes.append(f"No existing blog posts were found (looked in: {looked}).")
+            _trace("read", f"Existing posts on {host}: none found", {"looked in": looked}, level="warning")
         else:
             _trace("read", f"Existing posts on {host}: {len(snap.posts)}", {
                 "found via": snap.sources or ["home page links"],

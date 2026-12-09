@@ -513,3 +513,118 @@ def test_publish_site_problem_allows_a_different_research_site(monkeypatch):
     assert runner._plan_site_problem(SITE, PUB) == ""
     assert "WP_SITE_URL" in runner._plan_site_problem(SITE, "")
     assert "not a website" in runner._plan_site_problem("nonsense", PUB)
+
+
+# ---------------------------------------------------------------------------
+# robots.txt that cannot be read (issue #18)
+# ---------------------------------------------------------------------------
+ROBOTS = f"{SITE}/robots.txt"
+
+
+def robots_fetch(answers, log):
+    """fake_fetch, but robots.txt answers from `answers` in turn: a status code, or None for a timeout."""
+    answers = list(answers)
+    pages = fake_fetch()
+
+    def fetch(url):
+        log.append(url)
+        if url != ROBOTS:
+            return pages(url)
+        status = answers.pop(0)
+        if status is None:
+            return None
+        if status == 200:
+            return pages(url)
+        return sc.Response(url, status, "text/html", "<html>error</html>")
+
+    return fetch
+
+
+def _crawl(answers):
+    log = []
+    crawler = sc.Crawler(fetch=robots_fetch(answers, log))
+    crawler.robots_retry_pause = 0
+    return crawler.crawl(SITE), log
+
+
+def _assert_full_crawl(snap, log):
+    assert any("sitemap" in u for u in log) and any("/wp-json/" in u for u in log)
+    assert {"Crm data migration checklist", "How to choose a CRM"} <= {p["title"] for p in snap.posts}
+
+
+def _assert_limited_crawl(snap, log):
+    # Home page and the pages it links to; nothing found any other way.
+    assert not any("sitemap" in u or "/wp-json/" in u for u in log)
+    assert {p["title"] for p in snap.posts} == {"How to choose a CRM"}
+    assert {p.url for p in snap.pages} == {f"{SITE}/", f"{SITE}/services/", f"{SITE}/about/", f"{SITE}/pricing/"}
+    assert snap.robots == "unreadable" and any("robots.txt could not be read" in n for n in snap.notes)
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_robots_404_or_410_allows_every_path(status):
+    snap, log = _crawl([status])
+    assert log.count(ROBOTS) == 1 and snap.robots == "none"
+    _assert_full_crawl(snap, log)
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 429])
+def test_robots_server_error_is_retried_then_limits_the_crawl(status):
+    snap, log = _crawl([status, status])
+    assert log.count(ROBOTS) == 2
+    _assert_limited_crawl(snap, log)
+
+
+def test_robots_timeout_is_retried_then_limits_the_crawl(caplog):
+    with caplog.at_level("WARNING", logger="site-crawler"):
+        snap, log = _crawl([None, None])
+    assert log.count(ROBOTS) == 2
+    _assert_limited_crawl(snap, log)
+    assert "could not be read (no response (timeout or network error), tried twice)" in caplog.text
+    assert "every path is allowed" not in caplog.text
+
+
+@pytest.mark.parametrize("first", [None, 503])
+def test_robots_retry_that_succeeds_applies_the_rules(first):
+    snap, log = _crawl([first, 200])
+    assert log.count(ROBOTS) == 2 and snap.robots == "read"
+    _assert_full_crawl(snap, log)
+    assert not any("/private/" in u for u in log)
+
+
+def test_robots_404_on_retry_allows_every_path():
+    snap, log = _crawl([None, 404])
+    assert snap.robots == "none"
+    _assert_full_crawl(snap, log)
+
+
+def test_robots_forbidden_is_not_allow_all_and_not_retried():
+    snap, log = _crawl([403])
+    assert log.count(ROBOTS) == 1
+    _assert_limited_crawl(snap, log)
+
+
+def test_unreadable_robots_on_the_publishing_site_stops_the_run(tmp_path):
+    def crawl(url, deep=True):
+        if url.startswith(PUB):
+            return sc.SiteSnapshot(url=PUB, host="blog.publisher.example", robots="unreadable")
+        return two_site_crawl(url, deep)
+
+    sink = MemorySink()
+    with pytest.raises(sc.CrawlError, match="robots.txt of the publishing site"):
+        tp.plan_topics(SITE, 3, ask=FakeLLM([[idea("CRM Setup Checklist", "crm setup checklist")]]), sink=sink,
+                       registry=tp.TopicRegistry(tmp_path), crawl=crawl, max_rounds=1, publish_url=PUB)
+    assert not sink.rows and not sink.recorded
+
+
+def test_unreadable_robots_on_the_research_site_still_plans(tmp_path):
+    def crawl(url, deep=True):
+        if url.startswith(PUB):
+            return two_site_crawl(url, deep)
+        crawler = sc.Crawler(fetch=robots_fetch([None, None], []))
+        crawler.robots_retry_pause = 0
+        return crawler.crawl(url, deep=deep)
+
+    result = tp.plan_topics(SITE, 1, ask=FakeLLM([[idea("CRM Setup Checklist for Small Sales Teams", "crm setup checklist")]]),
+                            sink=MemorySink(), registry=tp.TopicRegistry(tmp_path), crawl=crawl,
+                            max_rounds=1, publish_url=PUB, dry_run=True)
+    assert [p.title for p in result.plans] == ["CRM Setup Checklist for Small Sales Teams"]

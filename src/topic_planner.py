@@ -47,7 +47,7 @@ from collections.abc import Callable, Iterable
 from pydantic import BaseModel, Field, ValidationError
 
 import seo
-from site_crawler import SiteSnapshot, crawl_site, host_key, is_key_page, normalize_site_url
+from site_crawler import CrawlError, SiteSnapshot, crawl_site, host_key, is_key_page, normalize_site_url
 
 logger = logging.getLogger("topic-planner")
 
@@ -896,6 +896,13 @@ def _plan_topics(
     # again, and its posts are the internal-link targets. A failed crawl stops the
     # run: planning blind could repeat an article that is already live there.
     publish_snap = crawl(publish_base, deep=False) if separate else snap
+    if publish_snap.robots == "unreadable":
+        # Only its home page was crawled, so most of its live posts are unknown.
+        _trace("skip", f"Run stopped: robots.txt of {publish_host} could not be read", {
+            "reason": "without it only the home page is crawled, so the posts already live there are unknown "
+                      "and a planned topic could repeat one. Try again later."}, level="warning")
+        raise CrawlError(f"robots.txt of the publishing site {publish_host} could not be read (timeout or "
+                         "server error, tried twice); its existing posts cannot be listed safely, so no topics were planned")
     if separate:
         logger.info("Research site %s, publishing site %s (%d post(s))", host, publish_host, len(publish_snap.posts))
 
