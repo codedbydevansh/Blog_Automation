@@ -695,3 +695,62 @@ def test_idea_still_without_business_relevance_is_dropped_as_weak(tmp_path, foll
     assert {"title": "CRM Setup Checklist for Small Sales Teams", "reason": "no stated link to the business",
             "duplicate_of": ""} in result.skipped
     assert all(p.business_relevance for p in result.plans)
+
+
+# ---------------------------------------------------------------------------
+# Pillars and evidence are never cut mid-word (issue #20)
+# ---------------------------------------------------------------------------
+# Pillars of run_767cf1d945 as the model wrote them; the old 80-character cut left
+# "...annual reporting, SHe" and "...timelines, confid".
+LONG_PILLARS = [
+    "POSH Act compliance for employers (obligations, penalties, annual reporting, SHe-Box, policy drafting)",
+    "Internal Committee operations (constitution, complaint intake, timelines, confidentiality, inquiry reports)",
+]
+LONG_EVIDENCE = ("Courses page: 'POSH Certification Training' online course with 5 modules, 4h 26m, certificate; "
+                 "'Who This Is For' lists HR & compliance teams, Internal Committee members, managers & leadership, "
+                 "individuals building a POSH career")
+
+
+def test_clean_cuts_at_a_word_and_marks_it():
+    text = "Internal Committee operations (constitution, complaint intake, timelines, confidentiality, inquiry)"
+    out = tp._clean(text, 80)
+    assert len(out) <= 80 and out.endswith("…")
+    assert text.startswith(out[:-1])
+    assert out[:-1].endswith("timelines")                 # a whole word, not "confid"
+    assert tp._clean("Short pillar", 80) == "Short pillar"
+    assert tp._clean(text, 80, ellipsis=False) == out[:-1]
+    assert tp._clean("x" * 200, 50) == "x" * 49 + "…"     # no space at all: hard cut
+    assert tp._clean("posh act compliance checklist for employers", 20, ellipsis=False) == "posh act compliance"
+
+
+def test_profile_keeps_full_pillars_and_evidence(tmp_path):
+    profile = {**PROFILE, "content_pillars": LONG_PILLARS, "evidence": [LONG_EVIDENCE, "About page: " + "word " * 100]}
+
+    def ask(system, user, schema, opts):
+        return json.dumps(profile)
+
+    snap = sc.Crawler(fetch=fake_fetch()).crawl(SITE)
+    built = tp.build_profile(snap, ask)
+    assert built.content_pillars == LONG_PILLARS                    # 102 and 106 characters: kept whole
+    assert built.evidence[0] == LONG_EVIDENCE
+    long_note = built.evidence[1]
+    assert len(long_note) <= tp.EVIDENCE_MAX_CHARS and long_note.endswith("word…")
+
+
+def test_profile_prompt_asks_for_short_pillars():
+    assert f"under {tp.PILLAR_MAX_CHARS - 10}" in tp.PROFILE_SYSTEM
+
+
+def test_plan_pillar_survives_the_plan_record():
+    plan = tp.TopicPlan(plan_id="tp_x", website=SITE, title="t", audience="a", tone="t",
+                        focus_keyword="posh act", secondary_keywords=[], pillar=LONG_PILLARS[1])
+    assert tp.TopicPlan.from_dict(plan.to_dict()).pillar == LONG_PILLARS[1]
+
+
+def test_profiles_saved_before_the_fix_are_rebuilt(tmp_path):
+    reg = tp.TopicRegistry(tmp_path)
+    reg.save_profile("acme-crm.example", tp.SiteProfile(**PROFILE))
+    data = reg.load("acme-crm.example")
+    assert tp._profile_is_fresh(data)
+    data.pop("profile_version")            # as written before PROFILE_VERSION existed
+    assert not tp._profile_is_fresh(data)

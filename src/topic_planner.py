@@ -65,6 +65,10 @@ MAX_BATCH = 10
 SITE_TEXT_BUDGET = 9000      # characters of page text sent to the profile prompt
 MAX_TITLES_IN_PROMPT = 120
 MAX_LINK_TARGETS_IN_PROMPT = 60
+PILLAR_MAX_CHARS = 160       # "Name (what it covers)"; was 80, which cut pillars mid-word
+EVIDENCE_MAX_CHARS = 300
+# Saved site profiles older than this are rebuilt (v2: pillars and evidence no longer cut mid-word).
+PROFILE_VERSION = 2
 
 # ask(system, user, json_schema, options) -> raw JSON text or None
 Ask = Callable[[str, str, dict, dict], "str | None"]
@@ -83,9 +87,12 @@ class SiteProfile(BaseModel):
     niche: str = Field(default="", description="Industry / niche in a few words")
     geography: str = Field(default="", description="Main market or region, if the site shows one")
     conversion_goal: str = Field(default="", description="What a reader should do next, e.g. 'book a free consultation'")
-    content_pillars: list[str] = Field(default_factory=list, description="3-6 recurring themes the blog should own")
+    content_pillars: list[str] = Field(default_factory=list, description=(
+        f"3-6 recurring themes the blog should own: a short name, then what it covers in brackets, "
+        f"under {PILLAR_MAX_CHARS - 10} characters each"))
     topics_to_avoid: list[str] = Field(default_factory=list, description="Topics that would be off-brand or risky")
-    evidence: list[str] = Field(default_factory=list, description="Up to 8 short notes: which page showed which key fact")
+    evidence: list[str] = Field(default_factory=list, description=(
+        f"Up to 8 short notes: which page showed which key fact, under {EVIDENCE_MAX_CHARS - 50} characters each"))
 
 
 class OutlineItem(BaseModel):
@@ -100,7 +107,7 @@ class TopicIdea(BaseModel):
     search_intent: str = Field(default="", description="informational, how-to, comparison, commercial or opinion, plus what the searcher wants")
     audience: str = Field(..., description="Who this article is for, specific")
     tone: str = Field(..., description="How this article should sound, in the brand's voice")
-    pillar: str = Field(default="", description="Which content pillar it belongs to")
+    pillar: str = Field(default="", description="Which content pillar it belongs to, copied exactly from the profile")
     angle: str = Field(default="", description="The specific point of view or promise of the article")
     meta_title: str = Field(default="", description="SEO title, max 65 characters, focus keyword first")
     meta_description: str = Field(default="", description="70-155 characters, includes the focus keyword")
@@ -215,7 +222,7 @@ class TopicPlan:
             focus_keyword=text("focus_keyword", 80),
             secondary_keywords=strings("secondary_keywords", 6),
             search_intent=text("search_intent", 300),
-            pillar=text("pillar", 120),
+            pillar=text("pillar", PILLAR_MAX_CHARS),
             angle=text("angle", 400),
             business_relevance=text("business_relevance", 400),
             seo=seo_clean,
@@ -399,6 +406,7 @@ class TopicRegistry:
         data = self.load(host)
         data["profile"] = profile.model_dump()
         data["profile_updated_at"] = _now_iso()
+        data["profile_version"] = PROFILE_VERSION
         self.save(host, data)
 
 
@@ -417,12 +425,25 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 # ---------------------------------------------------------------------------
 # Text hygiene
 # ---------------------------------------------------------------------------
-def _clean(text: Any, limit: int) -> str:
+def _clean(text: Any, limit: int, ellipsis: bool = True) -> str:
+    """Model text as one plain line of at most `limit` characters.
+
+    A longer text is cut at a word boundary, never mid-word, and ends in "…" so
+    a reader (and a later prompt) can see it was shortened. ellipsis=False for
+    values that are published or matched as they are (titles, keywords,
+    headings, meta text): those are cut at a word boundary only.
+    """
     from content_generator import normalize_model_text
 
     s = normalize_model_text(re.sub(r"<[^>]+>", "", str(text or "")))
     s = " ".join(_CONTROL_RE.sub("", s).split())
-    return s[:limit].rstrip(" ,;:-")
+    if len(s) <= limit:
+        return s.rstrip(" ,;:-")
+    room = limit - 1 if ellipsis else limit
+    head = s[: room + 1]
+    cut = head.rsplit(" ", 1)[0] if " " in head else s[:room]   # one long "word" (a URL): hard cut
+    cut = cut.rstrip(" ,;:-(")
+    return f"{cut}…" if ellipsis and cut else cut
 
 
 def _cut_words(text: str, limit: int) -> str:
@@ -446,7 +467,9 @@ PROFILE_SYSTEM = (
     "From the pages, work out what the business sells, who it sells to, how the brand sounds, and which "
     "3-6 content pillars its blog should own to attract those buyers through search. Be specific; never "
     "generic ('businesses of all sizes'). If something is not shown on the site, leave it empty rather than guess. "
-    "In `evidence`, note which page showed each key fact (e.g. 'Services page: lists office cleaning'). "
+    f"Write each content pillar as a short name, then what it covers in brackets, under {PILLAR_MAX_CHARS - 10} "
+    "characters. In `evidence`, note which page showed each key fact (e.g. 'Services page: lists office cleaning'), "
+    f"each note under {EVIDENCE_MAX_CHARS - 50} characters. "
     "Return JSON only."
 )
 
@@ -554,7 +577,7 @@ def build_profile(snap: SiteSnapshot, ask: Ask) -> SiteProfile:
                    + ("; retrying at 0.15" if temperature != 0.15 else ""), {"error": last_err}, level="warning")
             continue
         return SiteProfile(
-            site_name=_clean(p.site_name or snap.site_name, 100),
+            site_name=_clean(p.site_name or snap.site_name, 100, ellipsis=False),
             business_purpose=_clean(p.business_purpose, 400),
             offerings=[_clean(o, 100) for o in p.offerings if _clean(o, 100)][:8],
             target_audience=_clean(p.target_audience, 300),
@@ -563,9 +586,9 @@ def build_profile(snap: SiteSnapshot, ask: Ask) -> SiteProfile:
             niche=_clean(p.niche, 100),
             geography=_clean(p.geography, 100),
             conversion_goal=_clean(p.conversion_goal, 160),
-            content_pillars=[_clean(o, 80) for o in p.content_pillars if _clean(o, 80)][:6],
+            content_pillars=[_clean(o, PILLAR_MAX_CHARS) for o in p.content_pillars if _clean(o, PILLAR_MAX_CHARS)][:6],
             topics_to_avoid=[_clean(o, 100) for o in p.topics_to_avoid if _clean(o, 100)][:8],
-            evidence=[_clean(o, 200) for o in p.evidence if _clean(o, 200)][:8],
+            evidence=[_clean(o, EVIDENCE_MAX_CHARS) for o in p.evidence if _clean(o, EVIDENCE_MAX_CHARS)][:8],
         )
     raise RuntimeError(f"Could not build a site profile from the model's reply ({last_err or 'empty reply'})")
 
@@ -658,10 +681,11 @@ def keyword_placement(focus: str, secondary: list[str]) -> list[str]:
 
 
 def seo_plan(idea: TopicIdea, title: str, focus: str, secondary: list[str], site_url: str) -> dict:
-    meta_title = _cut_words(_clean(idea.meta_title, 200) or title, seo.TITLE_MAX_CHARS)
-    meta_desc = _cut_words(_clean(idea.meta_description, 400), seo.META_MAX_CHARS)
+    meta_title = _cut_words(_clean(idea.meta_title, 200, ellipsis=False) or title, seo.TITLE_MAX_CHARS)
+    meta_desc = _cut_words(_clean(idea.meta_description, 400, ellipsis=False), seo.META_MAX_CHARS)
     outline = [
-        {"h2": _clean(o.h2, 120), "h3": [_clean(h, 120) for h in o.h3 if _clean(h, 120)][:4]}
+        {"h2": _clean(o.h2, 120, ellipsis=False),
+         "h3": [_clean(h, 120, ellipsis=False) for h in o.h3 if _clean(h, 120)][:4]}
         for o in idea.outline if _clean(o.h2, 120)
     ][:8]
     notes = []
@@ -813,6 +837,8 @@ class TopicSink:
 
 def _profile_is_fresh(data: dict) -> bool:
     if not data.get("profile") or not data.get("profile_updated_at"):
+        return False
+    if data.get("profile_version", 1) < PROFILE_VERSION:   # built under older rules (e.g. cut-off pillars)
         return False
     try:
         at = datetime.fromisoformat(data["profile_updated_at"])
@@ -1019,8 +1045,8 @@ def _plan_topics(
                     _trace("skip", f"Not needed: {_clean(spare.title, 120)}",
                            {"reason": f"the {count} topic(s) asked for were already chosen", "focus keyword": spare.focus_keyword})
                 break
-            title = _cut_words(_clean(idea.title, 200), 120)
-            focus = _clean(idea.focus_keyword, 80).lower()
+            title = _cut_words(_clean(idea.title, 200, ellipsis=False), 120)
+            focus = _clean(idea.focus_keyword, 80, ellipsis=False).lower()
             if not title or not focus or not re.search(r"[A-Za-z0-9]", title):
                 skipped.append({"title": title or "(empty)", "reason": "missing title or focus keyword", "duplicate_of": ""})
                 _trace("skip", f"Idea dropped: {title or '(empty)'}", {"reason": "missing title or focus keyword"})
@@ -1047,7 +1073,7 @@ def _plan_topics(
                 continue
             secondary: list[str] = []
             for raw_kw in idea.secondary_keywords:
-                kw = _clean(raw_kw, 80).lower()
+                kw = _clean(raw_kw, 80, ellipsis=False).lower()
                 if kw and kw != focus and kw not in secondary:
                     secondary.append(kw)
             secondary = secondary[:6]
@@ -1063,7 +1089,7 @@ def _plan_topics(
                 focus_keyword=focus,
                 secondary_keywords=secondary,
                 search_intent=_clean(idea.search_intent, 200),
-                pillar=_clean(idea.pillar, 80),
+                pillar=_clean(idea.pillar, PILLAR_MAX_CHARS),
                 angle=_clean(idea.angle, 300),
                 business_relevance=relevance,
                 seo=seo_plan(idea, title, focus, secondary, publish_base),
