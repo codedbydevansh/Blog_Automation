@@ -36,6 +36,7 @@ import logging
 import os
 import re
 import secrets
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
@@ -49,6 +50,12 @@ import seo
 from site_crawler import SiteSnapshot, crawl_site, host_key, normalize_site_url
 
 logger = logging.getLogger("topic-planner")
+
+
+def _trace(section: str, title: str, detail=None, level: str = "info") -> None:
+    from run_trace import record
+
+    record(section, title, detail, level)
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _PLAN_ID_RE = re.compile(r"^tp_[a-f0-9]{10}$")
@@ -78,6 +85,7 @@ class SiteProfile(BaseModel):
     conversion_goal: str = Field(default="", description="What a reader should do next, e.g. 'book a free consultation'")
     content_pillars: list[str] = Field(default_factory=list, description="3-6 recurring themes the blog should own")
     topics_to_avoid: list[str] = Field(default_factory=list, description="Topics that would be off-brand or risky")
+    evidence: list[str] = Field(default_factory=list, description="Up to 8 short notes: which page showed which key fact")
 
 
 class OutlineItem(BaseModel):
@@ -99,10 +107,19 @@ class TopicIdea(BaseModel):
     outline: list[OutlineItem] = Field(default_factory=list, description="5-8 H2 sections with optional H3s")
     internal_link_ids: list[int] = Field(default_factory=list, description="Numbers of 2-5 site pages/posts from the list to link to")
     business_relevance: str = Field(default="", description="Why this topic helps this business, one sentence")
+    keyword_reason: str = Field(default="", description="Why this focus keyword, one sentence")
+    audience_reason: str = Field(default="", description="Why this audience and tone, one sentence")
+    outline_reason: str = Field(default="", description="Why this structure, one sentence")
+
+
+class ConsideredTopic(BaseModel):
+    title: str
+    reason: str = Field(default="", description="Why it was dropped, one sentence")
 
 
 class TopicIdeas(BaseModel):
     ideas: list[TopicIdea] = Field(default_factory=list)
+    rejected: list[ConsideredTopic] = Field(default_factory=list, description="2-4 topics considered and dropped")
 
 
 # ---------------------------------------------------------------------------
@@ -420,6 +437,7 @@ PROFILE_SYSTEM = (
     "From the pages, work out what the business sells, who it sells to, how the brand sounds, and which "
     "3-6 content pillars its blog should own to attract those buyers through search. Be specific; never "
     "generic ('businesses of all sizes'). If something is not shown on the site, leave it empty rather than guess. "
+    "In `evidence`, note which page showed each key fact (e.g. 'Services page: lists office cleaning'). "
     "Return JSON only."
 )
 
@@ -442,6 +460,8 @@ IDEAS_SYSTEM = (
     "secondary keywords in other H2/H3s;\n"
     "- internal_link_ids: 2-5 numbers from the SITE LINKS list whose topic the article will genuinely mention "
     "(service pages the reader may need, related posts). Never invent numbers.\n"
+    "- keyword_reason, audience_reason, outline_reason: one short sentence each on why you chose them.\n"
+    "In `rejected`, list 2-4 topics you considered and dropped, each with a one-sentence reason.\n"
     "Spread ideas across the content pillars and across intents (how-to, comparison, checklist, commercial). "
     "Never use em dashes. Return JSON only."
 )
@@ -518,6 +538,8 @@ def build_profile(snap: SiteSnapshot, ask: Ask) -> SiteProfile:
             p = SiteProfile.model_validate(data)
         except ValidationError as exc:
             last_err = str(exc)[:200]
+            _trace("step", f"Site profile reply was not usable at temperature {temperature}"
+                   + ("; retrying at 0.15" if temperature != 0.15 else ""), {"error": last_err}, level="warning")
             continue
         return SiteProfile(
             site_name=_clean(p.site_name or snap.site_name, 100),
@@ -531,6 +553,7 @@ def build_profile(snap: SiteSnapshot, ask: Ask) -> SiteProfile:
             conversion_goal=_clean(p.conversion_goal, 160),
             content_pillars=[_clean(o, 80) for o in p.content_pillars if _clean(o, 80)][:6],
             topics_to_avoid=[_clean(o, 100) for o in p.topics_to_avoid if _clean(o, 100)][:8],
+            evidence=[_clean(o, 200) for o in p.evidence if _clean(o, 200)][:8],
         )
     raise RuntimeError(f"Could not build a site profile from the model's reply ({last_err or 'empty reply'})")
 
@@ -547,6 +570,16 @@ def ask_ideas(profile: SiteProfile, taken: list[str], targets: list[dict], n: in
             out.append(TopicIdea.model_validate(item))
         except ValidationError as exc:
             logger.info("Skipping malformed topic idea: %s", str(exc)[:160])
+            title = item.get("title", "") if isinstance(item, dict) else ""
+            _trace("skip", f"Idea not usable: {_clean(title, 120) or '(no title)'}",
+                   {"reason": "the model's idea was missing required fields", "error": str(exc)[:200]})
+    for r in data.get("rejected") or []:
+        try:
+            c = ConsideredTopic.model_validate(r)
+        except ValidationError:
+            continue
+        _trace("skip", f"Considered by the model, not proposed: {_clean(c.title, 120)}",
+               {"reason": _clean(c.reason, 300) or "(no reason given)"})
     return out
 
 
@@ -602,6 +635,15 @@ def _relevance(a: frozenset, title: str) -> int:
     return len(a & terms(title))
 
 
+def _link_reason(link: dict, idea: TopicIdea, prompt_targets: list[dict], title: str, focus: str, secondary: list[str]) -> str:
+    """"<title> (<url>): why", for the decision log."""
+    picked = {prompt_targets[i - 1]["url"] for i in idea.internal_link_ids if 1 <= i <= len(prompt_targets)}
+    shared = sorted(terms(" ".join([title, focus, *secondary])) & terms(link["title"]))
+    why = "picked by the model" if link["url"] in picked else "added by keyword match"
+    why += f"; shared words: {', '.join(shared)}" if shared else "; no shared words (a key page)"
+    return f"{link['title']} ({link['url']}): {why}"
+
+
 def plan_links(
     idea: TopicIdea, title: str, focus: str, secondary: list[str], targets: list[dict],
     prompt_targets: list[dict], publish_host: str = "",
@@ -625,6 +667,11 @@ def plan_links(
             # The model's pick must be at least loosely related, or a key service page.
             if t["kind"] == "page" or _relevance(want, t["title"]) > 0:
                 (chosen if on_publish_site(t) else business).setdefault(t["url"], t)
+            else:
+                _trace("skip", f"Link not used in \"{title}\": {t['title']}",
+                       {"url": t["url"], "reason": "the model picked it, but it shares no words with the article's title or keywords"})
+        else:
+            _trace("skip", f"Link not used in \"{title}\": #{i}", {"reason": "the model gave a link number that is not on the list"})
     scored = sorted(((_relevance(want, t["title"]), t) for t in targets), key=lambda x: -x[0])
     for score, t in scored:
         if score <= 0:
@@ -664,6 +711,7 @@ class PlanResult:
     crawl_notes: list[str] = field(default_factory=list)
     publish_site: str = ""        # set when it differs from the researched site
     published_posts: int = 0
+    log_path: str = ""            # this run's decision log (run_trace), Markdown
 
 
 class TopicSink:
@@ -702,7 +750,68 @@ def plans_in_last_day(registry: TopicRegistry, host: str) -> int:
     return n
 
 
-def plan_topics(
+def plan_topics(url: str, count: int = 5, **kwargs) -> PlanResult:
+    """Plan `count` new, non-repeating articles for the site and (unless dry_run) queue them.
+
+    Every run writes a decision log (run_trace): what was read, decided and skipped, and
+    each step with its time. Its path is on the result as log_path, and is logged.
+    See _plan_topics for the arguments.
+    """
+    from llm_client import usage_snapshot
+    from run_trace import RunTrace
+
+    try:
+        label = normalize_site_url(url)
+    except Exception:  # noqa: BLE001 - _plan_topics reports the bad URL
+        label = str(url)
+    ask = kwargs.pop("ask", None) or default_ask()
+
+    def traced_ask(system: str, user: str, schema: dict, opts: dict) -> str | None:
+        purpose = "site profile" if "auditing a company's website" in system else "topic ideas"
+        before, started = usage_snapshot(), time.monotonic()
+        try:
+            raw = ask(system, user, schema, opts)
+        except Exception as exc:
+            _trace("step", f"LLM call for {purpose} failed: {str(exc)[:200]}", level="error")
+            raise
+        after = usage_snapshot()
+        _trace("step", f"LLM call for {purpose}: {'reply received' if raw else 'empty reply'}", {
+            "seconds": round(time.monotonic() - started, 1),
+            "model(s)": [m for m in after["models"] if m not in before["models"]] or after["models"][-1:],
+            "tokens in/out": f"{after['prompt_tokens'] - before['prompt_tokens']}/{after['completion_tokens'] - before['completion_tokens']}",
+            "cost (USD)": round(after["cost_usd"] - before["cost_usd"], 5),
+            "temperature": opts.get("temperature"),
+            "reply characters": len(raw or ""),
+        }, level="info" if raw else "warning")
+        return raw
+
+    trace = RunTrace(label)
+    usage_before = usage_snapshot()
+    try:
+        with trace:
+            trace.add("step", "Settings", {
+                "topics wanted": count, "dry run": bool(kwargs.get("dry_run")),
+                "refresh profile": bool(kwargs.get("refresh_profile")),
+                "publishing site": kwargs.get("publish_url") or "(same as the researched site)",
+                "page budget (CRAWL_MAX_PAGES)": os.environ.get("CRAWL_MAX_PAGES", "12"),
+            })
+            result = _plan_topics(url, count, ask=traced_ask, **kwargs)
+            usage = usage_snapshot()
+            trace.summary.update({
+                "Topics planned": f"{len(result.plans)} of {max(1, min(int(count), MAX_BATCH))}",
+                "Ideas dropped (repeats, off-limits, incomplete)": len(result.skipped),
+                "Sheet rows queued": ", ".join(map(str, result.queued_rows)) or "none",
+                "LLM calls / cost": f"{usage['calls'] - usage_before['calls']} / "
+                                    f"${usage['cost_usd'] - usage_before['cost_usd']:.4f}",
+            })
+            trace.status = "FINISHED" if len(result.plans) >= max(1, min(int(count), MAX_BATCH)) else "PARTIAL"
+    finally:
+        logger.info("Decision log for %s: %s", label, trace.md_path)
+    result.log_path = str(trace.md_path)
+    return result
+
+
+def _plan_topics(
     url: str,
     count: int = 5,
     *,
@@ -715,7 +824,7 @@ def plan_topics(
     max_rounds: int = 3,
     publish_url: str = "",
 ) -> PlanResult:
-    """Plan `count` new, non-repeating articles for the site and (unless dry_run) queue them.
+    """The planning run itself (plan_topics wraps it in a decision log).
 
     url: the site to research (its business, audience, tone and existing posts).
     publish_url: the WordPress site the articles are published on, when that is a
@@ -739,10 +848,22 @@ def plan_topics(
     if fresh:
         profile = SiteProfile.model_validate(reg["profile"])
         logger.info("Using the saved site profile for %s (from %s)", host, reg.get("profile_updated_at"))
+        _trace("step", "Key pages were not re-read: the saved site profile is recent", {
+            "profile saved at": reg.get("profile_updated_at"),
+            "max age (TOPIC_PLANNER_PROFILE_DAYS)": _env_int("TOPIC_PLANNER_PROFILE_DAYS", 14, 0, 365),
+            "to rebuild it": "run with --refresh-profile"})
     else:
         profile = build_profile(snap, ask)
         if not dry_run:
             registry.save_profile(host, profile)
+    _trace("read", f"Site profile: what {profile.site_name or host} is" + (" (saved earlier)" if fresh else " (built in this run)"), {
+        "business": profile.business_purpose, "services / products": profile.offerings,
+        "target audience": profile.target_audience, "audience segments": profile.audience_segments,
+        "brand tone": profile.brand_tone, "niche": profile.niche, "market": profile.geography,
+        "reader's next step": profile.conversion_goal, "content pillars": profile.content_pillars,
+        "topics to avoid": profile.topics_to_avoid, "evidence (from the model)": profile.evidence,
+        "pages it was built from": [p.url for p in snap.pages] if not fresh else "(earlier run)",
+    })
 
     # The publishing site's own posts: a topic it already covers is never planned
     # again, and its posts are the internal-link targets. A failed crawl stops the
@@ -767,6 +888,12 @@ def plan_topics(
         except Exception as exc:  # noqa: BLE001 - the local registry and crawl still guard against repeats
             logger.warning("Could not read our own topic records from the sheet: %s", exc)
     logger.info("De-duplicating against %d known topic(s)", len(index.known))
+    by_source: dict[str, int] = {}
+    for k in index.known:
+        by_source[k.source] = by_source.get(k.source, 0) + 1
+    _trace("read", f"Topics already covered or planned: {len(index.known)}", {
+        "by source": by_source,
+        "rule": "a new idea is dropped when its title or focus keyword repeats one of these"})
 
     if separate:
         # Internal links: the publishing site. The researched business's pages are offered too,
@@ -794,22 +921,31 @@ def plan_topics(
         ask_n = min(MAX_BATCH, need * 2)
         ideas = ask_ideas(profile, index.titles(MAX_TITLES_IN_PROMPT), prompt_targets, ask_n, rejected_titles, ask)
         logger.info("Round %d: %d idea(s) proposed, %d still needed", round_no, len(ideas), need)
-        for idea in ideas:
+        _trace("step", f"Round {round_no}: asked for {ask_n} idea(s) (twice the {need} still needed, to allow for repeats); got {len(ideas)}")
+        for n_idea, idea in enumerate(ideas):
             if len(accepted) >= count:
+                for spare in ideas[n_idea:]:
+                    _trace("skip", f"Not needed: {_clean(spare.title, 120)}",
+                           {"reason": f"the {count} topic(s) asked for were already chosen", "focus keyword": spare.focus_keyword})
                 break
             title = _cut_words(_clean(idea.title, 200), 120)
             focus = _clean(idea.focus_keyword, 80).lower()
             if not title or not focus or not re.search(r"[A-Za-z0-9]", title):
                 skipped.append({"title": title or "(empty)", "reason": "missing title or focus keyword", "duplicate_of": ""})
+                _trace("skip", f"Idea dropped: {title or '(empty)'}", {"reason": "missing title or focus keyword"})
                 continue
-            if any(terms(a) and terms(a) <= terms(title + " " + focus) for a in profile.topics_to_avoid):
+            avoid = [a for a in profile.topics_to_avoid if terms(a) and terms(a) <= terms(title + " " + focus)]
+            if avoid:
                 skipped.append({"title": title, "reason": "matches a topic to avoid", "duplicate_of": ""})
+                _trace("skip", f"Idea dropped: {title}", {"reason": f"matches a topic to avoid: {avoid[0]}", "focus keyword": focus})
                 continue
             dup = index.find(title, focus)
             if dup:
                 known, reason = dup
                 skipped.append({"title": title, "reason": reason, "duplicate_of": known.label})
                 rejected_titles.append(title)
+                _trace("skip", f"Idea dropped: {title}", {
+                    "reason": f"repeats an existing topic ({reason})", "repeats": known.label, "focus keyword": focus})
                 continue
             secondary: list[str] = []
             for raw_kw in idea.secondary_keywords:
@@ -843,6 +979,23 @@ def plan_topics(
             )
             accepted.append(plan)
             index.add(KnownTopic(title, focus, "batch", plan.plan_id))
+            _trace("decide", f"Topic {len(accepted)}: {title}", {
+                "plan id": plan.plan_id,
+                "why this topic": plan.business_relevance or "(no reason given)",
+                "angle": plan.angle, "search intent": plan.search_intent, "content pillar": plan.pillar,
+                "focus keyword": focus, "why this keyword": _clean(idea.keyword_reason, 300) or "(no reason given)",
+                "secondary keywords": secondary,
+                "audience": plan.audience, "tone": plan.tone,
+                "why this audience and tone": _clean(idea.audience_reason, 300) or "(no reason given)",
+                "outline (H2 > H3)": [o["h2"] + (" > " + "; ".join(o["h3"]) if o.get("h3") else "")
+                                      for o in plan.seo.get("outline") or []],
+                "why this structure": _clean(idea.outline_reason, 300) or "(no reason given)",
+                "meta title": plan.seo.get("meta_title"), "meta description": plan.seo.get("meta_description"),
+                "slug": plan.seo.get("slug"),
+                "internal links": [_link_reason(lk, idea, prompt_targets, title, focus, secondary) for lk in links] or "none",
+                "business pages it may cite": [f"{lk['title']} ({lk['url']})" for lk in business_links] or "none",
+                "SEO notes": plan.seo.get("notes") or [],
+            })
 
     # Sibling articles: each links to the related ones once they are published
     # (the pipeline's related-post lookup finds them by then).
@@ -856,6 +1009,8 @@ def plan_topics(
 
     if len(accepted) < count:
         logger.warning("Planned %d of %d topic(s) for %s; the rest repeated existing content", len(accepted), count, host)
+    if dry_run:
+        _trace("step", "Dry run: nothing was written to the sheet or the topic registry")
 
     result = PlanResult(
         base, profile, accepted, skipped, len(snap.posts), crawl_notes=list(snap.notes),
@@ -867,10 +1022,13 @@ def plan_topics(
     # Registry first: if the sheet write fails, the topics still count as taken
     # and are never proposed again.
     registry.add_plans(host, accepted)
+    _trace("step", f"Saved {len(accepted)} plan(s) to the local topic registry", {"folder": os.environ.get("TOPIC_PLAN_DIR", "").strip() or "logs/topic_plans"})
     rows = sink.queue_rows(accepted)
     for p, row in zip(accepted, rows, strict=False):  # a partial sheet write returns fewer rows
         p.sheet_row = row
     result.queued_rows = rows
+    _trace("step", f"Queued {len(rows)} of {len(accepted)} topic(s) in the sheet", {"rows": rows},
+           level="info" if len(rows) == len(accepted) else "warning")
     if rows:
         data = registry.load(host)
         by_id = {p.plan_id: p for p in accepted}

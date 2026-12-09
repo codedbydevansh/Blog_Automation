@@ -697,6 +697,8 @@ def _print_plan(result, dry_run: bool) -> None:
         print(f"\n{len(result.skipped)} idea(s) skipped:")
         for s in result.skipped:
             print(f"  - {s['title']}: {s['reason']}" + (f" ({s['duplicate_of']})" if s["duplicate_of"] else ""))
+    if result.log_path:
+        print(f"\nDecision log (what it read, decided and skipped): {result.log_path}")
 
 
 def _max_requests_per_run() -> int:

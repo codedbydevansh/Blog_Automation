@@ -48,6 +48,17 @@ from reliability import env_flag
 
 logger = logging.getLogger("site-crawler")
 
+
+def _trace(section: str, title: str, detail=None, level: str = "info") -> None:
+    from run_trace import record
+
+    record(section, title, detail, level)
+
+
+def _page_detail(p: PageSummary) -> dict:
+    return {"url": p.url, "title": p.title, "h1": p.h1, "meta_description": p.description,
+            "headings": p.headings[:8], "text_start": p.text[:300]}
+
 USER_AGENT = "ContentAgent/1.0 (site topic planner)"
 MAX_BYTES = 2_000_000
 TIMEOUT = (10, 20)
@@ -69,6 +80,8 @@ _SKIP_WORDS = {
     "login", "signin", "sign-in", "register", "cart", "checkout", "account", "wp-admin", "wp-login",
     "privacy", "privacy-policy", "terms", "cookie", "cookies", "legal", "disclaimer", "sitemap",
     "feed", "tag", "author", "category", "page", "search", "careers", "jobs", "contact", "contact-us",
+    "refund-policy", "refunds", "refund", "cancellation-policy", "shipping-policy", "returns", "terms-and-conditions",
+    "terms-of-service", "cdn-cgi",
 }
 _BLOG_DIRS = {"blog", "blogs", "news", "articles", "insights", "resources", "posts", "journal", "learn", "guides"}
 _ASSET_EXT = re.compile(r"\.(?:jpe?g|png|gif|webp|svg|ico|pdf|zip|mp4|mp3|css|js|xml|json|txt|woff2?|ttf)$", re.IGNORECASE)
@@ -406,14 +419,20 @@ class Crawler:
     def _allowed(self, url: str) -> bool:
         return self.robots is None or self.robots.can_fetch(USER_AGENT, url)
 
-    def _get(self, url: str, *, count: bool = True) -> Response | None:
+    def _get(self, url: str, *, count: bool = True, probe: bool = False) -> Response | None:
         if not self._allowed(url):
             logger.info("robots.txt disallows %s; skipped", url)
+            _trace("skip", f"Not fetched: {url}", {"reason": "robots.txt disallows it"})
             return None
         if count:
             self.fetched += 1
         resp = self.fetch(url)
         if resp is None or resp.status >= 400:
+            status = resp.status if resp is not None else "no response"
+            if probe:   # a guessed URL: not finding it is normal
+                _trace("step", f"Not found (checked in case it exists): {url}", {"status": status})
+            else:
+                _trace("step", f"Fetch failed: {url}", {"status": status}, level="warning")
             return None
         return resp
 
@@ -423,8 +442,20 @@ class Crawler:
         if resp is not None and resp.status < 400 and "<html" not in resp.text[:500].lower():
             rp.parse(resp.text.splitlines())
             self.robots = rp
-            return [line.split(":", 1)[1].strip() for line in resp.text.splitlines()
-                    if line.lower().startswith("sitemap:")]
+            declared = [line.split(":", 1)[1].strip() for line in resp.text.splitlines()
+                        if line.lower().startswith("sitemap:")]
+            rules = list(dict.fromkeys(line.split(":", 1)[1].strip() for line in resp.text.splitlines()
+                                       if line.lower().startswith("disallow:") and line.split(":", 1)[1].strip()))
+            ours = [r for r in rules if not rp.can_fetch(USER_AGENT, base + r.replace("*", "x"))]
+            _trace("read", f"robots.txt of {base}", {
+                "paths closed to this crawler": ours[:20] or "none",
+                "paths closed to other bots only": [r for r in rules if r not in ours][:20] or "none",
+                "sitemaps declared": declared})
+            return declared
+        if resp is None:
+            _trace("step", f"robots.txt of {base} could not be loaded; treating every path as allowed", level="warning")
+        else:
+            _trace("step", f"No robots.txt at {base} (status {resp.status}); every path is allowed")
         rp.parse([])
         self.robots = rp
         return []
@@ -498,6 +529,8 @@ class Crawler:
         snap.site_name = " ".join(unescape(hp.site_name).split())[:100] or _clean_title(home_page.title, "")[:100]
         snap.language = hp.language
         snap.pages.append(home_page)
+        _trace("read", f"Home page: {home.url}", {"site name": snap.site_name, "language": snap.language,
+                                                  **_page_detail(home_page)})
 
         # -- existing posts ----------------------------------------------------
         posts: dict[str, str] = {}
@@ -548,7 +581,7 @@ class Crawler:
         # A blog index whose posts are not in a sitemap or the REST API.
         if not posts:
             for d in ("blog", "news", "articles", "insights"):
-                idx = self._get(f"{base}/{d}/")
+                idx = self._get(f"{base}/{d}/", probe=True)
                 if idx is None or not _same_site(idx.url, host):
                     continue
                 _, ip = parse_page(idx.url, idx.text, kind="blog_index")
@@ -563,6 +596,13 @@ class Crawler:
         snap.posts = [{"title": t, "url": u} for u, t in posts.items() if t][:MAX_POSTS]
         if not snap.posts:
             snap.notes.append("No existing blog posts were found (no WordPress REST API, sitemap or blog index).")
+            _trace("read", f"Existing posts on {host}: none found",
+                   {"looked in": "WordPress REST API, sitemaps, home page links, /blog/ /news/ /articles/ /insights/"},
+                   level="warning")
+        else:
+            _trace("read", f"Existing posts on {host}: {len(snap.posts)}", {
+                "found via": snap.sources or ["home page links"],
+                "titles (first 40)": [p["title"] for p in snap.posts[:40]]})
 
         # -- key pages -----------------------------------------------------------
         if deep:
@@ -570,15 +610,31 @@ class Crawler:
                 ((s, u) for u, s in candidates.items() if s > 0 and not any(w in _SKIP_WORDS for w in _path_words(u)[:1])),
                 key=lambda x: (-x[0], len(x[1])),
             )
-            for _, page_url in ranked:
+            left_out = [u for u in candidates if u not in {r[1] for r in ranked}]
+            if left_out:
+                _trace("skip", f"{len(left_out)} linked page(s) not treated as business pages", {
+                    "reason": "login, cart, legal, contact, archive or similar pages, or no business words in the URL or link text",
+                    "pages (first 30)": left_out[:30]})
+            for n, (score, page_url) in enumerate(ranked):
                 if self.fetched >= self.max_pages:
+                    _trace("skip", f"{len(ranked) - n} more candidate page(s) not fetched",
+                           {"reason": f"page budget reached (CRAWL_MAX_PAGES={self.max_pages})",
+                            "pages": [u for _, u in ranked[n:n + 20]]})
                     break
                 resp = self._get(page_url)
-                if resp is None or not _same_site(resp.url, host) or "html" not in resp.content_type.lower():
+                if resp is None:
+                    continue
+                if not _same_site(resp.url, host) or "html" not in resp.content_type.lower():
+                    _trace("skip", f"Not used: {page_url}", {"reason": "redirects to another site" if not _same_site(resp.url, host)
+                                                             else f"not an HTML page ({resp.content_type})"})
                     continue
                 summary, _ = parse_page(resp.url, resp.text)
                 if summary.text or summary.title:
                     snap.pages.append(summary)
+                    _trace("read", f"Key page: {resp.url}", {"why fetched": f"looks like a business page (score {score})",
+                                                            **_page_detail(summary)})
+                else:
+                    _trace("skip", f"Not used: {page_url}", {"reason": "page has no title or text"})
 
         # -- internal-link targets: key pages first, then posts -------------------
         targets: dict[str, dict] = {}

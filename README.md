@@ -357,6 +357,7 @@ How the providers behave:
 | `TOPIC_PLAN_DIR` | `logs/topic_plans` | Local registry of site profiles and plans (also mirrored to `Topic_Plans`) |
 | `GOOGLE_TOPIC_PLAN_WORKSHEET_NAME` | `Topic_Plans` | |
 | `CRAWL_MAX_PAGES` | `12` | Pages fetched per crawl (3-60) |
+| `SITE_RUN_LOG_DIR` | `logs/site_runs` | Decision logs of website research runs, one pair of files per run |
 | `PLANNER_ALLOW_PRIVATE_HOSTS` | `false` | Allow crawling hosts on private/loopback addresses (local testing only) |
  
 </details>
@@ -473,6 +474,15 @@ python src/runner.py --mode interval --interval-minutes 30 --run-on-start
 | `--then-run` | With `--plan-topics`: process the queued rows right away | — |
 
 **No titles to type: plan from the website.** Add the site once (`python src/runner.py --add-site https://client.com`, or type it into the `Sites` tab), then `python src/runner.py --plan-topics --count 5 --dry-run` shows what it would queue; drop `--dry-run` to add the rows. Every scheduled run keeps each site's queue full, each site's plans go to its own `Topic_Plans - <host>` tab, and WordPress only publishes. See [docs/topic-planner.md](docs/topic-planner.md).
+
+**Decision log for every website run.** Each planning run writes `logs/site_runs/<host>/<UTC time>_<run id>.md` and a `.jsonl` copy with one JSON object per event. That includes runs started by hand, runs before a scheduled batch, and dry runs. The path is printed at the end of `--plan-topics` and written to `logs/agent.log`. The report has four sections:
+
+1. **What it read**: robots.txt, the home page and each key page (title, H1, headings, opening text), existing posts and where they were found, the site profile (business, services, audience, tone, pillars) with the model's evidence, and the topics already covered.
+2. **What it decided**: each topic with its reason, angle, intent and pillar. It also gives the focus keyword, audience and tone, and outline, each with a reason, plus the meta tags and each internal link with why it was chosen.
+3. **What it skipped**: pages it didn't fetch or use, ideas dropped as repeats or off-limits, topics the model considered and dropped, spare ideas, and links it refused.
+4. **Steps**: every step with a timestamp, including LLM calls (model, tokens, cost, time), retries, fallbacks, warnings and errors.
+
+The `.jsonl` file is written as the run goes, so a run that fails still leaves its log. A sample from poshworkplace.com is in [docs/samples/site-run-poshworkplace.com.md](docs/samples/site-run-poshworkplace.com.md).
 
 **Retrying a failed request** (same row, same Request ID, nothing new in the sheet). Pick one:
 
