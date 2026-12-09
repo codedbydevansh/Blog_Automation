@@ -664,8 +664,12 @@ class Crawler:
 
         snap.posts = [{"title": t, "url": u} for u, t in posts.items() if t][:MAX_POSTS]
         if not snap.posts:
-            looked = ("home page links only (robots.txt could not be read)" if self.limited
-                      else "WordPress REST API, sitemaps, home page links, /blog/ /news/ /articles/ /insights/")
+            if self.limited:
+                looked = "home page links only (robots.txt could not be read)"
+            elif sitemap:   # the blog index URLs were not guessed (see above)
+                looked = "WordPress REST API, sitemaps, home page links"
+            else:
+                looked = "WordPress REST API, sitemaps, home page links, /blog/ /news/ /articles/ /insights/"
             snap.notes.append(f"No existing blog posts were found (looked in: {looked}).")
             _trace("read", f"Existing posts on {host}: none found", {"looked in": looked}, level="warning")
         else:

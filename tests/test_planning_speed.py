@@ -181,3 +181,20 @@ def test_blog_index_is_not_guessed_when_the_sitemap_lists_pages_only():
     snap = sc.Crawler(fetch=fetch).crawl(site)
     assert snap.posts == []
     assert not any(url.endswith(("/blog/", "/news/", "/articles/", "/insights/")) for url in log)
+    # The note says where it really looked: not the blog index URLs it skipped.
+    assert "No existing blog posts were found (looked in: WordPress REST API, sitemaps, home page links)." in snap.notes
+
+
+def test_no_posts_note_lists_the_blog_index_urls_when_they_were_tried():
+    site = "https://no-sitemap.example"
+    home = "<html><head><title>No sitemap</title></head><body><nav><a href='/about'>About</a></nav></body></html>"
+
+    def fetch(url):
+        if url == f"{site}/robots.txt":
+            return sc.Response(url, 200, "text/plain", "User-agent: *\n")
+        if url == f"{site}/":
+            return sc.Response(url, 200, "text/html", home)
+        return sc.Response(url, 404, "text/html", "")
+
+    snap = sc.Crawler(fetch=fetch).crawl(site)
+    assert any("/blog/ /news/ /articles/ /insights/" in n for n in snap.notes)
