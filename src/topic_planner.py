@@ -112,6 +112,15 @@ class TopicIdea(BaseModel):
     outline_reason: str = Field(default="", description="Why this structure, one sentence")
 
 
+class IdeaRelevance(BaseModel):
+    n: int = Field(..., description="The idea's number in the list")
+    business_relevance: str = Field(default="", description="How this article helps this business, one sentence; empty if it does not")
+
+
+class IdeaRelevances(BaseModel):
+    items: list[IdeaRelevance] = Field(default_factory=list)
+
+
 class ConsideredTopic(BaseModel):
     title: str
     reason: str = Field(default="", description="Why it was dropped, one sentence")
@@ -460,6 +469,9 @@ IDEAS_SYSTEM = (
     "secondary keywords in other H2/H3s;\n"
     "- internal_link_ids: 2-5 numbers from the SITE LINKS list whose topic the article will genuinely mention "
     "(service pages the reader may need, related posts). Never invent numbers.\n"
+    "- business_relevance (required, never empty): one sentence on how this article brings the business "
+    "qualified readers: name the offering from the site profile it leads to, or the reader's next step. "
+    "An idea you cannot tie to the business is not worth proposing;\n"
     "- keyword_reason, audience_reason, outline_reason: one short sentence each on why you chose them.\n"
     "In `rejected`, list 2-4 topics you considered and dropped, each with a one-sentence reason.\n"
     "Spread ideas across the content pillars and across intents (how-to, comparison, checklist, commercial). "
@@ -558,6 +570,37 @@ def build_profile(snap: SiteSnapshot, ask: Ask) -> SiteProfile:
     raise RuntimeError(f"Could not build a site profile from the model's reply ({last_err or 'empty reply'})")
 
 
+RELEVANCE_SYSTEM = (
+    "You are an SEO content strategist checking planned blog articles against one business.\n"
+    f"{_DATA_RULE}\n"
+    "For each numbered idea, write business_relevance: one sentence on how the article brings this business "
+    "qualified readers. Name the offering it leads to or the reader's next step. If an idea has no real link to "
+    "the business, return an empty string for it rather than inventing one. Return JSON only: "
+    '{"items": [{"n": 1, "business_relevance": "..."}]}. Never use em dashes.'
+)
+
+
+def ask_relevance(profile: SiteProfile, ideas: list[TopicIdea], ask: Ask) -> dict[int, str]:
+    """{index in `ideas`: business_relevance} for ideas the first reply left it out of. One call."""
+    business = {k: getattr(profile, k) for k in (
+        "site_name", "business_purpose", "offerings", "target_audience", "conversion_goal")}
+    listed = "\n".join(f"{i}. {_clean(t.title, 120)} (focus keyword: {_clean(t.focus_keyword, 80)}; "
+                       f"audience: {_clean(t.audience, 120)})" for i, t in enumerate(ideas, 1))
+    user = ("BUSINESS\n<site_content>\n" + json.dumps(business, ensure_ascii=False, indent=1) + "\n</site_content>\n\n"
+            "IDEAS\n<site_content>\n" + listed + "\n</site_content>")
+    data = _parse_json(ask(RELEVANCE_SYSTEM, user, IdeaRelevances.model_json_schema(), {"temperature": 0.3, "num_predict": 1024}))
+    out: dict[int, str] = {}
+    for item in data.get("items") or []:
+        try:
+            r = IdeaRelevance.model_validate(item)
+        except ValidationError:
+            continue
+        text = _clean(r.business_relevance, 300)
+        if 1 <= r.n <= len(ideas) and text:
+            out[r.n - 1] = text
+    return out
+
+
 def ask_ideas(profile: SiteProfile, taken: list[str], targets: list[dict], n: int, rejected: list[str], ask: Ask) -> list[TopicIdea]:
     raw = ask(IDEAS_SYSTEM, _ideas_user(profile, taken, targets, n, rejected), TopicIdeas.model_json_schema(),
               {"temperature": 0.7})
@@ -580,6 +623,20 @@ def ask_ideas(profile: SiteProfile, taken: list[str], targets: list[dict], n: in
             continue
         _trace("skip", f"Considered by the model, not proposed: {_clean(c.title, 120)}",
                {"reason": _clean(c.reason, 300) or "(no reason given)"})
+
+    # business_relevance is optional in the schema, so a model may leave it out. Ask once
+    # more for those ideas only; an idea still without one is dropped later as weak.
+    missing = [i for i in out if not _clean(i.business_relevance, 300)]
+    if missing:
+        _trace("step", f"{len(missing)} idea(s) came back without business_relevance; asking once more for those", {
+            "ideas": [_clean(i.title, 120) for i in missing],
+            "cause": "the field was absent or empty in the model's reply (when present, parsing keeps it)"},
+            level="warning")
+        filled = ask_relevance(profile, missing, ask)
+        for k, idea in enumerate(missing):
+            if k in filled:
+                idea.business_relevance = filled[k]
+        _trace("step", f"business_relevance filled in for {len(filled)} of {len(missing)} idea(s)")
     return out
 
 
@@ -981,6 +1038,13 @@ def _plan_topics(
                 _trace("skip", f"Idea dropped: {title}", {
                     "reason": f"repeats an existing topic ({reason})", "repeats": known.label, "focus keyword": focus})
                 continue
+            relevance = _clean(idea.business_relevance, 300)
+            if not relevance:
+                skipped.append({"title": title, "reason": "no stated link to the business", "duplicate_of": ""})
+                _trace("skip", f"Idea dropped: {title}", {
+                    "reason": "weak idea: the model gave no reason it helps the business, even when asked again",
+                    "focus keyword": focus})
+                continue
             secondary: list[str] = []
             for raw_kw in idea.secondary_keywords:
                 kw = _clean(raw_kw, 80).lower()
@@ -1001,7 +1065,7 @@ def _plan_topics(
                 search_intent=_clean(idea.search_intent, 200),
                 pillar=_clean(idea.pillar, 80),
                 angle=_clean(idea.angle, 300),
-                business_relevance=_clean(idea.business_relevance, 300),
+                business_relevance=relevance,
                 seo=seo_plan(idea, title, focus, secondary, publish_base),
                 internal_links=links,
                 inbound_links=inbound,

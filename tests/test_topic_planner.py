@@ -628,3 +628,70 @@ def test_unreadable_robots_on_the_research_site_still_plans(tmp_path):
                             sink=MemorySink(), registry=tp.TopicRegistry(tmp_path), crawl=crawl,
                             max_rounds=1, publish_url=PUB, dry_run=True)
     assert [p.title for p in result.plans] == ["CRM Setup Checklist for Small Sales Teams"]
+
+
+# ---------------------------------------------------------------------------
+# business_relevance ("why this topic") is never saved empty (issue #19)
+# ---------------------------------------------------------------------------
+class RelevanceLLM(FakeLLM):
+    """FakeLLM that also answers the follow-up business_relevance call from `relevance`."""
+
+    def __init__(self, rounds, relevance=None):
+        super().__init__(rounds)
+        self.relevance = relevance
+        self.relevance_calls = []
+
+    def __call__(self, system, user, schema, opts):
+        if system == tp.RELEVANCE_SYSTEM:
+            self.relevance_calls.append(user)
+            return json.dumps(self.relevance) if self.relevance is not None else None
+        return super().__call__(system, user, schema, opts)
+
+
+def _no_relevance(title, kw):
+    item = idea(title, kw)
+    del item["business_relevance"]
+    return item
+
+
+def _plan(tmp_path, llm, count=2):
+    return tp.plan_topics(SITE, count, ask=llm, sink=MemorySink(), registry=tp.TopicRegistry(tmp_path),
+                          crawl=crawl_fn, max_rounds=1, dry_run=True)
+
+
+def test_ideas_prompt_asks_for_business_relevance():
+    assert "business_relevance (required, never empty)" in tp.IDEAS_SYSTEM
+
+
+def test_business_relevance_from_the_reply_is_kept_without_a_follow_up(tmp_path):
+    llm = RelevanceLLM([[idea("CRM Setup Checklist for Small Sales Teams", "crm setup checklist")]])
+    result = _plan(tmp_path, llm, count=1)
+    assert result.plans[0].business_relevance == "Brings in buyers"
+    assert llm.relevance_calls == []
+
+
+def test_missing_business_relevance_is_asked_for_once(tmp_path):
+    llm = RelevanceLLM(
+        [[_no_relevance("CRM Setup Checklist for Small Sales Teams", "crm setup checklist"),
+          idea("Lead Scoring Basics for Small Teams", "lead scoring basics")]],
+        relevance={"items": [{"n": 1, "business_relevance": "Teams setting up a CRM need Acme's setup service."}]})
+    result = _plan(tmp_path, llm)
+    assert len(llm.relevance_calls) == 1
+    assert "CRM Setup Checklist" in llm.relevance_calls[0] and "Lead Scoring" not in llm.relevance_calls[0]
+    why = {p.title: p.business_relevance for p in result.plans}
+    assert why["CRM Setup Checklist for Small Sales Teams"] == "Teams setting up a CRM need Acme's setup service."
+    assert why["Lead Scoring Basics for Small Teams"] == "Brings in buyers"
+
+
+@pytest.mark.parametrize("follow_up", [{"items": [{"n": 1, "business_relevance": ""}]}, None, {"items": [{"n": 9, "business_relevance": "x"}]}])
+def test_idea_still_without_business_relevance_is_dropped_as_weak(tmp_path, follow_up):
+    llm = RelevanceLLM(
+        [[_no_relevance("CRM Setup Checklist for Small Sales Teams", "crm setup checklist"),
+          idea("Lead Scoring Basics for Small Teams", "lead scoring basics")]],
+        relevance=follow_up)
+    result = _plan(tmp_path, llm)
+    assert len(llm.relevance_calls) == 1
+    assert [p.title for p in result.plans] == ["Lead Scoring Basics for Small Teams"]
+    assert {"title": "CRM Setup Checklist for Small Sales Teams", "reason": "no stated link to the business",
+            "duplicate_of": ""} in result.skipped
+    assert all(p.business_relevance for p in result.plans)
