@@ -1164,25 +1164,34 @@ class SheetsTopicSink(TopicSink):
     """The real sink: main worksheet rows + one topic-plan worksheet per researched website
     ("Topic_Plans - <host>", see sheets_client.topic_plan_tab_name)."""
 
+    def __init__(self) -> None:
+        self._sources: tuple[list[dict], list[dict]] | None = None
+
     def known_topics(self, host: str) -> list[KnownTopic]:
-        from sheets_client import COLUMNS, get_worksheet, list_topic_plans, read_rows
+        from sheets_client import read_planning_sources, topic_plan_tab_name
+
+        # One read per run, shared by every website the run looks at (research + publishing site).
+        if self._sources is None:
+            self._sources = read_planning_sources()
+        main_rows, plans = self._sources
+
+        def same_host(url: str) -> bool:
+            return bool(url) and host_key(url if "://" in url else f"https://{url}") == host
 
         out: list[KnownTopic] = []
-        for rec in list_topic_plans(host):   # this website's own plan tab (+ older shared-tab plans)
-            out.append(KnownTopic(rec.get("title", ""), rec.get("focus_keyword", ""), "plan", rec.get("plan_id", "")))
-        rows = read_rows(get_worksheet())
-        for i, row in enumerate(rows[1:], start=2):
-            def cell(key: str, row=row) -> str:
-                idx = COLUMNS[key]
-                return row[idx].strip() if idx < len(row) else ""
-
-            site = cell("website")
-            if site and host_key(site if "://" in site else f"https://{site}") != host:
+        own_tab, shared_tab = topic_plan_tab_name(host), topic_plan_tab_name()
+        for rec in plans:   # this website's own plan tab, + its plans in the older shared tab
+            if rec["tab"] == own_tab or (rec["tab"] == shared_tab and (
+                    same_host(rec.get("website", "")) or same_host(rec.get("research_site", "")))):
+                out.append(KnownTopic(rec.get("title", ""), rec.get("focus_keyword", ""), "plan", rec.get("plan_id", "")))
+        for row in main_rows:
+            site = row["website"].strip()
+            if site and not same_host(site):
                 continue
-            kw = re.split(r"[,;\n]", cell("keywords"))[0].strip()
-            for title in {cell("topic"), cell("blog_title")}:
+            kw = re.split(r"[,;\n]", row["keywords"])[0].strip()
+            for title in {row["topic"].strip(), row["blog_title"].strip()}:
                 if title or kw:
-                    out.append(KnownTopic(title, kw, "sheet", f"row {i}"))
+                    out.append(KnownTopic(title, kw, "sheet", f"row {row['row']}"))
         return out
 
     def queue_rows(self, plans: list[TopicPlan]) -> list[int]:

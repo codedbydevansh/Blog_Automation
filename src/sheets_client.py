@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import threading
 from urllib.parse import urlsplit
 import time
 from typing import TypeVar
@@ -11,8 +12,8 @@ from collections.abc import Callable
 from google.auth.exceptions import TransportError as GoogleAuthTransportError
 from google.oauth2.service_account import Credentials
 from gspread.client import Client
-from gspread.exceptions import APIError
-from gspread.utils import ValueInputOption, rowcol_to_a1
+from gspread.exceptions import APIError, WorksheetNotFound
+from gspread.utils import ValueInputOption, absolute_range_name, rowcol_to_a1
 from gspread.worksheet import Worksheet
 from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout as RequestsTimeout
 from urllib3.exceptions import ProtocolError
@@ -136,7 +137,42 @@ EXECUTION_LOG_HEADERS = [
 ]
 
 
-def _retry_sheets(fn: Callable[[], T], attempts: int = 3, base_delay: float = 0.8) -> T:
+# gspread methods worth naming in a log line, in the order they are looked for.
+_SHEETS_CALLS = (
+    "open_by_key", "worksheets", "add_worksheet", "worksheet", "values_batch_get", "get_all_values",
+    "row_values", "append_rows", "append_row", "batch_update", "update", "add_rows", "add_cols",
+)
+
+
+def _describe_call(fn: Callable) -> str:
+    """'append_row on Execution_Log': the gspread method a retried callable makes, and its tab.
+
+    Read from the lambda itself (its code names, closure and defaults), so every
+    call site is named in the log without spelling out a label at each one.
+    """
+    code = getattr(fn, "__code__", None)
+    names = set(code.co_names) if code else set()
+    method = next((m for m in _SHEETS_CALLS if m in names), getattr(fn, "__name__", "call"))
+    values: dict[str, object] = {}
+    for name, cell in zip(code.co_freevars if code else (), getattr(fn, "__closure__", None) or ()):
+        try:
+            values[name] = cell.cell_contents
+        except ValueError:  # an unset closure cell
+            pass
+    candidates = list(values.values()) + list(getattr(fn, "__defaults__", None) or ())
+    tab = next((v.title for v in candidates if isinstance(v, Worksheet)), None)
+    if tab is None:
+        tab = next((values[n] for n in ("tab", "tab_name", "audit_tab") if isinstance(values.get(n), str)), None)
+    return f"{method} on {tab}" if tab else method
+
+
+def _retry_sheets(fn: Callable[[], T], attempts: int = 3, base_delay: float = 0.8, what: str = "") -> T:
+    """Run one Sheets call, retrying network errors and quota/server errors.
+
+    `what` names the call in the log; it defaults to the gspread method and tab
+    the callable uses (see _describe_call).
+    """
+    what = what or _describe_call(fn)
     last_exc: Exception | None = None
     for attempt in range(1, max(attempts, 1) + 1):
         try:
@@ -146,16 +182,18 @@ def _retry_sheets(fn: Callable[[], T], attempts: int = 3, base_delay: float = 0.
                 raise
             last_exc = exc
             if attempt == attempts:
+                logger.warning("Google Sheets call %s failed after %d attempts: %s", what, attempts, exc)
                 raise
             if attempt == 1 and isinstance(exc, (RequestsConnectionError, ProtocolError, ConnectionResetError)):
                 # Google closes keep-alive connections left idle during long
                 # LLM/image steps; the first call after that fails once and the
                 # reconnect succeeds. Expected, so not a warning.
-                logger.info("Google Sheets connection was closed while idle; reconnecting")
+                logger.info("Google Sheets connection was closed while idle (%s); reconnecting", what)
                 time.sleep(base_delay)
                 continue
             logger.warning(
-                "Google Sheets call failed (attempt %d/%d): %s; retrying...",
+                "Google Sheets call %s failed (attempt %d/%d): %s; retrying...",
+                what,
                 attempt,
                 attempts,
                 exc,
@@ -174,17 +212,52 @@ def _resolve_creds_path() -> str:
     return str(creds_path)
 
 
+DEFAULT_SHEETS_TIMEOUT = 20.0
+
+
+def sheets_timeout() -> float:
+    """Seconds any one Sheets request may take (SHEETS_TIMEOUT_SECONDS, default 20).
+
+    One value for connecting and for reading: urllib3 reports a stalled TLS
+    handshake as "Read timed out (read timeout=<connect timeout>)", so a
+    (connect, read) pair made one client log two different read timeouts.
+    """
+    raw = os.environ.get("SHEETS_TIMEOUT_SECONDS", "").strip()
+    try:
+        value = float(raw) if raw else DEFAULT_SHEETS_TIMEOUT
+    except ValueError:
+        value = DEFAULT_SHEETS_TIMEOUT
+    return value if 1 <= value <= 300 else DEFAULT_SHEETS_TIMEOUT
+
+
+# One client per thread, reused: each new client costs a token fetch, a TLS
+# handshake and a spreadsheet metadata read (~3 s), and every new connection is
+# another chance to stall. Per thread because the Discord bot calls Sheets from
+# worker threads and a requests session is not documented as thread-safe.
+_client_cache = threading.local()
+
+
 def _get_client_and_spreadsheet():
     _load_env_override(_ENV_PATH)
     creds_file = _resolve_creds_path()
     sheet_id = os.environ["GOOGLE_SHEET_ID"].strip().strip('"').strip("'")
+    timeout = sheets_timeout()
+    key = (creds_file, sheet_id, timeout)
+    cached = getattr(_client_cache, "value", None)
+    if cached and cached[0] == key:
+        return cached[1], cached[2]
     creds = Credentials.from_service_account_file(creds_file, scopes=SCOPES)
     client = Client(auth=creds)
     # Without a timeout a stalled Sheets request blocks the whole run forever.
-    raw = os.environ.get("SHEETS_TIMEOUT_SECONDS", "").strip()
-    client.set_timeout((10, float(raw) if raw.replace(".", "", 1).isdigit() else 60.0))
-    spreadsheet = _retry_sheets(lambda: client.open_by_key(sheet_id))
+    client.set_timeout(timeout)
+    spreadsheet = _retry_sheets(lambda: client.open_by_key(sheet_id), what="open spreadsheet")
+    _client_cache.value = (key, client, spreadsheet)
     return client, spreadsheet
+
+
+def reset_client_cache() -> None:
+    """Forget this thread's Sheets client (tests, or after changing credentials)."""
+    _client_cache.value = None
 
 
 def get_worksheet() -> Worksheet:
@@ -198,7 +271,7 @@ def get_audit_worksheet() -> Worksheet:
     _, spreadsheet = _get_client_and_spreadsheet()
     try:
         ws = _retry_sheets(lambda: spreadsheet.worksheet(audit_tab))
-    except Exception:
+    except WorksheetNotFound:
         ws = _retry_sheets(
             lambda: spreadsheet.add_worksheet(title=audit_tab, rows=200, cols=len(AUDIT_HEADERS))
         )
@@ -310,7 +383,7 @@ def get_execution_log_worksheet() -> Worksheet:
     _, spreadsheet = _get_client_and_spreadsheet()
     try:
         ws = _retry_sheets(lambda: spreadsheet.worksheet(tab))
-    except Exception:
+    except WorksheetNotFound:
         ws = _retry_sheets(
             lambda: spreadsheet.add_worksheet(title=tab, rows=500, cols=len(EXECUTION_LOG_HEADERS))
         )
@@ -398,7 +471,7 @@ def get_topic_plan_worksheet(site: str = "", create: bool = True) -> Worksheet |
     _, spreadsheet = _get_client_and_spreadsheet()
     try:
         ws = _retry_sheets(lambda: spreadsheet.worksheet(tab))
-    except Exception:
+    except WorksheetNotFound:
         if not create:
             return None
         ws = _retry_sheets(lambda: spreadsheet.add_worksheet(title=tab, rows=200, cols=len(TOPIC_PLAN_HEADERS)))
@@ -469,15 +542,78 @@ def _records(ws: Worksheet | None) -> list[dict[str, str]]:
     return [{headers[c]: (raw[c] if c < len(raw) else "") for c in range(len(headers))} for raw in rows[1:]]
 
 
-def list_topic_plans(site: str = "") -> list[dict[str, str]]:
-    """The plans of one website: its own tab, plus its plans in the shared tab from before
-    plans were split per website. No site: the shared tab only."""
-    legacy = _records(get_topic_plan_worksheet(create=False))
-    if not site:
-        return legacy
-    host = _host(site)
-    own = _records(get_topic_plan_worksheet(site, create=False))
-    return own + [r for r in legacy if host in {_host(r.get("website", "")), _host(r.get("research_site", ""))}]
+_PLANNING_MAIN_KEYS = ("topic", "blog_title", "keywords", "website")
+_PLANNING_PLAN_KEYS = ("plan_id", "website", "title", "focus_keyword", "research_site")
+
+
+def _column(value_range: dict) -> list[str]:
+    """The cells of a one-column range read with majorDimension=COLUMNS ([] when empty)."""
+    values = value_range.get("values") or [[]]
+    return [str(v) for v in values[0]]
+
+
+def read_planning_sources() -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """What the topic planner de-duplicates against, read in one request.
+
+    Returns (main-sheet rows as {topic, blog_title, keywords, website, row},
+    topic-plan records from every topic-plan tab as {plan_id, website, title,
+    focus_keyword, research_site, tab}). Only those columns are read: the plan
+    tabs' plan_json and the main sheet's article columns are the bulk of the
+    data and the planner never needs them.
+
+    Two calls in all: list the tabs, then one values:batchGet. Before, each
+    website looked at made 3 clients and read 3 whole tabs.
+    """
+    _, spreadsheet = _get_client_and_spreadsheet()
+    titles = [ws.title for ws in _retry_sheets(lambda: spreadsheet.worksheets(), what="list tabs")]
+    main_tab = os.environ.get("GOOGLE_WORKSHEET_NAME", "Sheet1").strip()
+    base = _topic_plan_base()
+    plan_tabs = [t for t in titles if t == base or t.startswith(f"{base} - ")]
+
+    def col(tab: str, key: str, headers: list[str], first_row: int) -> str:
+        letter = rowcol_to_a1(1, headers.index(key) + 1).rstrip("0123456789")
+        return absolute_range_name(tab, f"{letter}{first_row}:{letter}")
+
+    main_keys = [k for k, _ in MAIN_COLUMNS]
+    ranges: list[str] = []
+    if main_tab in titles:
+        ranges += [col(main_tab, k, main_keys, 2) for k in _PLANNING_MAIN_KEYS]
+    for tab in plan_tabs:   # header row included, to check the columns are where we expect
+        ranges += [col(tab, k, TOPIC_PLAN_HEADERS, 1) for k in _PLANNING_PLAN_KEYS]
+    if not ranges:
+        return [], []
+    resp = _retry_sheets(
+        lambda: spreadsheet.values_batch_get(ranges, params={"majorDimension": "COLUMNS"}),
+        what=f"read planning columns from {len(plan_tabs) + (main_tab in titles)} tab(s)",
+    )
+    columns = [_column(vr) for vr in resp.get("valueRanges") or []]
+    if len(columns) != len(ranges):
+        raise RuntimeError(f"Sheets returned {len(columns)} of {len(ranges)} ranges")
+
+    main_rows: list[dict[str, str]] = []
+    if main_tab in titles:
+        cols, columns = columns[: len(_PLANNING_MAIN_KEYS)], columns[len(_PLANNING_MAIN_KEYS):]
+        for i in range(max((len(c) for c in cols), default=0)):
+            rec = {k: (c[i] if i < len(c) else "") for k, c in zip(_PLANNING_MAIN_KEYS, cols)}
+            if any(v.strip() for v in rec.values()):
+                main_rows.append({**rec, "row": str(i + 2)})
+
+    plans: list[dict[str, str]] = []
+    n = len(_PLANNING_PLAN_KEYS)
+    for t, tab in enumerate(plan_tabs):
+        cols = columns[t * n:(t + 1) * n]
+        header = [c[0].strip() if c else "" for c in cols]
+        if any(h and h != k for k, h in zip(_PLANNING_PLAN_KEYS, header)):   # blank: column not added yet
+            # Columns moved by hand: fall back to reading this tab by its header row.
+            logger.info("Topic-plan tab %s has its columns in another order; reading it whole", tab)
+            ws = _retry_sheets(lambda tab=tab: spreadsheet.worksheet(tab))
+            plans += [{**{k: r.get(k, "") for k in _PLANNING_PLAN_KEYS}, "tab": tab} for r in _records(ws)]
+            continue
+        for i in range(1, max((len(c) for c in cols), default=0)):
+            rec = {k: (c[i] if i < len(c) else "") for k, c in zip(_PLANNING_PLAN_KEYS, cols)}
+            if any(v.strip() for v in rec.values()):
+                plans.append({**rec, "tab": tab})
+    return main_rows, plans
 
 
 def find_topic_plan(plan_id: str) -> dict | None:
@@ -519,7 +655,7 @@ def get_sites_worksheet() -> Worksheet:
     _, spreadsheet = _get_client_and_spreadsheet()
     try:
         ws = _retry_sheets(lambda: spreadsheet.worksheet(tab))
-    except Exception:
+    except WorksheetNotFound:
         ws = _retry_sheets(lambda: spreadsheet.add_worksheet(title=tab, rows=50, cols=len(SITES_HEADERS)))
         _retry_sheets(lambda: ws.append_row(SITES_HEADERS, value_input_option=ValueInputOption.raw))
         return ws
