@@ -59,7 +59,7 @@ def test_every_planning_run_writes_a_decision_log(tmp_path, monkeypatch):
 
     skipped = {e["title"]: e["detail"]["reason"] for e in by["skip"]}
     assert "repeats an existing topic" in skipped["Idea dropped: CRM Data Migration Checklist for 2026"]
-    assert "already chosen" in skipped["Not needed: Lead Scoring for Small Sales Teams: A Guide"]
+    assert "already chosen" in skipped["Saved to backlog: Lead Scoring for Small Sales Teams: A Guide"]
     assert skipped["Considered by the model, not proposed: CRM history"] == "No buyer searches for it"
     left_out = next(e for e in by["skip"] if "not treated as business pages" in e["title"])
     assert f"{SITE}/login/" in left_out["detail"]["pages (first 30)"]

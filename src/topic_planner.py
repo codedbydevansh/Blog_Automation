@@ -67,6 +67,9 @@ MAX_TITLES_IN_PROMPT = 120
 MAX_LINK_TARGETS_IN_PROMPT = 60
 PILLAR_MAX_CHARS = 160       # "Name (what it covers)"; was 80, which cut pillars mid-word
 EVIDENCE_MAX_CHARS = 300
+# Leftover ideas that passed every check are kept for the next run of the same site.
+BACKLOG_MAX = 20
+BACKLOG_DAYS = 30
 # Saved site profiles older than this are rebuilt (v2: pillars and evidence no longer cut mid-word).
 PROFILE_VERSION = 2
 
@@ -401,6 +404,16 @@ class TopicRegistry:
                 if isinstance(p, dict) and p.get("plan_id") == plan_id:
                     return TopicPlan.from_dict(p)
         return None
+
+    def backlog(self, host: str) -> list[dict]:
+        """Saved leftover ideas: [{"idea": TopicIdea dict, "link_urls": [...], "publish_host", "saved_at"}]."""
+        raw = self.load(host).get("backlog")
+        return [b for b in raw if isinstance(b, dict) and isinstance(b.get("idea"), dict)] if isinstance(raw, list) else []
+
+    def save_backlog(self, host: str, entries: list[dict]) -> None:
+        data = self.load(host)
+        data["backlog"] = entries[-BACKLOG_MAX:]
+        self.save(host, data)
 
     def save_profile(self, host: str, profile: SiteProfile) -> None:
         data = self.load(host)
@@ -1031,6 +1044,122 @@ def _plan_topics(
         "conversion_goal": profile.conversion_goal,
         "offerings": profile.offerings[:6],
     }
+    def check(idea: TopicIdea) -> tuple[str, str, str] | None:
+        """(title, focus, business_relevance) when the idea passes every check, else None (logged)."""
+        title = _cut_words(_clean(idea.title, 200, ellipsis=False), 120)
+        focus = _clean(idea.focus_keyword, 80, ellipsis=False).lower()
+        if not title or not focus or not re.search(r"[A-Za-z0-9]", title):
+            skipped.append({"title": title or "(empty)", "reason": "missing title or focus keyword", "duplicate_of": ""})
+            _trace("skip", f"Idea dropped: {title or '(empty)'}", {"reason": "missing title or focus keyword"})
+            return None
+        avoid = [a for a in profile.topics_to_avoid if terms(a) and terms(a) <= terms(title + " " + focus)]
+        if avoid:
+            skipped.append({"title": title, "reason": "matches a topic to avoid", "duplicate_of": ""})
+            _trace("skip", f"Idea dropped: {title}", {"reason": f"matches a topic to avoid: {avoid[0]}", "focus keyword": focus})
+            return None
+        dup = index.find(title, focus)
+        if dup:
+            known, reason = dup
+            skipped.append({"title": title, "reason": reason, "duplicate_of": known.label})
+            rejected_titles.append(title)
+            _trace("skip", f"Idea dropped: {title}", {
+                "reason": f"repeats an existing topic ({reason})", "repeats": known.label, "focus keyword": focus})
+            return None
+        relevance = _clean(idea.business_relevance, 300)
+        if not relevance:
+            skipped.append({"title": title, "reason": "no stated link to the business", "duplicate_of": ""})
+            _trace("skip", f"Idea dropped: {title}", {
+                "reason": "weak idea: the model gave no reason it helps the business, even when asked again",
+                "focus keyword": focus})
+            return None
+        return title, focus, relevance
+
+    def accept(idea: TopicIdea, title: str, focus: str, relevance: str, source: str) -> None:
+        secondary: list[str] = []
+        for raw_kw in idea.secondary_keywords:
+            kw = _clean(raw_kw, 80, ellipsis=False).lower()
+            if kw and kw != focus and kw not in secondary:
+                secondary.append(kw)
+        secondary = secondary[:6]
+        links, inbound, business_links = plan_links(
+            idea, title, focus, secondary, targets, prompt_targets, publish_host if separate else ""
+        )
+        plan = TopicPlan(
+            plan_id=new_plan_id(),
+            website=publish_base,
+            title=title,
+            audience=_clean(idea.audience, 200) or profile.target_audience[:200],
+            tone=_clean(idea.tone, 200) or profile.brand_tone[:200],
+            focus_keyword=focus,
+            secondary_keywords=secondary,
+            search_intent=_clean(idea.search_intent, 200),
+            pillar=_clean(idea.pillar, PILLAR_MAX_CHARS),
+            angle=_clean(idea.angle, 300),
+            business_relevance=relevance,
+            seo=seo_plan(idea, title, focus, secondary, publish_base),
+            internal_links=links,
+            inbound_links=inbound,
+            research_site=base if separate else "",
+            business_links=business_links,
+            site=site_excerpt,
+            status="PLANNED" if dry_run else "QUEUED",
+            created_at=_now_iso(),
+        )
+        accepted.append(plan)
+        index.add(KnownTopic(title, focus, "batch", plan.plan_id))
+        _trace("decide", f"Topic {len(accepted)}: {title}" + (" (taken from backlog)" if source != "model" else ""), {
+            "plan id": plan.plan_id,
+            "source": source,
+            "why this topic": plan.business_relevance or "(no reason given)",
+            "angle": plan.angle, "search intent": plan.search_intent, "content pillar": plan.pillar,
+            "focus keyword": focus, "why this keyword": _clean(idea.keyword_reason, 300) or "(no reason given)",
+            "secondary keywords": secondary,
+            "audience": plan.audience, "tone": plan.tone,
+            "why this audience and tone": _clean(idea.audience_reason, 300) or "(no reason given)",
+            "outline (H2 > H3)": [o["h2"] + (" > " + "; ".join(o["h3"]) if o.get("h3") else "")
+                                  for o in plan.seo.get("outline") or []],
+            "why this structure": _clean(idea.outline_reason, 300) or "(no reason given)",
+            "meta title": plan.seo.get("meta_title"), "meta description": plan.seo.get("meta_description"),
+            "slug": plan.seo.get("slug"),
+            "internal links": [_link_reason(lk, idea, prompt_targets, title, focus, secondary) for lk in links] or "none",
+            "business pages it may cite": [f"{lk['title']} ({lk['url']})" for lk in business_links] or "none",
+            "SEO notes": plan.seo.get("notes") or [],
+        })
+
+    # -- backlog: good leftover ideas from earlier runs, used before asking the model --
+    target_ids = {t["url"]: i for i, t in enumerate(prompt_targets, 1)}
+    backlog_kept: list[dict] = []        # what stays in the backlog after this run
+    saved_backlog = registry.backlog(host)
+    if saved_backlog:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=BACKLOG_DAYS)
+        usable = 0
+        for entry in saved_backlog:
+            try:
+                idea = TopicIdea.model_validate(entry["idea"])
+                saved_at = datetime.fromisoformat(str(entry.get("saved_at") or ""))
+            except (ValidationError, ValueError):
+                continue   # damaged entry: dropped
+            label = _clean(idea.title, 120)
+            if entry.get("publish_host") != publish_host:
+                backlog_kept.append(entry)   # planned for another publishing site: left for that one
+                continue
+            if saved_at < cutoff:
+                _trace("skip", f"Backlog idea expired: {label}", {
+                    "reason": f"saved {entry.get('saved_at')}, more than {BACKLOG_DAYS} days ago"})
+                continue
+            if len(accepted) >= count:
+                backlog_kept.append(entry)
+                continue
+            # Link numbers belong to the run that proposed the idea: rebuilt from the saved URLs.
+            idea.internal_link_ids = [target_ids[u] for u in entry.get("link_urls") or [] if u in target_ids]
+            ok = check(idea)   # re-checked: a topic may have been published or planned since
+            if ok is None:
+                continue        # dropped from the backlog; check() logged why
+            accept(idea, *ok, source=f"taken from backlog (saved {entry.get('saved_at')})")
+            usable += 1
+        _trace("step", f"Backlog: {len(saved_backlog)} saved idea(s); {usable} used", {
+            "kept for later": [_clean(e["idea"].get("title"), 120) for e in backlog_kept]})
+
     for round_no in range(1, max_rounds + 1):
         need = count - len(accepted)
         if need <= 0:
@@ -1039,87 +1168,23 @@ def _plan_topics(
         ideas = ask_ideas(profile, index.titles(MAX_TITLES_IN_PROMPT), prompt_targets, ask_n, rejected_titles, ask)
         logger.info("Round %d: %d idea(s) proposed, %d still needed", round_no, len(ideas), need)
         _trace("step", f"Round {round_no}: asked for {ask_n} idea(s) (twice the {need} still needed, to allow for repeats); got {len(ideas)}")
-        for n_idea, idea in enumerate(ideas):
-            if len(accepted) >= count:
-                for spare in ideas[n_idea:]:
-                    _trace("skip", f"Not needed: {_clean(spare.title, 120)}",
-                           {"reason": f"the {count} topic(s) asked for were already chosen", "focus keyword": spare.focus_keyword})
-                break
-            title = _cut_words(_clean(idea.title, 200, ellipsis=False), 120)
-            focus = _clean(idea.focus_keyword, 80, ellipsis=False).lower()
-            if not title or not focus or not re.search(r"[A-Za-z0-9]", title):
-                skipped.append({"title": title or "(empty)", "reason": "missing title or focus keyword", "duplicate_of": ""})
-                _trace("skip", f"Idea dropped: {title or '(empty)'}", {"reason": "missing title or focus keyword"})
+        for idea in ideas:
+            ok = check(idea)
+            if ok is None:
                 continue
-            avoid = [a for a in profile.topics_to_avoid if terms(a) and terms(a) <= terms(title + " " + focus)]
-            if avoid:
-                skipped.append({"title": title, "reason": "matches a topic to avoid", "duplicate_of": ""})
-                _trace("skip", f"Idea dropped: {title}", {"reason": f"matches a topic to avoid: {avoid[0]}", "focus keyword": focus})
+            if len(accepted) < count:
+                accept(idea, *ok, source="model")
                 continue
-            dup = index.find(title, focus)
-            if dup:
-                known, reason = dup
-                skipped.append({"title": title, "reason": reason, "duplicate_of": known.label})
-                rejected_titles.append(title)
-                _trace("skip", f"Idea dropped: {title}", {
-                    "reason": f"repeats an existing topic ({reason})", "repeats": known.label, "focus keyword": focus})
-                continue
-            relevance = _clean(idea.business_relevance, 300)
-            if not relevance:
-                skipped.append({"title": title, "reason": "no stated link to the business", "duplicate_of": ""})
-                _trace("skip", f"Idea dropped: {title}", {
-                    "reason": "weak idea: the model gave no reason it helps the business, even when asked again",
-                    "focus keyword": focus})
-                continue
-            secondary: list[str] = []
-            for raw_kw in idea.secondary_keywords:
-                kw = _clean(raw_kw, 80, ellipsis=False).lower()
-                if kw and kw != focus and kw not in secondary:
-                    secondary.append(kw)
-            secondary = secondary[:6]
-            links, inbound, business_links = plan_links(
-                idea, title, focus, secondary, targets, prompt_targets, publish_host if separate else ""
-            )
-            plan = TopicPlan(
-                plan_id=new_plan_id(),
-                website=publish_base,
-                title=title,
-                audience=_clean(idea.audience, 200) or profile.target_audience[:200],
-                tone=_clean(idea.tone, 200) or profile.brand_tone[:200],
-                focus_keyword=focus,
-                secondary_keywords=secondary,
-                search_intent=_clean(idea.search_intent, 200),
-                pillar=_clean(idea.pillar, PILLAR_MAX_CHARS),
-                angle=_clean(idea.angle, 300),
-                business_relevance=relevance,
-                seo=seo_plan(idea, title, focus, secondary, publish_base),
-                internal_links=links,
-                inbound_links=inbound,
-                research_site=base if separate else "",
-                business_links=business_links,
-                site=site_excerpt,
-                status="PLANNED" if dry_run else "QUEUED",
-                created_at=_now_iso(),
-            )
-            accepted.append(plan)
-            index.add(KnownTopic(title, focus, "batch", plan.plan_id))
-            _trace("decide", f"Topic {len(accepted)}: {title}", {
-                "plan id": plan.plan_id,
-                "why this topic": plan.business_relevance or "(no reason given)",
-                "angle": plan.angle, "search intent": plan.search_intent, "content pillar": plan.pillar,
-                "focus keyword": focus, "why this keyword": _clean(idea.keyword_reason, 300) or "(no reason given)",
-                "secondary keywords": secondary,
-                "audience": plan.audience, "tone": plan.tone,
-                "why this audience and tone": _clean(idea.audience_reason, 300) or "(no reason given)",
-                "outline (H2 > H3)": [o["h2"] + (" > " + "; ".join(o["h3"]) if o.get("h3") else "")
-                                      for o in plan.seo.get("outline") or []],
-                "why this structure": _clean(idea.outline_reason, 300) or "(no reason given)",
-                "meta title": plan.seo.get("meta_title"), "meta description": plan.seo.get("meta_description"),
-                "slug": plan.seo.get("slug"),
-                "internal links": [_link_reason(lk, idea, prompt_targets, title, focus, secondary) for lk in links] or "none",
-                "business pages it may cite": [f"{lk['title']} ({lk['url']})" for lk in business_links] or "none",
-                "SEO notes": plan.seo.get("notes") or [],
-            })
+            # A good idea beyond the count: kept for the next run instead of thrown away.
+            title, focus, _ = ok
+            index.add(KnownTopic(title, focus, "backlog", "backlog"))   # no repeat of it later in this run
+            urls = [prompt_targets[i - 1]["url"] for i in idea.internal_link_ids if 1 <= i <= len(prompt_targets)]
+            backlog_kept.append({"idea": idea.model_dump(), "link_urls": urls,
+                                 "publish_host": publish_host, "saved_at": _now_iso()})
+            _trace("skip", f"Saved to backlog: {title}", {
+                "reason": f"the {count} topic(s) asked for were already chosen; it passed every check, so the "
+                          "next run for this site uses it before asking the model",
+                "focus keyword": focus})
 
     # Sibling articles: each links to the related ones once they are published
     # (the pipeline's related-post lookup finds them by then).
@@ -1134,7 +1199,10 @@ def _plan_topics(
     if len(accepted) < count:
         logger.warning("Planned %d of %d topic(s) for %s; the rest repeated existing content", len(accepted), count, host)
     if dry_run:
-        _trace("step", "Dry run: nothing was written to the sheet or the topic registry")
+        _trace("step", "Dry run: nothing was written to the sheet or the topic registry (the backlog is unchanged)")
+    elif backlog_kept or saved_backlog:
+        registry.save_backlog(host, backlog_kept)
+        _trace("step", f"Backlog for {host}: {min(len(backlog_kept), BACKLOG_MAX)} idea(s) kept for the next run")
 
     result = PlanResult(
         base, profile, accepted, skipped, len(snap.posts), crawl_notes=list(snap.notes),
