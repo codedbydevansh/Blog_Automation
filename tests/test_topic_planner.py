@@ -820,3 +820,65 @@ def test_matching_publishing_site_gets_no_warning(tmp_path):
                             sink=MemorySink(), registry=tp.TopicRegistry(tmp_path), crawl=two_site_crawl, max_rounds=1,
                             publish_url=PUB, dry_run=True)
     assert not any("shares almost no topics" in n for n in result.crawl_notes)
+
+
+# ---------------------------------------------------------------------------
+# A topic ideas reply with no ideas is explained and retried at once
+# ---------------------------------------------------------------------------
+class ReplyLLM(FakeLLM):
+    """Answers topic-idea calls with the raw replies given, in turn."""
+
+    def __init__(self, replies):
+        super().__init__([])
+        self.replies = list(replies)
+        self.idea_calls = 0
+
+    def __call__(self, system, user, schema, opts):
+        if "auditing a company's website" in system:
+            return super().__call__(system, user, schema, opts)
+        self.idea_calls += 1
+        return self.replies.pop(0) if self.replies else json.dumps({"ideas": []})
+
+
+GOOD_REPLY = json.dumps({"ideas": [idea("CRM Setup Checklist for Small Sales Teams", "crm setup checklist")]})
+
+
+def _run_log(result):
+    path = Path(result.log_path).with_suffix(".jsonl")
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("raw,problem", [
+    (None, "the reply was empty"),
+    ("   ", "the reply was empty"),
+    (GOOD_REPLY[:-40], "the reply is not valid JSON (most likely cut off before the end)"),
+    ('{"rejected": []}', "the JSON has no `ideas` list"),
+    ('{"ideas": []}', "the `ideas` list is empty"),
+    (GOOD_REPLY, ""),
+])
+def test_ideas_reply_problem(raw, problem):
+    assert tp._ideas_reply_problem(raw, tp._parse_json(raw)) == problem
+
+
+def test_cut_off_ideas_reply_is_logged_and_retried_at_once(tmp_path):
+    cut = GOOD_REPLY[:-40]
+    llm = ReplyLLM([cut, GOOD_REPLY])
+    result = tp.plan_topics(SITE, 1, ask=llm, sink=MemorySink(), registry=tp.TopicRegistry(tmp_path),
+                            crawl=crawl_fn, max_rounds=1, dry_run=True)
+    assert [p.title for p in result.plans] == ["CRM Setup Checklist for Small Sales Teams"]   # within round 1
+    assert llm.idea_calls == 2
+    [warn] = [e for e in _run_log(result) if e["title"].startswith("Topic ideas reply gave no ideas")]
+    assert warn["level"] == "warning"
+    assert warn["title"].endswith("not valid JSON (most likely cut off before the end); asking again now")
+    assert warn["detail"]["reply characters"] == len(cut)
+    assert warn["detail"]["reply start"] == cut[:300]
+
+
+def test_two_empty_replies_give_up_on_the_round(tmp_path):
+    llm = ReplyLLM(['{"ideas": []}', '{"ideas": []}'])
+    result = tp.plan_topics(SITE, 1, ask=llm, sink=MemorySink(), registry=tp.TopicRegistry(tmp_path),
+                            crawl=crawl_fn, max_rounds=1, dry_run=True)
+    assert result.plans == [] and llm.idea_calls == 2
+    titles = [e["title"] for e in _run_log(result) if e["title"].startswith("Topic ideas reply")]
+    assert titles == ["Topic ideas reply gave no ideas: the `ideas` list is empty; asking again now",
+                      "Topic ideas reply gave no ideas: the `ideas` list is empty; giving up on this round"]

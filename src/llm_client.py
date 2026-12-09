@@ -146,6 +146,10 @@ class StreamStalled(RuntimeError):
     """The model stopped sending output (a hung upstream provider)."""
 
 
+class StreamCutOff(RuntimeError):
+    """The stream closed mid-reply: no "[DONE]" and no finish_reason arrived."""
+
+
 def _stall_seconds() -> float:
     raw = os.environ.get("OPENROUTER_STALL_SECONDS", "").strip()
     try:
@@ -161,9 +165,14 @@ def _read_stream(resp, *, stall: float, total: float) -> dict:
     provider, so a quiet socket alone does not reveal a hung provider: the
     call is abandoned when no output token arrives for `stall` seconds, or
     when the whole call runs past `total` seconds.
+
+    A stream that stops before "[DONE]" or a finish_reason was cut off (the
+    connection closed mid-reply): that raises StreamCutOff so the call is
+    retried, instead of returning half a JSON reply as if it were whole.
     """
     started = last_output = time.monotonic()
     parts: list[str] = []
+    done = False
     out: dict[str, Any] = {"choices": [{"message": {"content": ""}, "finish_reason": None}]}
     # Read bytes and decode each line as UTF-8 ourselves. The SSE response
     # has no charset, so decode_unicode=True would use Latin-1: emoji become
@@ -180,6 +189,7 @@ def _read_stream(resp, *, stall: float, total: float) -> dict:
             continue
         payload = raw[5:].strip()
         if payload == "[DONE]":
+            done = True
             break
         try:
             chunk = json.loads(payload)
@@ -198,7 +208,10 @@ def _read_stream(resp, *, stall: float, total: float) -> dict:
                 last_output = now
             if choice.get("finish_reason"):
                 out["choices"][0]["finish_reason"] = choice["finish_reason"]
-    out["choices"][0]["message"]["content"] = "".join(parts)
+    text = "".join(parts)
+    if not done and not out["choices"][0]["finish_reason"]:
+        raise StreamCutOff(f"stream ended after {len(text)} characters without [DONE] or a finish reason")
+    out["choices"][0]["message"]["content"] = text
     return out
 
 
@@ -259,7 +272,7 @@ def openrouter_chat(
             if resp.status_code == 200:
                 try:
                     data = _read_stream(resp, stall=stall, total=timeout)
-                except (requests.RequestException, StreamStalled) as exc:
+                except (requests.RequestException, StreamStalled, StreamCutOff) as exc:
                     data = {"error": f"stream failed: {exc}"}
                 finally:
                     resp.close()

@@ -641,10 +641,36 @@ def ask_relevance(profile: SiteProfile, ideas: list[TopicIdea], ask: Ask) -> dic
     return out
 
 
+def _ideas_reply_problem(raw: str | None, data: dict) -> str:
+    """Why a TopicIdeas reply holds no ideas, or "" when it has some."""
+    if not (raw or "").strip():
+        return "the reply was empty"
+    if not data:
+        return "the reply is not valid JSON (most likely cut off before the end)"
+    ideas = data.get("ideas")
+    if not isinstance(ideas, list):
+        return "the JSON has no `ideas` list"
+    if not ideas:
+        return "the `ideas` list is empty"
+    return ""
+
+
 def ask_ideas(profile: SiteProfile, taken: list[str], targets: list[dict], n: int, rejected: list[str], ask: Ask) -> list[TopicIdea]:
-    raw = ask(IDEAS_SYSTEM, _ideas_user(profile, taken, targets, n, rejected), TopicIdeas.model_json_schema(),
-              {"temperature": 0.7})
-    data = _parse_json(raw)
+    user = _ideas_user(profile, taken, targets, n, rejected)
+    # A reply with no ideas at all is retried at once, rather than costing a whole planning round.
+    for attempt in (1, 2):
+        raw = ask(IDEAS_SYSTEM, user, TopicIdeas.model_json_schema(), {"temperature": 0.7})
+        data = _parse_json(raw)
+        problem = _ideas_reply_problem(raw, data)
+        if not problem:
+            break
+        text = raw or ""
+        _trace("step", f"Topic ideas reply gave no ideas: {problem}"
+               + ("; asking again now" if attempt == 1 else "; giving up on this round"), {
+                   "reply characters": len(text),
+                   "reply start": text[:300] or "(nothing)",
+                   "reply end": text[-200:] if len(text) > 300 else "(all shown above)",
+               }, level="warning")
     raw_items = data.get("ideas")
     items: list[Any] = raw_items if isinstance(raw_items, list) else []
     out: list[TopicIdea] = []
