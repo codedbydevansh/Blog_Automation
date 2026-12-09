@@ -1,22 +1,22 @@
 # Website research log: http://poshworkplace.com
 
-- **Run**: `run_7bbcd26c2a` (topic_planning)
-- **Started**: 2026-12-09T10:12:06+00:00
-- **Finished**: 2026-12-09T10:12:29+00:00 (22.7 s)
+- **Run**: `run_f7edfd0e37` (topic_planning)
+- **Started**: 2026-12-09T10:15:13+00:00
+- **Finished**: 2026-12-09T10:16:03+00:00 (49.9 s)
 - **Status**: FINISHED
 - **Topics planned**: 3 of 3
 - **Ideas dropped (repeats, off-limits, incomplete)**: 0
-- **Sheet rows queued**: 38, 39, 40
-- **LLM calls / cost**: 1 / $0.0002
-- **Time by phase**: sheet read (during the crawl) 4.0 s, crawl (both sites at once) 4.8 s, site profile 14.2 s, topic ideas 0.1 s, saving (registry and sheet) 3.5 s
+- **Sheet rows queued**: 41, 42, 43
+- **LLM calls / cost**: 2 / $0.0024
+- **Time by phase**: sheet read (during the crawl) 3.7 s, crawl (both sites at once) 13.8 s, site profile 6.2 s, topic ideas 22.4 s, saving (registry and sheet) 7.5 s
 - **Warnings / errors**: 3
-- **Machine-readable copy**: `20261209-101206Z_run_7bbcd26c2a.jsonl`
+- **Machine-readable copy**: `20261209-101513Z_run_f7edfd0e37.jsonl`
 
 ## 1. What it read
 
 ### robots.txt of http://poshworkplace.com
 
-_10:12:09 UTC_
+_10:15:19 UTC_
 
 - **paths closed to this crawler**: none
 - **paths closed to other bots only**: /learn, /admin, /checkout, /profile, /certificates, /verify, /
@@ -24,7 +24,7 @@ _10:12:09 UTC_
 
 ### Home page: https://www.poshworkplace.com
 
-_10:12:10 UTC_
+_10:15:20 UTC_
 
 - **site name**: PoshWorkplace
 - **language**: en-IN
@@ -37,13 +37,13 @@ _10:12:10 UTC_
 
 ### Existing posts on poshworkplace.com: none found ⚠️
 
-_10:12:10 UTC_
+_10:15:21 UTC_
 
-- **looked in**: WordPress REST API, sitemaps, home page links, /blog/ /news/ /articles/ /insights/
+- **looked in**: WordPress REST API, sitemaps, home page links
 
 ### Key page: https://www.poshworkplace.com/about
 
-_10:12:11 UTC_
+_10:15:26 UTC_
 
 - **why fetched**: looks like a business page (score 7)
 - **url**: https://www.poshworkplace.com/about
@@ -55,7 +55,7 @@ _10:12:11 UTC_
 
 ### Key page: https://www.poshworkplace.com/courses/posh-training
 
-_10:12:11 UTC_
+_10:15:27 UTC_
 
 - **why fetched**: looks like a business page (score 6)
 - **url**: https://www.poshworkplace.com/courses/posh-training
@@ -67,36 +67,43 @@ _10:12:11 UTC_
 
 ### Site profile: what PoshWorkplace is (built in this run)
 
-_10:12:25 UTC_
+_10:15:33 UTC_
 
-- **business**: POSH compliance consulting, training, and certification for Indian organisations, delivered by Adv. Madhuri Bakshi, a practising advocate and former Local Complaints Committee Chairperson.
-- **target audience**: HR and compliance teams, Internal Committee members, managers and leadership at Indian corporates and MNCs, plus individuals and consultants seeking POSH certification.
-- **brand tone**: Authoritative, legal-practical, fairness- and confidentiality-focused; expert but accessible, with a prevention-first emphasis.
+- **business**: PoshWorkplace is the professional site of Adv. Madhuri Bakshi, a practising advocate and POSH professional who advises organisations on compliance with the POSH Act, 2013 and sells an online POSH Certification Training course.
+- **services / products**: POSH consulting and empanelment for organisations, POSH Certification Training (online, 5 modules, certificate), POSH awareness and sensitisation sessions, Inquiry officer / complaint-handling support, Internal Committee (IC) setup and process guidance, Annual reporting and SHe-Box submission readiness
+- **target audience**: Indian employers and workplace duty-bearers, HR and compliance teams, Internal Committee members, managers and leadership, plus individual professionals and consultants who need POSH knowledge; organisations needing an external POSH consultant or inquiry expert.
+- **audience segments**: HR and compliance teams at corporates and MNCs, Internal Committee members and presiding officers, Managers and senior leadership, Individual professionals, students and independent consultants, Institutions and government/state-level bodies
+- **brand tone**: Authoritative yet plain-spoken: legally precise, practical, fairness- and confidentiality-focused, with a calm, reassuring, compliance-minded voice.
+- **niche**: POSH Act compliance, workplace sexual harassment prevention and inquiry training
+- **market**: India (Faridabad / NCR referenced; English, en-IN)
+- **reader's next step**: Book POSH training or schedule a consultation; enrol in the POSH Certification Training course
 - **content pillars**:
-  - POSH Act Essentials (scope, definitions, employer obligations, penalties and the legal foundation of the POSH Act, 2013)
-  - Internal Committee Operations (constituting the IC, complaint intake, jurisdiction, timelines, confidentiality and natural-justice inquiries)
-  - Inquiry & Documentation (evidence handling, drafting defensible inquiry reports, documentation practices and procedural integrity)
-  - Compliance Reporting & Audit Readiness (annual reporting, SHe-Box submissions, audits and demonstrating compliance to leadership)
-  - POSH Training & Certification (building IC capability, sensitisation sessions, certification paths and training outcomes for HR and managers)
-  - Prevention-First Workplace Culture (awareness, sensitisation, manager responsibilities and building safe, respectful workplaces)
+  - POSH Compliance Basics (Act scope, definitions, employer obligations, penalties and the cost of non-compliance)
+  - Internal Committee in Practice (constituting the IC, receiving complaints, jurisdiction, timelines, confidentiality)
+  - Inquiry & Documentation (natural justice, evidence, drafting defensible inquiry reports, record-keeping)
+  - Reporting & Audit Readiness (annual reports, SHe-Box submissions, audits, compliance checklists)
+  - Prevention-First Culture (awareness sessions, sensitisation, manager training, safe workplace culture)
+  - Careers in POSH (certification, training paths, becoming an IC member or POSH consultant)
+- **topics to avoid**: Identifying details or specifics of real complaints and cases, Legal advice presented as a substitute for case-specific counsel, Political commentary or partisan takes, Sensationalised harassment narratives
 - **evidence (from the model)**:
-  - Home page: describes Madhuri Bakshi as a practising Advocate and POSH professional with 10+ years of experience, former LCC Chairperson and government-appointed Inquiry Officer.
-  - Home page: lists services including POSH training, consultation and empanelment; mentions 1000+ professionals trained and 100+ organisations served.
-  - Courses page: POSH Certification Training with 5 modules, 4h 26m, certificate, aimed at HR & compliance teams, Internal Committee members, managers & leadership, individuals & consultants.
-  - Courses page: learning outcomes cover the POSH Act 2013, employer obligations, IC constitution, complaint handling, inquiry, evidence and documentation, annual reporting and SHe-Box submissions, prevention-first culture.
-  - About page: mission is bridging the gap between legal knowledge and practical implementation; emphasises fairness, confidentiality and procedural integrity.
+  - Home page: positions Madhuri Bakshi as practising Advocate and POSH professional, former LCC Chairperson, SHe-Box empanelled expert and government-appointed Inquiry Officer.
+  - Home page: stats of 10+ years experience, 1000+ trained, 100+ organisations served, 50,000+ social reach.
+  - About page: mission is 'bridging the gap between legal knowledge and practical implementation'; emphasises fairness, confidentiality, procedural integrity.
+  - Courses page: POSH Certification Training, 5 modules, 5 videos, 4h 26m, English, certificate, 1 year access, free preview.
+  - Courses page: audience listed as HR & compliance teams, Internal Committee members, managers & leadership, individuals & consultants.
+  - Courses page: curriculum covers employer obligations, IC constitution, complaint intake, inquiry, evidence and reporting, SHe-Box, prevention culture.
 - **pages it was built from**: https://www.poshworkplace.com, https://www.poshworkplace.com/about, https://www.poshworkplace.com/courses/posh-training
 
 ### robots.txt of https://apt-coral-goat-21.hostingersite.com
 
-_10:12:07 UTC_
+_10:15:14 UTC_
 
 - **paths closed to this crawler**: none
 - **paths closed to other bots only**: /
 
 ### Home page: https://apt-coral-goat-21.hostingersite.com/
 
-_10:12:08 UTC_
+_10:15:14 UTC_
 
 - **site name**: apt-coral-goat-21.hostingersite.com
 - **language**: en-US
@@ -116,7 +123,7 @@ _10:12:08 UTC_
 
 ### Existing posts on apt-coral-goat-21.hostingersite.com: 16
 
-_10:12:09 UTC_
+_10:15:15 UTC_
 
 - **found via**: wordpress_rest, sitemap
 - **titles (first 40)**:
@@ -139,175 +146,224 @@ _10:12:09 UTC_
 
 ### Publishing site apt-coral-goat-21.hostingersite.com shares almost no topics with poshworkplace.com ⚠️
 
-_10:12:25 UTC_
+_10:15:33 UTC_
 
 - **related posts**: 0 of 16
 - **what it means**: the new articles will sit next to unrelated posts, internal links will mostly find nothing to link to, and the repeat check mostly compares against unrelated topics
 - **what to check**: is WP_SITE_URL a test site, or should this research site publish to its own WordPress site?
 - **rule**: a post is related when it shares 2+ words with the site's niche, offerings and pillars, or a niche word; warned below 10% with 5+ posts
 
-### Topics already covered or planned: 126
+### Topics already covered or planned: 138
 
-_10:12:25 UTC_
+_10:15:33 UTC_
 
 - **by source**:
   - **published_post**: 16
-  - **plan**: 14
-  - **sheet**: 96
+  - **plan**: 20
+  - **sheet**: 102
 - **rule**: a new idea is dropped when its title or focus keyword repeats one of these
 
 
 ## 2. What it decided
 
-### Topic 1: POSH Act compliance for MNCs in India: a 2026 checklist (taken from backlog)
+### Topic 1: POSH Act 2013: Scope, Coverage and Who It Protects
 
-_10:12:25 UTC_
+_10:15:55 UTC_
 
-- **plan id**: tp_897564355d
-- **source**: taken from backlog (saved 2026-12-09T09:38:17+00:00)
-- **why this topic**: MNCs auditing compliance are ready buyers for PoshWorkplace's consulting and training, and the article positions Adv. Madhuri Bakshi as the expert to engage.
-- **angle**: Show MNCs where global anti-harassment policies fall short of the POSH Act and what to fix first
-- **search intent**: commercial checklist: the searcher wants to confirm their Indian entity meets every POSH obligation and avoid penalties
-- **content pillar**: POSH Compliance Essentials (Legal requirements, employer obligations, penalties, and policy implementation under the POSH Act, 2013)
-- **focus keyword**: posh act compliance
-- **why this keyword**: POSH Act compliance is a broad commercial phrase MNC compliance teams search, framed for their specific context rather than generic employer obligations.
-- **secondary keywords**: posh compliance requirements for mncs, posh act applicability to multinational companies, global posh policy vs india posh act, posh compliance checklist india, posh penalties for companies
-- **audience**: Compliance and HR leaders at MNCs and their Indian subsidiaries balancing global harassment policies with Indian law
-- **tone**: Authoritative and practical, focused on procedural integrity and bridging global policy with Indian requirements
-- **why this audience and tone**: MNC compliance leaders face the global-versus-India gap, so a precise, practical tone that bridges both resonates with them.
+- **plan id**: tp_5e5b49a9ce
+- **source**: model
+- **why this topic**: Readers who realise they are duty-bearers are guided to the POSH Certification Training course and to Adv. Madhuri Bakshi's consulting profile for further help.
+- **angle**: Explain the Act's scope in everyday language, including the less obvious categories of workers and workplaces it covers, so readers can decide if they are a duty-bearer
+- **search intent**: informational: employers and HR staff want a plain-language explanation of what the Act covers and whether it applies to them
+- **content pillar**: POSH Compliance Basics
+- **focus keyword**: posh act 2013
+- **why this keyword**: POSH Act 2013 is the core head term every new duty-bearer searches before any other POSH question.
+- **secondary keywords**: posh act applicability, what is workplace sexual harassment posh, posh act 2013 summary for employers, does posh apply to my company, posh act definition of employee, posh act 2013 india scope
+- **audience**: HR and compliance teams at small and mid-sized Indian companies who are unsure whether and how the POSH Act applies to their workforce
+- **tone**: Authoritative yet plain-spoken, legally precise, calm and reassuring
+- **why this audience and tone**: Smaller HR teams often lack a legal background, so a precise but plain explanation fits their first-step research.
 - **outline (H2 > H3)**:
-  - Does the POSH Act apply to MNCs operating in India? > Coverage of contractors, interns, and remote staff
-  - Where do global harassment policies fall short of the POSH Act? > Definitions, IC structure, and timelines
-  - POSH Act compliance checklist for MNCs > Policy, IC, training, and reporting items
-  - How should global and Indian POSH policies coexist? > Localising global policies without weakening either
-  - What training evidence should MNCs maintain? > Sensitisation records for IC and employees
-  - What penalties apply for non-compliance? > Fines, licence risk, and reputational exposure
-  - How often should MNCs audit POSH compliance? > Annual review cycle and documentation
-- **why this structure**: The checklist runs from applicability to penalties to audit cadence, matching how a compliance team scopes and verifies obligations.
-- **meta title**: POSH Act Compliance for MNCs in India: 2026 Checklist
-- **meta description**: Use this POSH Act compliance checklist for MNCs in India to align global harassment policies with Indian law, IC requirements, annual reporting, and
-- **slug**: posh-act-compliance-mncs-india-2026-checklist
+  - What is the POSH Act 2013 in simple terms?
+  - Who does the POSH Act protect? > Employees, interns, contractors and visitors; Remote and hybrid workers
+  - Does the POSH Act apply to my organisation? > Minimum employee threshold and the 10-worker rule; Unorganised and informal workplaces
+  - What counts as workplace sexual harassment under the Act?
+  - What obligations does the POSH Act place on employers?
+  - What happens if an employer ignores the POSH Act?
+  - Where can HR teams get practical POSH Act training?
+- **why this structure**: The outline follows the searcher's natural questions from definition to applicability to obligations and consequences.
+- **meta title**: POSH Act 2013: Scope, Coverage and Who It Protects
+- **meta description**: Understand the POSH Act 2013: who it covers, which workplaces and workers fall in scope, and what employers must do. A plain-language guide for HR teams.
+- **slug**: posh-act-2013-scope-coverage-protects
 - **internal links**: none
-- **business pages it may cite**: Adv. Madhuri Bakshi (https://www.poshworkplace.com/about), POSH Certification Training (https://www.poshworkplace.com/courses/posh-training)
+- **business pages it may cite**: POSH Certification Training (https://www.poshworkplace.com/courses/posh-training), Adv. Madhuri Bakshi (https://www.poshworkplace.com/about)
 
-### Topic 2: POSH training for managers: what leadership must know (taken from backlog)
+### Topic 2: POSH Compliance Audit: 7 Checks Before an Inspection
 
-_10:12:25 UTC_
+_10:15:55 UTC_
 
-- **plan id**: tp_5a755028f9
-- **source**: taken from backlog (saved 2026-12-09T09:38:17+00:00)
-- **why this topic**: Managers who understand their role create demand for PoshWorkplace's manager-focused training modules within its POSH Certification Training.
-- **angle**: Define the manager's role in prevention and first response, distinct from the IC's formal inquiry role
-- **search intent**: informational: managers want to know their responsibilities and how to respond when an employee raises a concern
-- **content pillar**: Workplace Harassment Prevention (Building prevention-first cultures, awareness, sensitization, and safe reporting mechanisms)
-- **focus keyword**: posh training for managers
-- **why this keyword**: POSH training for managers targets a specific role-based query, distinct from the existing employee-training and certification-worth articles.
-- **secondary keywords**: manager role in posh compliance, posh sensitisation for supervisors, how managers should respond to harassment complaints, posh training for leadership, preventing harassment as a manager
-- **audience**: Managers, team leads, and leadership at Indian organisations who are not on the IC but handle employee concerns
-- **tone**: Practical and empathetic, emphasising prevention, safe reporting, and fairness
-- **why this audience and tone**: Managers outside the IC are often undertrained and need practical first-response guidance in an empathetic but precise voice.
+- **plan id**: tp_7461cc8657
+- **source**: model
+- **why this topic**: The article ends by positioning POSH consulting and empanelment with Adv. Madhuri Bakshi as the next step for organisations that find gaps.
+- **angle**: Give readers a self-audit sequence that mirrors how a real POSH review unfolds, so gaps surface before an inspector or client does
+- **search intent**: commercial: compliance leads want a structured way to check their readiness and may need external help
+- **content pillar**: Reporting & Audit Readiness
+- **focus keyword**: posh compliance audit
+- **why this keyword**: POSH compliance audit is a high-intent phrase used by teams actively preparing for scrutiny, not casual readers.
+- **secondary keywords**: posh audit checklist, posh compliance checklist for employers, how to prepare for posh inspection, posh records to maintain, posh compliance status check, she-box filing readiness
+- **audience**: Compliance officers and HR heads at corporates and MNCs preparing for internal reviews, client audits or regulatory scrutiny
+- **tone**: Authoritative, practical, compliance-minded and calm
+- **why this audience and tone**: Compliance leads at larger firms search for audit-ready structures and are the strongest consulting prospects.
 - **outline (H2 > H3)**:
-  - Why do managers need POSH training separate from employee awareness? > First responder versus IC roles
-  - What are a manager's responsibilities under the POSH Act? > Reporting duties and non-retaliation
-  - How should a manager respond when an employee discloses harassment? > Listening without investigating; Explaining complaint options
-  - What should managers never do after a complaint? > Common missteps that harm the case
-  - How do managers help build a prevention-first culture? > Everyday behaviours and team sensitisation
-  - What does good POSH training for managers cover? > Topics and format for leadership sessions
-- **why this structure**: The questions move from role definition to first response to culture, answering what a manager actually needs before, during, and after a disclosure.
-- **meta title**: POSH Training for Managers: What Leadership Must Know
-- **meta description**: POSH training for managers explains how to recognise harassment, respond to disclosures, and support a prevention-first culture without overstepping the
-- **slug**: posh-training-managers-leadership-must-know
+  - What does a POSH compliance audit actually review?
+  - Which documents should be ready before a POSH inspection? > Policy, IC constitution and notice records; Complaint, inquiry and closure files
+  - How do you check if your Internal Committee is validly constituted?
+  - Are your POSH training and sensitisation records audit-proof?
+  - Is your annual report and SHe-Box submission complete?
+  - What are the most common POSH compliance gaps found in audits?
+  - When should you bring in an external POSH consultant?
+- **why this structure**: The checklist order mirrors an actual audit walkthrough from documents to IC validity to reporting and escalation.
+- **meta title**: POSH Compliance Audit: 7 Checks Before an Inspection
+- **meta description**: Run a POSH compliance audit with 7 practical checks covering policy, IC records, training and SHe-Box filings before an inspection or client review.
+- **slug**: posh-compliance-audit-7-checks-before-inspection
+- **internal links**: What I Learned After Going 30 Days Without Social Media: A Marketer’s Audit (https://apt-coral-goat-21.hostingersite.com/what-i-learned-after-going-30-days-without-social-media-a-marketers-audit/): added by keyword match; shared words: audit
+- **business pages it may cite**: POSH Certification Training (https://www.poshworkplace.com/courses/posh-training), Adv. Madhuri Bakshi (https://www.poshworkplace.com/about)
+
+### Topic 3: POSH Inquiry Report Format: What to Include and Why
+
+_10:15:55 UTC_
+
+- **plan id**: tp_6571f6f497
+- **source**: model
+- **why this topic**: IC members who need structured drafting skills are pointed to the POSH Certification Training modules on inquiry and evidence, and to inquiry officer support.
+- **angle**: Show the anatomy of a defensible inquiry report, section by section, with the reasoning that makes findings hold up on appeal
+- **search intent**: how-to: IC members and inquiry officers want a defensible structure for writing the final report
+- **content pillar**: Inquiry & Documentation
+- **focus keyword**: posh inquiry report
+- **why this keyword**: POSH inquiry report is a specific phrase searched by IC members who already have a live case and need structure.
+- **secondary keywords**: posh inquiry report format, how to write an inquiry report under posh, posh inquiry findings template, inquiry officer report posh, posh report writing for ic members, natural justice in posh inquiry
+- **audience**: Internal Committee members, presiding officers and appointed inquiry officers handling live complaints
+- **tone**: Authoritative, procedure-focused, fairness- and confidentiality-minded
+- **why this audience and tone**: IC members are a named audience segment with a concrete documentation problem the article solves.
+- **outline (H2 > H3)**:
+  - What is a POSH inquiry report and who writes it?
+  - What sections must a POSH inquiry report include? > Complaint summary and jurisdiction; Evidence, witnesses and findings; Recommendations and closure
+  - How do you record findings without breaching confidentiality?
+  - How does natural justice shape the report?
+  - What mistakes weaken a POSH inquiry report?
+  - How long should the inquiry and report take under POSH timelines?
+  - Where can IC members learn report writing in practice?
+- **why this structure**: The outline moves from what the report is to its sections, fairness constraints, common errors and timelines.
+- **meta title**: POSH Inquiry Report Format: What to Include and Why
+- **meta description**: Learn the POSH inquiry report format: the sections, findings and reasoning that make an Internal Committee report defensible and fair.
+- **slug**: posh-inquiry-report-format-include
 - **internal links**: none
-- **business pages it may cite**: Adv. Madhuri Bakshi (https://www.poshworkplace.com/about), POSH Certification Training (https://www.poshworkplace.com/courses/posh-training)
-
-### Topic 3: POSH case law: 6 landmark judgments employers should know (taken from backlog)
-
-_10:12:25 UTC_
-
-- **plan id**: tp_32f3922772
-- **source**: taken from backlog (saved 2026-12-09T09:38:17+00:00)
-- **why this topic**: Precedent-aware HR and IC teams seek expert-led training and consulting, which routes readers to Adv. Madhuri Bakshi and PoshWorkplace's POSH Certification Training.
-- **angle**: Turn landmark judgments into practical compliance takeaways rather than a dry case summary
-- **search intent**: informational: the searcher wants to understand how courts have interpreted the POSH Act and what it means for compliance
-- **content pillar**: Case Law & Practical Insights (Real-world scenarios, legal precedents, and lessons from handling complaints and inquiries)
-- **focus keyword**: posh case law
-- **why this keyword**: POSH case law is a distinct informational phrase for readers seeking precedent, separate from procedural how-tos and policy checklists.
-- **secondary keywords**: landmark judgments under posh act, posh act court rulings india, vishaka guidelines to posh act, judicial interpretation of sexual harassment at workplace, posh compliance lessons from court cases
-- **audience**: HR professionals, IC members, and legal teams who want precedent-backed guidance on tricky compliance questions
-- **tone**: Authoritative and analytical, drawing practical lessons from real cases with fairness and confidentiality in view
-- **why this audience and tone**: HR, IC members, and legal teams want precedent-backed guidance, so an analytical yet practical tone fits their decision-making needs.
-- **outline (H2 > H3)**:
-  - Why does POSH case law matter for everyday compliance? > How judgments shape IC practice
-  - Which cases laid the foundation for the POSH Act? > From Vishaka to the 2013 Act
-  - What have courts said about Internal Committee inquiries? > Fairness and natural justice rulings
-  - How have courts treated confidentiality and retaliation? > Lessons on victimisation
-  - What do rulings say about employer liability? > When an employer is held responsible
-  - What can IC members learn from these POSH judgments? > Practical takeaways for inquiries
-  - How should employers apply case law to their POSH policy? > Turning precedent into procedure
-- **why this structure**: The H2s move from why precedent matters to specific rulings to application, letting readers extract lessons they can use in their own policy.
-- **meta title**: POSH Case Law: 6 Landmark Judgments Employers Should Know
-- **meta description**: Explore POSH case law through six landmark judgments and learn the practical compliance lessons each ruling holds for employers and Internal Committees in
-- **slug**: posh-case-law-6-landmark-judgments-employers-know
-- **internal links**: Tripled Traffic Case Study: Local Brand’s 6-Month Win (https://apt-coral-goat-21.hostingersite.com/tripled-traffic-case-study-local-brands-6-month/): added by keyword match; shared words: case
-- **business pages it may cite**: Adv. Madhuri Bakshi (https://www.poshworkplace.com/about), POSH Certification Training (https://www.poshworkplace.com/courses/posh-training)
+- **business pages it may cite**: POSH Certification Training (https://www.poshworkplace.com/courses/posh-training), Adv. Madhuri Bakshi (https://www.poshworkplace.com/about)
 
 
 ## 3. What it skipped
 
 ### 6 linked page(s) not treated as business pages
 
-_10:12:10 UTC_
+_10:15:21 UTC_
 
 - **reason**: login, cart, legal, contact, archive or similar pages, or no business words in the URL or link text
 - **pages (first 30)**: https://www.poshworkplace.com/login, https://www.poshworkplace.com/cdn-cgi/l/email-protection, https://www.poshworkplace.com/terms, https://www.poshworkplace.com/refund-policy, https://www.poshworkplace.com/privacy, https://www.poshworkplace.com/contact
 
-### Link not used in "POSH Act compliance for MNCs in India: a 2026 checklist": The Vedic Blueprint: Why India’s 1000BC History Matters to Creators Today
+### Considered by the model, not proposed: POSH Act Penalties and Fines: What Non-Compliance Costs
 
-_10:12:25 UTC_
+_10:15:55 UTC_
+
+- **reason**: Overlaps too closely with the compliance basics pillar and risks reading as a scare piece rather than practical guidance.
+
+### Considered by the model, not proposed: How to Handle a POSH Complaint as a Manager
+
+_10:15:55 UTC_
+
+- **reason**: The existing complaint-filing post and inquiry procedure post already cover most of this ground.
+
+### Considered by the model, not proposed: POSH and Remote Work: Protecting Employees Who Work From Home
+
+_10:15:55 UTC_
+
+- **reason**: A strong niche angle but too narrow for a first wave of articles and better split into a section of the Act scope piece.
+
+### Considered by the model, not proposed: POSH Training for Small Businesses Under 10 Employees
+
+_10:15:55 UTC_
+
+- **reason**: Useful but the audience is thin and the topic fits better as a subsection of the Act scope article.
+
+### Link not used in "POSH Act 2013: Scope, Coverage and Who It Protects": The Vedic Blueprint: Why India’s 1000BC History Matters to Creators Today
+
+_10:15:55 UTC_
 
 - **url**: https://apt-coral-goat-21.hostingersite.com/the-vedic-blueprint-why-indias-1000bc-history-matters-to-creators-today/
 - **reason**: keyword match: it shares only "india", which is not part of the focus keyword
 
-### Link not used in "POSH case law: 6 landmark judgments employers should know": The Vedic Blueprint: Why India’s 1000BC History Matters to Creators Today
+### Saved to backlog: POSH Awareness Session Ideas: 8 Formats That Work
 
-_10:12:25 UTC_
+_10:15:55 UTC_
 
-- **url**: https://apt-coral-goat-21.hostingersite.com/the-vedic-blueprint-why-indias-1000bc-history-matters-to-creators-today/
-- **reason**: keyword match: it shares only "india", which is not part of the focus keyword
+- **reason**: the 3 topic(s) asked for were already chosen; it passed every check, so the next run for this site uses it before asking the model
+- **focus keyword**: posh awareness session
+
+### Saved to backlog: POSH Consultant vs In-House IC: Which Do You Need?
+
+_10:15:55 UTC_
+
+- **reason**: the 3 topic(s) asked for were already chosen; it passed every check, so the next run for this site uses it before asking the model
+- **focus keyword**: posh consultant
+
+### Saved to backlog: POSH Certification for Consultants: Build a Practice in 2026
+
+_10:15:55 UTC_
+
+- **reason**: the 3 topic(s) asked for were already chosen; it passed every check, so the next run for this site uses it before asking the model
+- **focus keyword**: posh certification for consultants
 
 
 ## 4. Steps
 
-- `10:12:06` Run started for http://poshworkplace.com
-  - **run_id**: run_7bbcd26c2a
+- `10:15:13` Run started for http://poshworkplace.com
+  - **run_id**: run_f7edfd0e37
   - **kind**: topic_planning
-- `10:12:06` Settings
+- `10:15:13` Settings
   - **topics wanted**: 3
   - **dry run**: False
   - **refresh profile**: True
   - **publishing site**: https://apt-coral-goat-21.hostingersite.com
   - **page budget (CRAWL_MAX_PAGES)**: 12
-- `10:12:10` Blog index URLs not guessed on poshworkplace.com
+- `10:15:21` Blog index URLs not guessed on poshworkplace.com
   - **reason**: its sitemap lists the site's pages and no posts, so there is no hidden blog to find
-- `10:12:11` Crawled https://www.poshworkplace.com: 3 key page(s), 0 existing post(s) via sitemap
-- `10:12:11` OpenRouter SiteProfile call to deepseek/deepseek-v4.1-flash-1017 (attempt 1/3, gives up after 45s without output)...
-- `10:12:25` OpenRouter SiteProfile call done in 14.2s (2014 tokens, $0.0002)
-- `10:12:25` LLM call for site profile: reply received
-  - **seconds**: 14.2
+- `10:15:27` Crawled https://www.poshworkplace.com: 3 key page(s), 0 existing post(s) via sitemap
+- `10:15:27` OpenRouter SiteProfile call to deepseek/deepseek-v4.1-flash-1017 (attempt 1/3, gives up after 45s without output)...
+- `10:15:33` OpenRouter SiteProfile call done in 6.2s (2794 tokens, $0.0005)
+- `10:15:33` LLM call for site profile: reply received
+  - **seconds**: 6.2
   - **model(s)**: openrouter:deepseek/deepseek-v4.1-flash-1017
-  - **tokens in/out**: 1547/467
-  - **cost (USD)**: 0.00022
+  - **tokens in/out**: 2087/707
+  - **cost (USD)**: 0.00052
   - **temperature**: 0.3
-  - **reply characters**: 2369
-- `10:12:09` Crawled https://apt-coral-goat-21.hostingersite.com: 1 key page(s), 16 existing post(s) via wordpress_rest, sitemap
-- `10:12:25` Research site poshworkplace.com, publishing site apt-coral-goat-21.hostingersite.com (16 post(s))
-- `10:12:25` ⚠️ The publishing site apt-coral-goat-21.hostingersite.com shares almost no topics with poshworkplace.com: 0 of its 16 posts are related. Check WP_SITE_URL is the right site for this research site.
-- `10:12:25` De-duplicating against 126 known topic(s)
-- `10:12:25` Backlog: 3 saved idea(s); 3 used
-- `10:12:25` Backlog for poshworkplace.com: 0 idea(s) kept for the next run
-- `10:12:25` Saved 3 plan(s) to the local topic registry
+  - **reply characters**: 3395
+- `10:15:15` Crawled https://apt-coral-goat-21.hostingersite.com: 1 key page(s), 16 existing post(s) via wordpress_rest, sitemap
+- `10:15:33` Research site poshworkplace.com, publishing site apt-coral-goat-21.hostingersite.com (16 post(s))
+- `10:15:33` ⚠️ The publishing site apt-coral-goat-21.hostingersite.com shares almost no topics with poshworkplace.com: 0 of its 16 posts are related. Check WP_SITE_URL is the right site for this research site.
+- `10:15:33` De-duplicating against 138 known topic(s)
+- `10:15:33` OpenRouter TopicIdeas call to deepseek/deepseek-v4.1-flash-1017 (attempt 1/3, gives up after 45s without output)...
+- `10:15:55` OpenRouter TopicIdeas call done in 22.2s (6832 tokens, $0.0018)
+- `10:15:55` LLM call for topic ideas: reply received
+  - **seconds**: 22.2
+  - **model(s)**: openrouter:deepseek/deepseek-v4.1-flash-1017
+  - **tokens in/out**: 3587/3245
+  - **cost (USD)**: 0.00184
+  - **temperature**: 0.7
+  - **reply characters**: 14208
+- `10:15:55` Round 1: 6 idea(s) proposed, 3 still needed
+- `10:15:55` Round 1: asked for 6 idea(s) (twice the 3 still needed, to allow for repeats); got 6
+- `10:15:55` Backlog for poshworkplace.com: 3 idea(s) kept for the next run
+- `10:15:55` Saved 3 plan(s) to the local topic registry
   - **folder**: logs/topic_plans
-- `10:12:27` Queued 3 of 3 topic(s) in the sheet
-  - **rows**: 38, 39, 40
-- `10:12:29` Run finished
-  - **seconds**: 22.7
+- `10:16:01` Queued 3 of 3 topic(s) in the sheet
+  - **rows**: 41, 42, 43
+- `10:16:03` Run finished
+  - **seconds**: 49.9
