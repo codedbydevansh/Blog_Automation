@@ -194,7 +194,7 @@ def _generate(req) -> Generated:
     keywords = ", ".join(req.keywords)
     topic = req.title or keywords
     # Published posts on the site the article may link to (SEO standard: 2-5 internal links).
-    candidates = related_posts(f"{topic} {keywords}".strip())
+    candidates = related_posts(f"{topic} {keywords}".strip(), focus=req.keywords[0] if req.keywords else "")
     brief = ""
     if req.plan_id:
         # Row queued by the topic planner: its brief and planned links (key

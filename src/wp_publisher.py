@@ -254,12 +254,13 @@ def find_post_by_request_id(request_id: str) -> dict | None:
 # ---------------------------------------------------------------------------
 # Internal-link candidates
 # ---------------------------------------------------------------------------
-def related_posts(query: str, limit: int = 8) -> list[dict]:
+def related_posts(query: str, limit: int = 8, focus: str = "") -> list[dict]:
     """Published posts on the site that are genuinely related to the query, for internal links.
 
     Looks at the site's search results and its 50 most recent posts, and keeps
-    only posts whose title shares a meaningful word with the query, most
-    related first. An unrelated post is never offered: a link to it reads as
+    only posts whose title shares 2+ meaningful words with the query, or a word
+    of the focus keyword, most related first. One incidental shared word ("india")
+    is not enough. An unrelated post is never offered: a link to it reads as
     spam and hurts the article. Returns [{"title", "url"}]; never raises.
     """
     from seo import topic_terms
@@ -287,11 +288,12 @@ def related_posts(query: str, limit: int = 8) -> list[dict]:
             title = sanitize_post_title(unescape(title.get("rendered", "") if isinstance(title, dict) else str(title)))
             if url.startswith("https://") and title:
                 pool.setdefault(url, title)
+    focus_terms = topic_terms(focus)
     scored = []
     for url, title in pool.items():
-        overlap = len(wanted & topic_terms(title))
-        if overlap:
-            scored.append((overlap, title, url))
+        shared = wanted & topic_terms(title)
+        if len(shared) >= 2 or shared & focus_terms:
+            scored.append((len(shared), title, url))
     scored.sort(key=lambda s: -s[0])
     return [{"title": t, "url": u} for _, t, u in scored[:limit]]
 

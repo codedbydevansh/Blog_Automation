@@ -635,6 +635,17 @@ def _relevance(a: frozenset, title: str) -> int:
     return len(a & terms(title))
 
 
+def is_related(want: frozenset, focus: str, title: str) -> bool:
+    """A link target is related when it shares 2+ meaningful words with the article
+    (title, focus and secondary keywords), or any word of the focus keyword.
+
+    One incidental shared word is not enough: "POSH training in India" must not
+    link to "Why India's 1000BC History Matters to Creators".
+    """
+    shared = want & terms(title)
+    return len(shared) >= 2 or bool(shared & terms(focus))
+
+
 def _link_reason(link: dict, idea: TopicIdea, prompt_targets: list[dict], title: str, focus: str, secondary: list[str]) -> str:
     """"<title> (<url>): why", for the decision log."""
     picked = {prompt_targets[i - 1]["url"] for i in idea.internal_link_ids if 1 <= i <= len(prompt_targets)}
@@ -642,6 +653,13 @@ def _link_reason(link: dict, idea: TopicIdea, prompt_targets: list[dict], title:
     why = "picked by the model" if link["url"] in picked else "added by keyword match"
     why += f"; shared words: {', '.join(shared)}" if shared else "; no shared words (a key page)"
     return f"{link['title']} ({link['url']}): {why}"
+
+
+def _unrelated_reason(want: frozenset, title: str, prefix: str) -> str:
+    shared = sorted(want & terms(title))
+    if not shared:
+        return f"{prefix} it shares no words with the article's title or keywords"
+    return f"{prefix} it shares only \"{shared[0]}\", which is not part of the focus keyword"
 
 
 def plan_links(
@@ -664,18 +682,23 @@ def plan_links(
     for i in idea.internal_link_ids:
         if 1 <= i <= len(prompt_targets):
             t = prompt_targets[i - 1]
-            # The model's pick must be at least loosely related, or a key service page.
-            if t["kind"] == "page" or _relevance(want, t["title"]) > 0:
+            # The model's pick must be related, or a key service page.
+            if t["kind"] == "page" or is_related(want, focus, t["title"]):
                 (chosen if on_publish_site(t) else business).setdefault(t["url"], t)
             else:
                 _trace("skip", f"Link not used in \"{title}\": {t['title']}",
-                       {"url": t["url"], "reason": "the model picked it, but it shares no words with the article's title or keywords"})
+                       {"url": t["url"], "reason": _unrelated_reason(want, t["title"], "the model picked it, but")})
         else:
             _trace("skip", f"Link not used in \"{title}\": #{i}", {"reason": "the model gave a link number that is not on the list"})
     scored = sorted(((_relevance(want, t["title"]), t) for t in targets), key=lambda x: -x[0])
     for score, t in scored:
         if score <= 0:
             break
+        if on_publish_site(t) and not is_related(want, focus, t["title"]):
+            if t["url"] not in chosen:
+                _trace("skip", f"Link not used in \"{title}\": {t['title']}",
+                       {"url": t["url"], "reason": _unrelated_reason(want, t["title"], "keyword match:")})
+            continue
         if on_publish_site(t):
             if len(chosen) < seo.INTERNAL_LINKS[1]:
                 chosen.setdefault(t["url"], t)
@@ -1080,12 +1103,22 @@ def brief_text(plan: TopicPlan, limit: int = 2800) -> str:
 
 
 def plan_link_candidates(plan: TopicPlan, wp_host: str) -> list[dict]:
-    """Planned internal links on the WordPress site, as generator link candidates [{title, url}]."""
+    """Planned internal links on the WordPress site, as generator link candidates [{title, url}].
+
+    Posts are checked with is_related again, so plans saved before that rule was
+    tightened cannot carry an unrelated post into the article.
+    """
+    want = terms(" ".join([plan.title, *plan.keywords]))
     out = []
     for link in plan.internal_links:
         url = str(link.get("url") or "")
-        if url.startswith("https://") and seo.host_of(url) == wp_host:
-            out.append({"title": link.get("title") or link.get("anchor") or url, "url": url})
+        title = link.get("title") or link.get("anchor") or url
+        if not (url.startswith("https://") and seo.host_of(url) == wp_host):
+            continue
+        if link.get("kind") != "page" and not is_related(want, plan.focus_keyword, title):
+            logger.info("Plan %s: dropping unrelated internal link %s", plan.plan_id, url)
+            continue
+        out.append({"title": title, "url": url})
     return out
 
 
