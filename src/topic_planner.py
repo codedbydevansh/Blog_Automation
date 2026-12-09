@@ -67,6 +67,10 @@ MAX_TITLES_IN_PROMPT = 120
 MAX_LINK_TARGETS_IN_PROMPT = 60
 PILLAR_MAX_CHARS = 160       # "Name (what it covers)"; was 80, which cut pillars mid-word
 EVIDENCE_MAX_CHARS = 300
+# Below this share of related posts (with at least PUBLISH_OVERLAP_MIN_POSTS posts to judge), the
+# publishing site is flagged as off-topic for the research site: links and de-duplication suffer.
+PUBLISH_OVERLAP_MIN = 0.10
+PUBLISH_OVERLAP_MIN_POSTS = 5
 # Leftover ideas that passed every check are kept for the next run of the same site.
 BACKLOG_MAX = 20
 BACKLOG_DAYS = 30
@@ -848,6 +852,21 @@ class TopicSink:
         return []
 
 
+def publish_site_fit(profile: SiteProfile, posts: list[dict]) -> tuple[list[dict], bool]:
+    """(publishing-site posts on the research site's topics, whether that is too few).
+
+    A post is on topic by the internal-link rule (is_related) against the
+    profile's niche, offerings and content pillars. Too few: under
+    PUBLISH_OVERLAP_MIN of the posts, once there are PUBLISH_OVERLAP_MIN_POSTS to judge.
+    """
+    vocab = terms(" ".join([profile.niche, *profile.offerings, *profile.content_pillars]))
+    if not vocab:
+        return [], False
+    related = [p for p in posts if is_related(vocab, profile.niche, p.get("title", ""))]
+    too_few = len(posts) >= PUBLISH_OVERLAP_MIN_POSTS and len(related) < PUBLISH_OVERLAP_MIN * len(posts)
+    return related, too_few
+
+
 def _profile_is_fresh(data: dict) -> bool:
     if not data.get("profile") or not data.get("profile_updated_at"):
         return False
@@ -999,8 +1018,26 @@ def _plan_topics(
                       "and a planned topic could repeat one. Try again later."}, level="warning")
         raise CrawlError(f"robots.txt of the publishing site {publish_host} could not be read (timeout or "
                          "server error, tried twice); its existing posts cannot be listed safely, so no topics were planned")
+    run_notes: list[str] = []
     if separate:
         logger.info("Research site %s, publishing site %s (%d post(s))", host, publish_host, len(publish_snap.posts))
+        related, too_few = publish_site_fit(profile, publish_snap.posts)
+        n_posts = len(publish_snap.posts)
+        if too_few:
+            note = (f"The publishing site {publish_host} shares almost no topics with {host}: {len(related)} of its "
+                    f"{n_posts} posts are related. Check WP_SITE_URL is the right site for this research site.")
+            run_notes.append(note)
+            logger.warning(note)
+            _trace("read", f"Publishing site {publish_host} shares almost no topics with {host}", {
+                "related posts": f"{len(related)} of {n_posts}" + (f": {', '.join(p['title'] for p in related[:5])}" if related else ""),
+                "what it means": "the new articles will sit next to unrelated posts, internal links will mostly find "
+                                 "nothing to link to, and the repeat check mostly compares against unrelated topics",
+                "what to check": "is WP_SITE_URL a test site, or should this research site publish to its own WordPress site?",
+                "rule": f"a post is related when it shares 2+ words with the site's niche, offerings and pillars, or a "
+                        f"niche word; warned below {PUBLISH_OVERLAP_MIN:.0%} with {PUBLISH_OVERLAP_MIN_POSTS}+ posts",
+            }, level="warning")
+        elif n_posts:
+            _trace("read", f"Publishing site {publish_host}: {len(related)} of {n_posts} posts on {host}'s topics")
 
     # -- everything already covered on either site -----------------------------
     index = TopicIndex()
@@ -1205,7 +1242,7 @@ def _plan_topics(
         _trace("step", f"Backlog for {host}: {min(len(backlog_kept), BACKLOG_MAX)} idea(s) kept for the next run")
 
     result = PlanResult(
-        base, profile, accepted, skipped, len(snap.posts), crawl_notes=list(snap.notes),
+        base, profile, accepted, skipped, len(snap.posts), crawl_notes=list(snap.notes) + run_notes,
         publish_site=publish_base if separate else "", published_posts=len(publish_snap.posts) if separate else 0,
     )
     if dry_run or not accepted:

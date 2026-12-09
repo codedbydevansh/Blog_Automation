@@ -56,6 +56,8 @@ python src/runner.py --plan-topics https://other-site.com --dry-run
 
 If the research site and the WordPress site are the same, put the same URL in both.
 
+**Test site:** `WP_SITE_URL` currently points at `apt-coral-goat-21.hostingersite.com`, a **test target only**. It is a general blog (AI coding tools, advertising, sci-fi...), so articles planned for a client such as poshworkplace.com land next to unrelated posts, internal links mostly find nothing relevant, and the repeat check compares against unrelated topics. Each planning run warns about this in its decision log ("Publishing site ... shares almost no topics with ...") when under 10% of the publishing site's posts match the research site's niche, offerings and pillars. Point `WP_SITE_URL` at the client's real WordPress site before publishing for real.
+
 When the two differ:
 
 - The site profile (business purpose, audience, tone, conversion goal) comes from the researched site; queued rows carry the publishing site in their Website cell, so they pass the usual validation.

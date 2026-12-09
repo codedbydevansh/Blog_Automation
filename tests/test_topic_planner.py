@@ -754,3 +754,69 @@ def test_profiles_saved_before_the_fix_are_rebuilt(tmp_path):
     assert tp._profile_is_fresh(data)
     data.pop("profile_version")            # as written before PROFILE_VERSION existed
     assert not tp._profile_is_fresh(data)
+
+
+# ---------------------------------------------------------------------------
+# Publishing site that shares almost no topics with the research site (issue #22)
+# ---------------------------------------------------------------------------
+# The publishing site's posts in run_767cf1d945, which researched poshworkplace.com.
+HOSTINGER_POSTS = [
+    "Claude Code Security: A CLAUDE.md Rules Guide", "Lovable Security Settings: 2026 Guide for Safer Apps",
+    "Advertising Strategies That Actually Work in 2026", "Tripled Traffic Case Study: Local Brand's 6-Month Win",
+    "Morning Routine for Founders: 10 Minutes That Beat Burnout",
+    "What I Learned After Going 30 Days Without Social Media: A Marketer's Audit",
+    "The Efficiency Trap: Why Most Advertising Strategies Fail and How to Build One That Compounds",
+    "Marketing's Carbon Blind Spot: 7 Practical Eco-Friendly Habits That Actually Work",
+    "Climate Tech for Creators: How to Make Content That Actually Matters",
+    "Smarter Email Marketing: From Batch-and-Blast to Behavioral Precision",
+    "The Vedic Blueprint: Why India's 1000BC History Matters to Creators Today",
+    "The Developer's Dilemma: Choosing the Right LLM Model", "The Ultimate Showdown: Claude vs ChatGPT for Developers",
+    "Google's Genie 4: What Creators Should Expect", "The Art of Constrained Power in Sci-Fi", "Hello world!",
+]
+_BLANK = {"business_purpose": "", "target_audience": "", "brand_tone": ""}
+POSH_PROFILE = tp.SiteProfile(
+    **_BLANK, site_name="PoshWorkplace", niche="", offerings=["POSH Certification Training", "POSH consulting"],
+    content_pillars=["POSH Act Essentials (scope, employer obligations, penalties)",
+                     "Internal Committee Best Practices (constitution, complaints, timelines, confidentiality)",
+                     "Training & Certification (POSH certification course, learning outcomes)"])
+
+
+def _posts(titles):
+    return [{"title": t, "url": f"{PUB}/{i}/"} for i, t in enumerate(titles)]
+
+
+def test_unrelated_publishing_site_is_flagged():
+    related, too_few = tp.publish_site_fit(POSH_PROFILE, _posts(HOSTINGER_POSTS))
+    assert related == [] and too_few
+
+
+def test_related_or_small_publishing_sites_are_not_flagged():
+    titles = HOSTINGER_POSTS[:8] + ["POSH Act Employer Obligations Explained", "Internal Committee Constitution Guide"]
+    related, too_few = tp.publish_site_fit(POSH_PROFILE, _posts(titles))
+    assert len(related) == 2 and not too_few                       # 2 of 10: 20%
+    assert tp.publish_site_fit(POSH_PROFILE, _posts(HOSTINGER_POSTS[:4])) == ([], False)   # too few posts to judge
+    assert tp.publish_site_fit(tp.SiteProfile(**_BLANK), _posts(HOSTINGER_POSTS)) == ([], False)   # nothing to compare
+
+
+def test_plan_run_warns_about_an_off_topic_publishing_site(tmp_path):
+    def crawl(url, deep=True):
+        if url.startswith(PUB):
+            return sc.SiteSnapshot(url=PUB, host="blog.publisher.example", robots="read",
+                                   posts=_posts(HOSTINGER_POSTS))
+        return two_site_crawl(url, deep)
+
+    result = tp.plan_topics(SITE, 1, ask=FakeLLM([[idea("CRM Setup Checklist for Small Sales Teams", "crm setup checklist")]]),
+                            sink=MemorySink(), registry=tp.TopicRegistry(tmp_path), crawl=crawl, max_rounds=1,
+                            publish_url=PUB, dry_run=True)
+    assert any("shares almost no topics with acme-crm.example: 0 of its 16 posts" in n for n in result.crawl_notes)
+    events = [json.loads(line) for line in Path(result.log_path).with_suffix(".jsonl").read_text(encoding="utf-8").splitlines()]
+    [warn] = [e for e in events if e["section"] == "read" and "shares almost no topics" in e["title"]]
+    assert warn["level"] == "warning" and "WP_SITE_URL" in warn["detail"]["what to check"]
+    assert [p.title for p in result.plans] == ["CRM Setup Checklist for Small Sales Teams"]   # a warning, not a stop
+
+
+def test_matching_publishing_site_gets_no_warning(tmp_path):
+    result = tp.plan_topics(SITE, 1, ask=FakeLLM([[idea("CRM Setup Checklist for Small Sales Teams", "crm setup checklist")]]),
+                            sink=MemorySink(), registry=tp.TopicRegistry(tmp_path), crawl=two_site_crawl, max_rounds=1,
+                            publish_url=PUB, dry_run=True)
+    assert not any("shares almost no topics" in n for n in result.crawl_notes)

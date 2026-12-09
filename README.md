@@ -254,7 +254,7 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 #### WordPress
 | Variable | Required | Default | Notes |
 |----------|:-------:|---------|-------|
-| `WP_SITE_URL` | ✅ | — | Must be `https://` (added if no scheme given); `http://` is refused |
+| `WP_SITE_URL` | ✅ | — | Must be `https://` (added if no scheme given); `http://` is refused. The current value, `apt-coral-goat-21.hostingersite.com`, is a **test site only**: a general blog whose posts are unrelated to the researched client sites, so expect the topic planner's "shares almost no topics" warning and few internal links until it points at the client's real WordPress site |
 | `WP_USERNAME` | ✅ | — | A dedicated user with the **Author** role — **not** an Administrator or Editor (see Prerequisites) |
 | `WP_APP_PASSWORD` | ✅ | — | Application Password; spaces removed automatically |
  
