@@ -793,10 +793,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--add-site", metavar="WEBSITE_URL", help="Add a website to research to the Sites tab, then exit")
     parser.add_argument("--list-sites", action="store_true", help="List the websites the topic planner researches, then exit")
     parser.add_argument("--count", type=int, default=5, help="Topics to plan with --plan-topics (1-10, default 5)")
-    parser.add_argument("--dry-run", action="store_true", help="With --plan-topics: print the plan, write nothing")
+    parser.add_argument("--dry-run", action="store_true", help="With --plan-topics or --interlink: print the plan, write nothing")
+    parser.add_argument(
+        "--interlink", action="store_true",
+        help="Add contextual internal links between the agent's related published posts, then exit",
+    )
     parser.add_argument("--refresh-profile", action="store_true", help="With --plan-topics: re-crawl key pages and rebuild the site profile")
     parser.add_argument("--then-run", action="store_true", help="With --plan-topics: process the queued rows right away")
     return parser.parse_args()
+
+
+def _cli_interlink(dry_run: bool) -> int:
+    from interlinker import interlink_all
+    from wp_publisher import WordPressError
+
+    try:
+        links = interlink_all(dry_run=dry_run)
+    except WordPressError as exc:
+        print(f"error: {exc}")
+        return 1
+    for link in links:
+        print(f"{link['source_title'][:60]!r} -> {link['target_title'][:60]!r}  anchor: {link['anchor']!r}")
+    print(f"{len(links)} internal link(s) {'would be added (dry run)' if dry_run else 'added'}")
+    return 0
 
 
 def _cli_retry(identifiers: list[str]) -> int:
@@ -833,6 +852,8 @@ if __name__ == "__main__":
         raise SystemExit(_cli_list_sites())
     if args.plan_topics is not None:
         raise SystemExit(_cli_plan_topics(args.plan_topics, args.count, args.dry_run, args.refresh_profile, args.then_run))
+    if args.interlink:
+        raise SystemExit(_cli_interlink(args.dry_run))
     if args.list_failed:
         failed = list_failed()
         for f in failed:

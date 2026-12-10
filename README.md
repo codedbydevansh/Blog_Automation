@@ -57,6 +57,7 @@ Design documents: [content workflow](docs/content-workflow.md) · [SEO standard]
 - 📈 **In-article visuals.** HTML tables plus graphics drawn with Pillow (flow, timeline, checklist, comparison, cards, rating, bar/donut/stat charts) from exact text in the article, never invented data. Each post's colour theme and layouts differ from the last few posts.
 - 📣 **Social posts for LinkedIn, X and Instagram.** X posts are trimmed to ≤280 chars, and template posts are used if generation fails.
 - 🧪 **Automated quality gate.** Every article is scored on 13 blog criteria and 5 social criteria, plus a PASS/FAIL SEO checklist. Content under 75/100 is revised automatically (default 2 times, hard cap 3) and flagged `NEEDS_REVIEW` if it still fails.
+- 🔗 **Automatic interlinking.** When a post goes live, up to 3 related older posts get a contextual link to it, on words already in their paragraphs (its keywords or a title phrase), with varied anchors and never in headings or tables. `--interlink` links existing posts to each other.
 - 🗂️ **WordPress drafts** created through the REST API using Application Passwords, converted to block-editor markup with an "In this article" contents list.
 - 🖼️ **Generated featured image** for every draft (OpenRouter, default `bytedance-seed/seedream-5-0-flash`, a realistic editorial photo with the brand's logo in a corner, WebP under 200 KB). It is uploaded to the Media Library with alt text describing the scene it shows, set as the draft's featured image, and shown on the approval card.
 - 🧾 **Full audit trail** in an `Audit_Log` worksheet, which is created automatically.
@@ -85,6 +86,7 @@ flowchart LR
     D --> E[🧾 sheets_client.py<br/>Audit_Log: PENDING + quality report]
     E --> F{💬 Discord Approval Bot}
     F -- Approve & Publish --> G[🚀 Publish LIVE<br/>status: PUBLISHED]
+    G --> L[🔗 interlinker.py<br/>related posts link to it]
     F -- Reject --> H[📄 Stays a WordPress draft<br/>status: REJECTED]
     E -. 72h timeout .-> I[⏳ Stays a draft<br/>status: EXPIRED]
 ```
@@ -107,7 +109,7 @@ The full design (data passed between stages, defaults for an incomplete brief, d
 | 3d | **Visuals** | `visuals.py` + `design.py` | Draws each planned graphic with Pillow in the post's colour theme, uploads it with alt text and caption, and replaces its placeholder with a `<figure>`. A graphic that fails to upload is skipped; the article still ships. |
 | 4 | **Drafting & Logging** | `wp_publisher.py` + `wp_blocks.py` + `sheets_client.py` | Sanitises the HTML to an allow-list, converts it to WordPress blocks with a contents list, and creates a WordPress draft (status `draft`, `featured_media` set, meta description as excerpt). Writes a `PENDING` audit record with a unique ID (`apr_xxxxxxxxxx`) including the quality score, status, revision count, full report and SEO checklist. The content is saved back to the sheet as `PENDING_APPROVAL`, or as `NEEDS_REVIEW` if the quality gate failed, with the score in column **L**. |
 | 5 | **Approval** | `discord_approval_bot.py` | Posts an embed showing the **featured image inline** (with its alt text and Media Library ID), the title, preview URL, a link to the sheet row with the social posts, SEO fields, AI cost (including the image), the **overall quality score** and, if it failed, why it was flagged. Per-criterion blog and social scores, issues and suggestions are in the attached full quality report. Failed content gets an orange **Manual Review Required** card. Both have **Approve & Publish** / **Reject** buttons; a human always decides. Only allow-listed users can act. |
-| 6 | **Publishing & Status Update** | `wp_publisher.py` + `sheets_client.py` | **Approve** publishes the post, saves the live URL and sets Approval Status (column **S**) to `PUBLISHED`. **Reject** or a timeout keeps the post as a draft and sets it to `REJECTED` or `EXPIRED`. |
+| 6 | **Publishing & Status Update** | `wp_publisher.py` + `sheets_client.py` + `interlinker.py` | **Approve** publishes the post, saves the live URL and sets Approval Status (column **S**) to `PUBLISHED`. Related older posts by the agent then get a contextual link to it, and Discord lists which posts and anchors. **Reject** or a timeout keeps the post as a draft and sets it to `REJECTED` or `EXPIRED`. |
  
 ---
  
@@ -181,6 +183,7 @@ Blog_Automation/
 │   ├── site_runs/<host>/       # decision log of every planning run (.md + .jsonl)
 │   ├── brand/                  # cached site logos (refreshed daily)
 │   ├── design_history.json     # recent posts' themes, so consecutive posts look different
+│   ├── interlinks.jsonl        # every internal link the interlinker added
 │   └── image_compare/          # outputs of tools/compare_image_models.py
 ├── docs/
 │   ├── content-workflow.md     # stage-by-stage design of one article
@@ -218,6 +221,7 @@ Blog_Automation/
     ├── visuals.py              # in-article graphics and charts (Pillow)
     ├── design.py               # per-post colour theme and layouts
     ├── wp_blocks.py            # HTML -> WordPress block markup + contents list
+    ├── interlinker.py          # links related published posts to each other
     ├── wp_publisher.py         # WordPress media upload, draft + publish
     ├── sheets_client.py        # Sheets read/write, Sites + Topic_Plans tabs, audit log, expiry
     └── discord_approval_bot.py # approval embed, buttons, expiry loop
@@ -387,6 +391,11 @@ How the providers behave:
 | `DESIGN_HISTORY_PATH` | `logs/design_history.json` | Recent posts' designs, so the next post looks different |
 | `WP_BLOCK_MARKUP` | `true` | Convert the article to WordPress block markup |
 | `WP_TOC` | `true` | "In this article" jump-link list on posts with 4+ H2s |
+| `INTERLINK_ENABLED` | `true` | After a post is published, link to it from related older posts |
+| `INTERLINK_MAX_SOURCES` | `3` | Older posts that get a link to each new post (0–10) |
+| `INTERLINK_MAX_INTERNAL_LINKS` | `10` | A post already holding this many internal links gets no more |
+| `INTERLINK_MAX_NEW_PER_POST` | `2` | `--interlink` adds at most this many links to any one post per run |
+| `INTERLINK_LOG_PATH` | `logs/interlinks.jsonl` | Record of every link added (source, target, anchor) |
 
 #### Discord
 | Variable | Required | Default | Notes |
@@ -538,7 +547,8 @@ python src/runner.py --mode interval --interval-minutes 30 --run-on-start
 | `--add-site URL` | Add a website to research to the `Sites` tab | — |
 | `--list-sites` | List the websites the planner researches | — |
 | `--count N` | Topics to plan with `--plan-topics` (1-10) | `5` |
-| `--dry-run` | With `--plan-topics`: print the plan, write nothing | — |
+| `--dry-run` | With `--plan-topics` or `--interlink`: print the plan, write nothing | — |
+| `--interlink` | Link the agent's related published posts to each other (backfill), then exit | — |
 | `--refresh-profile` | With `--plan-topics`: re-crawl key pages and rebuild the site profile | — |
 | `--then-run` | With `--plan-topics`: process the queued rows right away | — |
 
@@ -552,6 +562,8 @@ python src/runner.py --mode interval --interval-minutes 30 --run-on-start
 4. **Steps**: every step with a timestamp, including LLM calls (model, tokens, cost, time), retries, fallbacks, warnings and errors.
 
 The `.jsonl` file is written as the run goes, so a run that fails still leaves its log. A sample from poshworkplace.com is in [docs/samples/site-run-poshworkplace.com.md](docs/samples/site-run-poshworkplace.com.md).
+
+**Internal links between published posts.** Every approval links related older posts to the new one automatically. To link posts that were already live, preview with `python src/runner.py --interlink --dry-run`, then run it without `--dry-run`. Only posts written by the agent's WordPress user are edited, only by turning existing words into a link; WordPress keeps the previous version as a revision. Rules: [SEO standard 6.2.4–6.2.6](docs/seo-standard.md).
 
 **Retrying a failed request** (same row, same Request ID, nothing new in the sheet). Pick one:
 
@@ -604,6 +616,7 @@ The suite covers the topic planner (de-duplication, backlog, internal links, pla
 - **Draft reuse is authenticated:** a WordPress post is only reused for a retry if it is a *draft* written by the agent's own WordPress user, so another author cannot plant a post carrying a request's marker and have it sent for approval.
 - **Decisions are not reversible from the sheet:** typing `RETRY` on a completed row repeats nothing and never resets a `PUBLISHED` / `REJECTED` approval status; the bot's decision ledger still guards the buttons.
 - **No requests into private networks:** the site crawler, the website-logo fetch and the generated-image download only connect to public addresses. Each connection resolves the host once, refuses loopback, private, link-local, carrier-grade NAT and similar ranges, and then connects to that checked address. A DNS answer that changes between the check and the connection (DNS rebinding) cannot redirect a request inside your network. These requests ignore `HTTP(S)_PROXY`. Set `PLANNER_ALLOW_PRIVATE_HOSTS=true` only for local testing.
+- **Interlinking edits only the agent's own posts:** published posts are listed and re-checked by author, the edit only wraps existing words in a link to the site's own new post, and every change is a WordPress revision plus a line in `logs/interlinks.jsonl`.
 - **Abuse limits:** `MAX_REQUESTS_PER_RUN` caps spend per batch and `MAX_ALERTS_PER_RUN` caps Discord alerts; Retry buttons only work for allow-listed users in the configured channels.
 
 Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md).
@@ -670,6 +683,7 @@ Test evidence: [docs/reliability-test-report.md](docs/reliability-test-report.md
 - [x] Site topic planner with per-site queues and decision logs
 - [x] In-article graphics and charts
 - [x] Humanizer pass for machine-sounding sentences
+- [x] Automatic interlinking between published posts
 - [ ] Docker Compose setup for the runner, bot and Ollama
 ---
  

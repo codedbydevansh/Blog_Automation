@@ -17,6 +17,7 @@ from sheets_client import (
     request_retry,
 )
 from wp_publisher import publish_wordpress_post_by_id, revert_wordpress_post_to_draft
+from interlinker import link_new_post
 from content_evaluator import QualityReport
 from image_generator import featured_image_enabled
 
@@ -537,6 +538,7 @@ class ApprovalView(discord.ui.View):
                     f"🚀 Successfully Published: {_md(blog_title)}\nLive URL: {_safe_url(published_url)}",
                     ephemeral=True,
                 )
+            await self._interlink(interaction, wp_post_id, published_url, blog_title, rec.get("request_id", ""))
         except Exception as exc:
             logger.exception("Approve & Publish failed for %s", self.approval_id)
             await _safe_followup_send(
@@ -544,6 +546,30 @@ class ApprovalView(discord.ui.View):
                 f"Failed to publish: {exc}",
                 ephemeral=True,
             )
+
+    async def _interlink(
+        self, interaction: discord.Interaction, wp_post_id: int, url: str, title: str, request_id: str
+    ) -> None:
+        """Link related older posts to the post just published. Never fails the approval."""
+        try:
+            links = await asyncio.to_thread(link_new_post, wp_post_id, url, title, request_id)
+        except Exception:
+            logger.exception("Interlinking failed for post %s", wp_post_id)
+            return
+        if not links or not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
+            return
+        lines = [
+            f"• {_md(link['source_title'][:120])} (anchor: “{_md(link['anchor'][:60])}”)"
+            for link in links
+        ]
+        try:
+            await interaction.channel.send(
+                f"🔗 **Internal links added:** {len(links)} related post(s) now link to **{_md(title)}**\n"
+                + "\n".join(lines),
+                suppress_embeds=True,
+            )
+        except discord.HTTPException:
+            logger.warning("Could not post the interlink summary for %s", self.approval_id)
 
     async def _revert_to_draft(self, wp_post_id: int) -> bool:
         try:

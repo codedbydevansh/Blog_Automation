@@ -299,6 +299,120 @@ def related_posts(query: str, limit: int = 8, focus: str = "") -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Published posts the agent may edit (automatic interlinking, src/interlinker.py)
+# ---------------------------------------------------------------------------
+def _post_record(item: dict) -> dict | None:
+    """{"id", "url", "title", "content", "author"} from a REST item (context=edit), or None."""
+    try:
+        post_id = int(item["id"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    url = str(item.get("link") or "").strip()
+    title = item.get("title") or {}
+    title = title.get("raw") or title.get("rendered", "") if isinstance(title, dict) else str(title)
+    content = item.get("content") or {}
+    raw = content.get("raw", "") if isinstance(content, dict) else str(content)
+    if not url.startswith("https://") or not raw:
+        return None
+    return {
+        "id": post_id,
+        "url": url,
+        "title": sanitize_post_title(unescape(title or "")),
+        "content": raw,
+        "author": item.get("author"),
+        "status": item.get("status", ""),
+    }
+
+
+def own_published_posts(limit: int = 300) -> list[dict]:
+    """Published posts written by the agent's own WordPress user, newest first, with raw content.
+
+    Only these are ever edited by the interlinker: an Author can edit its own
+    posts, and posts written by people are left alone. Raises WordPressError
+    on auth/network failure.
+    """
+    site_url, auth, headers = _wp_auth_and_url()
+    own_id = current_user_id()
+    endpoint = f"{site_url}/wp-json/wp/v2/posts"
+    out: list[dict] = []
+    page = 1
+    while len(out) < limit:
+        params: dict[str, str | int] = {
+            "status": "publish", "author": own_id, "context": "edit", "per_page": 100, "page": page,
+            "orderby": "date", "order": "desc", "_fields": "id,link,title,content,author,status",
+        }
+        try:
+            resp = requests.get(endpoint, auth=auth, headers=headers, params=params, timeout=45)
+        except requests.RequestException as exc:
+            raise WordPressError(f"WordPress published-post listing failed: {exc}") from exc
+        if resp.status_code == 400 and page > 1:
+            break  # past the last page
+        if resp.status_code != 200:
+            raise WordPressError(f"WordPress published-post listing HTTP {resp.status_code}: {resp.text[:200]}", resp.status_code)
+        try:
+            items = resp.json()
+        except ValueError as exc:
+            raise WordPressError(f"WordPress published-post listing returned invalid JSON: {resp.text[:200]}") from exc
+        if not isinstance(items, list) or not items:
+            break
+        for item in items:
+            rec = _post_record(item)
+            # Re-check server-side filters: a plugin could ignore author/status params.
+            if rec and rec["author"] == own_id and rec["status"] == "publish":
+                out.append(rec)
+        if len(items) < 100:
+            break
+        page += 1
+    return out[:limit]
+
+
+def get_own_post(post_id: int) -> dict | None:
+    """One of the agent's own published posts with raw content, fetched fresh; None if not editable."""
+    site_url, auth, headers = _wp_auth_and_url()
+    own_id = current_user_id()
+    try:
+        resp = requests.get(
+            f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}", auth=auth, headers=headers,
+            params={"context": "edit", "_fields": "id,link,title,content,author,status"}, timeout=30,
+        )
+    except requests.RequestException as exc:
+        raise WordPressError(f"WordPress fetch of post {post_id} failed: {exc}") from exc
+    if resp.status_code in (401, 403, 404):
+        return None
+    if resp.status_code != 200:
+        raise WordPressError(f"WordPress fetch of post {post_id} HTTP {resp.status_code}: {resp.text[:200]}", resp.status_code)
+    try:
+        rec = _post_record(resp.json())
+    except ValueError:
+        return None
+    if not rec or rec["author"] != own_id or rec["status"] != "publish":
+        return None
+    return rec
+
+
+def update_post_content(post_id: int, content: str) -> None:
+    """Replace a published post's content (WordPress keeps the previous version as a revision)."""
+    site_url, auth, headers = _wp_auth_and_url()
+    endpoint = f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}"
+    attempts = _attempts()
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.post(endpoint, auth=auth, headers=headers, json={"content": content}, timeout=45)
+        except requests.RequestException as exc:
+            error = WordPressError(f"WordPress content update failed for post {post_id}: {exc}")
+        else:
+            if resp.status_code in (200, 201):
+                return
+            error = WordPressError(
+                f"WordPress content update HTTP {resp.status_code} for post {post_id}: {resp.text[:250]}",
+                resp.status_code,
+            )
+        if not error.retryable or attempt >= attempts:
+            raise error
+        _backoff(attempt)
+
+
+# ---------------------------------------------------------------------------
 # Featured image (Media Library)
 # ---------------------------------------------------------------------------
 _MEDIA_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}

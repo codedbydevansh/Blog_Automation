@@ -106,6 +106,9 @@ Google treats over-optimised text (high density, forced placement) as a negative
 | 6.2.1 | **2–5 internal links** per post, to related published posts. For example, about 5 for a 1,500-word article. A post counts as related only if its title shares a meaningful topic word with the article. | ✅ |
 | 6.2.2 | Use anchors people actually search for, written as natural sentence fragments, not exact-match spam. | prompt |
 | 6.2.3 | Internal links are **followed** (no `nofollow`). | ✅ |
+| 6.2.4 | **No orphan posts:** when a post is published, up to 3 related older posts link to it (`INTERLINK_MAX_SOURCES`). Related means the same rule as 6.2.1: 2+ shared topic words, or a word of the focus keyword. | ✅ |
+| 6.2.5 | The link wraps words **already in a body paragraph or list item**: the target's focus keyword, long-tail keyword, an LSI keyword, or a 2–6 word title phrase. Never generic text, never a heading, table, caption, code or existing link. No natural phrase means no link; no sentence is written just to hold one. | ✅ |
+| 6.2.6 | **Vary anchors:** an anchor already used for the same target is avoided while another phrase fits. One link per source → target pair, at most 2 links per paragraph, no self-links, and a post already holding 10 internal links gets no more (`INTERLINK_MAX_INTERNAL_LINKS`). | ✅ |
 
 ### 6.3 External links
 
@@ -197,6 +200,7 @@ Plagiarism against the wider web is **not** checked automatically. The approver 
   - *Human voice* (section 8).
 - **Hard requirements:** every automatic rule produces a PASS/FAIL line in the **SEO checklist**, which is saved with the quality report in the Audit_Log sheet. Any FAIL means the post is revised automatically, with the unmet rules listed first. Placement rules the writer sometimes misses (focus keyword in one H2, keyword at the front of the title) are also fixed mechanically before every check, with a minimal edit to one heading or the title. If a FAIL remains after the revisions, the post is flagged **NEEDS REVIEW**.
 - **WordPress:** the article is saved as block-editor content (paragraph, heading, list, table and image blocks), so the theme styles it like a hand-built post: images stay inside the text column and tables get the theme's table style. The draft gets the slug, and the meta description is saved as the post excerpt. Yoast and Rank Math use the excerpt when no custom description is set. The featured image gets a keyword file name, alt text, title and caption.
+- **After publishing:** [`src/interlinker.py`](../src/interlinker.py) adds links to the new post from related older posts (rules 6.2.4–6.2.6). It only edits posts written by the agent's own WordPress user, WordPress keeps the previous version as a revision, and every link is logged in `logs/interlinks.jsonl`. `python src/runner.py --interlink` links existing posts to each other (add `--dry-run` to preview).
 - **Human approval:** Discord shows every linked domain. Grammar, plagiarism and a second readability check stay manual (section 9).
 - **Workflow:** stages, defaults, duplicate protection and failure handling are described in [content-workflow.md](content-workflow.md).
 - **Example:** [`docs/samples/review-ai-generated-code-sample.md`](samples/review-ai-generated-code-sample.md) is a real article produced by the pipeline under this standard, with its visuals and checklist.
