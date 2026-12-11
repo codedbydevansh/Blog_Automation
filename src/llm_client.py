@@ -11,10 +11,11 @@ Settings (.env):
   OPENROUTER_MODEL), OPENROUTER_SITE_URL, OPENROUTER_APP_NAME,
   OPENROUTER_REASONING   off | low | medium | high (default off)
   OPENROUTER_STALL_SECONDS  give up on a call (and retry) when the model
-                         sends no output for this long (default 45). Calls
-                         are streamed, so a slow model that is still
-                         writing is never cut off, but a hung provider is
-                         noticed in seconds instead of minutes.
+                         sends no output for this long (default 30). Once
+                         text is flowing, a gap of STREAM_GAP_SECONDS (15)
+                         also counts as hung. Calls are streamed, so a slow
+                         model that is still writing is never cut off, but
+                         a hung provider is noticed in seconds, not minutes.
 
 Every LLM call (OpenRouter or Ollama) adds its provider:model, token counts
 and dollar cost to USAGE so each execution can log real spend. Ollama is
@@ -150,20 +151,26 @@ class StreamCutOff(RuntimeError):
     """The stream closed mid-reply: no "[DONE]" and no finish_reason arrived."""
 
 
+DEFAULT_STALL_SECONDS = 30.0
+# Once the model is writing, chunks arrive many times a second: a gap this long means it hung.
+STREAM_GAP_SECONDS = 15.0
+
+
 def _stall_seconds() -> float:
     raw = os.environ.get("OPENROUTER_STALL_SECONDS", "").strip()
     try:
-        return max(10.0, min(float(raw), 600.0)) if raw else 45.0
+        return max(10.0, min(float(raw), 600.0)) if raw else DEFAULT_STALL_SECONDS
     except ValueError:
-        return 45.0
+        return DEFAULT_STALL_SECONDS
 
 
-def _read_stream(resp, *, stall: float, total: float) -> dict:
+def _read_stream(resp, *, stall: float, total: float, gap: float = STREAM_GAP_SECONDS) -> dict:
     """Collect an OpenRouter SSE stream into the non-streaming response shape.
 
     OpenRouter sends ": OPENROUTER PROCESSING" comments while it waits on the
     provider, so a quiet socket alone does not reveal a hung provider: the
-    call is abandoned when no output token arrives for `stall` seconds, or
+    call is abandoned when no output token arrives for `stall` seconds before
+    the first one or `gap` seconds between later ones (capped at `stall`), or
     when the whole call runs past `total` seconds.
 
     A stream that stops before "[DONE]" or a finish_reason was cut off (the
@@ -171,6 +178,7 @@ def _read_stream(resp, *, stall: float, total: float) -> dict:
     retried, instead of returning half a JSON reply as if it were whole.
     """
     started = last_output = time.monotonic()
+    first_output: float | None = None
     parts: list[str] = []
     done = False
     out: dict[str, Any] = {"choices": [{"message": {"content": ""}, "finish_reason": None}]}
@@ -181,8 +189,10 @@ def _read_stream(resp, *, stall: float, total: float) -> dict:
     for raw_bytes in resp.iter_lines():
         raw = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else ""
         now = time.monotonic()
-        if now - last_output > stall:
-            raise StreamStalled(f"no output for {now - last_output:.0f}s")
+        limit = stall if first_output is None else min(stall, gap)
+        if now - last_output > limit:
+            where = "before the first output" if first_output is None else "mid-reply"
+            raise StreamStalled(f"no output for {now - last_output:.0f}s {where}")
         if now - started > total:
             raise StreamStalled(f"call exceeded {total:.0f}s")
         if not raw or raw.startswith(":") or not raw.startswith("data:"):
@@ -206,12 +216,15 @@ def _read_stream(resp, *, stall: float, total: float) -> dict:
             if delta:
                 parts.append(delta)
                 last_output = now
+                if first_output is None:
+                    first_output = now - started
             if choice.get("finish_reason"):
                 out["choices"][0]["finish_reason"] = choice["finish_reason"]
     text = "".join(parts)
     if not done and not out["choices"][0]["finish_reason"]:
         raise StreamCutOff(f"stream ended after {len(text)} characters without [DONE] or a finish reason")
     out["choices"][0]["message"]["content"] = text
+    out["first_output_s"] = first_output
     return out
 
 
@@ -288,9 +301,11 @@ def openrouter_chat(
                         float(usage.get("cost") or 0.0),
                     )
                     choice = (data.get("choices") or [{}])[0]
+                    first = data.get("first_output_s")
                     logger.info(
-                        "OpenRouter %s call done in %.1fs (%d tokens, $%.4f)",
+                        "OpenRouter %s call done in %.1fs (first output after %s, %d tokens, $%.4f)",
                         schema_name, time.monotonic() - started,
+                        f"{first:.1f}s" if first is not None else "n/a",
                         int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0),
                         float(usage.get("cost") or 0.0),
                     )

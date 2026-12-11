@@ -331,7 +331,7 @@ def optimise_for_web(data: bytes, mime: str, logo=None) -> tuple[bytes, str]:
 
 
 def generate_featured_image(
-    title: str, summary: str = "", *, scene: str = "", keyword: str = "", timeout: float = 180
+    title: str, summary: str = "", *, scene: str = "", keyword: str = "", timeout: float = 90
 ) -> GeneratedImage:
     """Generate one featured image for the post. Raises ImageGenerationError.
 
@@ -339,6 +339,8 @@ def generate_featured_image(
     becomes the alt text, so the two describe the same picture. summary is used without one.
     keyword: the focus keyword. The picture is drawn to show its meaning; the keyword
     itself is never written on the image.
+    timeout: a healthy generation takes 15-60s; one that has not answered in 90s has hung,
+    and the caller's retry is quicker than waiting longer.
     """
     if not os.environ.get("OPENROUTER_API_KEY", "").strip():
         raise ImageGenerationError(

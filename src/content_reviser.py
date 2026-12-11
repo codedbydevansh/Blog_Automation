@@ -4,7 +4,8 @@ The loop is bounded by QualitySettings.max_revisions, which load_settings()
 clamps to MAX_REVISIONS_HARD_CAP, so no configuration can start an endless AI
 loop. Each revision rewrites only the part that failed (blog, social, or
 both) using the evaluator's issues as instructions. The best-scoring version
-is kept: a revision that makes things worse is discarded. Content that still
+is kept: a revision that makes things worse is discarded, and ends the loop,
+since another try from the same version rarely does better. Content that still
 fails is returned with status NEEDS_REVIEW so it is flagged, never silently
 treated as complete; it still goes to a human, who makes the final call.
 """
@@ -278,6 +279,12 @@ def run_quality_gate(
         history.append(_summary(revisions, targets, new_report, note))
         logger.info("Quality attempt %d (%s): %s %s", revisions, "+".join(targets), new_report.summary_line(), note)
         _log_reasons(new_report)
+        if note:
+            # Each revision starts from the same best version with the same feedback, so one that
+            # made no progress rarely leads to a pass on the next try: stop instead of spending
+            # minutes on another rewrite, humanize and judge round.
+            logger.info("Revision %d did not improve on attempt %d; stopping revisions.", revisions, best_attempt)
+            break
 
     reasons = list(best_report.failure_reasons)
     if not best_report.passed and revisions:

@@ -319,7 +319,7 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | `OPENROUTER_JUDGE_MODEL` | `OPENROUTER_MODEL` | Model for the quality judge |
 | `OPENROUTER_REASONING` | `off` | `off`, `low`, `medium` or `high`. Reasoning costs more tokens; reasoning text is never returned |
 | `OPENROUTER_SITE_URL` / `OPENROUTER_APP_NAME` | — | Optional attribution headers shown in your OpenRouter dashboard |
-| `OPENROUTER_STALL_SECONDS` | `45` | A streamed reply that sends nothing for this long (10–600) is cut off and retried |
+| `OPENROUTER_STALL_SECONDS` | `30` | A streamed reply that sends nothing for this long (10–600) is cut off and retried; once text is flowing, a 15s gap also counts |
 | `OLLAMA_HOST` | `localhost:11434` | Ollama server address |
 
 #### Featured image

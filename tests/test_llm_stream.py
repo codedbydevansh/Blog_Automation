@@ -97,3 +97,58 @@ def test_every_attempt_cut_off_fails(post):
 def test_read_stream_raises_on_cut_off():
     with pytest.raises(llm_client.StreamCutOff):
         llm_client._read_stream(FakeStream(_lines(REPLY[:10])), stall=60, total=60)
+
+
+class _Clock:
+    """time.monotonic() that advances by the given step per read of each SSE line."""
+
+    def __init__(self, steps):
+        self.now = 0.0
+        self.steps = list(steps)
+
+    def tick(self):
+        if self.steps:
+            self.now += self.steps.pop(0)
+        return self.now
+
+
+def _timed_stream(monkeypatch, lines, steps):
+    clock = _Clock(steps)
+    monkeypatch.setattr(llm_client.time, "monotonic", lambda: clock.now)
+
+    class Timed(FakeStream):
+        def iter_lines(self):
+            for line in self._lines:
+                clock.tick()
+                yield line
+
+    return Timed(lines)
+
+
+def test_slow_first_output_within_stall_is_kept(monkeypatch):
+    # 25s before the first token is fine with stall=30; later tokens are quick.
+    lines = _lines(REPLY, finish="stop", done=True)
+    resp = _timed_stream(monkeypatch, lines, [0, 25] + [0.1] * 20)
+    out = llm_client._read_stream(resp, stall=30, total=300)
+    assert out["choices"][0]["message"]["content"] == REPLY
+    assert out["first_output_s"] is not None
+
+
+def test_gap_mid_reply_is_a_stall(monkeypatch):
+    # The first token comes quickly, then the model goes quiet for 20s: over the 15s gap limit.
+    lines = _lines(REPLY, finish="stop", done=True)
+    resp = _timed_stream(monkeypatch, lines, [0, 0, 1, 20] + [0.1] * 20)
+    with pytest.raises(llm_client.StreamStalled, match="mid-reply"):
+        llm_client._read_stream(resp, stall=30, total=300)
+
+
+def test_no_first_output_within_stall_is_a_stall(monkeypatch):
+    lines = [b": OPENROUTER PROCESSING"] * 5 + _lines(REPLY, finish="stop", done=True)
+    resp = _timed_stream(monkeypatch, lines, [10] * 5)
+    with pytest.raises(llm_client.StreamStalled, match="before the first output"):
+        llm_client._read_stream(resp, stall=30, total=300)
+
+
+def test_default_stall_is_30s(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_STALL_SECONDS", raising=False)
+    assert llm_client._stall_seconds() == 30.0
