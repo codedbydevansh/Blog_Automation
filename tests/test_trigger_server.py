@@ -189,3 +189,14 @@ def test_behind_proxy_listens_on_the_container_network_but_needs_https_from_the_
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_apps_script_columns_match_the_sheet():
+    """deploy/apps-script/Code.gs finds requests by column position: it must follow MAIN_COLUMNS."""
+    import re
+
+    from sheets_client import COLUMNS
+
+    src = (Path(__file__).resolve().parent.parent / "deploy" / "apps-script" / "Code.gs").read_text(encoding="utf-8")
+    col = dict(re.findall(r"(\w+): (\d+)", re.search(r"var COL = \{([^}]*)\}", src).group(1)))
+    assert col and {k: int(v) for k, v in col.items()} == {k: COLUMNS[k] + 1 for k in col}

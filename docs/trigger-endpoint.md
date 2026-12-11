@@ -72,33 +72,13 @@ The key goes in **Script Properties**, not in a cell and not in the code.
 2. **Project Settings (⚙) → Script Properties → Add script property**:
    - `AUTOMATION_URL` = `https://<your-host>/run`
    - `AUTOMATION_API_KEY` = the `gsheet` key from `.env`
-3. Paste this into `Code.gs` and save:
+3. Paste the whole of [`deploy/apps-script/Code.gs`](../deploy/apps-script/Code.gs) into `Code.gs` and save. If the request tab is not called `Sheet1`, also add a Script Property `MAIN_SHEET_NAME` with its name (the same as `GOOGLE_WORKSHEET_NAME`).
+4. Reload the sheet. A **Blog automation** menu appears:
+   - **Run now** starts a run straight away. Approve the permissions prompt the first time.
+   - **Turn on automatic runs** installs an *On change* trigger. From then on, adding or editing a row starts a run once the row is a complete request (title, audience, tone, keywords and website filled; status blank, `NEW`, `READY` or `RETRY`). Calls are at least a minute apart. Rows added within that minute, or while a run is busy, are picked up by the server's scheduler within `SCHEDULER_TICK_MINUTES` (5).
+   - **Turn off automatic runs** removes the trigger.
 
-```javascript
-function onOpen() {
-  SpreadsheetApp.getUi()
-    .createMenu('Blog automation')
-    .addItem('Run now', 'runBlogAutomation')
-    .addToUi();
-}
-
-function runBlogAutomation() {
-  const props = PropertiesService.getScriptProperties();
-  const res = UrlFetchApp.fetch(props.getProperty('AUTOMATION_URL'), {
-    method: 'post',
-    headers: { Authorization: 'Bearer ' + props.getProperty('AUTOMATION_API_KEY') },
-    muteHttpExceptions: true,
-  });
-  const code = res.getResponseCode();
-  const msg = code === 202 ? 'Blog automation started'
-            : code === 409 ? 'A run is already in progress'
-            : 'Trigger failed: HTTP ' + code;   // never echo the key
-  SpreadsheetApp.getActive().toast(msg);
-  if (code !== 202 && code !== 409) throw new Error(msg);
-}
-```
-
-4. Reload the sheet and use **Blog automation → Run now**. Approve the permissions prompt the first time. To run on a timer, add a time-driven trigger for `runBlogAutomation` under **Triggers (⏰)**.
+   The agent's own writes to the sheet go through the Sheets API, which never fires the trigger, so they cannot start runs in a loop. Each row is still processed once, whatever starts the run.
 
 Anyone with edit access to the sheet can open the script and read Script Properties, so give edit access only to people you trust. If someone who had access leaves, rotate the `gsheet` key.
 
@@ -117,4 +97,4 @@ curl -i -X POST https://<your-host>/run                                   # 401,
 curl -i -X POST https://<your-host>/run -H "Authorization: Bearer wrong"  # 403, nothing runs
 ```
 
-`python -m pytest tests/test_trigger_server.py` covers missing, wrong and revoked keys, keys in the URL, plain HTTP through a proxy, a second trigger during a run, and that no key reaches the logs. It uses a stub batch, so nothing real runs.
+`python -m pytest tests/test_trigger_server.py` covers missing, wrong and revoked keys, keys in the URL, plain HTTP through a proxy, a second trigger during a run, and that no key reaches the logs. It uses a stub batch, so nothing real runs. It also checks that the Apps Script's column positions match the sheet. `node --test deploy/apps-script/Code.test.mjs` runs the Apps Script against fakes: which rows start a run, the one-minute spacing, failed calls, and installing the trigger once.

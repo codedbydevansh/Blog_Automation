@@ -58,7 +58,7 @@ If the Supabase schedules migration (`admin_panel/supabase/migrations/2026121200
 
 ## 4. Point the Google Sheet at it
 
-Follow [trigger-endpoint.md](trigger-endpoint.md) section 3 with `AUTOMATION_URL = https://automation.yourcompany.com/run` and the `gsheet` key from `.env`.
+Follow [trigger-endpoint.md](trigger-endpoint.md) section 3 with `AUTOMATION_URL = https://automation.yourcompany.com/run` and the `gsheet` key from `.env`. Then use **Blog automation → Turn on automatic runs**, so a new complete row starts a run straight away instead of waiting for the next scheduler tick.
 
 ## Day to day
 

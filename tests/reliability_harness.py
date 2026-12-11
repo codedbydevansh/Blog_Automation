@@ -524,6 +524,8 @@ def s_happy(d: Path, ok: Checks) -> Env:
     [post] = env.wp.posts.values()
     [media] = env.wp.media.values()
     ok(post["status"] == "draft" and post["featured_media"] == media["id"], "draft created with featured_media set")
+    ok(env.sheet.get(2, "wp_post_id") == str(post["id"]) and bool(env.sheet.get(2, "wp_url")),
+       "WordPress post ID and draft URL written to the row")
     ok(media["alt_text"].startswith("Illustration for ") and post["title"] in media["alt_text"], "alt text built from the blog title")
     ok(media["title"] == post["title"] and wp_publisher.request_marker(r.request_id) in media["description"]
        and wp_publisher.image_digest(FakeImageGen.PNG) in media["description"], "media titled and tagged with request + image hash")

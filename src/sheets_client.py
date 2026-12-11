@@ -100,6 +100,7 @@ MAIN_COLUMNS: list[tuple[str, str]] = [
     ("topic_plan_id", "Topic Plan ID"),       # T  set by the topic planner (tp_...); blank for typed-in rows
     ("experience", "Our Experience / Data"),  # U  you (optional): first-hand results, numbers, opinions the post must use
     ("blog_id", "Blog ID"),                   # V  set by the topic planner: client ID + plan ID (CL-0001-tp_...)
+    ("wp_post_id", "WordPress Post ID"),      # W  set with the WordPress URL when the draft is created
 ]
 COLUMNS: dict[str, int] = {key: i for i, (key, _) in enumerate(MAIN_COLUMNS)}
 

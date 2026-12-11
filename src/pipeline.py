@@ -386,6 +386,7 @@ class RequestProcessor:
             self._sheet(req.row, {
                 "status": Status.WP_DRAFT_CREATED.value,
                 "wp_url": wp["preview_url"],
+                "wp_post_id": str(wp["post_id"]),
                 "updated_at": _now_iso(),
             })
 
