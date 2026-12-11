@@ -451,9 +451,11 @@ How the providers behave:
 | `LOG_FILE_PATH` | `logs/agent.log` | Rotating application log (5 MB × 5) |
 | `RESEARCH_SITE_URL` | — | Older single-site setting, used only while the **`Sites` tab** of the sheet has no enabled site. Sites to research now live in that tab, one per row (`--add-site URL`), so `.env` never changes per client. WordPress (`WP_SITE_URL`) only **publishes**. See [docs/topic-planner.md](docs/topic-planner.md) |
 | `TOPIC_PLANNER_ENABLED` | `true` | `false` pauses automatic planning. Set explicitly to `true`, a missing site sends a misconfiguration alert |
-| `TOPIC_PLANNER_MIN_QUEUE` | `3` | Plan more topics when fewer rows than this are waiting for the site |
+| `TOPIC_PLANNER_MIN_QUEUE` | `3` | Low mark: plan only when fewer rows than this are waiting for the site |
+| `TOPIC_PLANNER_TARGET_QUEUE` | `10` | High mark: a planning run fills the site's queue up to this many rows (never below `min_queue`) |
 | `TOPIC_PLANNER_MAX_PER_DAY` | `10` | Hard cap on topics planned per site per 24 hours |
 | `TOPIC_PLANNER_PROFILE_DAYS` | `14` | Re-crawl key pages and rebuild the site profile after this many days |
+| `TOPIC_PLANNER_POSTS_HOURS` | `24` | Reuse the saved post lists instead of crawling for this many hours (a top-up the backlog covers never crawls) |
 | `TOPIC_PLAN_DIR` | `logs/topic_plans` | Local registry of site profiles and plans (also mirrored to `Topic_Plans`) |
 | `GOOGLE_TOPIC_PLAN_WORKSHEET_NAME` | `Topic_Plans` | |
 | `CRAWL_MAX_PAGES` | `12` | Pages fetched per crawl (3-60) |

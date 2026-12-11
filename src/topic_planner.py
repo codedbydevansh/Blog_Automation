@@ -22,9 +22,11 @@ Settings (.env), all optional:
                               (python src/runner.py --add-site URL). WP_SITE_URL only publishes.
   RESEARCH_SITE_URL           older single-site setting, used only when the Sites tab is empty
   TOPIC_PLANNER_ENABLED       false pauses automatic planning (default on)
-  TOPIC_PLANNER_MIN_QUEUE     plan more when fewer rows than this are waiting (default 3)
+  TOPIC_PLANNER_MIN_QUEUE     low mark: plan only when fewer rows than this are waiting (default 3)
+  TOPIC_PLANNER_TARGET_QUEUE  high mark: a planning run fills the queue up to this many rows (default 10)
   TOPIC_PLANNER_MAX_PER_DAY   hard cap on topics planned per site per 24h (default 10)
   TOPIC_PLANNER_PROFILE_DAYS  re-crawl key pages and rebuild the profile after this many days (default 14)
+  TOPIC_PLANNER_POSTS_HOURS   reuse the saved post lists instead of crawling for this many hours (default 24)
   TOPIC_PLAN_DIR              local registry folder (default logs/topic_plans)
   CRAWL_MAX_PAGES             pages fetched per crawl (default 12)
 """
@@ -423,6 +425,15 @@ class TopicRegistry:
     def save_backlog(self, host: str, entries: list[dict]) -> None:
         data = self.load(host)
         data["backlog"] = entries[-BACKLOG_MAX:]
+        self.save(host, data)
+
+    def save_crawl(self, host: str, publish_host: str, research: SiteSnapshot, publish: SiteSnapshot | None) -> None:
+        """The post lists and link targets of the last crawl, reused while fresh (TOPIC_PLANNER_POSTS_HOURS)
+        and by a top-up the backlog covers alone. publish: None when it is the researched site."""
+        data = self.load(host)
+        data["crawl_cache"] = {"saved_at": _now_iso(), "publish_host": publish_host,
+                               "research": _snapshot_to_cache(research),
+                               "publish": _snapshot_to_cache(publish) if publish is not None else None}
         self.save(host, data)
 
     def save_profile(self, host: str, profile: SiteProfile) -> None:
@@ -875,6 +886,7 @@ class PlanResult:
     publish_site: str = ""        # set when it differs from the researched site
     published_posts: int = 0
     log_path: str = ""            # this run's decision log (run_trace), Markdown
+    source: str = "crawl"         # crawl | cache (saved post lists) | backlog (no crawl, no LLM call)
 
 
 class TopicSink:
@@ -950,6 +962,123 @@ def _profile_is_fresh(data: dict) -> bool:
     return datetime.now(timezone.utc) - at < timedelta(days=days)
 
 
+def _idea_problem(idea: TopicIdea, profile: SiteProfile, index: TopicIndex) -> tuple[str, str, str, dict | None]:
+    """(title, focus, business_relevance, problem). problem is None when the idea passes every
+    check, else {"reason", "duplicate_of", "detail"} (detail: what the decision log shows)."""
+    title = _cut_words(_clean(idea.title, 200, ellipsis=False), 120)
+    focus = _clean(idea.focus_keyword, 80, ellipsis=False).lower()
+    if not title or not focus or not re.search(r"[A-Za-z0-9]", title):
+        reason = "missing title or focus keyword"
+        return title, focus, "", {"reason": reason, "duplicate_of": "", "detail": {"reason": reason}}
+    avoid = [a for a in profile.topics_to_avoid if terms(a) and terms(a) <= terms(title + " " + focus)]
+    if avoid:
+        return title, focus, "", {"reason": "matches a topic to avoid", "duplicate_of": "", "detail": {
+            "reason": f"matches a topic to avoid: {avoid[0]}", "focus keyword": focus}}
+    dup = index.find(title, focus)
+    if dup:
+        known, reason = dup
+        return title, focus, "", {"reason": reason, "duplicate_of": known.label, "detail": {
+            "reason": f"repeats an existing topic ({reason})", "repeats": known.label, "focus keyword": focus}}
+    relevance = _clean(idea.business_relevance, 300)
+    if not relevance:
+        return title, focus, "", {"reason": "no stated link to the business", "duplicate_of": "", "detail": {
+            "reason": "weak idea: the model gave no reason it helps the business, even when asked again",
+            "focus keyword": focus}}
+    return title, focus, relevance, None
+
+
+def _backlog_ideas(saved: list[dict], publish_host: str) -> list[tuple[dict, TopicIdea | None]]:
+    """The saved entries in order, each with its idea: None for a damaged or expired entry
+    (dropped) and for one planned for another publishing site (kept for that site)."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=BACKLOG_DAYS)
+    out: list[tuple[dict, TopicIdea | None]] = []
+    for entry in saved:
+        try:
+            idea = TopicIdea.model_validate(entry["idea"])
+            saved_at = datetime.fromisoformat(str(entry.get("saved_at") or ""))
+        except (ValidationError, ValueError, TypeError):
+            out.append((entry, None))
+            continue
+        ok = entry.get("publish_host") == publish_host and saved_at >= cutoff
+        out.append((entry, idea if ok else None))
+    return out
+
+
+def _backlog_cover(saved: list[dict], publish_host: str, profile: SiteProfile, index: TopicIndex) -> int:
+    """How many backlog ideas would pass every check now (the same checks and order as the run)."""
+    index = TopicIndex(index.known)   # a copy: ideas accepted here must not repeat each other
+    n = 0
+    for _entry, idea in _backlog_ideas(saved, publish_host):
+        if idea is None:
+            continue
+        title, focus, _, problem = _idea_problem(idea, profile, index)
+        if problem is None:
+            index.add(KnownTopic(title, focus, "batch", "backlog"))
+            n += 1
+    return n
+
+
+def _known_index(snap: SiteSnapshot, publish_snap: SiteSnapshot, separate: bool, registry: TopicRegistry,
+                 hosts: Iterable[str], sink: TopicSink) -> TopicIndex:
+    """Everything already covered on either site: posts, earlier plans and our sheet rows."""
+    index = TopicIndex()
+    for post in snap.posts:
+        index.add(KnownTopic(post["title"], "", "site_post", post["url"]))
+    if separate:
+        for post in publish_snap.posts:
+            index.add(KnownTopic(post["title"], "", "published_post", post["url"]))
+    for h in dict.fromkeys(hosts):
+        for earlier in registry.plans(h):
+            index.add(KnownTopic(earlier.title, earlier.focus_keyword, "plan", earlier.plan_id))
+        try:
+            for k in sink.known_topics(h):
+                index.add(k)
+        except Exception as exc:  # noqa: BLE001 - the local registry and crawl still guard against repeats
+            logger.warning("Could not read our own topic records from the sheet: %s", exc)
+    return index
+
+
+def _snapshot_to_cache(snap: SiteSnapshot) -> dict:
+    return {"url": snap.url, "host": snap.host, "site_name": snap.site_name, "language": snap.language,
+            "posts": snap.posts, "link_targets": snap.link_targets}
+
+
+def _snapshot_from_cache(raw: Any) -> SiteSnapshot | None:
+    if not isinstance(raw, dict) or not raw.get("url") or not isinstance(raw.get("posts"), list):
+        return None
+    posts = [p for p in raw["posts"] if isinstance(p, dict) and p.get("title") and p.get("url")]
+    targets = [t for t in raw.get("link_targets") or [] if isinstance(t, dict) and t.get("url") and t.get("kind")]
+    return SiteSnapshot(url=str(raw["url"]), host=str(raw.get("host") or ""), site_name=str(raw.get("site_name") or ""),
+                        language=str(raw.get("language") or ""), posts=posts, link_targets=targets,
+                        sources=["saved post list"], robots="cached")
+
+
+def cached_crawl(data: dict, publish_host: str) -> tuple[SiteSnapshot, SiteSnapshot | None, datetime] | None:
+    """(research snapshot, publishing snapshot or None when it is the same site, saved at) from the
+    last successful crawl, or None when there is none for this publishing site."""
+    raw = data.get("crawl_cache")
+    if not isinstance(raw, dict) or raw.get("publish_host") != publish_host:
+        return None
+    try:
+        at = datetime.fromisoformat(str(raw.get("saved_at") or ""))
+    except ValueError:
+        return None
+    research = _snapshot_from_cache(raw.get("research"))
+    if research is None:
+        return None
+    publish = None
+    if raw.get("publish") is not None:
+        publish = _snapshot_from_cache(raw["publish"])
+        if publish is None:
+            return None
+    return research, publish, at
+
+
+def _posts_are_fresh(saved_at: datetime) -> bool:
+    hours = _env_int("TOPIC_PLANNER_POSTS_HOURS", 24, 0, 24 * 30)
+    return datetime.now(timezone.utc) - saved_at < timedelta(hours=hours)
+
+
 def plans_in_last_day(registry: TopicRegistry, host: str) -> int:
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
     n = 0
@@ -977,6 +1106,7 @@ def plan_topics(url: str, count: int = 5, **kwargs) -> PlanResult:
     except Exception:  # noqa: BLE001 - _plan_topics reports the bad URL
         label = str(url)
     ask = kwargs.pop("ask", None) or default_ask()
+    reason = kwargs.pop("reason", "")
 
     def traced_ask(system: str, user: str, schema: dict, opts: dict) -> str | None:
         purpose = "site profile" if "auditing a company's website" in system else "topic ideas"
@@ -1002,6 +1132,7 @@ def plan_topics(url: str, count: int = 5, **kwargs) -> PlanResult:
     try:
         with trace:
             trace.add("step", "Settings", {
+                "why planning ran": reason or "started by hand",
                 "topics wanted": count, "dry run": bool(kwargs.get("dry_run")),
                 "refresh profile": bool(kwargs.get("refresh_profile")),
                 "publishing site": kwargs.get("publish_url") or "(same as the researched site)",
@@ -1013,6 +1144,8 @@ def plan_topics(url: str, count: int = 5, **kwargs) -> PlanResult:
                 "Topics planned": f"{len(result.plans)} of {max(1, min(int(count), MAX_BATCH))}",
                 "Ideas dropped (repeats, off-limits, incomplete)": len(result.skipped),
                 "Sheet rows queued": ", ".join(map(str, result.queued_rows)) or "none",
+                "Site data": {"crawl": "crawled in this run", "cache": "saved post lists (no crawl)",
+                              "backlog": "backlog only (no crawl, no LLM call)"}[result.source],
                 "LLM calls / cost": f"{usage['calls'] - usage_before['calls']} / "
                                     f"${usage['cost_usd'] - usage_before['cost_usd']:.4f}",
                 "Time by phase": ", ".join(f"{k} {v:.1f} s" for k, v in result.timings.items()) or "n/a",
@@ -1062,28 +1195,81 @@ def _plan_topics(
     fresh = _profile_is_fresh(reg) and not refresh_profile
     timings: dict[str, float] = {}
 
-    # The two crawls and the sheet read do not depend on each other: they run side by side.
-    # The crawls run in worker threads; their decision-log entries are replayed afterwards
-    # in the usual order (research site, then publishing site). The sheet is read here, on
-    # this thread, so its client is reused for the sheet writes at the end of the run.
-    started = time.monotonic()
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="crawl") as pool:
-        research_job = pool.submit(in_worker(lambda: crawl(base, deep=not fresh)))
-        publish_job = pool.submit(in_worker(lambda: crawl(publish_base, deep=False))) if separate else None
-        sheet_started = time.monotonic()
-        sink.prefetch()
-        timings["sheet read (during the crawl)"] = time.monotonic() - sheet_started
-        snap, error, events = research_job.result()
-        replay(events)
-        if error is not None:
-            raise error
-        publish_result = publish_job.result() if publish_job else None
-    timings["crawl (both sites at once)"] = time.monotonic() - started
+    # No crawl when the saved data is enough (TK-1531):
+    #   "cache"   - the profile is fresh and the saved post lists are too (TOPIC_PLANNER_POSTS_HOURS);
+    #   "backlog" - the backlog alone covers every topic asked for, checked against the saved post
+    #               lists, earlier plans and the sheet: no crawl and no LLM call.
+    source = "crawl"
+    prefetched = False
+    cached = None if refresh_profile else cached_crawl(reg, publish_host)
+    saved_profile = reg.get("profile") if reg.get("profile_version", 1) >= PROFILE_VERSION else None
+    if cached is not None:
+        c_snap, c_publish, cached_at = cached
+        c_publish = c_publish or c_snap
+        if fresh and _posts_are_fresh(cached_at):
+            source = "cache"
+        elif saved_profile and registry.backlog(host):
+            sheet_started = time.monotonic()
+            sink.prefetch()
+            prefetched = True
+            timings["sheet read"] = time.monotonic() - sheet_started
+            try:
+                known = _known_index(c_snap, c_publish, separate, registry, [host, publish_host], sink)
+                covered = _backlog_cover(registry.backlog(host), publish_host,
+                                         SiteProfile.model_validate(saved_profile), known)
+            except ValidationError:
+                covered = 0
+            if covered >= count:
+                source = "backlog"
+            else:
+                _trace("step", f"Backlog covers {covered} of the {count} topic(s) asked for: crawling for the rest")
 
-    if fresh:
+    publish_result = None
+    if source == "crawl":
+        # The two crawls and the sheet read do not depend on each other: they run side by side.
+        # The crawls run in worker threads; their decision-log entries are replayed afterwards
+        # in the usual order (research site, then publishing site). The sheet is read here, on
+        # this thread, so its client is reused for the sheet writes at the end of the run.
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="crawl") as pool:
+            research_job = pool.submit(in_worker(lambda: crawl(base, deep=not fresh)))
+            publish_job = pool.submit(in_worker(lambda: crawl(publish_base, deep=False))) if separate else None
+            if not prefetched:
+                sheet_started = time.monotonic()
+                sink.prefetch()
+                timings["sheet read (during the crawl)"] = time.monotonic() - sheet_started
+            snap, error, events = research_job.result()
+            replay(events)
+            if error is not None:
+                raise error
+            publish_result = publish_job.result() if publish_job else None
+        timings["crawl (both sites at once)"] = time.monotonic() - started
+    else:
+        assert cached is not None
+        c_snap, c_publish, cached_at = cached
+        c_publish = c_publish or c_snap
+        snap = c_snap
+        if separate:
+            publish_result = (c_publish, None, [])
+        if not prefetched:
+            sheet_started = time.monotonic()
+            sink.prefetch()
+            timings["sheet read"] = time.monotonic() - sheet_started
+        _trace("step", "No crawl: " + ("the backlog covers every topic asked for, so no site is crawled and the "
+                                       "model is not asked" if source == "backlog" else
+                                       "the saved site profile and post lists are recent"), {
+            "post lists saved at": cached_at.isoformat(timespec="seconds"),
+            "posts known": f"{len(c_snap.posts)} on {host}" + (f", {len(c_publish.posts)} on {publish_host}" if separate else ""),
+            "max age of post lists (TOPIC_PLANNER_POSTS_HOURS)": _env_int("TOPIC_PLANNER_POSTS_HOURS", 24, 0, 24 * 30),
+            "to crawl anyway": "run with --refresh-profile"})
+    # A backlog-only run keeps the saved profile even past its age: no new idea is made from it.
+    use_saved = fresh or (source == "backlog")
+
+    if use_saved:
         profile = SiteProfile.model_validate(reg["profile"])
         logger.info("Using the saved site profile for %s (from %s)", host, reg.get("profile_updated_at"))
-        _trace("step", "Key pages were not re-read: the saved site profile is recent", {
+        _trace("step", "Key pages were not re-read: " + ("the saved site profile is recent" if fresh else
+                       "only backlog ideas are planned, so the saved site profile is enough"), {
             "profile saved at": reg.get("profile_updated_at"),
             "max age (TOPIC_PLANNER_PROFILE_DAYS)": _env_int("TOPIC_PLANNER_PROFILE_DAYS", 14, 0, 365),
             "to rebuild it": "run with --refresh-profile"})
@@ -1108,13 +1294,13 @@ def _plan_topics(
             }.items() if v} or "nothing (every field blank in the registry)",
             "target keywords": client_keywords or "(none set)",
         })
-    _trace("read", f"Site profile: what {profile.site_name or host} is" + (" (saved earlier)" if fresh else " (built in this run)"), {
+    _trace("read", f"Site profile: what {profile.site_name or host} is" + (" (saved earlier)" if use_saved else " (built in this run)"), {
         "business": profile.business_purpose, "services / products": profile.offerings,
         "target audience": profile.target_audience, "audience segments": profile.audience_segments,
         "brand tone": profile.brand_tone, "niche": profile.niche, "market": profile.geography,
         "reader's next step": profile.conversion_goal, "content pillars": profile.content_pillars,
         "topics to avoid": profile.topics_to_avoid, "evidence (from the model)": profile.evidence,
-        "pages it was built from": [p.url for p in snap.pages] if not fresh else "(earlier run)",
+        "pages it was built from": [p.url for p in snap.pages] if not use_saved else "(earlier run)",
     })
 
     # The publishing site's own posts: a topic it already covers is never planned
@@ -1133,6 +1319,8 @@ def _plan_topics(
                       "and a planned topic could repeat one. Try again later."}, level="warning")
         raise CrawlError(f"robots.txt of the publishing site {publish_host} could not be read (timeout or "
                          "server error, tried twice); its existing posts cannot be listed safely, so no topics were planned")
+    if source == "crawl" and not dry_run and snap.robots != "unreadable":
+        registry.save_crawl(host, publish_host, snap, publish_snap if separate else None)
     run_notes: list[str] = []
     if separate:
         logger.info("Research site %s, publishing site %s (%d post(s))", host, publish_host, len(publish_snap.posts))
@@ -1155,20 +1343,7 @@ def _plan_topics(
             _trace("read", f"Publishing site {publish_host}: {len(related)} of {n_posts} posts on {host}'s topics")
 
     # -- everything already covered on either site -----------------------------
-    index = TopicIndex()
-    for post in snap.posts:
-        index.add(KnownTopic(post["title"], "", "site_post", post["url"]))
-    if separate:
-        for post in publish_snap.posts:
-            index.add(KnownTopic(post["title"], "", "published_post", post["url"]))
-    for h in dict.fromkeys([host, publish_host]):
-        for earlier in registry.plans(h):
-            index.add(KnownTopic(earlier.title, earlier.focus_keyword, "plan", earlier.plan_id))
-        try:
-            for k in sink.known_topics(h):
-                index.add(k)
-        except Exception as exc:  # noqa: BLE001 - the local registry and crawl still guard against repeats
-            logger.warning("Could not read our own topic records from the sheet: %s", exc)
+    index = _known_index(snap, publish_snap, separate, registry, [host, publish_host], sink)
     logger.info("De-duplicating against %d known topic(s)", len(index.known))
     by_source: dict[str, int] = {}
     for k in index.known:
@@ -1198,33 +1373,14 @@ def _plan_topics(
     }
     def check(idea: TopicIdea) -> tuple[str, str, str] | None:
         """(title, focus, business_relevance) when the idea passes every check, else None (logged)."""
-        title = _cut_words(_clean(idea.title, 200, ellipsis=False), 120)
-        focus = _clean(idea.focus_keyword, 80, ellipsis=False).lower()
-        if not title or not focus or not re.search(r"[A-Za-z0-9]", title):
-            skipped.append({"title": title or "(empty)", "reason": "missing title or focus keyword", "duplicate_of": ""})
-            _trace("skip", f"Idea dropped: {title or '(empty)'}", {"reason": "missing title or focus keyword"})
-            return None
-        avoid = [a for a in profile.topics_to_avoid if terms(a) and terms(a) <= terms(title + " " + focus)]
-        if avoid:
-            skipped.append({"title": title, "reason": "matches a topic to avoid", "duplicate_of": ""})
-            _trace("skip", f"Idea dropped: {title}", {"reason": f"matches a topic to avoid: {avoid[0]}", "focus keyword": focus})
-            return None
-        dup = index.find(title, focus)
-        if dup:
-            known, reason = dup
-            skipped.append({"title": title, "reason": reason, "duplicate_of": known.label})
+        title, focus, relevance, problem = _idea_problem(idea, profile, index)
+        if problem is None:
+            return title, focus, relevance
+        skipped.append({"title": title or "(empty)", "reason": problem["reason"], "duplicate_of": problem["duplicate_of"]})
+        if problem["duplicate_of"]:
             rejected_titles.append(title)
-            _trace("skip", f"Idea dropped: {title}", {
-                "reason": f"repeats an existing topic ({reason})", "repeats": known.label, "focus keyword": focus})
-            return None
-        relevance = _clean(idea.business_relevance, 300)
-        if not relevance:
-            skipped.append({"title": title, "reason": "no stated link to the business", "duplicate_of": ""})
-            _trace("skip", f"Idea dropped: {title}", {
-                "reason": "weak idea: the model gave no reason it helps the business, even when asked again",
-                "focus keyword": focus})
-            return None
-        return title, focus, relevance
+        _trace("skip", f"Idea dropped: {title or '(empty)'}", problem["detail"])
+        return None
 
     def accept(idea: TopicIdea, title: str, focus: str, relevance: str, source: str) -> None:
         secondary: list[str] = []
@@ -1368,7 +1524,7 @@ def _plan_topics(
     result = PlanResult(
         base, profile, accepted, skipped, len(snap.posts), crawl_notes=list(snap.notes) + run_notes,
         publish_site=publish_base if separate else "", published_posts=len(publish_snap.posts) if separate else 0,
-        timings=timings,
+        timings=timings, source=source,
     )
     if dry_run or not accepted:
         return result

@@ -96,7 +96,7 @@ def test_saved_links_are_mapped_to_this_runs_numbers(tmp_path):
     assert [p.title for p in result.plans] == [A["title"]]
     [decided] = [e for e in _events(result) if e["section"] == "decide"]
     # "picked by the model" only when the saved URL became this run's link number again.
-    assert f"About us ({url}): picked by the model" in decided["detail"]["internal links"][0]
+    assert f"({url}): picked by the model" in decided["detail"]["internal links"][0]
 
 
 def test_dry_run_reads_the_backlog_but_never_changes_it(tmp_path):

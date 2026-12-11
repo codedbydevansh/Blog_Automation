@@ -569,7 +569,8 @@ def _site_note(site: ResearchSite, result: str) -> None:
 
 def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[ResearchSite] | None = None,
                       registry: ClientRegistry | None = None) -> bool:
-    """Top each site's queue up to its min_queue planned topics. Returns True when rows were added.
+    """Refill a site's queue once it falls below min_queue (the low mark), up to
+    TOPIC_PLANNER_TARGET_QUEUE (the high mark). Returns True when rows were added.
 
     Never fatal: a failed plan is alerted and the batch carries on with the rows it has.
     """
@@ -588,6 +589,7 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
         return False
     publish_url = publish_site_url()
     plan_registry = TopicRegistry()
+    target_queue = _env_int("TOPIC_PLANNER_TARGET_QUEUE", 10, 1, 50)
     added = False
     for site in sites:
         host = site.host
@@ -601,23 +603,32 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
         # site every waiting row counts; with several, only the rows planned from it.
         plan_ids = {p.plan_id for p in plan_registry.plans(host)} if len(sites) > 1 else None
         waiting = _waiting_rows(rows, site_host(publish_url), plan_ids)
+        # Low/high mark: plan only below min_queue, then fill up to the target, so research
+        # runs once every several blogs instead of after each one.
         if waiting >= site.min_queue:
+            logger.info("Topic planner skipped %s: %d row(s) waiting, not below the low mark of %d",
+                        host, waiting, site.min_queue)
             continue
+        target = max(site.min_queue, target_queue)
         budget = site.max_per_day - plans_in_last_day(plan_registry, host)
-        count = min(site.min_queue - waiting, budget)
+        count = min(target - waiting, budget)
         if count <= 0:
-            logger.info("Topic planner: daily cap of %d reached for %s", site.max_per_day, host)
+            logger.info("Topic planner skipped %s: %d row(s) waiting, below the low mark of %d, but the daily "
+                        "cap of %d is reached", host, waiting, site.min_queue, site.max_per_day)
             continue
-        logger.info("Topic planner: %d row(s) waiting, planning %d more from %s", waiting, count, host)
+        reason = (f"{waiting} row(s) waiting, below the low mark of {site.min_queue}: planning {count} to fill "
+                  f"up to {target}" + (f" (daily cap of {site.max_per_day} leaves {budget})" if budget < target - waiting else ""))
+        logger.info("Topic planner for %s: %s", host, reason)
         try:
             result = plan_topics(site.url, count, sink=SheetsTopicSink(), registry=plan_registry,
-                                 publish_url=publish_url, client=site.client)
+                                 publish_url=publish_url, client=site.client, reason=reason)
         except Exception as exc:  # noqa: BLE001
             logger.exception("Topic planning failed for %s", host)
             notifier.system_alert("Topic planner failed", f"{host}: {type(exc).__name__}: {str(exc)[:500]}")
             _site_note(site, f"failed: {type(exc).__name__}: {str(exc)[:200]}")
             continue
-        logger.info("Topic planner queued %d topic(s) for %s in row(s) %s", len(result.plans), host, result.queued_rows)
+        logger.info("Topic planner queued %d topic(s) for %s in row(s) %s (site data: %s)",
+                    len(result.plans), host, result.queued_rows, getattr(result, "source", "crawl"))
         _record_blogs(registry, result.plans)
         _site_note(site, f"queued {len(result.queued_rows)} topic(s): "
                          f"{', '.join(p.blog_id or p.plan_id for p in result.plans) or '-'}")

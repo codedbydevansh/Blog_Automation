@@ -15,7 +15,7 @@ The websites to research live in the **`Sites` tab** of the Google Sheet, one pe
 |----------------|---------|
 | `website_url` | The website to **research** (e.g. the client's site). Topics, audience, tone and keywords come **only** from here. |
 | `enabled` | `yes` (blank = yes) or `no` to pause the site without deleting it |
-| `min_queue` | Optional. Keep this many planned rows waiting for this site (default `TOPIC_PLANNER_MIN_QUEUE`) |
+| `min_queue` | Optional. Low mark: plan again only when fewer planned rows than this are waiting for this site (default `TOPIC_PLANNER_MIN_QUEUE`) |
 | `max_per_day` | Optional. At most this many topics planned for this site per 24 h (default `TOPIC_PLANNER_MAX_PER_DAY`) |
 | `notes` | Free text for people; the agent never reads it |
 | `last_planned_at`, `last_result` | Written by the agent after each planning attempt |
@@ -45,7 +45,7 @@ python src/runner.py --plan-topics --count 3 --then-run
 python src/runner.py --plan-topics https://other-site.com --dry-run
 ```
 
-**Fully automatic:** list the sites in the `Sites` tab and run the scheduler (`python src/runner.py --mode daily`). Before each scheduled batch, each enabled site is checked on its own: when fewer than its `min_queue` rows (default 3) planned from it are waiting, the planner adds enough to refill that site's queue, never more than its `max_per_day` (default 10) per 24 hours. With a single site, hand-typed rows count towards its queue too. If planning fails for a site, a Discord alert is sent, its `last_result` says why, and the other sites and the batch carry on. Featured images carry the logo of the site each article was planned from.
+**Fully automatic:** list the sites in the `Sites` tab and run the scheduler (`python src/runner.py --mode daily`). Before each scheduled batch, each enabled site is checked on its own: when fewer than its `min_queue` rows (default 3) planned from it are waiting (the low mark), the planner fills that site's queue up to `TOPIC_PLANNER_TARGET_QUEUE` rows (default 10, the high mark), never more than its `max_per_day` (default 10) per 24 hours. So research runs once every several blogs, not after each one. The log says why planning ran or was skipped (rows waiting, low and high mark), and the run's decision log repeats the reason under **Settings**. With a single site, hand-typed rows count towards its queue too. If planning fails for a site, a Discord alert is sent, its `last_result` says why, and the other sites and the batch carry on. Featured images carry the logo of the site each article was planned from.
 
 ### Research one site, publish to another
 
@@ -77,7 +77,12 @@ Several research sites can share one WordPress site: list them all in the `Sites
 
 Limits and safety: robots.txt is respected; only the given host is fetched; at most `CRAWL_MAX_PAGES` (12) pages, 2 MB each, with timeouts; login, cart, legal, tag/author pages are skipped. The URL is user input, so a host that resolves to a private, loopback or link-local address is refused, and every redirect is re-checked.
 
-Posts are refreshed on every run. Key pages are only re-crawled when the saved profile is older than `TOPIC_PLANNER_PROFILE_DAYS` (14) or with `--refresh-profile`.
+Key pages are only re-crawled when the saved profile is older than `TOPIC_PLANNER_PROFILE_DAYS` (14) or with `--refresh-profile`. Each crawl's post lists and link targets (research and publishing site) are saved in the registry, and a run skips the crawl entirely when:
+
+- **the saved post lists are recent** (younger than `TOPIC_PLANNER_POSTS_HOURS`, 24) and the profile is fresh. The model is still asked for ideas; or
+- **the backlog covers every topic asked for.** Each saved idea is re-checked against the saved post lists, earlier plans and the sheet, and queued with no crawl and no LLM call (the saved profile is used even past its age, since no new idea is made from it). When the backlog covers only part, the run crawls as usual and asks the model for the rest.
+
+The decision log says which one happened (`Site data` in the summary). `--refresh-profile` always crawls.
 
 ## 2. Site profile
 

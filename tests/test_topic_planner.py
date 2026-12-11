@@ -410,8 +410,9 @@ def test_each_site_is_planned_and_counted_on_its_own(monkeypatch, tmp_path):
         def system_alert(self, title, msg):
             pytest.fail(msg)
 
+    monkeypatch.setenv("TOPIC_PLANNER_TARGET_QUEUE", "6")
     runner._auto_plan_topics(rows, N(), sites)
-    assert calls == [("https://b.example", 2)]   # A's queue is full; B is topped up on its own
+    assert calls == [("https://b.example", 6)]   # A is not below its low mark; B is filled up to the target
 
 
 def test_topic_plans_get_one_tab_per_website(monkeypatch):
