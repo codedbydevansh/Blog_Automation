@@ -1,0 +1,138 @@
+# Admin panel: client registry
+
+One place to manage every client we write blogs for. Add a client's website, set its platform and content profile, and pause or reactivate it. The blog pipeline reads these settings for site research, topic planning and generation. Paused clients are skipped.
+
+```
+admin_panel/
+├── index.html, app.js, urls.js, styles.css   # the panel: static files, no build step
+├── config.example.js                         # copy to config.js (git-ignored) with your project's URL and anon key
+├── supabase/migrations/                      # tables, Row Level Security, logo bucket: run once
+├── tests/                                    # URL rules, database access per role, UI flows
+└── package.json                              # test tooling only (npm test)
+```
+
+The pipeline side is [`src/client_registry.py`](../src/client_registry.py).
+
+## How access is protected
+
+| Who | Can do |
+|---|---|
+| Not signed in | Nothing. Every table, function and logo is refused |
+| Signed in, but not in `team_members` | Nothing. Every policy requires team membership, so queries return no rows and writes are refused |
+| **member** | View clients and blogs; add, edit, pause and reactivate clients; upload logos |
+| **admin** | Everything a member can do, plus delete clients (only ones with no blogs) and add, remove or change team members |
+| Pipeline (service-role key) | Reads clients; writes planning results and `blogs` records |
+
+- **There is no public sign-up.** People are invited from the Supabase dashboard, then an admin adds them to the team in the panel. Magic links never create accounts.
+- **Access is enforced in the database** by Postgres Row Level Security, not by hiding buttons. A direct REST call with the anon key gets exactly what the panel would: nothing without a team login. `tests/database.test.mjs` checks this for every role.
+- The browser only ever holds the **anon (publishable) key**. The **service-role key** bypasses RLS, so it lives only in the pipeline's `.env`.
+- **Logos are in a private bucket.** The panel shows them through 10-minute signed URLs, and uploads are limited to PNG, JPEG or WebP under 5 MB.
+- **No CMS credentials are stored here.** The Notes field says so, and credential handling belongs to the auto-publishing ticket.
+- **Website URLs** are normalised (https://, lower-case host, no trailing slash) and validated in the browser *and* in the database. IP addresses, `localhost` and `user:password@` addresses are refused. The crawler still applies its own SSRF checks (TK-1508) on every fetch.
+
+## IDs
+
+- **Client ID:** `CL-0001`, `CL-0002`, … assigned by the database. It never changes and is never reused.
+- **Blog ID:** client ID + plan ID, e.g. `CL-0001-tp_3f9a1c2b7d`. The database enforces this shape and one plan per blog, so two clients can never resolve to the same record.
+
+Plans now link to Sheet1 by ID: the **Blog ID** column (V) and the **Topic Plan ID** column (T). The `Topic_Plans - <site>` tabs gain `client_id` and `blog_id` columns and no longer write `sheet_row`, whose numbers clashed between sites. Older rows keep their row number, which the client page shows as "Legacy Sheet1 row" for reference only.
+
+## Setup (once, about 15 minutes)
+
+### 1. Create the database
+
+1. Create a project at [supabase.com](https://supabase.com) (or use an existing one).
+2. **SQL Editor → New query**, paste [`supabase/migrations/20261211000000_client_registry.sql`](supabase/migrations/20261211000000_client_registry.sql), then **Run**. With the Supabase CLI, `supabase db push` does the same.
+
+### 2. Lock down sign-in
+
+In **Authentication**:
+
+- **Sign In / Providers → Email:** turn **Allow new users to sign up** *off*. Leave email + password on. Magic links keep working for existing accounts.
+- **URL Configuration:** set **Site URL** to where the panel is hosted (e.g. `https://admin.yourcompany.com/`), and add the same address under **Redirect URLs**. Invite, magic-link and password-reset emails send people there.
+- Optional: in **Sign In / Providers**, set a minimum password length of 12 to match the panel.
+
+### 3. Make yourself the first admin
+
+1. **Authentication → Users → Invite user** with your work email. Open the email and set a password; the panel asks for one on first visit.
+2. In the **SQL Editor**:
+
+   ```sql
+   insert into public.team_members (user_id, email, role)
+   select id, email, 'admin' from auth.users where lower(email) = lower('you@yourcompany.com');
+   ```
+
+From then on, add people from the panel: invite them in the dashboard first, then **Team members → Add to team**.
+
+### 4. Point the panel at the project
+
+```bash
+cp admin_panel/config.example.js admin_panel/config.js
+```
+
+Fill in **Project URL** and the **anon / publishable key** from **Project Settings → API**. Never put the service-role or secret key here.
+
+### 5. Host it
+
+The panel is static files, so any static host works: Cloudflare Pages, Netlify, Vercel, GitHub Pages or an internal web server. Upload the `admin_panel/` folder **with your `config.js`**. The panel can't be opened as a `file://` page, so to try it locally:
+
+```bash
+cd admin_panel && python -m http.server 8788 --bind 127.0.0.1
+# open http://127.0.0.1:8788/ and add http://127.0.0.1:8788/ to the Redirect URLs in step 2
+```
+
+`index.html` sets a strict Content-Security-Policy. supabase-js is pinned to one version with a Subresource Integrity hash, so a changed CDN file is refused. If your host lets you set headers, also send `X-Frame-Options: DENY` (a meta tag can't do that). If you point the panel at a local Supabase stack on another port, add that port to `connect-src`.
+
+### 6. Connect the pipeline
+
+Add these to the pipeline's `.env`, using the values from **Project Settings → API**:
+
+```env
+SUPABASE_URL=https://YOUR-PROJECT.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=...   # service_role (or sb_secret_...) key: server only, never in the panel
+```
+
+With both set:
+
+- **Research and planning** use the registry's **active** clients instead of the `Sites` tab and `RESEARCH_SITE_URL`. Paused clients are never researched.
+- **Each client's settings** feed site research and topic planning (niche, target audience, tone of voice, content pillars, keywords) and generation (the brief's brand voice and the queued row's audience and tone). A blank field keeps what research detected. The decision log for each run lists which settings came from the registry and which were detected.
+- **Its logo** (uploaded, else its URL) goes on its featured images. Without one, the logo is found on the website as before.
+- **Generation:** rows of a paused client stay untouched in the sheet and run once it is reactivated. If the registry can't be reached, nothing is planned, planned rows wait, and a Discord alert is sent. The pipeline never falls back to the `Sites` tab, which could research a paused client.
+- **Planned articles** get a `blogs` record (status `QUEUED`). After each generation it is updated with the row's status and request ID.
+- **Planning results** are written to the client (`Last planning run` on its page).
+
+Move your existing sites across once:
+
+```bash
+python src/runner.py --import-sites   # copies the Sites tab into the registry (paused rows stay paused)
+python src/runner.py --list-sites     # what will be researched, with client IDs
+```
+
+Imported clients are named after their domain, with platform **Other**. Open each one in the panel and set its real name, platform and settings.
+
+Day to day, no code or `.env` changes are needed: add a client in the panel, and the next scheduled run researches it. To plan for one client by hand:
+
+```bash
+python src/runner.py --plan-topics --client CL-0001 --dry-run   # preview
+python src/runner.py --plan-topics --client CL-0001             # queue the topics
+```
+
+Without `SUPABASE_URL` and the key, the pipeline works exactly as before (the `Sites` tab).
+
+## Tests
+
+```bash
+cd admin_panel
+npm install        # PGlite and jsdom, for tests only
+npm test
+```
+
+| Script | What it checks |
+|---|---|
+| `test:urls` | The panel's URL rules match the database: normalisation; refusing IPs, `localhost`, credentials and non-https logos |
+| `test:db` | Runs the migration on PGlite (real Postgres in-process) with Supabase's auth/storage schemas and default grants stubbed. Checks what anon, a signed-in outsider, a member, an admin and the service role can and cannot do (58 checks: reads, writes, team changes, last-admin protection, logo bucket, ID formats, duplicate sites) |
+| `test:ui` | Drives the panel in jsdom against a fake Supabase client for admin, member and non-member: sign-in, list filters, pause and reactivate, add and edit with validation, detail page, team page, and that client text is never rendered as HTML |
+
+The pipeline side is covered by `python -m pytest tests/test_client_registry.py` (Supabase is faked; nothing is sent over the network).
+
+These tests stand in for a live project, so nothing here has run against a real Supabase instance yet. After setup, sign in once as an admin and once as a member, and make a REST call with only the anon key (`curl "$SUPABASE_URL/rest/v1/clients" -H "apikey: <anon key>"` should return `permission denied for table clients`, because anon has no grants at all) to confirm it on the real project.

@@ -1,0 +1,740 @@
+// Blog Agent Admin: the client registry.
+//
+// Everything here runs in the browser with the public anon key. Access is
+// enforced by Supabase Row Level Security (supabase/migrations/), not by this
+// file: hiding a button is convenience, the database is the gate.
+//
+// Data is always rendered as text (h() below); innerHTML is never used.
+
+import { normalizeLogoUrl, normalizeSiteUrl, splitList } from './urls.js';
+
+const cfg = window.ADMIN_CONFIG || {};
+const PLATFORMS = [
+  ['wordpress', 'WordPress'], ['webflow', 'Webflow'], ['shopify', 'Shopify'], ['custom', 'Custom'], ['other', 'Other'],
+];
+const PLATFORM_LABEL = Object.fromEntries(PLATFORMS);
+const LOGO_BUCKET = 'client-logos';
+const LOGO_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
+const MAX_LOGO_BYTES = 5 * 1024 * 1024;
+const MIN_PASSWORD = 12;
+
+// Read before supabase-js consumes the URL: an invite or recovery link must end in "set a password".
+const landing = new URLSearchParams(location.hash.replace(/^#/, ''));
+const state = {
+  needPassword: ['invite', 'recovery'].includes(landing.get('type')),
+  linkError: landing.get('error_description') || '',
+  role: undefined,     // 'admin' | 'member' | null (not on the team)
+  email: '',
+  filters: { q: '', status: 'all', platform: '' },
+};
+let sb = null;
+const app = document.getElementById('app');
+
+// ---------------------------------------------------------------------------
+// Tiny DOM helpers
+// ---------------------------------------------------------------------------
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k in el && typeof v !== 'string') el[k] = v;
+    else el.setAttribute(k, v === true ? '' : String(v));
+  }
+  for (const c of children.flat(Infinity)) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+const render = (node) => { app.replaceChildren(node); window.scrollTo(0, 0); };
+const go = (path) => { if (location.hash !== `#${path}`) location.hash = path; else route(); };
+const fmtDate = (iso) => (iso ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '');
+
+function toast(message, kind = 'ok') {
+  document.querySelectorAll('.toast').forEach((t) => t.remove());
+  const t = h('div', { class: `notice ${kind} toast`, role: kind === 'error' ? 'alert' : 'status' }, message);
+  document.body.append(t);
+  setTimeout(() => t.remove(), kind === 'error' ? 9000 : 4000);
+}
+
+function friendly(error) {
+  if (!error) return 'Something went wrong.';
+  const code = error.code || '';
+  const msg = error.message || String(error);
+  if (code === '23505') return 'A client with this website already exists. Search the list for it instead.';
+  if (code === '23503') return 'This client has blogs on record, so it cannot be deleted. Pause it instead.';
+  if (code === '23514') {
+    if (/website_url/.test(msg)) return 'That website URL is not allowed: use the public https:// address of the site (no IP address or localhost).';
+    return 'One of the values is not allowed (too long, or in the wrong format).';
+  }
+  if (code === '42501' || /row-level security|permission denied/i.test(msg)) return 'You do not have permission to do that.';
+  if (/Failed to fetch|NetworkError/i.test(msg)) return 'Could not reach Supabase. Check your connection and try again.';
+  return msg;
+}
+
+async function busy(button, fn) {
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = 'Working…';
+  try { return await fn(); } finally { button.disabled = false; button.textContent = label; }
+}
+
+// ---------------------------------------------------------------------------
+// Boot and routing
+// ---------------------------------------------------------------------------
+async function boot() {
+  if (!cfg.supabaseUrl || !cfg.supabaseAnonKey || !window.supabase) {
+    render(authCard('Setup needed', [
+      h('p', {}, 'Copy config.example.js to config.js and fill in your Supabase project URL and anon (publishable) key. See admin_panel/README.md.'),
+    ]));
+    return;
+  }
+  sb = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
+    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+  });
+  sb.auth.onAuthStateChange((event) => {
+    if (event === 'PASSWORD_RECOVERY') state.needPassword = true;
+    if (event === 'SIGNED_OUT') { state.role = undefined; state.email = ''; }
+    if (event === 'SIGNED_IN' || event === 'SIGNED_OUT' || event === 'PASSWORD_RECOVERY') setTimeout(route, 0);
+  });
+  window.addEventListener('hashchange', route);
+  await route();
+}
+
+function currentPath() {
+  const raw = location.hash.replace(/^#/, '');
+  return raw.startsWith('/') ? raw : '/clients';   // auth tokens and errors in the hash are not routes
+}
+
+async function route() {
+  const { data } = await sb.auth.getSession();
+  const session = data.session;
+  if (!session) return renderLogin();
+  state.email = session.user.email || '';
+  if (state.needPassword) return renderSetPassword();
+  if (state.role === undefined) {
+    const { data: role, error } = await sb.rpc('my_team_role');
+    if (error) return renderFatal(friendly(error));
+    state.role = role || null;
+  }
+  if (!state.role) return renderNotOnTeam();
+  if (!location.hash.startsWith('#/')) history.replaceState(null, '', `${location.pathname}${location.search}#/clients`);
+
+  const path = currentPath();
+  let m;
+  if (path === '/clients') return renderClientList();
+  if (path === '/clients/new') return renderClientForm(null);
+  if ((m = path.match(/^\/clients\/(CL-\d{4,})\/edit$/))) return renderClientForm(m[1]);
+  if ((m = path.match(/^\/clients\/(CL-\d{4,})$/))) return renderClientDetail(m[1]);
+  if (path === '/team') return state.role === 'admin' ? renderTeam() : go('/clients');
+  return go('/clients');
+}
+
+// ---------------------------------------------------------------------------
+// Sign in
+// ---------------------------------------------------------------------------
+function authCard(title, body) {
+  return h('div', { class: 'auth' }, h('main', { class: 'auth-card' },
+    h('div', { class: 'brand', style: 'padding:0' }, h('div', { class: 'brand-mark', 'aria-hidden': 'true' }, 'B'), 'Blog Agent Admin'),
+    h('div', {}, h('h1', {}, title)),
+    body));
+}
+
+function renderLogin() {
+  const email = h('input', { type: 'email', id: 'email', autocomplete: 'username', placeholder: 'you@company.com', required: true });
+  const password = h('input', { type: 'password', id: 'password', autocomplete: 'current-password', required: true });
+  const msg = h('div', { role: 'status' });
+  if (state.linkError) msg.replaceChildren(h('div', { class: 'notice error' }, `${state.linkError}. Ask for a new link.`));
+  const show = (text, kind = 'info') => msg.replaceChildren(h('div', { class: `notice ${kind}` }, text));
+  const redirectTo = `${location.origin}${location.pathname}`;
+  const sent = 'If that email belongs to a team account, a link is on its way. It works once and expires soon.';
+
+  const signIn = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Sign in');
+  const magic = h('button', { type: 'button', class: 'btn' }, 'Email me a magic link');
+  const forgot = h('button', { type: 'button', class: 'link-btn' }, 'Forgot password?');
+
+  const form = h('form', {
+    class: 'auth-form', style: 'display:flex;flex-direction:column;gap:20px', novalidate: true,
+    onsubmit: (e) => {
+      e.preventDefault();
+      if (!email.value || !password.value) return show('Enter your work email and password.', 'error');
+      busy(signIn, async () => {
+        const { error } = await sb.auth.signInWithPassword({ email: email.value.trim(), password: password.value });
+        if (error) show(/invalid/i.test(error.message) ? 'Email or password is wrong.' : friendly(error), 'error');
+      });
+    },
+  },
+  h('label', { class: 'f', for: 'email' }, 'Work email', email),
+  h('label', { class: 'f', for: 'password' }, 'Password', password),
+  signIn);
+
+  magic.addEventListener('click', () => {
+    if (!email.value.trim()) return show('Enter your work email first.', 'error');
+    busy(magic, async () => {
+      // shouldCreateUser: false. A magic link never creates an account (no public sign-up).
+      const { error } = await sb.auth.signInWithOtp({ email: email.value.trim(), options: { shouldCreateUser: false, emailRedirectTo: redirectTo } });
+      if (error && !/signups not allowed|not found/i.test(error.message)) return show(friendly(error), 'error');
+      show(sent, 'ok');
+    });
+  });
+  forgot.addEventListener('click', () => {
+    if (!email.value.trim()) return show('Enter your work email first.', 'error');
+    busy(forgot, async () => {
+      await sb.auth.resetPasswordForEmail(email.value.trim(), { redirectTo });
+      show(sent, 'ok');
+    });
+  });
+
+  render(authCard('Sign in', [
+    h('p', {}, 'Team members only. Accounts are added by an admin; there is no public sign-up.'),
+    msg, form, magic, h('div', {}, forgot),
+    h('div', { class: 'notice info' }, 'Supabase Auth signs you in; your account must also be on the team list. ',
+      'Row Level Security blocks every table for anyone else, including direct API calls.'),
+  ]));
+  email.focus();
+}
+
+function renderSetPassword() {
+  const pw = h('input', { type: 'password', id: 'pw', autocomplete: 'new-password', minlength: MIN_PASSWORD, required: true });
+  const pw2 = h('input', { type: 'password', id: 'pw2', autocomplete: 'new-password', required: true });
+  const msg = h('div', { role: 'status' });
+  const save = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save password');
+  const form = h('form', {
+    style: 'display:flex;flex-direction:column;gap:20px', novalidate: true,
+    onsubmit: (e) => {
+      e.preventDefault();
+      if (pw.value.length < MIN_PASSWORD) return msg.replaceChildren(h('div', { class: 'notice error' }, `Use at least ${MIN_PASSWORD} characters.`));
+      if (pw.value !== pw2.value) return msg.replaceChildren(h('div', { class: 'notice error' }, 'The two passwords do not match.'));
+      busy(save, async () => {
+        const { error } = await sb.auth.updateUser({ password: pw.value });
+        if (error) return msg.replaceChildren(h('div', { class: 'notice error' }, friendly(error)));
+        state.needPassword = false;
+        toast('Password saved.');
+        history.replaceState(null, '', `${location.pathname}#/clients`);
+        route();
+      });
+    },
+  },
+  h('label', { class: 'f', for: 'pw' }, 'New password', pw, h('span', { class: 'hint' }, `At least ${MIN_PASSWORD} characters.`)),
+  h('label', { class: 'f', for: 'pw2' }, 'Repeat it', pw2),
+  save);
+  render(authCard('Set your password', [h('p', {}, `Signed in as ${state.email}. Choose a password for next time.`), msg, form]));
+  pw.focus();
+}
+
+function renderNotOnTeam() {
+  render(authCard('No access', [
+    h('p', {}, `${state.email} is signed in but is not on the team list, so no data is shown.`),
+    h('p', {}, 'Ask an admin to add you under Team members.'),
+    h('button', { type: 'button', class: 'btn', onclick: () => sb.auth.signOut() }, 'Sign out'),
+  ]));
+}
+
+function renderFatal(message) {
+  render(authCard('Something went wrong', [h('div', { class: 'notice error' }, message),
+    h('button', { type: 'button', class: 'btn', onclick: () => location.reload() }, 'Try again')]));
+}
+
+// ---------------------------------------------------------------------------
+// App shell
+// ---------------------------------------------------------------------------
+function shell(active, content, { narrow = false } = {}) {
+  const link = (path, label, key) => h('a', { href: `#${path}`, 'aria-current': active === key ? 'page' : null }, label);
+  return h('div', { class: 'shell' },
+    h('nav', { class: 'nav', 'aria-label': 'Main' },
+      h('div', { class: 'brand' }, h('div', { class: 'brand-mark', 'aria-hidden': 'true' }, 'B'), 'Blog Agent Admin'),
+      link('/clients', 'Clients', 'clients'),
+      h('span', { class: 'nav-off' }, 'Blogs ', h('small', {}, '· coming next')),
+      h('span', { class: 'nav-off' }, 'Schedules ', h('small', {}, '· coming next')),
+      state.role === 'admin' ? link('/team', 'Team members', 'team') : null,
+      h('div', { class: 'nav-foot' },
+        h('span', {}, 'Signed in as'), h('strong', {}, state.email),
+        h('span', {}, 'Role: ', h('strong', {}, state.role)),
+        h('button', { type: 'button', onclick: () => sb.auth.signOut() }, 'Sign out'))),
+    h('main', { class: `main${narrow ? ' narrow' : ''}` }, content));
+}
+
+const statusPill = (status) => h('span', { class: `pill ${status}` }, status === 'active' ? 'Active' : 'Paused');
+const platformPill = (p) => h('span', { class: 'pill' }, PLATFORM_LABEL[p] || p);
+
+async function setStatus(client, status) {
+  const verb = status === 'paused' ? 'Pause' : 'Reactivate';
+  const note = status === 'paused'
+    ? 'Research, topic planning and generation skip it until it is reactivated. Its queued rows wait.'
+    : 'It is researched and generated again from the next run.';
+  if (!window.confirm(`${verb} ${client.name} (${client.client_id})?\n\n${note}`)) return false;
+  const { error } = await sb.from('clients').update({ status }).eq('client_id', client.client_id);
+  if (error) { toast(friendly(error), 'error'); return false; }
+  toast(`${client.name} is ${status === 'paused' ? 'paused' : 'active again'}.`);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Client list
+// ---------------------------------------------------------------------------
+async function renderClientList() {
+  render(shell('clients', h('p', { class: 'muted' }, 'Loading clients…')));
+  const { data, error } = await sb.from('clients')
+    .select('client_id,name,website_url,platform,niche,status').order('client_id');
+  if (error) return render(shell('clients', h('div', { class: 'notice error' }, friendly(error))));
+  const clients = data || [];
+  const f = state.filters;
+
+  const tbody = h('tbody');
+  const count = h('p', { class: 'hint', style: 'margin:0', role: 'status' });
+  const statusButtons = [['all', 'All'], ['active', 'Active'], ['paused', 'Paused']].map(([v, label]) =>
+    h('button', { type: 'button', 'aria-pressed': String(f.status === v), onclick: () => { f.status = v; refresh(); } }, label));
+  const search = h('input', { type: 'search', id: 'q', value: f.q, placeholder: 'Name, URL, niche or client ID',
+    oninput: (e) => { f.q = e.target.value; refresh(); } });
+  const platform = h('select', { id: 'platform', onchange: (e) => { f.platform = e.target.value; refresh(); } },
+    h('option', { value: '' }, 'All platforms'),
+    PLATFORMS.map(([v, label]) => h('option', { value: v, selected: f.platform === v }, label)));
+
+  function refresh() {
+    statusButtons.forEach((b, i) => b.setAttribute('aria-pressed', String(['all', 'active', 'paused'][i] === f.status)));
+    const q = f.q.trim().toLowerCase();
+    const shown = clients.filter((c) => (f.status === 'all' || c.status === f.status)
+      && (!f.platform || c.platform === f.platform)
+      && (!q || [c.name, c.website_url, c.niche, c.client_id].some((v) => (v || '').toLowerCase().includes(q))));
+    tbody.replaceChildren(...shown.map((c) => {
+      const toggle = h('button', { type: 'button', class: `link-btn ${c.status === 'active' ? 'warn' : 'ok'}` },
+        c.status === 'active' ? 'Pause' : 'Reactivate');
+      toggle.addEventListener('click', async () => {
+        const next = c.status === 'active' ? 'paused' : 'active';
+        if (await setStatus(c, next)) {
+          c.status = next;
+          refresh();
+        }
+      });
+      return h('tr', {},
+        h('th', { scope: 'row' }, h('div', { style: 'display:flex;flex-direction:column;gap:2px' },
+          h('a', { class: 'name', href: `#/clients/${c.client_id}` }, c.name), h('span', { class: 'id' }, c.client_id))),
+        h('td', { class: 'muted', style: 'overflow-wrap:anywhere' }, c.website_url),
+        h('td', {}, platformPill(c.platform)),
+        h('td', {}, c.niche || h('span', { class: 'muted' }, 'Auto-detected')),
+        h('td', {}, statusPill(c.status)),
+        h('td', {}, h('div', { class: 'actions' }, h('a', { href: `#/clients/${c.client_id}/edit`, style: 'font-size:13px' }, 'Edit'), toggle)));
+    }));
+    if (!shown.length) {
+      tbody.append(h('tr', {}, h('td', { colspan: 6, class: 'empty' },
+        clients.length ? 'No client matches these filters.' : 'No clients yet. Add the first one.')));
+    }
+    count.textContent = `Showing ${shown.length} of ${clients.length} client${clients.length === 1 ? '' : 's'}`;
+  }
+
+  render(shell('clients', [
+    h('div', { class: 'page-head' },
+      h('div', {}, h('h1', {}, 'Clients'),
+        h('p', {}, 'Central registry. Research, topic planning and generation read their settings from here. Paused clients are skipped.')),
+      h('a', { class: 'btn btn-primary', href: '#/clients/new' }, '+ Add client')),
+    h('div', { class: 'filters' },
+      h('label', { class: 'filter grow', for: 'q' }, 'Search', search),
+      h('div', { class: 'filter', role: 'group', 'aria-label': 'Status' }, 'Status', h('div', { class: 'seg' }, statusButtons)),
+      h('label', { class: 'filter', for: 'platform' }, 'Platform', platform)),
+    h('div', { class: 'card table-wrap' }, h('table', { class: 't', style: 'min-width:860px' },
+      h('thead', {}, h('tr', {},
+        h('th', { scope: 'col', style: 'width:26%' }, 'Client'), h('th', { scope: 'col', style: 'width:22%' }, 'Website'),
+        h('th', { scope: 'col', style: 'width:13%' }, 'Platform'), h('th', { scope: 'col', style: 'width:17%' }, 'Niche'),
+        h('th', { scope: 'col', style: 'width:10%' }, 'Status'), h('th', { scope: 'col', style: 'width:12%' }, 'Actions'))),
+      tbody)),
+    count,
+  ]));
+  refresh();
+}
+
+// ---------------------------------------------------------------------------
+// Add / edit client
+// ---------------------------------------------------------------------------
+async function logoSrc(client) {
+  if (client.logo_path) {
+    const { data } = await sb.storage.from(LOGO_BUCKET).createSignedUrl(client.logo_path, 600);
+    if (data && data.signedUrl) return data.signedUrl;
+  }
+  return client.logo_url || '';
+}
+
+function logoImg(src, alt) {
+  return src ? h('img', { src, alt, referrerpolicy: 'no-referrer' }) : null;
+}
+
+async function renderClientForm(clientId) {
+  const editing = Boolean(clientId);
+  let c = {
+    name: '', website_url: '', platform: 'wordpress', status: 'active', niche: '', tone_of_voice: '',
+    target_audience: '', keywords: [], content_pillars: [], logo_url: '', logo_path: '', notes: '',
+    min_queue: null, max_per_day: null,
+  };
+  if (editing) {
+    render(shell('clients', h('p', { class: 'muted' }, 'Loading…'), { narrow: true }));
+    const { data, error } = await sb.from('clients').select('*').eq('client_id', clientId).maybeSingle();
+    if (error || !data) return render(shell('clients', h('div', { class: 'notice error' }, error ? friendly(error) : `${clientId} was not found.`)));
+    c = data;
+  }
+
+  const field = (id, label, input, hint) => h('label', { class: 'f', for: id }, label, input,
+    hint ? h('span', { class: 'hint' }, hint) : null, h('span', { class: 'err', id: `${id}-err` }));
+  const name = h('input', { type: 'text', id: 'name', value: c.name, maxlength: 200, placeholder: 'e.g. POSH Workplace', required: true });
+  const url = h('input', { type: 'url', id: 'website_url', value: c.website_url, maxlength: 500, placeholder: 'https://example.com', required: true });
+  const urlHint = h('span', { class: 'hint' }, 'Saved as https://, lower-case host, no trailing slash. Crawled with SSRF protection (TK-1508).');
+  url.addEventListener('blur', () => {
+    const r = normalizeSiteUrl(url.value);
+    if (r.url) { url.value = r.url; setErr('website_url', ''); }
+  });
+  const niche = h('input', { type: 'text', id: 'niche', value: c.niche, maxlength: 200, placeholder: 'Auto-detect from site' });
+  const tone = h('input', { type: 'text', id: 'tone', value: c.tone_of_voice, maxlength: 300, placeholder: 'e.g. Expert, plain-spoken, reassuring' });
+  const audience = h('textarea', { id: 'audience', maxlength: 1000, placeholder: 'Who reads this blog and what they need' });
+  audience.value = c.target_audience;
+  const keywords = h('textarea', { id: 'keywords', placeholder: 'Comma-separated, e.g. keyword one, keyword two' });
+  keywords.value = (c.keywords || []).join(', ');
+
+  // Content pillars: tags
+  let pillars = [...(c.content_pillars || [])];
+  const pillarChips = h('div', { class: 'chips' });
+  const pillarInput = h('input', { type: 'text', id: 'pillars', placeholder: 'Add a pillar and press Enter', maxlength: 150 });
+  const drawPillars = () => pillarChips.replaceChildren(...pillars.map((p, i) => h('span', { class: 'chip' }, p,
+    h('button', { type: 'button', 'aria-label': `Remove pillar ${p}`, onclick: () => { pillars.splice(i, 1); drawPillars(); } }, '×'))));
+  const addPillars = () => {
+    for (const p of splitList(pillarInput.value)) {
+      if (pillars.length >= 12) { setErr('pillars', 'Up to 12 pillars.'); break; }
+      if (!pillars.some((x) => x.toLowerCase() === p.toLowerCase())) pillars.push(p);
+    }
+    pillarInput.value = '';
+    drawPillars();
+  };
+  pillarInput.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ',') { e.preventDefault(); addPillars(); } });
+  pillarInput.addEventListener('blur', addPillars);
+  drawPillars();
+
+  const radios = (nameAttr, options, current, kinds = {}) => h('div', { class: 'choices' }, options.map(([v, label, extra]) =>
+    h('label', { class: `choice ${kinds[v] || ''}` }, h('input', { type: 'radio', name: nameAttr, value: v, checked: current === v }), label,
+      extra ? h('span', { class: 'hint' }, extra) : null)));
+  const platformGroup = radios('platform', PLATFORMS, c.platform);
+  const statusGroup = radios('status', [['active', 'Active'], ['paused', 'Paused', '— skipped by research and generation']], c.status,
+    { active: 'ok', paused: 'warn' });
+
+  // Logo
+  let pendingFile = null;
+  let removeLogo = false;
+  const logoBox = h('div', { class: 'logo-box' }, 'Logo');
+  const showLogo = (src) => logoBox.replaceChildren(src ? logoImg(src, 'Client logo') : 'Logo');
+  const fileInput = h('input', { type: 'file', accept: Object.keys(LOGO_TYPES).join(','), class: 'sr-only', id: 'logo-file' });
+  const logoUrl = h('input', { type: 'url', id: 'logo_url', value: c.logo_url, placeholder: 'https://example.com/logo.png' });
+  const removeBtn = h('button', { type: 'button', class: 'link-btn warn' }, 'Remove uploaded logo');
+  removeBtn.classList.toggle('hidden', !c.logo_path);
+  fileInput.addEventListener('change', () => {
+    const file = fileInput.files[0];
+    setErr('logo_url', '');
+    if (!file) return;
+    if (!LOGO_TYPES[file.type]) { setErr('logo_url', 'Use a PNG, JPEG or WebP image (SVG cannot be drawn onto featured images).'); return; }
+    if (file.size > MAX_LOGO_BYTES) { setErr('logo_url', 'The logo must be under 5 MB.'); return; }
+    pendingFile = file;
+    removeLogo = false;
+    showLogo(URL.createObjectURL(file));
+    removeBtn.classList.remove('hidden');
+  });
+  removeBtn.addEventListener('click', () => {
+    pendingFile = null; removeLogo = true; fileInput.value = '';
+    showLogo(normalizeLogoUrl(logoUrl.value).url || '');
+    removeBtn.classList.add('hidden');
+  });
+  logoUrl.addEventListener('change', () => { if (!pendingFile && (removeLogo || !c.logo_path)) showLogo(normalizeLogoUrl(logoUrl.value).url || ''); });
+  logoSrc(c).then(showLogo);
+
+  const notes = h('textarea', { id: 'notes', maxlength: 5000, placeholder: 'Anything the team should know. Never put CMS passwords or API keys here.' });
+  notes.value = c.notes;
+  const minQueue = h('input', { type: 'number', id: 'min_queue', min: 0, max: 50, step: 1, value: c.min_queue ?? '', placeholder: 'Default' });
+  const maxPerDay = h('input', { type: 'number', id: 'max_per_day', min: 0, max: 100, step: 1, value: c.max_per_day ?? '', placeholder: 'Default' });
+
+  const formError = h('div', { role: 'alert' });
+  function setErr(id, text) {
+    const el = document.getElementById(`${id}-err`);
+    if (el) el.textContent = text;
+    const input = document.getElementById(id);
+    if (input) input.setAttribute('aria-invalid', text ? 'true' : 'false');
+  }
+  const optInt = (input, max) => {
+    const v = input.value.trim();
+    if (!v) return { value: null };
+    const n = Number(v);
+    return Number.isInteger(n) && n >= 0 && n <= max ? { value: n } : { error: `A whole number from 0 to ${max}.` };
+  };
+
+  const save = h('button', { type: 'submit', class: 'btn btn-primary' }, editing ? 'Save changes' : 'Save client');
+  const form = h('form', { novalidate: true, style: 'display:flex;flex-direction:column;gap:24px', onsubmit: (e) => { e.preventDefault(); submit(); } },
+    h('section', { class: 'card pad', 'aria-labelledby': 'h-basics' },
+      h('h2', { id: 'h-basics' }, 'Basics'),
+      h('div', { class: 'grid-2' },
+        field('name', 'Client name', name),
+        h('label', { class: 'f', for: 'website_url' }, 'Website URL (research site)', url, urlHint, h('span', { class: 'err', id: 'website_url-err' }))),
+      h('fieldset', {}, h('legend', {}, 'Platform'), platformGroup),
+      h('fieldset', {}, h('legend', {}, 'Status'), statusGroup)),
+    h('section', { class: 'card pad', 'aria-labelledby': 'h-profile' },
+      h('div', {}, h('h2', { id: 'h-profile' }, 'Content profile'),
+        h('p', { class: 'sub' }, 'Used by site research, topic planning and blog generation. Leave any field blank to use what site research detects.')),
+      h('div', { class: 'grid-2' },
+        field('niche', 'Niche / industry', niche),
+        field('tone', 'Tone of voice', tone),
+        field('audience', 'Target audience', audience),
+        field('keywords', 'Keywords', keywords, 'Topic planning builds articles around these, one focus keyword per article.')),
+      h('label', { class: 'f', for: 'pillars' }, 'Content pillars', pillarChips, pillarInput,
+        h('span', { class: 'hint' }, 'Each pillar becomes a topic-planning theme. Up to 12.'), h('span', { class: 'err', id: 'pillars-err' }))),
+    h('section', { class: 'card pad', 'aria-labelledby': 'h-brand' },
+      h('h2', { id: 'h-brand' }, 'Branding & notes'),
+      h('div', { class: 'logo-row' }, logoBox,
+        h('div', { class: 'logo-side' },
+          h('div', { class: 'btn-row' },
+            h('label', { class: 'btn', for: 'logo-file', tabindex: 0, onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } } }, 'Upload logo'),
+            fileInput, removeBtn),
+          field('logo_url', '…or logo URL', logoUrl, 'Used on featured images (TK-1504). An uploaded logo is used before the URL. PNG, JPEG or WebP.'))),
+      field('notes', 'Notes', notes)),
+    h('section', { class: 'card pad', 'aria-labelledby': 'h-plan' },
+      h('div', {}, h('h2', { id: 'h-plan' }, 'Planning queue (optional)'),
+        h('p', { class: 'sub' }, 'Blank uses the pipeline defaults (TOPIC_PLANNER_MIN_QUEUE / TOPIC_PLANNER_MAX_PER_DAY). Publishing frequency comes in a later ticket.')),
+      h('div', { class: 'grid-2' },
+        field('min_queue', 'Keep this many planned topics waiting', minQueue),
+        field('max_per_day', 'Plan at most this many topics a day', maxPerDay))),
+    formError,
+    h('div', { class: 'form-foot' },
+      h('a', { class: 'btn', href: editing ? `#/clients/${clientId}` : '#/clients' }, 'Cancel'), save));
+
+  async function submit() {
+    formError.replaceChildren();
+    ['name', 'website_url', 'logo_url', 'min_queue', 'max_per_day', 'pillars'].forEach((id) => setErr(id, ''));
+    addPillars();
+    const site = normalizeSiteUrl(url.value);
+    const logo = normalizeLogoUrl(logoUrl.value);
+    const mq = optInt(minQueue, 50);
+    const mpd = optInt(maxPerDay, 100);
+    let bad = null;
+    if (!name.value.trim()) { setErr('name', 'Enter the client name.'); bad = bad || name; }
+    if (site.error) { setErr('website_url', site.error); bad = bad || url; }
+    if (logo.error) { setErr('logo_url', logo.error); bad = bad || logoUrl; }
+    if (mq.error) { setErr('min_queue', mq.error); bad = bad || minQueue; }
+    if (mpd.error) { setErr('max_per_day', mpd.error); bad = bad || maxPerDay; }
+    if (bad) { bad.focus(); return; }
+    url.value = site.url;
+
+    const payload = {
+      name: name.value.trim(), website_url: site.url,
+      platform: form.querySelector('input[name=platform]:checked')?.value || 'other',
+      status: form.querySelector('input[name=status]:checked')?.value || 'active',
+      niche: niche.value.trim(), tone_of_voice: tone.value.trim(), target_audience: audience.value.trim(),
+      keywords: splitList(keywords.value), content_pillars: pillars,
+      logo_url: logo.url, notes: notes.value.trim(), min_queue: mq.value, max_per_day: mpd.value,
+    };
+    if (removeLogo) payload.logo_path = '';
+
+    await busy(save, async () => {
+      const query = editing
+        ? sb.from('clients').update(payload).eq('client_id', clientId).select('client_id,logo_path').single()
+        : sb.from('clients').insert(payload).select('client_id,logo_path').single();
+      const { data: saved, error } = await query;
+      if (error) {
+        formError.replaceChildren(h('div', { class: 'notice error' }, friendly(error)));
+        if (error.code === '23505' || /website_url/.test(error.message || '')) setErr('website_url', friendly(error));
+        return;
+      }
+      const id = saved.client_id;
+      const oldPath = c.logo_path;
+      if (pendingFile) {
+        const path = `${id}/logo-${Date.now()}.${LOGO_TYPES[pendingFile.type]}`;
+        const up = await sb.storage.from(LOGO_BUCKET).upload(path, pendingFile, { contentType: pendingFile.type, upsert: false });
+        if (up.error) {
+          toast(`Client saved, but the logo upload failed: ${friendly(up.error)}`, 'error');
+          return go(`/clients/${id}/edit`);
+        }
+        const { error: e2 } = await sb.from('clients').update({ logo_path: path }).eq('client_id', id);
+        if (e2) toast(`Client saved, but the logo could not be linked: ${friendly(e2)}`, 'error');
+      }
+      if (oldPath && (pendingFile || removeLogo)) await sb.storage.from(LOGO_BUCKET).remove([oldPath]);
+      toast(editing ? 'Changes saved.' : `Client added as ${id}.`);
+      go(`/clients/${id}`);
+    });
+  }
+
+  render(shell('clients', [
+    h('div', {},
+      h('a', { class: 'back', href: editing ? `#/clients/${clientId}` : '#/clients' }, editing ? `← ${c.name}` : '← Clients'),
+      h('div', { class: 'page-head', style: 'margin-top:8px' }, h('div', {},
+        h('h1', {}, editing ? 'Edit client' : 'Add client'),
+        h('p', {}, editing ? `${clientId} · the ID never changes.` : 'A stable client ID is assigned on save. No code or .env changes needed.')))),
+    form,
+  ], { narrow: true }));
+  name.focus();
+}
+
+// ---------------------------------------------------------------------------
+// Client detail
+// ---------------------------------------------------------------------------
+async function renderClientDetail(clientId) {
+  render(shell('clients', h('p', { class: 'muted' }, 'Loading…')));
+  const [{ data: c, error }, blogs] = await Promise.all([
+    sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
+    sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,created_at')
+      .eq('client_id', clientId).order('created_at', { ascending: false }).limit(200),
+  ]);
+  if (error || !c) return render(shell('clients', h('div', { class: 'notice error' }, error ? friendly(error) : `${clientId} was not found.`)));
+
+  const badge = (fromRegistry) => h('span', { class: `badge ${fromRegistry ? 'registry' : 'auto'}` }, fromRegistry ? 'Registry' : 'Auto-detected');
+  const view = (label, value, fromRegistry, blankText = 'Blank — uses site research (TK-1502)') => h('div', { class: 'field-view' },
+    h('div', { class: 'label' }, label, badge(fromRegistry)),
+    fromRegistry ? value : h('div', { class: 'muted' }, blankText));
+  const chipList = (items) => h('div', { class: 'chips' }, items.map((t) => h('span', { class: 'chip' }, t)));
+
+  const logoBox = h('div', { class: 'logo-box sm' }, 'Logo');
+  logoSrc(c).then((src) => { if (src) logoBox.replaceChildren(logoImg(src, `${c.name} logo`)); });
+
+  const toggle = h('button', { type: 'button', class: `btn ${c.status === 'active' ? 'btn-warn' : 'btn-ok'}` },
+    c.status === 'active' ? 'Pause client' : 'Reactivate client');
+  toggle.addEventListener('click', async () => {
+    if (await setStatus(c, c.status === 'active' ? 'paused' : 'active')) renderClientDetail(clientId);
+  });
+  const del = state.role === 'admin' ? h('button', { type: 'button', class: 'btn btn-danger' }, 'Delete') : null;
+  if (del) {
+    del.addEventListener('click', async () => {
+      if (!window.confirm(`Delete ${c.name} (${c.client_id}) for good?\n\nOnly clients with no blogs can be deleted; otherwise pause it.`)) return;
+      const { error: e } = await sb.from('clients').delete().eq('client_id', c.client_id);
+      if (e) return toast(friendly(e), 'error');
+      if (c.logo_path) await sb.storage.from(LOGO_BUCKET).remove([c.logo_path]);
+      toast(`${c.name} deleted.`);
+      go('/clients');
+    });
+  }
+
+  const cmd = `python src/runner.py --plan-topics --client ${c.client_id} --dry-run`;
+  const copy = h('button', { type: 'button', class: 'btn', style: 'min-height:36px;padding:0 12px' }, 'Copy');
+  copy.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(cmd); toast('Command copied.'); } catch { toast('Select the command and copy it.', 'error'); }
+  });
+
+  const blogRows = (blogs.data || []).map((b) => h('tr', {},
+    h('th', { scope: 'row', class: 'mono', style: 'font-weight:500;overflow-wrap:anywhere' }, b.blog_id),
+    h('td', {}, b.published_url ? h('a', { href: b.published_url, target: '_blank', rel: 'noopener noreferrer' }, b.title || '(untitled)') : (b.title || '(untitled)')),
+    h('td', { class: 'muted' }, b.legacy_sheet_row ?? '—'),
+    h('td', {}, b.status),
+    h('td', { class: 'muted' }, fmtDate(b.created_at))));
+
+  render(shell('clients', [
+    h('a', { class: 'back', href: '#/clients' }, '← Clients'),
+    h('div', { class: 'detail-head' },
+      h('div', { class: 'who' }, logoBox, h('div', { style: 'min-width:0' },
+        h('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap' }, h('h1', {}, c.name), statusPill(c.status)),
+        h('div', { class: 'meta' }, h('span', { class: 'mono' }, c.client_id),
+          h('a', { href: c.website_url, target: '_blank', rel: 'noopener noreferrer' }, c.website_url),
+          h('span', {}, PLATFORM_LABEL[c.platform] || c.platform)))),
+      h('div', { class: 'btn-row' }, toggle, h('a', { class: 'btn btn-primary', href: `#/clients/${c.client_id}/edit` }, 'Edit settings'), del)),
+    c.status === 'paused' ? h('div', { class: 'notice warn' },
+      'Paused: research, topic planning and generation skip this client. Its queued rows wait until it is reactivated.') : null,
+    h('div', { class: 'cols' },
+      h('section', { class: 'card pad col-main', 'aria-labelledby': 'h-used' },
+        h('div', {}, h('h2', { id: 'h-used' }, 'Content profile used by the pipeline'),
+          h('p', { class: 'sub' }, 'Each field shows where the pipeline gets it: set here, or detected by site research.')),
+        h('div', { class: 'grid-2' },
+          view('Niche / industry', h('div', {}, c.niche), Boolean(c.niche)),
+          view('Tone of voice', h('div', {}, c.tone_of_voice), Boolean(c.tone_of_voice)),
+          view('Target audience', h('div', { class: 'prewrap' }, c.target_audience), Boolean(c.target_audience)),
+          view('Keywords', chipList(c.keywords || []), (c.keywords || []).length > 0, 'None set — the model chooses keywords'),
+          view('Content pillars', chipList(c.content_pillars || []), (c.content_pillars || []).length > 0),
+          view('Logo', h('div', {}, c.logo_path ? 'Uploaded · used on featured images' : 'URL · used on featured images'),
+            Boolean(c.logo_path || c.logo_url), 'None — found on the website automatically'))),
+      h('aside', { class: 'col-side' },
+        h('section', { class: 'card pad-s', 'aria-labelledby': 'h-site' },
+          h('h2', { id: 'h-site', style: 'font-size:15px' }, 'Website & platform'),
+          h('div', {}, h('div', { class: 'k' }, 'Research site'), h('div', { style: 'overflow-wrap:anywhere' }, c.website_url)),
+          h('div', {}, h('div', { class: 'k' }, 'Platform'), h('div', {}, PLATFORM_LABEL[c.platform] || c.platform)),
+          h('div', {}, h('div', { class: 'k' }, 'Publishing target'), h('div', {}, 'Test site (WP_SITE_URL, TK-1517) until the publishing ticket')),
+          h('div', {}, h('div', { class: 'k' }, 'CMS credentials'), h('div', { class: 'muted' }, 'Not stored here')),
+          h('div', {}, h('div', { class: 'k' }, 'Planning queue'), h('div', {},
+            `${c.min_queue ?? 'default'} waiting · ${c.max_per_day ?? 'default'} a day at most`))),
+        h('section', { class: 'card pad-s', 'aria-labelledby': 'h-last' },
+          h('h2', { id: 'h-last', style: 'font-size:15px' }, 'Last planning run'),
+          c.last_planned_at ? [h('div', {}, fmtDate(c.last_planned_at)), h('div', { class: 'muted prewrap' }, c.last_result)]
+            : h('div', { class: 'muted' }, 'Not planned yet.')),
+        h('section', { class: 'card pad-s', 'aria-labelledby': 'h-notes' },
+          h('h2', { id: 'h-notes', style: 'font-size:15px' }, 'Notes'),
+          h('p', { class: `prewrap${c.notes ? '' : ' muted'}`, style: 'margin:0' }, c.notes || 'No notes.')))),
+    h('section', { class: 'card', 'aria-labelledby': 'h-blogs' },
+      h('div', { class: 'card-head' },
+        h('div', {}, h('h2', { id: 'h-blogs' }, 'Blogs for this client'),
+          h('p', { class: 'sub' }, 'Blog ID = client ID + plan ID, so no two clients can share a record. Old sheet rows kept for reference only.')),
+        h('div', { style: 'display:flex;flex-direction:column;gap:6px;max-width:100%' },
+          h('span', { class: 'k' }, 'Run topic planning for this client (drop --dry-run to queue)'),
+          h('div', { class: 'cmd' }, h('span', {}, cmd), copy))),
+      blogs.error ? h('div', { class: 'notice error', style: 'margin:16px' }, friendly(blogs.error))
+        : h('div', { class: 'table-wrap' }, h('table', { class: 't', style: 'min-width:760px' },
+          h('thead', {}, h('tr', {},
+            h('th', { scope: 'col', style: 'width:26%' }, 'Blog ID'), h('th', { scope: 'col', style: 'width:38%' }, 'Topic'),
+            h('th', { scope: 'col', style: 'width:12%' }, 'Legacy Sheet1 row'), h('th', { scope: 'col', style: 'width:12%' }, 'Status'),
+            h('th', { scope: 'col', style: 'width:12%' }, 'Planned'))),
+          h('tbody', {}, blogRows.length ? blogRows
+            : h('tr', {}, h('td', { colspan: 5, class: 'empty' }, 'No blogs yet. They appear here after the first planning run.')))))),
+  ]));
+}
+
+// ---------------------------------------------------------------------------
+// Team members (admins)
+// ---------------------------------------------------------------------------
+async function renderTeam() {
+  render(shell('team', h('p', { class: 'muted' }, 'Loading…')));
+  const { data, error } = await sb.from('team_members').select('user_id,email,role,created_at').order('created_at');
+  if (error) return render(shell('team', h('div', { class: 'notice error' }, friendly(error))));
+  const { data: me } = await sb.auth.getUser();
+  const myId = me && me.user ? me.user.id : '';
+
+  const email = h('input', { type: 'email', id: 'new-email', placeholder: 'teammate@company.com', required: true });
+  const role = h('select', { id: 'new-role' }, h('option', { value: 'member' }, 'Member'), h('option', { value: 'admin' }, 'Admin'));
+  const add = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Add to team');
+  const msg = h('div', { role: 'status' });
+  const form = h('form', { novalidate: true, class: 'filters', onsubmit: (e) => {
+    e.preventDefault();
+    if (!email.value.trim()) return msg.replaceChildren(h('div', { class: 'notice error' }, 'Enter their email.'));
+    busy(add, async () => {
+      const { error: e2 } = await sb.rpc('add_team_member', { p_email: email.value.trim(), p_role: role.value });
+      if (e2) return msg.replaceChildren(h('div', { class: 'notice error' }, friendly(e2)));
+      toast(`${email.value.trim()} added.`);
+      renderTeam();
+    });
+  } },
+  h('label', { class: 'filter grow', for: 'new-email' }, 'Email of an invited account', email),
+  h('label', { class: 'filter', for: 'new-role' }, 'Role', role), add);
+
+  const rows = (data || []).map((m) => {
+    const sel = h('select', { 'aria-label': `Role of ${m.email}`, style: 'height:36px;border:1px solid var(--field);border-radius:8px;padding:0 8px;font:inherit' },
+      h('option', { value: 'member', selected: m.role === 'member' }, 'Member'), h('option', { value: 'admin', selected: m.role === 'admin' }, 'Admin'));
+    sel.addEventListener('change', async () => {
+      const { error: e } = await sb.rpc('set_team_member_role', { p_user_id: m.user_id, p_role: sel.value });
+      if (e) { toast(friendly(e), 'error'); sel.value = m.role; return; }
+      toast(`${m.email} is now ${sel.value === 'admin' ? 'an admin' : 'a member'}.`);
+      if (m.user_id === myId) { state.role = undefined; route(); }
+    });
+    const remove = h('button', { type: 'button', class: 'link-btn warn' }, 'Remove');
+    remove.addEventListener('click', async () => {
+      const self = m.user_id === myId;
+      if (!window.confirm(`Remove ${m.email} from the team?${self ? '\n\nThis is you: you lose access straight away.' : ''}\n\nTheir Supabase account stays; delete it in the Supabase dashboard if they are leaving.`)) return;
+      const { error: e } = await sb.rpc('remove_team_member', { p_user_id: m.user_id });
+      if (e) return toast(friendly(e), 'error');
+      toast(`${m.email} removed.`);
+      if (self) { state.role = undefined; route(); } else renderTeam();
+    });
+    return h('tr', {}, h('th', { scope: 'row' }, m.email, m.user_id === myId ? h('span', { class: 'muted' }, ' (you)') : null),
+      h('td', {}, sel), h('td', { class: 'muted' }, fmtDate(m.created_at)), h('td', {}, remove));
+  });
+
+  render(shell('team', [
+    h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Team members'),
+      h('p', {}, 'Only people on this list can see or change anything. Admins manage clients and the team; members view and edit clients.'))),
+    h('section', { class: 'card pad', 'aria-labelledby': 'h-add' },
+      h('div', {}, h('h2', { id: 'h-add' }, 'Add a teammate'),
+        h('p', { class: 'sub' }, 'First invite them in the Supabase dashboard (Authentication → Users → Invite user). Once the invite is sent, add their email here.')),
+      form, msg),
+    h('div', { class: 'card table-wrap' }, h('table', { class: 't', style: 'min-width:640px' },
+      h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Email'), h('th', { scope: 'col' }, 'Role'),
+        h('th', { scope: 'col' }, 'Added'), h('th', { scope: 'col' }, 'Actions'))),
+      h('tbody', {}, rows))),
+  ]));
+}
+
+boot().catch((e) => renderFatal(friendly(e)));

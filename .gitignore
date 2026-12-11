@@ -42,3 +42,7 @@ logs/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# --- Admin panel: each deployment has its own Supabase project keys ---
+admin_panel/config.js
+admin_panel/node_modules/

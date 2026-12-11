@@ -1,0 +1,311 @@
+"""The client registry (Supabase): which websites we write for, and how.
+
+The admin panel (admin_panel/) is where the team adds, edits, pauses and
+reactivates clients. The pipeline only reads them, plus a few writes of its own:
+the last planning result on the client, and one `blogs` record per planned article.
+
+Settings (.env):
+  SUPABASE_URL               https://<project>.supabase.co
+  SUPABASE_SERVICE_ROLE_KEY  the service-role (or sb_secret_...) key. Server side only:
+                             it bypasses Row Level Security, so it never goes in the panel.
+                             SUPABASE_SECRET_KEY is read as another name for it.
+
+Both set = the registry is the list of sites to research (the Sites tab and
+RESEARCH_SITE_URL are no longer read). Neither set = the pipeline works as before.
+
+IDs
+  client_id  CL-0001 ... assigned by the database, never changed or reused.
+  blog_id    <client_id>-<plan_id>, e.g. CL-0001-tp_3f9a1c2b7d. The plan ID is random and the
+             client ID is unique, so two clients can never resolve to the same blog record.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import UTC
+from typing import Any
+from urllib.parse import quote, urlsplit
+
+import requests
+
+logger = logging.getLogger("client-registry")
+
+CLIENT_ID_RE = re.compile(r"^CL-\d{4,}$")
+PLAN_ID_RE = re.compile(r"^tp_[0-9a-f]{10}$")
+LOGO_BUCKET = "client-logos"
+_LOGO_PATH_RE = re.compile(r"^CL-\d+/[A-Za-z0-9._-]+$")
+_MAX_LOGO_BYTES = 5 * 1024 * 1024
+PLATFORMS = ("wordpress", "webflow", "shopify", "custom", "other")
+
+
+class RegistryError(RuntimeError):
+    """The registry could not be read or written (network, credentials, bad reply)."""
+
+
+def _env(name: str) -> str:
+    return os.environ.get(name, "").strip().strip('"').strip("'")
+
+
+def _settings() -> tuple[str, str]:
+    url = _env("SUPABASE_URL").rstrip("/")
+    key = _env("SUPABASE_SERVICE_ROLE_KEY") or _env("SUPABASE_SECRET_KEY")
+    return url, key
+
+
+def configured() -> bool:
+    """True when SUPABASE_URL and the service key are both set."""
+    url, key = _settings()
+    return bool(url and key)
+
+
+def blog_id_for(client_id: str, plan_id: str) -> str:
+    """The stable blog ID: client ID + plan ID. Without a client (no registry) it is the plan ID."""
+    return f"{client_id}-{plan_id}" if client_id else plan_id
+
+
+def _host(url: str) -> str:
+    host = (urlsplit(url if "://" in url else f"https://{url}").hostname or "").lower()
+    return host.removeprefix("www.")
+
+
+def _text(row: dict, key: str, limit: int = 2000) -> str:
+    v = row.get(key)
+    return v.strip()[:limit] if isinstance(v, str) else ""
+
+
+def _strings(row: dict, key: str, limit: int) -> tuple[str, ...]:
+    v = row.get(key)
+    if not isinstance(v, list):
+        return ()
+    return tuple(s.strip()[:200] for s in v if isinstance(s, str) and s.strip())[:limit]
+
+
+def _opt_int(row: dict, key: str) -> int | None:
+    v = row.get(key)
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+@dataclass(frozen=True)
+class Client:
+    client_id: str
+    name: str
+    website_url: str
+    platform: str = "wordpress"
+    niche: str = ""
+    target_audience: str = ""
+    tone_of_voice: str = ""
+    keywords: tuple[str, ...] = ()
+    content_pillars: tuple[str, ...] = ()
+    logo_url: str = ""
+    logo_path: str = ""
+    status: str = "active"
+    min_queue: int | None = None
+    max_per_day: int | None = None
+    extra: dict = field(default_factory=dict, compare=False, repr=False)
+
+    @property
+    def active(self) -> bool:
+        return self.status == "active"
+
+    @property
+    def host(self) -> str:
+        return _host(self.website_url)
+
+    @property
+    def has_logo(self) -> bool:
+        return bool(self.logo_path or self.logo_url)
+
+    @property
+    def logo_key(self) -> str:
+        """Stable cache key for this client's logo (changes when the logo changes)."""
+        return f"{self.client_id}:{self.logo_path or self.logo_url}"
+
+    @classmethod
+    def from_row(cls, row: dict) -> Client:
+        client_id = _text(row, "client_id", 20)
+        if not CLIENT_ID_RE.match(client_id):
+            raise RegistryError(f"registry returned a client without a valid client_id: {client_id!r}")
+        platform = _text(row, "platform", 20).lower()
+        status = _text(row, "status", 20).lower()
+        logo_path = _text(row, "logo_path", 300)
+        logo_url = _text(row, "logo_url", 1000)
+        return cls(
+            client_id=client_id,
+            name=_text(row, "name", 200),
+            website_url=_text(row, "website_url", 500),
+            platform=platform if platform in PLATFORMS else "other",
+            niche=_text(row, "niche", 200),
+            target_audience=_text(row, "target_audience", 1000),
+            tone_of_voice=_text(row, "tone_of_voice", 300),
+            keywords=_strings(row, "keywords", 50),
+            content_pillars=_strings(row, "content_pillars", 12),
+            logo_url=logo_url if logo_url.startswith("https://") else "",
+            logo_path=logo_path if _LOGO_PATH_RE.match(logo_path) else "",
+            # Anything but an explicit "active" is treated as paused: never generate by mistake.
+            status="active" if status == "active" else "paused",
+            min_queue=_opt_int(row, "min_queue"),
+            max_per_day=_opt_int(row, "max_per_day"),
+        )
+
+
+class ClientRegistry:
+    """Supabase REST (PostgREST + Storage) with the service key. One instance per run is plenty."""
+
+    def __init__(self, url: str | None = None, key: str | None = None, *,
+                 session: requests.Session | None = None, timeout: float = 20.0, attempts: int = 3):
+        env_url, env_key = _settings()
+        self.url = (url if url is not None else env_url).rstrip("/")
+        self._key = key if key is not None else env_key
+        if not self.url or not self._key:
+            raise RegistryError("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must both be set to use the client registry")
+        parts = urlsplit(self.url)
+        local = parts.hostname in {"localhost", "127.0.0.1"}
+        if parts.scheme != "https" and not local:
+            raise RegistryError("SUPABASE_URL must be an https:// URL")
+        self._session = session or requests.Session()
+        self._timeout = timeout
+        self._attempts = max(1, attempts)
+        self._clients: list[Client] | None = None
+
+    # -- HTTP -------------------------------------------------------------------
+    def _headers(self, extra: dict | None = None) -> dict:
+        h = {"apikey": self._key, "Accept": "application/json"}
+        # Legacy service_role keys are JWTs and go in Authorization too; new sb_secret_ keys must not.
+        if self._key.startswith("eyJ"):
+            h["Authorization"] = f"Bearer {self._key}"
+        h.update(extra or {})
+        return h
+
+    def _request(self, method: str, path: str, *, params: dict | None = None, json: Any = None,
+                 headers: dict | None = None, stream: bool = False) -> requests.Response:
+        url = f"{self.url}{path}"
+        last: Exception | None = None
+        for attempt in range(1, self._attempts + 1):
+            try:
+                resp = self._session.request(method, url, params=params, json=json, headers=self._headers(headers),
+                                             timeout=self._timeout, stream=stream, allow_redirects=False)
+            except requests.RequestException as exc:
+                last = exc
+            else:
+                if resp.status_code < 400:
+                    return resp
+                detail = _error_detail(resp)
+                if resp.status_code in (401, 403):
+                    raise RegistryError(f"Supabase refused the service key ({resp.status_code}): check "
+                                        f"SUPABASE_SERVICE_ROLE_KEY. {detail}")
+                if resp.status_code < 500 and resp.status_code != 429:
+                    raise RegistryError(f"Supabase {method} {path} failed ({resp.status_code}): {detail}")
+                last = RegistryError(f"Supabase {method} {path} failed ({resp.status_code}): {detail}")
+            if attempt < self._attempts:
+                time.sleep(0.8 * 2 ** (attempt - 1))
+        raise RegistryError(f"client registry unreachable: {type(last).__name__}: {str(last)[:200]}")
+
+    # -- clients ----------------------------------------------------------------
+    def list_clients(self, refresh: bool = False) -> list[Client]:
+        """Every client, active and paused (cached for the life of this object)."""
+        if self._clients is None or refresh:
+            resp = self._request("GET", "/rest/v1/clients", params={"select": "*", "order": "client_id.asc"})
+            try:
+                rows = resp.json()
+            except ValueError as exc:
+                raise RegistryError("Supabase returned something that is not JSON for /clients") from exc
+            if not isinstance(rows, list):
+                raise RegistryError("Supabase returned an unexpected reply for /clients")
+            clients = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    clients.append(Client.from_row(row))
+                except RegistryError as exc:
+                    logger.warning("Skipping a client record: %s", exc)
+            self._clients = clients
+        return list(self._clients)
+
+    def active_clients(self) -> list[Client]:
+        return [c for c in self.list_clients() if c.active]
+
+    def get_client(self, client_id: str) -> Client | None:
+        return next((c for c in self.list_clients() if c.client_id == client_id), None)
+
+    def find_by_host(self, url_or_host: str) -> Client | None:
+        host = _host(url_or_host)
+        return next((c for c in self.list_clients() if host and c.host == host), None)
+
+    def create_client(self, name: str, website_url: str, *, status: str = "active", notes: str = "",
+                      platform: str = "other", min_queue: int | None = None, max_per_day: int | None = None) -> Client:
+        """Add a client (used by --import-sites; people use the panel)."""
+        body: dict[str, Any] = {"name": name[:200], "website_url": website_url, "status": status,
+                                "platform": platform if platform in PLATFORMS else "other", "notes": notes[:5000]}
+        if min_queue is not None:
+            body["min_queue"] = min_queue
+        if max_per_day is not None:
+            body["max_per_day"] = max_per_day
+        resp = self._request("POST", "/rest/v1/clients", json=body, headers={"Prefer": "return=representation"})
+        rows = resp.json()
+        self._clients = None
+        return Client.from_row(rows[0] if isinstance(rows, list) else rows)
+
+    def record_planning(self, client_id: str, result: str) -> None:
+        """last_planned_at / last_result on the client (shown in the panel)."""
+        _check_client_id(client_id)
+        from datetime import datetime
+
+        self._request("PATCH", "/rest/v1/clients", params={"client_id": f"eq.{client_id}"},
+                      json={"last_planned_at": datetime.now(UTC).isoformat(), "last_result": result[:500]},
+                      headers={"Prefer": "return=minimal"})
+
+    # -- blogs ------------------------------------------------------------------
+    def upsert_blogs(self, records: Iterable[dict]) -> int:
+        """Insert or update blog records by blog_id. Each needs client_id and plan_id."""
+        rows = []
+        for r in records:
+            client_id, plan_id = str(r.get("client_id") or ""), str(r.get("plan_id") or "")
+            _check_client_id(client_id)
+            if not PLAN_ID_RE.match(plan_id):
+                raise RegistryError(f"not a plan id: {plan_id!r}")
+            row = {"blog_id": blog_id_for(client_id, plan_id), "client_id": client_id, "plan_id": plan_id}
+            for key, limit in (("title", 300), ("focus_keyword", 200), ("status", 40), ("request_id", 40), ("published_url", 1000)):
+                if r.get(key) is not None:
+                    row[key] = str(r[key])[:limit]
+            if isinstance(r.get("legacy_sheet_row"), int):
+                row["legacy_sheet_row"] = r["legacy_sheet_row"]
+            rows.append(row)
+        if not rows:
+            return 0
+        self._request("POST", "/rest/v1/blogs", params={"on_conflict": "blog_id"}, json=rows,
+                      headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
+        return len(rows)
+
+    # -- logos ------------------------------------------------------------------
+    def download_logo(self, logo_path: str) -> bytes:
+        """An uploaded logo from the private client-logos bucket (size-capped)."""
+        if not _LOGO_PATH_RE.match(logo_path or ""):
+            raise RegistryError(f"not a logo path: {logo_path!r}")
+        resp = self._request("GET", f"/storage/v1/object/authenticated/{LOGO_BUCKET}/{quote(logo_path)}", stream=True)
+        data = bytearray()
+        for chunk in resp.iter_content(64 * 1024):
+            data.extend(chunk)
+            if len(data) > _MAX_LOGO_BYTES:
+                raise RegistryError("logo file is larger than 5 MB")
+        return bytes(data)
+
+
+def _check_client_id(client_id: str) -> None:
+    # Validated before it is put in a query string, so no filter syntax can ride along.
+    if not CLIENT_ID_RE.match(client_id or ""):
+        raise RegistryError(f"not a client id: {client_id!r}")
+
+
+def _error_detail(resp: requests.Response) -> str:
+    try:
+        data = resp.json()
+    except ValueError:
+        return (resp.text or "")[:200]
+    if isinstance(data, dict):
+        return str(data.get("message") or data.get("error") or data.get("msg") or data)[:200]
+    return str(data)[:200]

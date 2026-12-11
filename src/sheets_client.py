@@ -99,6 +99,7 @@ MAIN_COLUMNS: list[tuple[str, str]] = [
     ("approval_status", "Approval Status"),   # S  PENDING_APPROVAL / NEEDS_REVIEW / PUBLISHED / REJECTED / EXPIRED
     ("topic_plan_id", "Topic Plan ID"),       # T  set by the topic planner (tp_...); blank for typed-in rows
     ("experience", "Our Experience / Data"),  # U  you (optional): first-hand results, numbers, opinions the post must use
+    ("blog_id", "Blog ID"),                   # V  set by the topic planner: client ID + plan ID (CL-0001-tp_...)
 ]
 COLUMNS: dict[str, int] = {key: i for i, (key, _) in enumerate(MAIN_COLUMNS)}
 
@@ -435,6 +436,8 @@ TOPIC_PLAN_HEADERS = [
     # Appended later; existing sheets get them added (see get_topic_plan_worksheet).
     "research_site",
     "business_links",
+    "client_id",     # registry client (CL-0001)
+    "blog_id",       # CL-0001-tp_...: links this plan to its Sheet1 row (Blog ID column) and the blogs table
 ]
 
 
@@ -498,7 +501,9 @@ def topic_plan_row(plan: dict) -> list[str]:
         "website": plan.get("website", ""),
         "created_at": plan.get("created_at", ""),
         "status": plan.get("status", ""),
-        "sheet_row": str(plan.get("sheet_row") or ""),
+        # Row numbers clashed between sites (two plans both "row 32"), so plans link to
+        # Sheet1 by blog_id / plan_id only. The column stays for older rows' sake.
+        "sheet_row": "",
         "title": plan.get("title", ""),
         "focus_keyword": plan.get("focus_keyword", ""),
         "secondary_keywords": ", ".join(plan.get("secondary_keywords") or []),
@@ -517,6 +522,8 @@ def topic_plan_row(plan: dict) -> list[str]:
         "plan_json": json.dumps(plan, ensure_ascii=False, separators=(",", ":")),
         "research_site": plan.get("research_site", ""),
         "business_links": "\n".join(f"{l.get('title')} -> {l.get('url')}" for l in plan.get("business_links") or []),
+        "client_id": plan.get("client_id", ""),
+        "blog_id": plan.get("blog_id", "") or plan.get("plan_id", ""),
     }
     return [str(values[h])[:49000] for h in TOPIC_PLAN_HEADERS]
 

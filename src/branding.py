@@ -1,6 +1,8 @@
 """The site logo, stamped as a small watermark in a corner of every featured image.
 
-Settings (.env):
+The client registry (admin panel) comes first: a client's uploaded logo or logo
+URL is used for its articles (the runner passes it with for_site(..., logo=...)).
+Then these settings (.env):
   LOGO_WATERMARK   true | false (default true). Off: images are left unbranded.
   LOGO_PATH        a PNG/JPEG/WebP logo file. Blank: the logo is found automatically,
                    downloaded once a day and cached in logs/brand/, from
@@ -31,6 +33,7 @@ import json
 import logging
 import contextvars
 import hashlib
+from collections.abc import Callable
 import os
 import time
 from contextlib import contextmanager
@@ -53,16 +56,30 @@ _RASTER = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 _memo: dict[str, object] = {}
 # The website of the article being made (its row's research site), set by the runner.
 _current_site: contextvars.ContextVar[str] = contextvars.ContextVar("brand_site", default="")
+# The client's own logo from the registry: (stable cache key, loader returning the bytes).
+_current_logo: contextvars.ContextVar[tuple[str, Callable[[], bytes]] | None] = contextvars.ContextVar(
+    "brand_logo", default=None)
 
 
 @contextmanager
-def for_site(url: str):
-    """Use `url`'s logo for the featured images made inside this block ('' = the default lookup)."""
+def for_site(url: str, logo: tuple[str, Callable[[], bytes]] | None = None):
+    """Use `url`'s logo for the featured images made inside this block ('' = the default lookup).
+
+    logo: the client's logo from the registry, as (cache key, loader). It wins over every
+    other source; if it cannot be loaded, the usual lookup runs instead.
+    """
     token = _current_site.set((url or "").strip())
+    logo_token = _current_logo.set(logo)
     try:
         yield
     finally:
+        _current_logo.reset(logo_token)
         _current_site.reset(token)
+
+
+def download_logo_url(url: str) -> bytes:
+    """A logo URL typed into the admin panel: https only, public hosts only (SSRF-checked), 5 MB cap."""
+    return _download_public(url)
 
 
 def watermark_enabled() -> bool:
@@ -355,22 +372,50 @@ def _cached_wordpress_logo() -> bytes | None:
     return data
 
 
+def _cached_client_logo(key: str, loader: Callable[[], bytes]) -> bytes | None:
+    """The registry logo, cached for a day per client and logo (a changed logo has a new key)."""
+    cache = _cache_dir()
+    file = cache / f"client-logo-{hashlib.sha1(key.encode()).hexdigest()[:12]}.img"
+    if file.exists() and time.time() - file.stat().st_mtime < _CACHE_TTL_S:
+        return file.read_bytes()
+    try:
+        data = loader()
+        if len(data) > _MAX_LOGO_BYTES or not _is_raster(data):
+            raise ValueError("not a PNG, JPEG, WebP or GIF image under 5 MB")
+    except Exception as exc:  # noqa: BLE001 - fall back to the usual lookup
+        if file.exists():
+            return file.read_bytes()   # a stale logo beats none
+        logger.warning("The client's logo from the registry could not be used (%s); looking it up instead", str(exc)[:200])
+        return None
+    cache.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(data)
+    logger.info("Logo for featured images: the client's logo from the registry (%s)", key.split(":", 1)[0])
+    return data
+
+
 def load_logo():
     """The logo as an RGBA PIL image, or None (watermark off, no logo, unreadable file).
 
-    Looked up once per process.
+    Looked up once per process (per client, when the registry gives one).
     """
     if not watermark_enabled():
         return None
     path = os.environ.get("LOGO_PATH", "").strip().strip('"')
-    key = f"path:{path}" if path else f"site:{brand_site_url() or 'wordpress'}"
+    client_logo = _current_logo.get()
+    if client_logo is not None:
+        key = f"client:{client_logo[0]}"
+    else:
+        key = f"path:{path}" if path else f"site:{brand_site_url() or 'wordpress'}"
     if key in _memo:
         return _memo[key]
     logo = None
     try:
         from PIL import Image
 
-        if path:
+        data = _cached_client_logo(*client_logo) if client_logo is not None else None
+        if data:
+            pass
+        elif path:
             data = Path(path).read_bytes()
         else:
             data = _cached_wordpress_logo()

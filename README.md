@@ -21,7 +21,7 @@
  
 A Python automation pipeline that turns blog topics into reviewed WordPress posts. Topics come from Google Sheets: typed by you, or planned automatically by the **site topic planner**, which crawls a client's website and queues new, non-repeating, SEO-planned briefs. A local **Ollama** model, a hosted **OpenRouter** model, or both (Ollama first with automatic OpenRouter fallback) outline and write a ~1,500-word SEO article plus **LinkedIn, X and Instagram** posts. A **humanizer** rewrites machine-sounding sentences, and an **automated quality gate** scores every article and social post out of 100, revises content that falls short a limited number of times, and flags anything that still fails for manual review. The pipeline then generates a **featured image** with the brand's logo and draws **in-article graphics and charts**. It saves the article as a **WordPress draft** in block-editor markup, logs everything to an audit sheet and sends a **Discord approval card**. One click on **Approve & Publish** makes the post live. If someone clicks **Reject**, or nobody responds within 72 hours, the post stays a draft.
 
-Design documents: [content workflow](docs/content-workflow.md) · [SEO standard](docs/seo-standard.md) · [site topic planner](docs/topic-planner.md) · [reliability test report](docs/reliability-test-report.md) · [sample article](docs/samples/review-ai-generated-code-sample.md) · [sample planning decision log](docs/samples/site-run-poshworkplace.com.md)
+Design documents: [content workflow](docs/content-workflow.md) · [SEO standard](docs/seo-standard.md) · [site topic planner](docs/topic-planner.md) · [reliability test report](docs/reliability-test-report.md) · [sample article](docs/samples/review-ai-generated-code-sample.md) · [sample planning decision log](docs/samples/site-run-poshworkplace.com.md) · [authenticated trigger endpoint](docs/trigger-endpoint.md) · [admin panel & client registry](admin_panel/README.md)
  
 ## 📑 Table of Contents
  
@@ -185,11 +185,16 @@ Blog_Automation/
 │   ├── design_history.json     # recent posts' themes, so consecutive posts look different
 │   ├── interlinks.jsonl        # every internal link the interlinker added
 │   └── image_compare/          # outputs of tools/compare_image_models.py
+├── admin_panel/                # web admin panel: client registry on Supabase (see admin_panel/README.md)
+│   ├── index.html, app.js, …   # static panel: client list, add/edit, detail, team
+│   ├── supabase/migrations/    # tables, Row Level Security, logo bucket
+│   └── tests/                  # URL rules, database access per role, UI flows (npm test)
 ├── docs/
 │   ├── content-workflow.md     # stage-by-stage design of one article
 │   ├── seo-standard.md         # on-page SEO rules the pipeline enforces
 │   ├── topic-planner.md        # site topic planner design
 │   ├── reliability-test-report.md  # reliability scenarios + execution log
+│   ├── trigger-endpoint.md     # authenticated trigger endpoint + Google Sheets setup
 │   ├── test-evidence/          # raw execution records behind the report
 │   ├── images/                 # README workflow image
 │   └── samples/                # a generated article and a planning decision log
@@ -198,6 +203,8 @@ Blog_Automation/
 ├── tests/                      # pytest suite + reliability harness (no network)
 └── src/
     ├── runner.py               # entry point, scheduler, batch loop, retry + planner CLI
+    ├── trigger_server.py       # authenticated HTTPS endpoint (POST /run) for Apps Script / n8n
+    ├── client_registry.py      # reads clients from the admin panel's database (Supabase); writes blog records
     ├── pipeline.py             # one request through the lifecycle, with checkpoints
     ├── validation.py           # row parsing, validation, duplicate detection
     ├── reliability.py          # statuses, IDs, error classification, retry/backoff
@@ -258,6 +265,7 @@ Blank header cells for the agent's columns are named automatically.
 | S | Approval Status | Agent / bot | — |
 | T | Topic Plan ID (`tp_…`) | Topic planner | Set on rows the planner queued; links the row to its brief in `Topic_Plans`. Leave blank on rows you type |
 | U | Our Experience / Data | **You** (optional) | ≤ 3,000 characters. Your own results, numbers, tests and opinions on the topic (e.g. `We moved 40 client sites to static hosting; median load time fell from 3.1s to 1.2s`). The article is built around them, uses every figure exactly as given, and the quality gate fails a draft that ignores them. This is what makes a post more than a summary of what already ranks |
+| V | Blog ID (`CL-0001-tp_…`) | Topic planner | Client ID + plan ID: the stable link between the row, its plan and the `blogs` record in the admin panel. Blank on rows you type or when the client registry is not in use (then it is the plan ID) |
 
 **Duplicates:** a row asking for the same title, audience, tone, keywords, website and experience notes as another row (case, punctuation and keyword order ignored), or as an earlier request that already has a WordPress draft, is marked `FAILED` as a duplicate instead of generating a second article.
  
@@ -269,11 +277,11 @@ Existing Audit_Log sheets get the new columns added automatically. The `approval
 
 ### Sites worksheet (default: `Sites`, created automatically)
 
-The websites the topic planner researches, one per row: `website_url` · `enabled` (`yes`/blank or `no`) · `min_queue` · `max_per_day` · `notes` · `last_planned_at` · `last_result` (the last two are written by the agent). Add a row by hand or with `--add-site URL`. `--site URL` on any command overrides this tab for that run.
+**With the client registry configured (`SUPABASE_URL` + key), this tab is no longer read: clients are managed in the [admin panel](admin_panel/README.md)** (`--import-sites` copies this tab across once). Without it: the websites the topic planner researches, one per row: `website_url` · `enabled` (`yes`/blank or `no`) · `min_queue` · `max_per_day` · `notes` · `last_planned_at` · `last_result` (the last two are written by the agent). Add a row by hand or with `--add-site URL`. `--site URL` on any command overrides this tab for that run.
 
 ### Topic plans worksheets (`Topic_Plans - <host>`, one per researched site, created automatically)
 
-One row per topic the [site topic planner](docs/topic-planner.md) planned for that site: `plan_id` · `website` · `created_at` · `status` · `sheet_row` · `title` · `focus_keyword` · `secondary_keywords` · `audience` · `tone` · `search_intent` · `pillar` · `meta_title` · `meta_description` · `slug` · `outline` · `internal_links` · `inbound_link_suggestions` · `related_planned` · `seo_notes` · `plan_json`. It is also the planner's memory: nothing listed here is ever proposed again. Plans in the older shared `Topic_Plans` tab are still read for de-duplication.
+One row per topic the [site topic planner](docs/topic-planner.md) planned for that site: `plan_id` · `website` · `created_at` · `status` · `sheet_row` · `title` · `focus_keyword` · `secondary_keywords` · `audience` · `tone` · `search_intent` · `pillar` · `meta_title` · `meta_description` · `slug` · `outline` · `internal_links` · `inbound_link_suggestions` · `related_planned` · `seo_notes` · `plan_json` · `research_site` · `business_links` · `client_id` · `blog_id`. Plans link to Sheet1 by `blog_id` / `plan_id` (columns V and T), never by row number: `sheet_row` is left blank on new plans because row numbers clashed between sites. It is also the planner's memory: nothing listed here is ever proposed again. Plans in the older shared `Topic_Plans` tab are still read for de-duplication.
 
 ### Execution log worksheet (default: `Execution_Log`, created automatically)
 
@@ -406,6 +414,20 @@ How the providers behave:
 | `DISCORD_APPROVAL_TIMEOUT_HOURS` | | `72` | |
 | `DISCORD_ALERT_CHANNEL_ID` | | approval channel | Where failure and manual-intervention alerts go. The bot also accepts **Retry** clicks here. |
  
+#### Client registry (admin panel, `src/client_registry.py`)
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `SUPABASE_URL` | — | `https://<project>.supabase.co`. With the key below set, research, planning and generation use the admin panel's clients instead of the `Sites` tab. See [admin_panel/README.md](admin_panel/README.md) |
+| `SUPABASE_SERVICE_ROLE_KEY` | — | Service-role (or `sb_secret_…`) key. Bypasses Row Level Security: **server side only**, never in the panel's `config.js`. `SUPABASE_SECRET_KEY` is read as another name |
+ 
+#### Trigger endpoint (`src/trigger_server.py`)
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `TRIGGER_API_KEYS` | — | Required to start the endpoint. `label:key` pairs, comma-separated, 32+ characters each. Re-read on every request, so rotating or revoking a key needs no restart. See [docs/trigger-endpoint.md](docs/trigger-endpoint.md) |
+| `TRIGGER_HOST` | `127.0.0.1` | A non-loopback address is refused unless TLS is set |
+| `TRIGGER_PORT` | `8787` | |
+| `TRIGGER_TLS_CERT` / `TRIGGER_TLS_KEY` | — | PEM paths to serve HTTPS directly; otherwise run behind an HTTPS proxy or tunnel |
+ 
 #### Runner & reliability
 | Variable | Default | Notes |
 |----------|---------|-------|
@@ -530,6 +552,9 @@ python src/runner.py --mode daily --daily-time 09:00
  
 # Run every 30 minutes, starting immediately
 python src/runner.py --mode interval --interval-minutes 30 --run-on-start
+
+# Or let Google Sheets start runs: authenticated POST /run endpoint (HTTPS only)
+python src/trigger_server.py
 ```
  
 | Option | Description | Default |
@@ -545,12 +570,16 @@ python src/runner.py --mode interval --interval-minutes 30 --run-on-start
 | `--plan-topics [URL]` | Research a site (default: every enabled site in the `Sites` tab) and publish to `WP_SITE_URL`. Crawl the site, plan new non-repeating topics (title, audience, tone, keywords, SEO, internal links), queue them as `NEW` rows and record them in the site's own `Topic_Plans - <host>` tab, then exit | — |
 | `--site URL` | Research this website for this run only, with any command (repeatable). Overrides the `Sites` tab and `RESEARCH_SITE_URL` | — |
 | `--add-site URL` | Add a website to research to the `Sites` tab | — |
-| `--list-sites` | List the websites the planner researches | — |
+| `--list-sites` | List the websites the planner researches (with client IDs when the registry is in use) | — |
+| `--client CL-0001` | Research this registry client for this run only (repeatable), e.g. with `--plan-topics`. Paused clients are refused | — |
+| `--import-sites` | Copy the `Sites` tab into the client registry (admin panel), once | — |
 | `--count N` | Topics to plan with `--plan-topics` (1-10) | `5` |
 | `--dry-run` | With `--plan-topics` or `--interlink`: print the plan, write nothing | — |
 | `--interlink` | Link the agent's related published posts to each other (backfill), then exit | — |
 | `--refresh-profile` | With `--plan-topics`: re-crawl key pages and rebuild the site profile | — |
 | `--then-run` | With `--plan-topics`: process the queued rows right away | — |
+
+**Starting a run from Google Sheets.** `python src/trigger_server.py` exposes `POST /run`, which needs `Authorization: Bearer <key>` on every call. Missing or wrong keys get `401`/`403` and nothing runs. Keys live only in `.env` (`TRIGGER_API_KEYS`) and in the sheet's Apps Script **Script Properties**, never in cells, URLs or logs. Setup for Apps Script (and for n8n, if it is ever used) is in [docs/trigger-endpoint.md](docs/trigger-endpoint.md).
 
 **No titles to type: plan from the website.** Add the site once (`python src/runner.py --add-site https://client.com`, or type it into the `Sites` tab), then `python src/runner.py --plan-topics --count 5 --dry-run` shows what it would queue; drop `--dry-run` to add the rows. Every scheduled run keeps each site's queue full, each site's plans go to its own `Topic_Plans - <host>` tab, and WordPress only publishes. See [docs/topic-planner.md](docs/topic-planner.md).
 

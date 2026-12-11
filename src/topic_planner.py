@@ -171,8 +171,10 @@ class TopicPlan:
     business_links: list[dict] = field(default_factory=list)   # [{title, url}] the researched business's own pages
     site: dict = field(default_factory=dict)         # profile excerpt: business_purpose, brand_tone, conversion_goal, site_name
     status: str = "QUEUED"
-    sheet_row: int | None = None
+    sheet_row: int | None = None     # Sheet1 row when queued: shown by the CLI only, never used as a link
     created_at: str = ""
+    client_id: str = ""   # registry client (CL-0001); blank when the registry is not in use
+    blog_id: str = ""     # client_id-plan_id: the stable link between the plan, its Sheet1 row and the blogs table
 
     @property
     def keywords(self) -> list[str]:
@@ -244,6 +246,8 @@ class TopicPlan:
             status=text("status", 20) or "QUEUED",
             sheet_row=row if isinstance(row, int) and not isinstance(row, bool) else None,
             created_at=text("created_at", 40),
+            client_id=text("client_id", 20),
+            blog_id=text("blog_id", 40),
         )
 
 
@@ -538,14 +542,18 @@ def _profile_user(snap: SiteSnapshot) -> str:
     )
 
 
-def _ideas_user(profile: SiteProfile, taken: list[str], targets: list[dict], n: int, rejected: list[str]) -> str:
+def _ideas_user(profile: SiteProfile, taken: list[str], targets: list[dict], n: int, rejected: list[str],
+                keywords: list[str] | None = None) -> str:
     links = "\n".join(f"{i}. [{t['kind']}] {t['title']}" for i, t in enumerate(targets, 1)) or "(none)"
     taken_text = "\n".join(f"- {t}" for t in taken) or "(none yet)"
     extra = ("\nAlso already proposed and rejected as repeats (do not propose these again):\n"
              + "\n".join(f"- {r}" for r in rejected[-30:])) if rejected else ""
+    wanted = ("CLIENT'S TARGET KEYWORDS (set by our team: build ideas around these where they fit the "
+              "pillars; one focus keyword per article; skip any already covered by an existing title):\n"
+              "<site_content>\n" + "\n".join(f"- {k}" for k in keywords[:50]) + "\n</site_content>\n\n") if keywords else ""
     return (
         "SITE PROFILE\n<site_content>\n" + json.dumps(profile.model_dump(), ensure_ascii=False, indent=1)
-        + "\n</site_content>\n\n"
+        + "\n</site_content>\n\n" + wanted +
         "EXISTING AND PLANNED TITLES ON THIS SITE (never repeat or reword these):\n<site_content>\n"
         + taken_text + "\n</site_content>" + extra + "\n\n"
         "SITE LINKS (choose internal_link_ids from these numbers):\n<site_content>\n" + links + "\n</site_content>\n\n"
@@ -657,8 +665,9 @@ def _ideas_reply_problem(raw: str | None, data: dict) -> str:
     return ""
 
 
-def ask_ideas(profile: SiteProfile, taken: list[str], targets: list[dict], n: int, rejected: list[str], ask: Ask) -> list[TopicIdea]:
-    user = _ideas_user(profile, taken, targets, n, rejected)
+def ask_ideas(profile: SiteProfile, taken: list[str], targets: list[dict], n: int, rejected: list[str], ask: Ask,
+              keywords: list[str] | None = None) -> list[TopicIdea]:
+    user = _ideas_user(profile, taken, targets, n, rejected, keywords)
     # A reply with no ideas at all is retried at once, rather than costing a whole planning round.
     for attempt in (1, 2):
         raw = ask(IDEAS_SYSTEM, user, TopicIdeas.model_json_schema(), {"temperature": 0.7})
@@ -899,6 +908,35 @@ def publish_site_fit(profile: SiteProfile, posts: list[dict]) -> tuple[list[dict
     return related, too_few
 
 
+def apply_client_settings(profile: SiteProfile, client: Any) -> tuple[SiteProfile, dict[str, str]]:
+    """The profile with the registry's settings in place of what research detected.
+
+    client: a client_registry.Client (or anything with the same attributes). A blank
+    field keeps the detected value. Returns (profile copy, {field: "registry"|"detected"}).
+    The saved profile is never changed, so clearing a field in the panel brings the
+    detected value back.
+    """
+    if client is None:
+        return profile, {}
+    updates: dict[str, Any] = {}
+    sources: dict[str, str] = {}
+    for label, attr, target, limit in (
+        ("niche", "niche", "niche", 100),
+        ("target audience", "target_audience", "target_audience", 300),
+        ("tone of voice", "tone_of_voice", "brand_tone", 200),
+    ):
+        value = _clean(getattr(client, attr, "") or "", limit)
+        sources[label] = "registry" if value else "detected"
+        if value:
+            updates[target] = value
+    pillars = [_clean(p, PILLAR_MAX_CHARS) for p in getattr(client, "content_pillars", ()) or () if _clean(p, PILLAR_MAX_CHARS)]
+    sources["content pillars"] = "registry" if pillars else "detected"
+    if pillars:
+        updates["content_pillars"] = pillars[:12]
+    sources["keywords"] = "registry" if getattr(client, "keywords", ()) else "none (the model chooses)"
+    return (profile.model_copy(update=updates) if updates else profile), sources
+
+
 def _profile_is_fresh(data: dict) -> bool:
     if not data.get("profile") or not data.get("profile_updated_at"):
         return False
@@ -998,12 +1036,16 @@ def _plan_topics(
     refresh_profile: bool = False,
     max_rounds: int = 3,
     publish_url: str = "",
+    client: Any = None,
 ) -> PlanResult:
     """The planning run itself (plan_topics wraps it in a decision log).
 
     url: the site to research (its business, audience, tone and existing posts).
     publish_url: the WordPress site the articles are published on, when that is a
     different site (research one site, publish to another). Default: the same site.
+    client: the site's client_registry.Client. Its niche, audience, tone, pillars and
+    keywords replace what research detected (blank fields keep the detected value),
+    and every plan gets its client_id and a stable blog_id.
     """
     count = max(1, min(int(count), MAX_BATCH))
     base = normalize_site_url(url)
@@ -1051,6 +1093,21 @@ def _plan_topics(
         timings["site profile"] = time.monotonic() - profile_started
         if not dry_run:
             registry.save_profile(host, profile)
+    client_keywords: list[str] = []
+    if client is not None:
+        detected = profile
+        profile, sources = apply_client_settings(profile, client)
+        client_keywords = [_clean(k, 80, ellipsis=False) for k in getattr(client, "keywords", ()) if _clean(k, 80)]
+        _trace("read", f"Client settings from the registry ({client.client_id}, {client.name})", {
+            "where each setting comes from": sources,
+            "detected by research, replaced": {k: v for k, v in {
+                "niche": detected.niche if profile.niche != detected.niche else None,
+                "target audience": detected.target_audience if profile.target_audience != detected.target_audience else None,
+                "brand tone": detected.brand_tone if profile.brand_tone != detected.brand_tone else None,
+                "content pillars": detected.content_pillars if profile.content_pillars != detected.content_pillars else None,
+            }.items() if v} or "nothing (every field blank in the registry)",
+            "target keywords": client_keywords or "(none set)",
+        })
     _trace("read", f"Site profile: what {profile.site_name or host} is" + (" (saved earlier)" if fresh else " (built in this run)"), {
         "business": profile.business_purpose, "services / products": profile.offerings,
         "target audience": profile.target_audience, "audience segments": profile.audience_segments,
@@ -1179,8 +1236,12 @@ def _plan_topics(
         links, inbound, business_links = plan_links(
             idea, title, focus, secondary, targets, prompt_targets, publish_host if separate else ""
         )
+        plan_id = new_plan_id()
+        client_id = getattr(client, "client_id", "") if client is not None else ""
         plan = TopicPlan(
-            plan_id=new_plan_id(),
+            plan_id=plan_id,
+            client_id=client_id,
+            blog_id=f"{client_id}-{plan_id}" if client_id else plan_id,
             website=publish_base,
             title=title,
             audience=_clean(idea.audience, 200) or profile.target_audience[:200],
@@ -1204,6 +1265,7 @@ def _plan_topics(
         index.add(KnownTopic(title, focus, "batch", plan.plan_id))
         _trace("decide", f"Topic {len(accepted)}: {title}" + (" (taken from backlog)" if source != "model" else ""), {
             "plan id": plan.plan_id,
+            "blog id": plan.blog_id,
             "source": source,
             "why this topic": plan.business_relevance or "(no reason given)",
             "angle": plan.angle, "search intent": plan.search_intent, "content pillar": plan.pillar,
@@ -1261,7 +1323,8 @@ def _plan_topics(
         if need <= 0:
             break
         ask_n = min(MAX_BATCH, need * 2)
-        ideas = ask_ideas(profile, index.titles(MAX_TITLES_IN_PROMPT), prompt_targets, ask_n, rejected_titles, ask)
+        ideas = ask_ideas(profile, index.titles(MAX_TITLES_IN_PROMPT), prompt_targets, ask_n, rejected_titles, ask,
+                          keywords=client_keywords)
         logger.info("Round %d: %d idea(s) proposed, %d still needed", round_no, len(ideas), need)
         _trace("step", f"Round {round_no}: asked for {ask_n} idea(s) (twice the {need} still needed, to allow for repeats); got {len(ideas)}")
         for idea in ideas:
@@ -1483,8 +1546,9 @@ class SheetsTopicSink(TopicSink):
                 "status": "NEW",
                 "keywords": ", ".join(p.keywords)[:1000],
                 "website": p.website,
-                "error": f"Planned by the topic planner ({p.plan_id}): {p.search_intent}"[:300],
+                "error": f"Planned by the topic planner ({p.blog_id or p.plan_id}): {p.search_intent}"[:300],
                 "topic_plan_id": p.plan_id,
+                "blog_id": p.blog_id or p.plan_id,
             }
             for p in plans
         ])

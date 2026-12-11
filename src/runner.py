@@ -4,7 +4,8 @@ import os
 import sys
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 from pathlib import Path
 import schedule
 
@@ -31,6 +32,8 @@ _load_env_override(_ENV_PATH)
 import logging.handlers
 
 import branding
+import client_registry
+from client_registry import ClientRegistry, RegistryError
 
 from content_evaluator import ContentRequest
 from content_generator import generate_content_package
@@ -308,8 +311,14 @@ def run_batch(
             rows = sheet.rows()
             # Real sheet only: tests drive run_batch with in-memory fakes.
             real_sheet = isinstance(sheet, GspreadSheet)
-            sites = research_sites() if real_sheet else []
-            if auto_plan_enabled() and real_sheet and _auto_plan_topics(rows, notifier, sites):
+            # The client registry (Supabase), when configured: the sites to research, and which
+            # clients are paused. Down = no planning this run (never a fallback to the Sites tab,
+            # which could research a paused client) and planned rows wait for the next run.
+            registry, registry_error = _open_registry(notifier) if real_sheet else (None, "")
+            gate = ClientGate.build(registry, registry_error)
+            sites = [] if registry_error or not real_sheet else research_sites(registry=registry)
+            if (auto_plan_enabled() and real_sheet and not registry_error
+                    and _auto_plan_topics(rows, notifier, sites, registry=registry)):
                 rows = sheet.rows()
             if len(rows) <= 1:
                 logger.info("No rows found in worksheet.")
@@ -330,6 +339,7 @@ def run_batch(
             index = DuplicateIndex.from_rows(rows)
             max_requests = _max_requests_per_run()
             deferred = 0
+            waiting_on_client = 0
 
             for row_idx in range(2, len(rows) + 1):
                 row = rows[row_idx - 1]
@@ -343,19 +353,32 @@ def run_batch(
                     continue
                 if only_request_ids is not None and req.request_id not in only_request_ids:
                     continue
+                plan = _plan_of(req)
+                client = gate.client_for(req, plan) if gate else None
+                if gate:
+                    reason = gate.blocked(req, plan)
+                    if reason:
+                        # Left exactly as it is: the row runs once the client is reactivated.
+                        logger.info("Row %d skipped: %s", row_idx, reason)
+                        waiting_on_client += 1
+                        continue
                 if max_requests and len(records) >= max_requests:
                     # Bounds LLM spend per run; untouched rows wait for the next run.
                     deferred += 1
                     continue
                 try:
-                    with branding.for_site(brand_site_for(req, sites)):
-                        records.append(processor.process(req, trigger, index))
+                    with branding.for_site(brand_site_for(req, sites, plan), logo=_client_logo(registry, client)):
+                        record = processor.process(req, trigger, index)
+                        records.append(record)
+                    _record_blog_status(registry, plan, record)
                 except Exception:
                     # process() records its own failures; this only guards the loop.
                     logger.exception("Unexpected error escaped row %d; continuing with the next row", row_idx)
 
             if deferred:
                 logger.warning("MAX_REQUESTS_PER_RUN=%d reached; %d request(s) left for the next run", max_requests, deferred)
+            if waiting_on_client:
+                logger.info("%d row(s) wait for a paused client (or the client registry) and were not generated", waiting_on_client)
             notifier.flush_suppressed()
             _log_summary(records)
     except LockHeldError as lock_exc:
@@ -375,12 +398,14 @@ def run_batch(
 # ---------------------------------------------------------------------------
 @dataclass
 class ResearchSite:
-    """One website to research: a row of the Sites tab (row > 0) or RESEARCH_SITE_URL (row 0)."""
+    """One website to research: a registry client (client set), a row of the Sites tab
+    (row > 0) or RESEARCH_SITE_URL (row 0)."""
 
     url: str
     min_queue: int
     max_per_day: int
     row: int = 0
+    client: Any = field(default=None, compare=False)   # client_registry.Client
 
     @property
     def host(self) -> str:
@@ -410,17 +435,60 @@ def _cell_int(value: str, default: int, lo: int, hi: int) -> int:
 
 # Set by --site on the command line: research only these sites in this process.
 _cli_sites: list[str] = []
+# Set by --client on the command line: research only these registry clients.
+_cli_clients: list[str] = []
 
 
-def research_sites(read_sheet=None) -> list[ResearchSite]:
-    """The sites to research: --site on the command line, else every enabled row of
-    the Sites tab, else RESEARCH_SITE_URL.
+def _registry_sites(registry: ClientRegistry, min_queue: int, per_day: int) -> list[ResearchSite]:
+    """Active registry clients (or the --client / --site ones). Paused clients are never researched."""
 
-    Sites are added, paused and removed in the sheet (or passed per command), so
-    .env never has to change. A Sites tab that cannot be read falls back to .env.
+    def site(c) -> ResearchSite:
+        return ResearchSite(
+            url=c.website_url,
+            min_queue=c.min_queue if c.min_queue is not None else min_queue,
+            max_per_day=c.max_per_day if c.max_per_day is not None else per_day,
+            client=c,
+        )
+
+    def usable(c, asked_as: str) -> bool:
+        if not c.active:
+            logger.warning("Skipping %s: client %s (%s) is paused in the client registry", asked_as, c.client_id, c.name)
+            return False
+        return True
+
+    if _cli_clients or _cli_sites:
+        out: list[ResearchSite] = []
+        for client_id in _cli_clients:
+            c = registry.get_client(client_id)
+            if c is None:
+                raise RegistryError(f"{client_id} is not in the client registry")
+            if usable(c, client_id):
+                out.append(site(c))
+        for url in _cli_sites:
+            c = registry.find_by_host(url)
+            if c is None:
+                logger.warning("%s is not in the client registry: researched with detected settings only", url)
+                out.append(ResearchSite(url, min_queue, per_day))
+            elif usable(c, url) and all(s.client is not c for s in out):
+                out.append(site(c))
+        return out
+    return [site(c) for c in registry.active_clients()]
+
+
+def research_sites(read_sheet=None, registry: ClientRegistry | None = None) -> list[ResearchSite]:
+    """The sites to research.
+
+    With the client registry configured (SUPABASE_URL + key): its active clients, or the
+    ones named with --client / --site. Raises RegistryError when it cannot be read.
+    Otherwise: --site on the command line, else every enabled row of the Sites tab,
+    else RESEARCH_SITE_URL. A Sites tab that cannot be read falls back to .env.
     """
     min_queue = _env_int("TOPIC_PLANNER_MIN_QUEUE", 3, 0, 50)
     per_day = _env_int("TOPIC_PLANNER_MAX_PER_DAY", 10, 0, 100)
+    if registry is None and client_registry.configured():
+        registry = ClientRegistry()
+    if registry is not None:
+        return _registry_sites(registry, min_queue, per_day)
     if _cli_sites:
         return [ResearchSite(url, min_queue, per_day) for url in _cli_sites]
     if read_sheet is None:
@@ -482,7 +550,13 @@ def _waiting_rows(rows: list[list[str]], host: str, plan_ids: set[str] | None = 
 
 
 def _site_note(site: ResearchSite, result: str) -> None:
-    """Record the outcome on the site's Sites row (best effort)."""
+    """Record the outcome on the client (registry) or the site's Sites row (best effort)."""
+    if site.client is not None:
+        try:
+            ClientRegistry().record_planning(site.client.client_id, result)
+        except RegistryError as exc:
+            logger.warning("Could not record the planning result on %s: %s", site.client.client_id, exc)
+        return
     if not site.row:
         return
     try:
@@ -493,7 +567,8 @@ def _site_note(site: ResearchSite, result: str) -> None:
         logger.warning("Could not update the Sites tab row %d: %s", site.row, exc)
 
 
-def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[ResearchSite] | None = None) -> bool:
+def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[ResearchSite] | None = None,
+                      registry: ClientRegistry | None = None) -> bool:
     """Top each site's queue up to its min_queue planned topics. Returns True when rows were added.
 
     Never fatal: a failed plan is alerted and the batch carries on with the rows it has.
@@ -503,14 +578,16 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
     sites = research_sites() if sites is None else sites
     if not sites:
         if os.environ.get("TOPIC_PLANNER_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
-            msg = "TOPIC_PLANNER_ENABLED is on but there is no website to research: add one to the Sites tab of the sheet."
+            msg = ("TOPIC_PLANNER_ENABLED is on but there is no website to research: add an active client in the "
+                   "admin panel" if client_registry.configured() else
+                   "TOPIC_PLANNER_ENABLED is on but there is no website to research: add one to the Sites tab of the sheet.")
             logger.error("Topic planner skipped: %s", msg)
             notifier.system_alert("Topic planner is misconfigured", msg)
         else:
-            logger.info("Topic planner: no site in the Sites tab, nothing to plan")
+            logger.info("Topic planner: no active client or site to research, nothing to plan")
         return False
     publish_url = publish_site_url()
-    registry = TopicRegistry()
+    plan_registry = TopicRegistry()
     added = False
     for site in sites:
         host = site.host
@@ -522,45 +599,150 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
             continue
         # Queued rows carry the publishing site in their Website cell. With one
         # site every waiting row counts; with several, only the rows planned from it.
-        plan_ids = {p.plan_id for p in registry.plans(host)} if len(sites) > 1 else None
+        plan_ids = {p.plan_id for p in plan_registry.plans(host)} if len(sites) > 1 else None
         waiting = _waiting_rows(rows, site_host(publish_url), plan_ids)
         if waiting >= site.min_queue:
             continue
-        budget = site.max_per_day - plans_in_last_day(registry, host)
+        budget = site.max_per_day - plans_in_last_day(plan_registry, host)
         count = min(site.min_queue - waiting, budget)
         if count <= 0:
             logger.info("Topic planner: daily cap of %d reached for %s", site.max_per_day, host)
             continue
         logger.info("Topic planner: %d row(s) waiting, planning %d more from %s", waiting, count, host)
         try:
-            result = plan_topics(site.url, count, sink=SheetsTopicSink(), registry=registry, publish_url=publish_url)
+            result = plan_topics(site.url, count, sink=SheetsTopicSink(), registry=plan_registry,
+                                 publish_url=publish_url, client=site.client)
         except Exception as exc:  # noqa: BLE001
             logger.exception("Topic planning failed for %s", host)
             notifier.system_alert("Topic planner failed", f"{host}: {type(exc).__name__}: {str(exc)[:500]}")
             _site_note(site, f"failed: {type(exc).__name__}: {str(exc)[:200]}")
             continue
         logger.info("Topic planner queued %d topic(s) for %s in row(s) %s", len(result.plans), host, result.queued_rows)
-        _site_note(site, f"queued {len(result.queued_rows)} topic(s) in row(s) {', '.join(map(str, result.queued_rows)) or '-'}")
+        _record_blogs(registry, result.plans)
+        _site_note(site, f"queued {len(result.queued_rows)} topic(s): "
+                         f"{', '.join(p.blog_id or p.plan_id for p in result.plans) or '-'}")
         added = added or bool(result.queued_rows)
     return added
 
 
-def brand_site_for(req, sites: list[ResearchSite]) -> str:
+_NO_PLAN = object()
+
+
+def brand_site_for(req, sites: list[ResearchSite], plan: Any = _NO_PLAN) -> str:
     """The website whose logo goes on this row's featured image.
 
     A planned row: the site it was planned from. Otherwise: the only research
     site, when there is exactly one ('' = the usual LOGO_SITE_URL / WordPress lookup).
     """
-    if req.plan_id:
-        from topic_planner import load_plan
-
-        try:
-            plan = load_plan(req.plan_id)
-        except Exception:  # noqa: BLE001 - the logo is never worth failing a row for
-            plan = None
-        if plan is not None:
-            return plan.research_site or plan.website
+    if plan is _NO_PLAN:
+        plan = _plan_of(req)
+    if plan is not None:
+        return plan.research_site or plan.website
     return sites[0].url if len(sites) == 1 else ""
+
+
+def _plan_of(req):
+    """The topic plan behind a row, or None (typed-in row, or the plan cannot be found)."""
+    if not getattr(req, "plan_id", ""):
+        return None
+    from topic_planner import load_plan
+
+    try:
+        return load_plan(req.plan_id)
+    except Exception:  # noqa: BLE001 - a missing plan is never worth failing a row for
+        return None
+
+
+def _open_registry(notifier: Notifier | None = None) -> tuple[ClientRegistry | None, str]:
+    """(registry with its clients loaded, '') / (None, error) / (None, '') when not configured."""
+    if not client_registry.configured():
+        return None, ""
+    try:
+        registry = ClientRegistry()
+        registry.list_clients()
+        return registry, ""
+    except RegistryError as exc:
+        logger.error("Client registry unavailable: %s. No planning this run; planned rows wait.", exc)
+        if notifier is not None:
+            notifier.system_alert("Client registry unavailable",
+                                  f"{exc}. No topics were planned and planned rows were not generated; "
+                                  "they run on the next batch once the registry answers.")
+        return None, str(exc)
+
+
+class ClientGate:
+    """Which rows may be generated: a paused client's rows wait until it is reactivated."""
+
+    def __init__(self, clients: list | None, error: str = ""):
+        self.error = error
+        self._clients = list(clients or [])
+        self._by_id = {c.client_id: c for c in self._clients}
+
+    @classmethod
+    def build(cls, registry: ClientRegistry | None, error: str = "") -> "ClientGate | None":
+        if error:
+            return cls(None, error)
+        return cls(registry.list_clients()) if registry is not None else None
+
+    def client_for(self, req, plan):
+        """The registry client a row belongs to, or None."""
+        if plan is not None and getattr(plan, "client_id", ""):
+            return self._by_id.get(plan.client_id)
+        # Plans made before the registry: matched by the site they were researched from.
+        urls = [plan.research_site or plan.website] if plan is not None else [getattr(req, "website", "")]
+        for url in urls:
+            host = site_host(url) if url else ""
+            for c in self._clients:
+                if host and c.host == host.removeprefix("www."):
+                    return c
+        return None
+
+    def blocked(self, req, plan) -> str:
+        """Why this row must not be generated now ('' = go ahead)."""
+        if self.error:
+            # Without the registry a planned row's client cannot be checked: wait, never guess.
+            return f"the client registry is unavailable ({self.error[:150]})" if getattr(req, "plan_id", "") else ""
+        client = self.client_for(req, plan)
+        if client is None:
+            planned_for = str(getattr(plan, "client_id", "") or "") if plan is not None else ""
+            return f"client {planned_for} is no longer in the client registry" if planned_for else ""
+        if not client.active:
+            return f"client {client.client_id} ({client.name}) is paused; reactivate it in the admin panel to generate this row"
+        return ""
+
+
+def _client_logo(registry: ClientRegistry | None, client) -> tuple[str, Any] | None:
+    """(cache key, loader) for the client's logo from the registry, or None (the usual lookup)."""
+    if client is None or not client.has_logo:
+        return None
+    if client.logo_path and registry is not None:
+        return client.logo_key, lambda: registry.download_logo(client.logo_path)
+    if client.logo_url:
+        return client.logo_key, lambda: branding.download_logo_url(client.logo_url)
+    return None
+
+
+def _record_blogs(registry: ClientRegistry | None, plans: list) -> None:
+    """One blogs record per planned article of a registry client (best effort)."""
+    records = [{"client_id": p.client_id, "plan_id": p.plan_id, "title": p.title, "focus_keyword": p.focus_keyword,
+                "status": "QUEUED", "legacy_sheet_row": p.sheet_row} for p in plans if getattr(p, "client_id", "")]
+    if not records:
+        return
+    try:
+        (registry or ClientRegistry()).upsert_blogs(records)
+    except RegistryError as exc:
+        logger.warning("Could not record %d blog(s) in the client registry: %s", len(records), exc)
+
+
+def _record_blog_status(registry: ClientRegistry | None, plan, record) -> None:
+    """Mirror a row's lifecycle status onto its blogs record (best effort)."""
+    if registry is None or plan is None or not getattr(plan, "client_id", "") or record is None:
+        return
+    try:
+        registry.upsert_blogs([{"client_id": plan.client_id, "plan_id": plan.plan_id,
+                                "status": getattr(record, "status", ""), "request_id": getattr(record, "request_id", "")}])
+    except RegistryError as exc:
+        logger.warning("Could not update blog %s in the client registry: %s", plan.blog_id or plan.plan_id, exc)
 
 
 def publish_site_url() -> str:
@@ -594,14 +776,32 @@ def _cli_plan_topics(url: str, count: int, dry_run: bool, refresh_profile: bool,
     from topic_planner import SheetsTopicSink, TopicSink, plan_topics
 
     _setup_file_logging()
-    sites = [ResearchSite(url, 0, 0)] if url else research_sites()
+    registry: ClientRegistry | None = None
+    try:
+        if client_registry.configured():
+            registry = ClientRegistry()
+        if url:
+            client = registry.find_by_host(url) if registry else None
+            if client is not None and not client.active:
+                print(f"error: {url} belongs to {client.client_id} ({client.name}), which is paused in the client registry")
+                return 1
+            sites = [ResearchSite(url, 0, 0, client=client)]
+        else:
+            sites = research_sites(registry=registry)
+    except RegistryError as exc:
+        print(f"error: {exc}")
+        return 1
     if not sites:
-        print("error: no website to research; add one with --add-site URL (the Sites tab of the sheet), or pass a URL")
+        print("error: no website to research; add an active client in the admin panel, or pass a URL"
+              if registry else
+              "error: no website to research; add one with --add-site URL (the Sites tab of the sheet), or pass a URL")
         return 1
     publish_url = publish_site_url()
     queued: list[int] = []
     planned = 0
     for site in sites:
+        if site.client is not None:
+            print(f"Client           : {site.client.client_id}  {site.client.name}")
         print(f"Research website : {site.url}")
         print(f"Publish to (WP)  : {publish_url or '(WP_SITE_URL not set: preview only)'}")
         if not dry_run:
@@ -617,12 +817,14 @@ def _cli_plan_topics(url: str, count: int, dry_run: bool, refresh_profile: bool,
                     site.url, count,
                     sink=TopicSink() if dry_run else SheetsTopicSink(),
                     dry_run=dry_run, refresh_profile=refresh_profile, publish_url=publish_url,
+                    client=site.client,
                 )
         except LockHeldError as exc:
             print(f"error: {exc}")
             return 1
         _print_plan(result, dry_run)
         if not dry_run:
+            _record_blogs(registry, result.plans)
             _site_note(site, f"queued {len(result.queued_rows)} topic(s) by hand")
         planned += len(result.plans)
         queued += result.queued_rows
@@ -635,17 +837,71 @@ def _cli_plan_topics(url: str, count: int, dry_run: bool, refresh_profile: bool,
 
 
 def _cli_list_sites() -> int:
-    sites = research_sites()
+    try:
+        sites = research_sites()
+    except RegistryError as exc:
+        print(f"error: {exc}")
+        return 1
     if not sites:
-        print("No site to research. Add one: python src/runner.py --add-site https://example.com")
+        print("No active client in the client registry: add one in the admin panel" if client_registry.configured()
+              else "No site to research. Add one: python src/runner.py --add-site https://example.com")
         return 1
     for site in sites:
+        if site.client is not None:
+            c = site.client
+            print(f"{c.client_id:<8} {c.name[:28]:<28} {site.url:<40} {c.platform:<9} "
+                  f"min_queue={site.min_queue:<3} max_per_day={site.max_per_day}")
+            continue
         where = "--site" if _cli_sites else f"Sites row {site.row}" if site.row else "RESEARCH_SITE_URL in .env"
         print(f"{site.url:<45} min_queue={site.min_queue:<3} max_per_day={site.max_per_day:<3} ({where})")
     return 0
 
 
+def _opt_cell_int(value: str, hi: int) -> int | None:
+    value = (value or "").strip()
+    return min(hi, int(value)) if value.isdigit() else None
+
+
+def _cli_import_sites() -> int:
+    """Copy every Sites-tab row into the client registry (once, when moving to the admin panel)."""
+    from sheets_client import list_sites
+
+    if not client_registry.configured():
+        print("error: set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in .env first (see admin_panel/README.md)")
+        return 1
+    try:
+        registry = ClientRegistry()
+        registry.list_clients()
+        added = 0
+        for rec in list_sites():
+            url = (rec.get("website_url") or "").strip()
+            existing = registry.find_by_host(url)
+            if existing is not None:
+                print(f"= {url}: already {existing.client_id} ({existing.name})")
+                continue
+            paused = (rec.get("enabled") or "").strip().lower() in _OFF
+            c = registry.create_client(
+                site_host(url).removeprefix("www.") or url, url,
+                status="paused" if paused else "active",
+                notes=f"Imported from the Sites tab (row {rec.get('row')}). Set the platform and settings in the panel. "
+                      + (rec.get("notes") or ""),
+                min_queue=_opt_cell_int(rec.get("min_queue", ""), 50),
+                max_per_day=_opt_cell_int(rec.get("max_per_day", ""), 100),
+            )
+            registry.list_clients(refresh=True)
+            added += 1
+            print(f"+ {url}: {c.client_id} ({c.status})")
+    except RegistryError as exc:
+        print(f"error: {exc}")
+        return 1
+    print(f"{added} client(s) added. Open the admin panel to set each one's name, platform and settings.")
+    return 0
+
+
 def _cli_add_site(url: str) -> int:
+    if client_registry.configured():
+        print("The client registry is in use: add clients in the admin panel (admin_panel/), not the Sites tab.")
+        return 1
     from sheets_client import add_site, list_sites
     from site_crawler import CrawlError, normalize_site_url
 
@@ -790,6 +1046,12 @@ def parse_args() -> argparse.Namespace:
         help="Website to research for this run only (repeatable), with any command. "
         "Overrides the Sites tab and RESEARCH_SITE_URL",
     )
+    parser.add_argument(
+        "--client", metavar="CLIENT_ID", action="append",
+        help="Registry client to research for this run only (repeatable), e.g. CL-0001. Needs the client registry",
+    )
+    parser.add_argument("--import-sites", action="store_true",
+                        help="Copy the Sites tab into the client registry (admin panel), then exit")
     parser.add_argument("--add-site", metavar="WEBSITE_URL", help="Add a website to research to the Sites tab, then exit")
     parser.add_argument("--list-sites", action="store_true", help="List the websites the topic planner researches, then exit")
     parser.add_argument("--count", type=int, default=5, help="Topics to plan with --plan-topics (1-10, default 5)")
@@ -846,6 +1108,16 @@ if __name__ == "__main__":
         except CrawlError as exc:
             raise SystemExit(f"error: {exc}") from None
         print("Research website(s) for this run: " + ", ".join(_cli_sites))
+    if args.client:
+        bad = [c for c in args.client if not client_registry.CLIENT_ID_RE.match(c.strip().upper())]
+        if bad:
+            raise SystemExit(f"error: not a client ID: {', '.join(bad)} (expected e.g. CL-0001)")
+        if not client_registry.configured():
+            raise SystemExit("error: --client needs the client registry (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)")
+        _cli_clients[:] = list(dict.fromkeys(c.strip().upper() for c in args.client))
+        print("Client(s) for this run: " + ", ".join(_cli_clients))
+    if args.import_sites:
+        raise SystemExit(_cli_import_sites())
     if args.add_site:
         raise SystemExit(_cli_add_site(args.add_site))
     if args.list_sites:

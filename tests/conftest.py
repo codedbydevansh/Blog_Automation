@@ -11,3 +11,10 @@ def _no_live_humanizer(monkeypatch):
 def _run_logs_in_tmp(monkeypatch, tmp_path_factory):
     """Website research runs write a decision log; keep test runs out of logs/site_runs."""
     monkeypatch.setenv("SITE_RUN_LOG_DIR", str(tmp_path_factory.mktemp("site_runs")))
+
+
+@pytest.fixture(autouse=True)
+def _no_live_client_registry(monkeypatch):
+    """Never reach a real Supabase project from tests, even with keys in .env."""
+    for name in ("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_SECRET_KEY"):
+        monkeypatch.delenv(name, raising=False)
