@@ -1,0 +1,119 @@
+# Authenticated trigger endpoint
+
+`src/trigger_server.py` exposes one endpoint that starts a batch run (the same thing `python src/runner.py --once` does). Every call must carry a valid key in the `Authorization` header. Without one, nothing runs.
+
+```
+POST https://<your-host>/run
+Authorization: Bearer <key>
+```
+
+| Response | Meaning | Automation runs? |
+|---|---|:---:|
+| `202 {"status":"started","run_id":"trg_…"}` | Key accepted; the batch runs in the background. Results arrive as usual: sheet, Discord and `logs/agent.log` | ✅ |
+| `401` | No `Authorization: Bearer …` header | ❌ |
+| `403` | Key not in `TRIGGER_API_KEYS` (wrong, revoked or too short), or the request reached the proxy over plain HTTP | ❌ |
+| `400` | The URL has a query string. Keys go in the header only, so the endpoint refuses any `?…` | ❌ |
+| `409 {"status":"already_running"}` | A batch this server started is still running | ❌ |
+
+The endpoint replies right away because a batch takes minutes and Apps Script stops waiting after about a minute. If the scheduler (`runner.py --mode …`) happens to be mid-run, the triggered batch still gets `202` but then skips itself because of the run lock. You can see this in `logs/agent.log`.
+
+`GET /health` returns `{"status":"ok"}` without a key so a proxy or uptime check can use it. It never starts anything.
+
+## 1. Create a key per caller
+
+Each caller (the Google Sheet, and later n8n or anything else) gets its own key, so you can revoke one without breaking the others.
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Put the keys in `.env`, never in code or in the repo (`.env` is git-ignored), as comma-separated `label:key` pairs:
+
+```env
+TRIGGER_API_KEYS=gsheet:PASTE_KEY_HERE
+```
+
+Keys shorter than 32 characters are ignored. The label (`gsheet`) is what the logs record as the caller. The key itself is never logged, and the existing log redaction also masks any `Bearer …` value.
+
+**Rotate or revoke without a restart or code change.** The server reads `TRIGGER_API_KEYS` from `.env` again on every request.
+- Rotate: add the new key next to the old one (`gsheet:OLD,gsheet-new:NEW`), update the caller, then delete the old pair.
+- Revoke: delete the pair. The next request with that key gets `403`.
+
+## 2. Run it behind HTTPS
+
+The server only accepts HTTPS. Pick one of these:
+
+**A. Behind an HTTPS reverse proxy or tunnel (recommended).** Keep the default `TRIGGER_HOST=127.0.0.1` so the server isn't reachable from outside, and put something with a real certificate in front of it. For example, Cloudflare Tunnel (`cloudflared tunnel --url http://127.0.0.1:8787`), or Caddy/nginx forwarding `https://automation.example.com` to `127.0.0.1:8787`. The proxy should send `X-Forwarded-Proto`. A request the proxy received over plain `http` is refused with `403`.
+
+**B. Serve TLS directly.** Set `TRIGGER_TLS_CERT` and `TRIGGER_TLS_KEY` to a certificate and private key (PEM). TLS 1.2+ only. In this mode you may set `TRIGGER_HOST=0.0.0.0`.
+
+The server refuses to start on a non-loopback address without TLS, and refuses to start with no usable key.
+
+```bash
+python src/trigger_server.py
+# Trigger endpoint listening on http (behind an HTTPS proxy)://127.0.0.1:8787/run, keys: gsheet
+```
+
+| Variable | Default | Notes |
+|---|---|---|
+| `TRIGGER_API_KEYS` | — | Required. `label:key` pairs, comma-separated, 32+ characters each |
+| `TRIGGER_HOST` | `127.0.0.1` | Non-loopback only with TLS set |
+| `TRIGGER_PORT` | `8787` | |
+| `TRIGGER_TLS_CERT` / `TRIGGER_TLS_KEY` | — | PEM paths; set both to serve HTTPS directly |
+
+Google Apps Script only calls public HTTPS URLs with a valid certificate. A self-signed certificate or a `localhost` address will not work from the sheet.
+
+## 3. Google Sheets (Apps Script)
+
+The key goes in **Script Properties**, not in a cell and not in the code.
+
+1. In the sheet: **Extensions → Apps Script**.
+2. **Project Settings (⚙) → Script Properties → Add script property**:
+   - `AUTOMATION_URL` = `https://<your-host>/run`
+   - `AUTOMATION_API_KEY` = the `gsheet` key from `.env`
+3. Paste this into `Code.gs` and save:
+
+```javascript
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Blog automation')
+    .addItem('Run now', 'runBlogAutomation')
+    .addToUi();
+}
+
+function runBlogAutomation() {
+  const props = PropertiesService.getScriptProperties();
+  const res = UrlFetchApp.fetch(props.getProperty('AUTOMATION_URL'), {
+    method: 'post',
+    headers: { Authorization: 'Bearer ' + props.getProperty('AUTOMATION_API_KEY') },
+    muteHttpExceptions: true,
+  });
+  const code = res.getResponseCode();
+  const msg = code === 202 ? 'Blog automation started'
+            : code === 409 ? 'A run is already in progress'
+            : 'Trigger failed: HTTP ' + code;   // never echo the key
+  SpreadsheetApp.getActive().toast(msg);
+  if (code !== 202 && code !== 409) throw new Error(msg);
+}
+```
+
+4. Reload the sheet and use **Blog automation → Run now**. Approve the permissions prompt the first time. To run on a timer, add a time-driven trigger for `runBlogAutomation` under **Triggers (⏰)**.
+
+Anyone with edit access to the sheet can open the script and read Script Properties, so give edit access only to people you trust. If someone who had access leaves, rotate the `gsheet` key.
+
+## 4. n8n (not in use yet)
+
+n8n isn't used today. Nothing in the code is specific to it, and it would use the same header:
+
+1. Add a `n8n:<new key>` pair to `TRIGGER_API_KEYS`.
+2. In n8n: **Credentials → New → Header Auth**. Name: `Authorization`. Value: `Bearer <new key>`.
+3. In an **HTTP Request** node: Method `POST`, URL `https://<your-host>/run`, Authentication **Generic Credential Type → Header Auth**, and pick that credential. The key stays in n8n's credential store, not in the workflow JSON.
+
+## Checking it
+
+```bash
+curl -i -X POST https://<your-host>/run                                   # 401, nothing runs
+curl -i -X POST https://<your-host>/run -H "Authorization: Bearer wrong"  # 403, nothing runs
+```
+
+`python -m pytest tests/test_trigger_server.py` covers missing, wrong and revoked keys, keys in the URL, plain HTTP through a proxy, a second trigger during a run, and that no key reaches the logs. It uses a stub batch, so nothing real runs.

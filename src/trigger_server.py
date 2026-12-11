@@ -1,0 +1,306 @@
+"""Authenticated HTTPS endpoint that starts one batch run.
+
+POST /run with ``Authorization: Bearer <key>`` starts ``run_batch`` in the
+background and answers 202 straight away (a batch takes minutes; Apps Script
+gives up after about a minute). Anything else is refused before the
+automation is touched:
+
+* no credentials             -> 401
+* a key that is not on file  -> 403
+* credentials in the URL     -> 400 (keys belong in the header only)
+* a batch already running    -> 409
+
+Keys live in TRIGGER_API_KEYS as ``label:key`` pairs, comma-separated, in
+``.env`` or the environment. The value is read again on every request, so
+adding, rotating or revoking a key is an edit to ``.env`` with no restart and
+no code change. The label (``gsheet``, ``n8n`` ...) is what the logs show;
+the key itself is never logged.
+
+HTTPS only: give TRIGGER_TLS_CERT and TRIGGER_TLS_KEY to serve TLS directly,
+or keep the default loopback bind and put an HTTPS reverse proxy or tunnel in
+front. The server refuses to listen on a public interface without TLS, and
+refuses requests a proxy reports as plain HTTP.
+
+    python src/trigger_server.py
+"""
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import json
+import logging
+import os
+import secrets
+import ssl
+import threading
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Callable
+from urllib.parse import urlsplit
+
+logger = logging.getLogger("trigger-server")
+
+ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+KEYS_VAR = "TRIGGER_API_KEYS"
+MIN_KEY_LENGTH = 32
+MAX_BODY_BYTES = 8192
+RUN_PATH = "/run"
+HEALTH_PATH = "/health"
+
+
+@dataclass(frozen=True)
+class ApiKey:
+    label: str
+    secret: str
+
+
+def parse_keys(raw: str) -> list[ApiKey]:
+    """``gsheet:KEY,n8n:KEY2`` -> keys. Entries shorter than MIN_KEY_LENGTH are dropped."""
+    keys: list[ApiKey] = []
+    for n, entry in enumerate(p.strip() for p in (raw or "").split(",")):
+        if not entry:
+            continue
+        label, sep, secret = entry.partition(":")
+        if not sep:
+            label, secret = f"key{n + 1}", entry
+        label, secret = label.strip() or f"key{n + 1}", secret.strip()
+        if len(secret) < MIN_KEY_LENGTH:
+            logger.warning("Ignoring trigger key %r: shorter than %d characters", label, MIN_KEY_LENGTH)
+            continue
+        keys.append(ApiKey(label, secret))
+    return keys
+
+
+def _env_file_value(path: Path, name: str) -> str | None:
+    """The value of ``name`` in a .env file, parsed the way runner.py parses it."""
+    if not path.exists():
+        return None
+    value = None
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        if key.strip() != name:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+            val = val[1:-1]
+        value = val
+    return value
+
+
+def load_keys(env_path: Path = ENV_PATH) -> list[ApiKey]:
+    """Current keys: .env wins over the process environment, like the rest of the agent."""
+    raw = _env_file_value(env_path, KEYS_VAR)
+    if raw is None:
+        raw = os.environ.get(KEYS_VAR, "")
+    return parse_keys(raw)
+
+
+def match_key(presented: str, keys: list[ApiKey]) -> ApiKey | None:
+    """Constant-time comparison against every key (no early exit on a match)."""
+    found = None
+    given = presented.encode("utf-8")
+    for key in keys:
+        if hmac.compare_digest(given, key.secret.encode("utf-8")):
+            found = key
+    return found
+
+
+def _bearer(header: str | None) -> str | None:
+    if not header:
+        return None
+    scheme, _, value = header.strip().partition(" ")
+    if scheme.lower() != "bearer" or not value.strip():
+        return None
+    return value.strip()
+
+
+class BatchStarter:
+    """Runs at most one batch at a time from this server, in a background thread."""
+
+    def __init__(self, run_fn: Callable[[], object]):
+        self._run_fn = run_fn
+        self._busy = threading.Lock()
+
+    def start(self, run_id: str, caller: str) -> bool:
+        if not self._busy.acquire(blocking=False):
+            return False
+        threading.Thread(target=self._run, args=(run_id, caller), name=f"batch-{run_id}").start()
+        return True
+
+    def _run(self, run_id: str, caller: str) -> None:
+        try:
+            logger.info("Trigger %s from %s: batch started", run_id, caller)
+            self._run_fn()
+            logger.info("Trigger %s: batch finished", run_id)
+        except Exception:
+            logger.exception("Trigger %s: batch raised", run_id)
+        finally:
+            self._busy.release()
+
+    @property
+    def running(self) -> bool:
+        return self._busy.locked()
+
+
+def make_handler(starter: BatchStarter, keys_fn: Callable[[], list[ApiKey]], *, direct_tls: bool):
+    class TriggerHandler(BaseHTTPRequestHandler):
+        server_version = "BlogAutomationTrigger"
+        sys_version = ""
+
+        # --- logging: path only, never the query string or headers ---
+        def log_message(self, fmt, *args):  # noqa: A003 - BaseHTTPRequestHandler API
+            pass
+
+        def log_request(self, code="-", size="-"):
+            path = urlsplit(getattr(self, "path", "") or "").path
+            logger.info("%s %s %s -> %s", self.client_address[0], getattr(self, "command", "-"), path, code)
+
+        def _send(self, code: int, body: dict, extra_headers: dict | None = None) -> None:
+            data = json.dumps(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            if direct_tls:
+                self.send_header("Strict-Transport-Security", "max-age=31536000")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _insecure_hop(self) -> bool:
+            """A proxy in front said the caller used plain HTTP."""
+            proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            return bool(proto) and proto != "https"
+
+        def _discard_body(self) -> bool:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return False
+            if length < 0 or length > MAX_BODY_BYTES:
+                return False
+            if length:
+                self.rfile.read(length)
+            return True
+
+        def do_GET(self):  # noqa: N802
+            if urlsplit(self.path).path == HEALTH_PATH:
+                return self._send(200, {"status": "ok"})
+            if urlsplit(self.path).path == RUN_PATH:
+                return self._send(405, {"error": "use POST"}, {"Allow": "POST"})
+            return self._send(404, {"error": "not found"})
+
+        def do_POST(self):  # noqa: N802
+            parts = urlsplit(self.path)
+            if parts.path != RUN_PATH:
+                return self._send(404, {"error": "not found"})
+            if self._insecure_hop():
+                logger.warning("Refused %s: request reached the proxy over plain HTTP", self.client_address[0])
+                return self._send(403, {"error": "HTTPS required"})
+            if parts.query:
+                # Keys must never travel in a URL (proxy logs, browser history).
+                logger.warning("Refused %s: query string on %s (credentials belong in the Authorization header)",
+                               self.client_address[0], RUN_PATH)
+                return self._send(400, {"error": "send credentials in the Authorization header, not the URL"})
+
+            presented = _bearer(self.headers.get("Authorization"))
+            if presented is None:
+                logger.warning("Refused %s: no bearer credentials", self.client_address[0])
+                return self._send(401, {"error": "authentication required"},
+                                  {"WWW-Authenticate": 'Bearer realm="blog-automation"'})
+            key = match_key(presented, keys_fn())
+            if key is None:
+                logger.warning("Refused %s: invalid credentials", self.client_address[0])
+                return self._send(403, {"error": "invalid credentials"})
+
+            if not self._discard_body():
+                return self._send(413, {"error": "request body too large"})
+            run_id = "trg_" + secrets.token_hex(5)
+            if not starter.start(run_id, key.label):
+                logger.info("Trigger from %s refused: a batch is already running", key.label)
+                return self._send(409, {"status": "already_running"})
+            return self._send(202, {"status": "started", "run_id": run_id})
+
+        def do_PUT(self):  # noqa: N802
+            self._send(405, {"error": "use POST"}, {"Allow": "POST"})
+
+        do_DELETE = do_PATCH = do_PUT
+
+    return TriggerHandler
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def build_server(
+    run_fn: Callable[[], object],
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8787,
+    tls_cert: str = "",
+    tls_key: str = "",
+    keys_fn: Callable[[], list[ApiKey]] = load_keys,
+) -> ThreadingHTTPServer:
+    direct_tls = bool(tls_cert and tls_key)
+    if bool(tls_cert) != bool(tls_key):
+        raise SystemExit("error: set both TRIGGER_TLS_CERT and TRIGGER_TLS_KEY, or neither")
+    if not direct_tls and not _is_loopback(host):
+        raise SystemExit(
+            f"error: refusing to serve plain HTTP on {host}. Set TRIGGER_TLS_CERT/TRIGGER_TLS_KEY, "
+            "or keep TRIGGER_HOST=127.0.0.1 behind an HTTPS reverse proxy or tunnel."
+        )
+    if not keys_fn():
+        raise SystemExit(f"error: {KEYS_VAR} has no usable key (each needs at least {MIN_KEY_LENGTH} characters)")
+
+    ctx = None
+    if direct_tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(tls_cert, tls_key)
+
+    starter = BatchStarter(run_fn)
+    server = ThreadingHTTPServer((host, port), make_handler(starter, keys_fn, direct_tls=direct_tls))
+    server.starter = starter  # type: ignore[attr-defined]
+    if ctx is not None:
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    return server
+
+
+def main() -> None:
+    # Importing runner loads .env and sets up redacted logging, as for any run.
+    import runner
+
+    runner._setup_file_logging()
+    host = os.environ.get("TRIGGER_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = int(os.environ.get("TRIGGER_PORT", "8787").strip() or 8787)
+    server = build_server(
+        runner.run_batch,
+        host=host,
+        port=port,
+        tls_cert=os.environ.get("TRIGGER_TLS_CERT", "").strip(),
+        tls_key=os.environ.get("TRIGGER_TLS_KEY", "").strip(),
+    )
+    scheme = "https" if os.environ.get("TRIGGER_TLS_CERT") else "http (behind an HTTPS proxy)"
+    labels = ", ".join(k.label for k in load_keys())
+    logger.info("Trigger endpoint listening on %s://%s:%d%s, keys: %s", scheme, host, port, RUN_PATH, labels)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,168 @@
+"""Trigger endpoint: only valid bearer keys start a batch; nothing secret is logged."""
+import logging
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+import trigger_server as ts
+
+GSHEET_KEY = "g" * 40
+N8N_KEY = "n" * 40
+
+
+@pytest.fixture
+def env_file(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text(f"TRIGGER_API_KEYS=gsheet:{GSHEET_KEY},n8n:{N8N_KEY}\n", encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def server(env_file):
+    """Running server whose 'batch' just records that it ran."""
+    ran = []
+    release = threading.Event()
+    release.set()
+
+    def fake_batch():
+        ran.append(True)
+        release.wait(5)
+
+    srv = ts.build_server(fake_batch, host="127.0.0.1", port=0, keys_fn=lambda: ts.load_keys(env_file))
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    yield base, ran, release, srv
+    release.set()
+    srv.shutdown()
+    srv.server_close()
+
+
+def _wait_idle(srv):
+    for _ in range(200):
+        if not srv.starter.running:
+            return
+        threading.Event().wait(0.01)
+
+
+def test_no_credentials_is_401_and_does_not_run(server):
+    base, ran, _, srv = server
+    r = requests.post(base + "/run", timeout=5)
+    assert r.status_code == 401
+    assert r.headers["WWW-Authenticate"].startswith("Bearer")
+    _wait_idle(srv)
+    assert ran == []
+
+
+@pytest.mark.parametrize("header", [
+    "Bearer wrong-key-" + "x" * 30,
+    "Bearer " + GSHEET_KEY[:-1],
+    "Bearer " + GSHEET_KEY + "x",
+])
+def test_wrong_credentials_is_403_and_does_not_run(server, header):
+    base, ran, _, srv = server
+    r = requests.post(base + "/run", headers={"Authorization": header}, timeout=5)
+    assert r.status_code == 403
+    _wait_idle(srv)
+    assert ran == []
+
+
+@pytest.mark.parametrize("header", ["Basic " + GSHEET_KEY, GSHEET_KEY, "Bearer "])
+def test_non_bearer_schemes_are_401(server, header):
+    base, ran, _, _ = server
+    r = requests.post(base + "/run", headers={"Authorization": header}, timeout=5)
+    assert r.status_code == 401
+    assert ran == []
+
+
+@pytest.mark.parametrize("key", [GSHEET_KEY, N8N_KEY])
+def test_valid_key_starts_batch(server, key):
+    base, ran, _, srv = server
+    r = requests.post(base + "/run", headers={"Authorization": "Bearer " + key}, json={}, timeout=5)
+    assert r.status_code == 202
+    body = r.json()
+    assert body["status"] == "started" and body["run_id"].startswith("trg_")
+    _wait_idle(srv)
+    assert ran == [True]
+
+
+def test_key_in_query_string_is_rejected(server):
+    base, ran, _, _ = server
+    r = requests.post(base + "/run?key=" + GSHEET_KEY, headers={"Authorization": "Bearer " + GSHEET_KEY}, timeout=5)
+    assert r.status_code == 400
+    assert ran == []
+
+
+def test_plain_http_through_proxy_is_refused(server):
+    base, ran, _, _ = server
+    r = requests.post(base + "/run", headers={"Authorization": "Bearer " + GSHEET_KEY, "X-Forwarded-Proto": "http"},
+                      timeout=5)
+    assert r.status_code == 403
+    assert ran == []
+
+
+def test_second_trigger_while_running_is_409(server):
+    base, ran, release, srv = server
+    release.clear()
+    auth = {"Authorization": "Bearer " + GSHEET_KEY}
+    assert requests.post(base + "/run", headers=auth, timeout=5).status_code == 202
+    assert requests.post(base + "/run", headers=auth, timeout=5).status_code == 409
+    release.set()
+    _wait_idle(srv)
+    assert ran == [True]
+
+
+def test_revoking_a_key_takes_effect_without_restart(server, env_file):
+    base, ran, _, srv = server
+    env_file.write_text(f"TRIGGER_API_KEYS=n8n:{N8N_KEY}\n", encoding="utf-8")
+    r = requests.post(base + "/run", headers={"Authorization": "Bearer " + GSHEET_KEY}, timeout=5)
+    assert r.status_code == 403
+    assert ran == []
+    r = requests.post(base + "/run", headers={"Authorization": "Bearer " + N8N_KEY}, timeout=5)
+    assert r.status_code == 202
+    _wait_idle(srv)
+
+
+def test_get_and_unknown_paths(server):
+    base, ran, _, _ = server
+    assert requests.get(base + "/health", timeout=5).status_code == 200
+    assert requests.get(base + "/run", timeout=5).status_code == 405
+    assert requests.post(base + "/other", headers={"Authorization": "Bearer " + GSHEET_KEY}, timeout=5).status_code == 404
+    assert ran == []
+
+
+def test_secrets_never_reach_the_log(server, caplog):
+    base, _, _, srv = server
+    caplog.set_level(logging.INFO, logger="trigger-server")
+    requests.post(base + "/run", headers={"Authorization": "Bearer " + GSHEET_KEY}, timeout=5)
+    requests.post(base + "/run", headers={"Authorization": "Bearer " + "z" * 40}, timeout=5)
+    requests.post(base + "/run?token=" + N8N_KEY, timeout=5)
+    _wait_idle(srv)
+    text = caplog.text
+    assert GSHEET_KEY not in text and N8N_KEY not in text and "z" * 40 not in text
+    assert "gsheet" in text  # the label identifies the caller instead
+
+
+def test_short_keys_are_ignored():
+    keys = ts.parse_keys("weak:short,good:" + "a" * 32 + "," + "b" * 40)
+    assert [k.label for k in keys] == ["good", "key3"]
+
+
+def test_env_file_wins_over_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIGGER_API_KEYS", "env:" + "e" * 40)
+    path = tmp_path / ".env"
+    path.write_text('TRIGGER_API_KEYS="file:' + "f" * 40 + '"\n', encoding="utf-8")
+    assert [k.label for k in ts.load_keys(path)] == ["file"]
+    assert [k.label for k in ts.load_keys(tmp_path / "missing.env")] == ["env"]
+
+
+def test_refuses_to_start_without_keys_or_on_public_plain_http():
+    with pytest.raises(SystemExit):
+        ts.build_server(lambda: None, port=0, keys_fn=lambda: [])
+    with pytest.raises(SystemExit, match="plain HTTP"):
+        ts.build_server(lambda: None, host="0.0.0.0", port=0, keys_fn=lambda: ts.parse_keys("a:" + "a" * 40))
