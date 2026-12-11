@@ -347,6 +347,104 @@ class ClientRegistry:
                       json={"next_slot_at": next_slot_at, "last_checked_at": last_checked_at},
                       headers={"Prefer": "return=minimal"})
 
+    # -- topic planner state (TK-1531, see topic_planner.SupabaseTopicStore) ----------
+    def _planner_request(self, method: str, table: str, *, allow: tuple[int, ...] = (), **kwargs) -> requests.Response:
+        resp = self._request(method, f"/rest/v1/{table}", allow=(404, *allow), **kwargs)
+        if resp.status_code == 404:
+            raise RegistryError(f"the {table} table is missing in Supabase: apply the migration "
+                                "admin_panel/supabase/migrations/20261213000000_topic_planner_state.sql")
+        return resp
+
+    def get_site_profile(self, client_id: str) -> dict | None:
+        _check_client_id(client_id)
+        resp = self._planner_request("GET", "site_profiles", params={"select": "*", "client_id": f"eq.{client_id}"})
+        rows = [r for r in _json_list(resp, "/site_profiles") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def save_site_profile(self, client_id: str, fields: dict) -> None:
+        """Upsert some of: profile, profile_version, profile_updated_at, crawl_cache, crawl_saved_at."""
+        _check_client_id(client_id)
+        allowed = ("profile", "profile_version", "profile_updated_at", "crawl_cache", "crawl_saved_at")
+        body = {"client_id": client_id, **{k: v for k, v in fields.items() if k in allowed}}
+        self._planner_request("POST", "site_profiles", params={"on_conflict": "client_id"}, json=body,
+                              headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
+
+    def list_topic_plans(self, *, client_id: str = "", publish_host: str = "", statuses: Iterable[str] = (),
+                         since: datetime | None = None, columns: str = "*") -> list[dict]:
+        """Topic rows of one client, or of every client publishing to publish_host (or both: OR)."""
+        params: dict[str, str] = {"select": columns, "order": "created_at.asc"}
+        if client_id:
+            _check_client_id(client_id)
+        if publish_host:
+            _check_host(publish_host)
+        if client_id and publish_host:
+            params["or"] = f"(client_id.eq.{client_id},publish_host.eq.{publish_host})"
+        elif client_id:
+            params["client_id"] = f"eq.{client_id}"
+        elif publish_host:
+            params["publish_host"] = f"eq.{publish_host}"
+        else:
+            raise RegistryError("list_topic_plans needs a client_id or a publish_host")
+        wanted = [s for s in statuses]
+        for s in wanted:
+            _check_topic_status(s)
+        if wanted:
+            params["status"] = f"in.({','.join(wanted)})"
+        if since is not None:
+            params["created_at"] = f"gte.{_utc_iso(since)}"
+        resp = self._planner_request("GET", "topic_plans", params=params)
+        return [r for r in _json_list(resp, "/topic_plans") if isinstance(r, dict)]
+
+    def blog_statuses(self, client_id: str) -> dict[str, str]:
+        """{plan_id: status} of the client's blogs records."""
+        _check_client_id(client_id)
+        resp = self._request("GET", "/rest/v1/blogs", params={"select": "plan_id,status", "client_id": f"eq.{client_id}"})
+        return {str(r.get("plan_id")): str(r.get("status") or "") for r in _json_list(resp, "/blogs") if isinstance(r, dict)}
+
+    def get_topic_plan(self, plan_id: str) -> dict | None:
+        if not PLAN_ID_RE.match(plan_id or ""):
+            return None
+        resp = self._planner_request("GET", "topic_plans", params={"select": "*", "plan_id": f"eq.{plan_id}"})
+        rows = [r for r in _json_list(resp, "/topic_plans") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def insert_topic_plan(self, row: dict) -> bool:
+        """True when this call stored the topic. False when the database refused it as a repeat
+        (the same plan_id, title or focus keyword is already live for the client: 23505)."""
+        _check_topic_row(row)
+        resp = self._planner_request("POST", "topic_plans", json=row, headers={"Prefer": "return=minimal"}, allow=(409,))
+        return not _is_repeat(resp, "POST /topic_plans")
+
+    def update_topic_plan(self, plan_id: str, fields: dict, *, only_status: str = "") -> bool:
+        """Change one topic. only_status: change it only while it still has that status
+        (e.g. take a backlog idea only if no other run took it first). True when a row changed.
+        A change that would repeat another live topic of the client is refused (False)."""
+        if not PLAN_ID_RE.match(plan_id or ""):
+            raise RegistryError(f"not a plan id: {plan_id!r}")
+        params = {"plan_id": f"eq.{plan_id}"}
+        if only_status:
+            _check_topic_status(only_status)
+            params["status"] = f"eq.{only_status}"
+        body = {k: v for k, v in fields.items() if k in _TOPIC_FIELDS}
+        if "status" in body:
+            _check_topic_status(str(body["status"]))
+        resp = self._planner_request("PATCH", "topic_plans", params=params, json=body,
+                                     headers={"Prefer": "return=representation"}, allow=(409,))
+        if _is_repeat(resp, "PATCH /topic_plans"):
+            return False
+        return bool(_json_list(resp, "/topic_plans"))
+
+    def drop_topic_plans(self, plan_ids: Iterable[str], *, only_status: str = "backlog") -> None:
+        ids = sorted(set(plan_ids))
+        for pid in ids:
+            if not PLAN_ID_RE.match(pid):
+                raise RegistryError(f"not a plan id: {pid!r}")
+        _check_topic_status(only_status)
+        if ids:
+            self._planner_request("PATCH", "topic_plans",
+                                  params={"plan_id": f"in.({','.join(ids)})", "status": f"eq.{only_status}"},
+                                  json={"status": "dropped"}, headers={"Prefer": "return=minimal"})
+
     # -- logos ------------------------------------------------------------------
     def download_logo(self, logo_path: str) -> bytes:
         """An uploaded logo from the private client-logos bucket (size-capped)."""
@@ -379,6 +477,47 @@ def _check_client_id(client_id: str) -> None:
     # Validated before it is put in a query string, so no filter syntax can ride along.
     if not CLIENT_ID_RE.match(client_id or ""):
         raise RegistryError(f"not a client id: {client_id!r}")
+
+
+TOPIC_STATUSES = ("backlog", "queued", "used", "dropped")
+_TOPIC_FIELDS = ("plan_id", "client_id", "title", "focus_keyword", "status", "publish_host", "plan", "blog_id",
+                 "sheet_row", "created_at")
+_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+
+
+def _is_repeat(resp: requests.Response, what: str) -> bool:
+    """True for a unique-index refusal (23505). Any other 409 (e.g. an unknown client, 23503) is an error."""
+    if resp.status_code != 409:
+        return False
+    try:
+        code = resp.json().get("code")
+    except (ValueError, AttributeError):
+        code = None
+    if code == "23505":
+        return True
+    raise RegistryError(f"Supabase {what} failed (409): {_error_detail(resp)}")
+
+
+def _check_host(host: str) -> None:
+    if not _HOST_RE.match(host or ""):
+        raise RegistryError(f"not a host name: {host!r}")
+
+
+def _check_topic_status(status: str) -> None:
+    if status not in TOPIC_STATUSES:
+        raise RegistryError(f"not a topic status: {status!r}")
+
+
+def _check_topic_row(row: dict) -> None:
+    _check_client_id(str(row.get("client_id") or ""))
+    if not PLAN_ID_RE.match(str(row.get("plan_id") or "")):
+        raise RegistryError(f"not a plan id: {row.get('plan_id')!r}")
+    _check_topic_status(str(row.get("status") or ""))
+    if row.get("publish_host"):
+        _check_host(str(row["publish_host"]))
+    unknown = set(row) - set(_TOPIC_FIELDS)
+    if unknown:
+        raise RegistryError(f"unknown topic fields: {sorted(unknown)}")
 
 
 def _error_detail(resp: requests.Response) -> str:

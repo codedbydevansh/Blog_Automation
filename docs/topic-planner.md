@@ -110,7 +110,7 @@ Every candidate is compared with everything known for the site:
 |--------|------|
 | The live site | every published post found by the crawl |
 | Main sheet | every row's topic (A), generated title (E) and first keyword (M) for this site |
-| Earlier plans | local registry (`logs/topic_plans/<host>.json`) and the site's `Topic_Plans - <host>` worksheet (plus older plans in the shared `Topic_Plans` tab) |
+| Earlier plans | Supabase `topic_plans` for a registry client (its own plans, and every client's plans for the same publishing site), else the local registry (`logs/topic_plans/<host>.json`); plus the site's `Topic_Plans - <host>` worksheet (and older plans in the shared `Topic_Plans` tab) |
 | The same batch | ideas already accepted in this run |
 
 A candidate is a **near-duplicate**, and dropped, when any of these holds (words are compared after removing stop/generic words and light stemming, so "Choosing the Right CRMs" matches "choose CRM"):
@@ -121,7 +121,9 @@ A candidate is a **near-duplicate**, and dropped, when any of these holds (words
 - nearly identical wording (≥ 85% character similarity)
 - the candidate's keyword is the whole subject of an existing title, or the reverse
 
-Narrower follow-ups stay allowed: "Lead scoring guide" and "Lead scoring models for small sales teams explained" are different articles. Plans are recorded locally **before** rows are written, so a topic counts as taken even if the sheet write fails. Skipped ideas and their reasons are printed by the CLI.
+Narrower follow-ups stay allowed: "Lead scoring guide" and "Lead scoring models for small sales teams explained" are different articles. Plans are recorded **before** rows are written, so a topic counts as taken even if the sheet write fails. Skipped ideas and their reasons are printed by the CLI.
+
+For a registry client the database adds a last, exact check: a client can hold each normalised title and each normalised focus keyword once among its live topics (`backlog`, `queued`, `used`). If two planning runs pick the same topic at the same moment, the second insert is refused and that run drops the topic instead of queueing it twice (the decision log says "Topic not queued").
 
 ## 5. SEO plan
 
@@ -148,19 +150,39 @@ The writer may only link to URLs on the list; invented links to the site are rem
 
 For each plan the planner appends a row: **A** title, **B** audience, **C** tone, **D** `NEW`, **M** focus keyword + secondary keywords, **N** website, **T** Topic Plan ID. From there it is an ordinary request (validation, duplicate check, lifecycle, retries, approval).
 
-When a row has a Topic Plan ID, `runner._generate` loads the plan (local registry, else any `Topic_Plans` tab) and:
+When a row has a Topic Plan ID, `runner._generate` loads the plan (Supabase, else the local registry, else any `Topic_Plans` tab) and:
 
 - adds the plan's brief to the outline stage: search intent, angle, pillar, keywords, suggested SEO title/description, outline, the business purpose, brand voice and conversion goal;
 - adds the planned internal links to the allowed link candidates.
 
 If the plan cannot be found the row is still generated from its cells, with a warning.
 
+## Where the planner keeps its state
+
+| Site | Where |
+|------|-------|
+| A client in the registry (Supabase configured) | Supabase: `site_profiles` (profile + the last crawl's post lists, one row per client) and `topic_plans` (every topic: `backlog` idea, `queued` plan, `used` once its blog is COMPLETED, `dropped`). The JSON files are not read or written |
+| Any other site (no Supabase, or a URL researched by hand that is not a client) | `logs/topic_plans/<host>.json` (`TOPIC_PLAN_DIR`) |
+
+A backlog idea keeps its plan ID when it is planned: its row changes from `backlog` to `queued`, and only if it is still `backlog`, so two runs cannot both take it. When the registry sets a client's niche, audience, tone **and** content pillars, a saved profile is reused past `TOPIC_PLANNER_PROFILE_DAYS`: no profile LLM call (`--refresh-profile` still rebuilds it).
+
+Tables: [`admin_panel/supabase/migrations/20261213000000_topic_planner_state.sql`](../admin_panel/supabase/migrations/20261213000000_topic_planner_state.sql). The team can read them; only the pipeline (service-role key, server side) writes. To move existing JSON files into Supabase once:
+
+```bash
+python src/import_topic_plans.py            # dry run: what would be imported
+python src/import_topic_plans.py --apply    # import (safe to run again)
+```
+
+Plan IDs are kept. A plan whose blog is COMPLETED is imported as `used`; one that repeats a topic already in Supabase is kept as `dropped`. Files for hosts that are not clients are reported and left alone. The JSON files are not deleted.
+
 ## Files
 
 | File | Role |
 |------|------|
 | `src/site_crawler.py` | Crawl, robots, sitemaps, WordPress REST, page extraction |
-| `src/topic_planner.py` | Profile, research, de-duplication, SEO/link plan, registry, sheet sink, brief |
+| `src/topic_planner.py` | Profile, research, de-duplication, SEO/link plan, registry (`SupabaseTopicStore`, local `TopicRegistry`), sheet sink, brief |
+| `src/import_topic_plans.py` | One-off import of `logs/topic_plans/*.json` into Supabase |
 | `src/sheets_client.py` | Column T, `Sites` tab, per-site `Topic_Plans - <host>` tabs, `append_main_rows` |
 | `src/runner.py` | `--plan-topics`, `--add-site`, `--list-sites`, per-site auto top-up, brief and logo hand-off |
 | `tests/test_topic_planner.py` | Crawler, near-duplicate rules, two-run no-repeat, dry run, hand-off |
+| `tests/test_topic_store.py` | Supabase store: backlog to plan under the same ID, two runs at once, import, REST layer |

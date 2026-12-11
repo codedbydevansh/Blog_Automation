@@ -604,7 +604,7 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
 
     Never fatal: a failed plan is alerted and the batch carries on with the rows it has.
     """
-    from topic_planner import SheetsTopicSink, TopicRegistry, plan_topics, plans_in_last_day
+    from topic_planner import SheetsTopicSink, plan_topics, plans_in_last_day, topic_store
 
     sites = research_sites() if sites is None else sites
     if not sites:
@@ -618,7 +618,6 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
             logger.info("Topic planner: no active client or site to research, nothing to plan")
         return False
     publish_url = publish_site_url()
-    plan_registry = TopicRegistry()
     target_queue = _env_int("TOPIC_PLANNER_TARGET_QUEUE", 10, 1, 50)
     added = False
     for site in sites:
@@ -629,9 +628,18 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
             notifier.system_alert("Topic planner is misconfigured", problem)
             _site_note(site, f"skipped: {problem}")
             continue
-        # Queued rows carry the publishing site in their Website cell. With one
-        # site every waiting row counts; with several, only the rows planned from it.
-        plan_ids = {p.plan_id for p in plan_registry.plans(host)} if len(sites) > 1 else None
+        # Planner state: Supabase for a registry client, else the local JSON files.
+        try:
+            plan_registry = topic_store(site.client, registry, site.url)
+            # Queued rows carry the publishing site in their Website cell. With one
+            # site every waiting row counts; with several, only the rows planned from it.
+            plan_ids = {p.plan_id for p in plan_registry.plans(host)} if len(sites) > 1 else None
+            done_today = plans_in_last_day(plan_registry, host)
+        except Exception as exc:  # noqa: BLE001 - e.g. the planner tables are not migrated yet
+            logger.error("Topic planner skipped %s: could not read its topic plans: %s", host, exc)
+            notifier.system_alert("Topic planner failed", f"{host}: {type(exc).__name__}: {str(exc)[:500]}")
+            _site_note(site, f"failed: {type(exc).__name__}: {str(exc)[:200]}")
+            continue
         waiting = _waiting_rows(rows, site_host(publish_url), plan_ids)
         # Low/high mark: plan only below min_queue, then fill up to the target, so research
         # runs once every several blogs instead of after each one.
@@ -640,7 +648,7 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
                         host, waiting, site.min_queue)
             continue
         target = max(site.min_queue, site.target_queue or target_queue)
-        budget = site.max_per_day - plans_in_last_day(plan_registry, host)
+        budget = site.max_per_day - done_today
         count = min(target - waiting, budget)
         if count <= 0:
             logger.info("Topic planner skipped %s: %d row(s) waiting, below the low mark of %d, but the daily "
@@ -811,6 +819,9 @@ def _record_blog_status(registry: ClientRegistry | None, plan, record) -> None:
     try:
         registry.upsert_blogs([{"client_id": plan.client_id, "plan_id": plan.plan_id,
                                 "status": getattr(record, "status", ""), "request_id": getattr(record, "request_id", "")}])
+        if getattr(record, "status", "") == Status.COMPLETED.value:
+            # The topic became a blog: still counts as taken, now as used rather than queued.
+            registry.update_topic_plan(plan.plan_id, {"status": "used"}, only_status="queued")
     except RegistryError as exc:
         logger.warning("Could not update blog %s in the client registry: %s", plan.blog_id or plan.plan_id, exc)
 
@@ -843,7 +854,7 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 
 def _cli_plan_topics(url: str, count: int, dry_run: bool, refresh_profile: bool, then_run: bool) -> int:
     """Plan for `url`, else for every enabled site of the Sites tab (else RESEARCH_SITE_URL)."""
-    from topic_planner import SheetsTopicSink, TopicSink, plan_topics
+    from topic_planner import SheetsTopicSink, TopicSink, plan_topics, topic_store
 
     _setup_file_logging()
     registry: ClientRegistry | None = None
@@ -886,6 +897,7 @@ def _cli_plan_topics(url: str, count: int, dry_run: bool, refresh_profile: bool,
                 result = plan_topics(
                     site.url, count,
                     sink=TopicSink() if dry_run else SheetsTopicSink(),
+                    registry=topic_store(site.client, registry, site.url),
                     dry_run=dry_run, refresh_profile=refresh_profile, publish_url=publish_url,
                     client=site.client,
                 )

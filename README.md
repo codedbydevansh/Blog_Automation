@@ -179,7 +179,7 @@ Blog_Automation/
 │   ├── requests/               # per-request checkpoints (req_*.json) + assets/ — keep for safe retries
 │   ├── executions.jsonl        # one record per execution, with tracebacks
 │   ├── agent.log               # rotating application log
-│   ├── topic_plans/            # planner registry: site profiles, plans, idea backlog per host
+│   ├── topic_plans/            # planner state for sites that are not registry clients (clients: Supabase)
 │   ├── site_runs/<host>/       # decision log of every planning run (.md + .jsonl)
 │   ├── brand/                  # cached site logos (refreshed daily)
 │   ├── design_history.json     # recent posts' themes, so consecutive posts look different
@@ -214,6 +214,7 @@ Blog_Automation/
     ├── llm_client.py           # provider routing, streaming, usage + cost tracking
     ├── topic_planner.py        # site profile, topic research, de-duplication, SEO + link plans
     ├── scheduler.py            # publishing schedules: due slots, claims, missed slots
+    ├── import_topic_plans.py   # one-off: logs/topic_plans/*.json -> Supabase topic_plans
     ├── site_crawler.py         # robots.txt, sitemaps, WordPress REST, key pages, posts
     ├── run_trace.py            # decision log of each planning run (logs/site_runs/)
     ├── safe_http.py            # SSRF-safe HTTP GET (no DNS-rebinding window)
@@ -461,7 +462,7 @@ How the providers behave:
 | `SCHEDULER_TICK_MINUTES` | `5` | How often `--mode scheduler` runs a batch |
 | `SCHEDULER_GRACE_HOURS` | `6` | A schedule slot found this late is still filled; later, it is recorded as missed (no catch-up burst) |
 | `SCHEDULER_PLAN_DAYS` | `21` | A scheduled client's topic queue is filled up to its slots in this many days |
-| `TOPIC_PLAN_DIR` | `logs/topic_plans` | Local registry of site profiles and plans (also mirrored to `Topic_Plans`) |
+| `TOPIC_PLAN_DIR` | `logs/topic_plans` | Local registry of site profiles and plans, for sites that are not registry clients (clients use Supabase `site_profiles` / `topic_plans`; see [docs/topic-planner.md](docs/topic-planner.md#where-the-planner-keeps-its-state)) |
 | `GOOGLE_TOPIC_PLAN_WORKSHEET_NAME` | `Topic_Plans` | |
 | `CRAWL_MAX_PAGES` | `12` | Pages fetched per crawl (3-60) |
 | `SITE_RUN_LOG_DIR` | `logs/site_runs` | Decision logs of website research runs, one pair of files per run |

@@ -159,6 +159,34 @@ await expectRows('member reads slots', 'authenticated', MEMBER, `select * from p
 await expectRows('outsider reads no slots', 'authenticated', OUTSIDER, `select * from public.schedule_slots`, 0);
 await expectError('trigger function not callable', 'authenticated', MEMBER, `select public.client_schedules_before_write()`, /permission denied|trigger functions can only be called as triggers/);
 
+console.log('topic planner state');
+const TP = (id, status, title, kw, client = 'CL-0001') =>
+  `insert into public.topic_plans (plan_id, client_id, status, title, focus_keyword) values ('${id}', '${client}', '${status}', '${title}', '${kw}')`;
+await expectError('anon cannot read topic plans', 'anon', '', `select * from public.topic_plans`, /permission denied/);
+await expectError('anon cannot read site profiles', 'anon', '', `select * from public.site_profiles`, /permission denied/);
+await expectError('member cannot write topic plans', 'authenticated', MEMBER, TP('tp_1111111111', 'queued', 'x', 'y'), /permission denied/);
+await expectError('member cannot write site profiles', 'authenticated', MEMBER, `insert into public.site_profiles (client_id) values ('CL-0001')`, /permission denied/);
+const other = (await db.query(`insert into public.clients (name, website_url) values ('Other', 'other-client.example') returning client_id`)).rows[0].client_id;
+await expectAffected('pipeline saves a site profile', 'service_role', '', `insert into public.site_profiles (client_id, profile, profile_version) values ('CL-0001', '{"niche":"law"}', 2)`, 1);
+await expectAffected('pipeline queues a topic', 'service_role', '', TP('tp_1111111111', 'queued', 'How to Choose a CRM?', 'choose a crm'), 1);
+await expectError('the same title again is refused (case and punctuation ignored)', 'service_role', '', TP('tp_2222222222', 'backlog', 'how to choose a CRM', 'other keyword'), /duplicate key|unique/);
+await expectError('the same focus keyword again is refused', 'service_role', '', TP('tp_2222222222', 'queued', 'A different title', 'Choose a CRM'), /duplicate key|unique/);
+await expectAffected('another client may use the same topic', 'service_role', '', TP('tp_3333333333', 'queued', 'How to Choose a CRM?', 'choose a crm', other), 1);
+await expectAffected('a dropped repeat keeps its plan ID', 'service_role', '', TP('tp_4444444444', 'dropped', 'How to choose a CRM', 'choose a crm'), 1);
+await expectAffected('a backlog idea', 'service_role', '', TP('tp_5555555555', 'backlog', 'Lead scoring basics', 'lead scoring'), 1);
+await expectAffected('the backlog idea becomes a plan under its own ID', 'service_role', '', `update public.topic_plans set status = 'queued' where plan_id = 'tp_5555555555' and status = 'backlog'`, 1);
+await expectAffected('... only once: a second run finds it taken', 'service_role', '', `update public.topic_plans set status = 'queued' where plan_id = 'tp_5555555555' and status = 'backlog'`, 0);
+await expectError('reviving a dropped repeat is refused', 'service_role', '', `update public.topic_plans set status = 'queued' where plan_id = 'tp_4444444444'`, /duplicate key|unique/);
+await expectError('bad plan ID refused', 'service_role', '', TP('tp_XYZ', 'queued', 't', 'k'), /check constraint|violates/);
+await expectError('blog_id must be client + plan', 'service_role', '', `update public.topic_plans set blog_id = 'CL-0002-tp_1111111111' where plan_id = 'tp_1111111111'`, /check constraint|violates/);
+await expectError('an unknown client is refused', 'service_role', '', TP('tp_6666666666', 'queued', 't', 'k', 'CL-9999'), /foreign key/);
+await expectRows('member reads topic plans', 'authenticated', MEMBER, `select * from public.topic_plans`, 4);
+await expectRows('member reads site profiles', 'authenticated', MEMBER, `select * from public.site_profiles`, 1);
+await expectRows('outsider reads no topic plans', 'authenticated', OUTSIDER, `select * from public.topic_plans`, 0);
+const keys = (await db.query(`select title_key, keyword_key from public.topic_plans where plan_id = 'tp_1111111111'`)).rows[0];
+keys && keys.title_key === 'how to choose a crm' && keys.keyword_key === 'choose a crm' ? ok('titles and keywords are normalised') : bad('keys', JSON.stringify(keys));
+await expectError('touch trigger not callable', 'authenticated', MEMBER, `select public.planner_state_touch()`, /permission denied|trigger functions can only be called as triggers/);
+
 console.log('team management');
 await expectError('the last admin cannot be demoted', 'authenticated', ADMIN, `select public.set_team_member_role('${ADMIN}', 'member')`, /at least one admin/);
 await expectError('the last admin cannot be removed', 'authenticated', ADMIN, `select public.remove_team_member('${ADMIN}')`, /at least one admin/);

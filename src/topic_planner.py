@@ -362,6 +362,14 @@ def default_plan_dir() -> Path:
 
 
 class TopicRegistry:
+    """Planner state in local JSON files (logs/topic_plans/<host>.json).
+
+    Used only for a site that is not a client in the registry (no Supabase, or a URL
+    researched by hand). Registry clients use SupabaseTopicStore: see topic_store().
+    """
+
+    label = "the local topic registry"
+
     def __init__(self, root: Path | str | None = None):
         self.root = Path(root) if root else default_plan_dir()
 
@@ -398,9 +406,19 @@ class TopicRegistry:
                 out.append(TopicPlan.from_dict(p))   # a damaged entry is skipped, never fatal
         return out
 
-    def add_plans(self, host: str, plans: list[TopicPlan]) -> None:
+    def add_plans(self, host: str, plans: list[TopicPlan]) -> list[TopicPlan]:
+        """Store the plans; returns the ones stored (here: all of them)."""
         data = self.load(host)
         data.setdefault("plans", []).extend(p.to_dict() for p in plans)
+        self.save(host, data)
+        return list(plans)
+
+    def set_sheet_rows(self, host: str, plans: list[TopicPlan]) -> None:
+        data = self.load(host)
+        by_id = {p.plan_id: p for p in plans}
+        for d in data.get("plans") or []:
+            if isinstance(d, dict) and d.get("plan_id") in by_id:
+                d["sheet_row"] = by_id[d["plan_id"]].sheet_row
         self.save(host, data)
 
     def find(self, plan_id: str) -> TopicPlan | None:
@@ -442,6 +460,153 @@ class TopicRegistry:
         data["profile_updated_at"] = _now_iso()
         data["profile_version"] = PROFILE_VERSION
         self.save(host, data)
+
+
+class SupabaseTopicStore:
+    """Planner state of one registry client in Supabase (TK-1531 Part B).
+
+    Tables (admin_panel/supabase/migrations/20261213000000_topic_planner_state.sql):
+      site_profiles  one row per client: the site profile and the last crawl's post lists
+      topic_plans    every topic, by status: backlog (saved idea), queued, used, dropped
+
+    Same methods as TopicRegistry. The database refuses a second live topic with the same
+    normalised title or focus keyword for a client, so when two planning runs pick the same
+    topic at once only one stores it (add_plans returns the plans this run really stored).
+    """
+
+    label = "Supabase (topic_plans)"
+
+    def __init__(self, registry: Any, client_id: str, site_url: str):
+        self.registry = registry
+        self.client_id = client_id
+        self.host = host_key(normalize_site_url(site_url))
+
+    # -- reading -------------------------------------------------------------
+    def load(self, host: str) -> dict:
+        row = self.registry.get_site_profile(self.client_id) or {}
+        cache = row.get("crawl_cache")
+        return {
+            "host": self.host,
+            "profile": row.get("profile"),
+            "profile_updated_at": str(row.get("profile_updated_at") or ""),
+            "profile_version": row.get("profile_version") or 1,
+            "crawl_cache": cache if isinstance(cache, dict) else None,
+        }
+
+    def plans(self, host: str) -> list[TopicPlan]:
+        """Queued and used plans: this client's (its own research host), or every client's
+        plans published to `host` (the publishing site, when it is another site)."""
+        if host == self.host:
+            rows = self.registry.list_topic_plans(client_id=self.client_id, statuses=("queued", "used"))
+        else:
+            rows = self.registry.list_topic_plans(publish_host=host, statuses=("queued", "used"))
+        return [p for p in (_plan_from_row(r) for r in rows) if p is not None]
+
+    def find(self, plan_id: str) -> TopicPlan | None:
+        row = self.registry.get_topic_plan(plan_id)
+        return _plan_from_row(row) if row and row.get("status") != "backlog" else None
+
+    def backlog(self, host: str) -> list[dict]:
+        out = []
+        for r in self.registry.list_topic_plans(client_id=self.client_id, statuses=("backlog",)):
+            entry = r.get("plan")
+            if isinstance(entry, dict) and isinstance(entry.get("idea"), dict):
+                out.append({**entry, "plan_id": r.get("plan_id")})
+        return out
+
+    # -- writing -------------------------------------------------------------
+    def save_profile(self, host: str, profile: SiteProfile) -> None:
+        self.registry.save_site_profile(self.client_id, {
+            "profile": profile.model_dump(), "profile_version": PROFILE_VERSION, "profile_updated_at": _now_iso()})
+
+    def save_crawl(self, host: str, publish_host: str, research: SiteSnapshot, publish: SiteSnapshot | None) -> None:
+        at = _now_iso()
+        self.registry.save_site_profile(self.client_id, {
+            "crawl_saved_at": at,
+            "crawl_cache": {"saved_at": at, "publish_host": publish_host,
+                            "research": _snapshot_to_cache(research),
+                            "publish": _snapshot_to_cache(publish) if publish is not None else None}})
+
+    def _row(self, plan: TopicPlan, status: str) -> dict:
+        return {"plan_id": plan.plan_id, "client_id": self.client_id, "title": plan.title[:300],
+                "focus_keyword": plan.focus_keyword[:120], "status": status,
+                "publish_host": host_key(plan.website) if "://" in plan.website else "",
+                "plan": plan.to_dict(), "blog_id": plan.blog_id if plan.blog_id.startswith(self.client_id + "-") else ""}
+
+    def add_plans(self, host: str, plans: list[TopicPlan]) -> list[TopicPlan]:
+        """Store each plan as queued. A plan taken from the backlog keeps its plan_id: its
+        backlog row becomes queued, unless another run took it first. Returns the plans stored."""
+        stored = []
+        for plan in plans:
+            row = self._row(plan, "queued")
+            if self.registry.insert_topic_plan(row):
+                stored.append(plan)
+                continue
+            fields = {k: v for k, v in row.items() if k not in ("plan_id", "client_id")}
+            if self.registry.update_topic_plan(plan.plan_id, fields, only_status="backlog"):
+                stored.append(plan)
+                continue
+            # A retried insert that did reach the database looks like a repeat: check it is ours.
+            mine = self.registry.get_topic_plan(plan.plan_id)
+            if (mine and mine.get("client_id") == self.client_id and mine.get("status") == "queued"
+                    and isinstance(mine.get("plan"), dict) and mine["plan"].get("created_at") == plan.created_at):
+                stored.append(plan)
+        return stored
+
+    def set_sheet_rows(self, host: str, plans: list[TopicPlan]) -> None:
+        for plan in plans:
+            if plan.sheet_row is not None:
+                self.registry.update_topic_plan(plan.plan_id, {"sheet_row": plan.sheet_row, "plan": plan.to_dict()})
+
+    def save_backlog(self, host: str, entries: list[dict]) -> None:
+        """Make the client's backlog exactly `entries`: new ideas are added (a repeat of a live
+        topic is left out), ideas no longer in it are dropped. Run after add_plans, so the ideas
+        that became plans have already left the backlog."""
+        current = {str(e.get("plan_id")) for e in self.backlog(host)}
+        keep = set()
+        for entry in entries[-BACKLOG_MAX:]:
+            pid = str(entry.get("plan_id") or "")
+            if pid in current:
+                keep.add(pid)
+                continue
+            if not is_plan_id(pid):
+                pid = new_plan_id()
+            idea = entry.get("idea") or {}
+            body = {k: v for k, v in entry.items() if k != "plan_id"}
+            publish = str(entry.get("publish_host") or "")
+            self.registry.insert_topic_plan({
+                "plan_id": pid, "client_id": self.client_id, "status": "backlog",
+                "title": _clean(idea.get("title"), 300, ellipsis=False),
+                "focus_keyword": _clean(idea.get("focus_keyword"), 120, ellipsis=False).lower(),
+                "publish_host": publish if re.fullmatch(r"[a-z0-9.-]{1,253}", publish) else "",
+                "plan": body})
+        self.registry.drop_topic_plans(current - keep)
+
+
+def _plan_from_row(row: dict) -> TopicPlan | None:
+    data = row.get("plan") if isinstance(row, dict) else None
+    if not isinstance(data, dict) or not is_plan_id(str(row.get("plan_id") or "")):
+        return None
+    try:
+        plan = TopicPlan.from_dict({**data, "plan_id": row["plan_id"]})
+    except (TypeError, ValueError):
+        return None
+    if isinstance(row.get("sheet_row"), int):
+        plan.sheet_row = row["sheet_row"]
+    return plan
+
+
+def topic_store(client: Any = None, registry: Any = None, site_url: str = "") -> TopicRegistry | SupabaseTopicStore:
+    """Where a site's planner state lives: Supabase for a registry client, else the local JSON files."""
+    import client_registry
+
+    if client is None or not getattr(client, "client_id", ""):
+        return TopicRegistry()
+    if registry is None:
+        if not client_registry.configured():
+            return TopicRegistry()
+        registry = client_registry.ClientRegistry()
+    return SupabaseTopicStore(registry, client.client_id, site_url or client.website_url)
 
 
 def _now_iso() -> str:
@@ -949,6 +1114,14 @@ def apply_client_settings(profile: SiteProfile, client: Any) -> tuple[SiteProfil
     return (profile.model_copy(update=updates) if updates else profile), sources
 
 
+def _client_sets_profile(client: Any) -> bool:
+    """True when the registry fills every profile field it can override (TK-1522)."""
+    if client is None:
+        return False
+    return all(str(getattr(client, a, "") or "").strip() for a in ("niche", "target_audience", "tone_of_voice")) \
+        and any(str(p).strip() for p in getattr(client, "content_pillars", ()) or ())
+
+
 def _profile_is_fresh(data: dict) -> bool:
     if not data.get("profile") or not data.get("profile_updated_at"):
         return False
@@ -1018,7 +1191,7 @@ def _backlog_cover(saved: list[dict], publish_host: str, profile: SiteProfile, i
     return n
 
 
-def _known_index(snap: SiteSnapshot, publish_snap: SiteSnapshot, separate: bool, registry: TopicRegistry,
+def _known_index(snap: SiteSnapshot, publish_snap: SiteSnapshot, separate: bool, registry: TopicRegistry | SupabaseTopicStore,
                  hosts: Iterable[str], sink: TopicSink) -> TopicIndex:
     """Everything already covered on either site: posts, earlier plans and our sheet rows."""
     index = TopicIndex()
@@ -1079,7 +1252,7 @@ def _posts_are_fresh(saved_at: datetime) -> bool:
     return datetime.now(timezone.utc) - saved_at < timedelta(hours=hours)
 
 
-def plans_in_last_day(registry: TopicRegistry, host: str) -> int:
+def plans_in_last_day(registry: TopicRegistry | SupabaseTopicStore, host: str) -> int:
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
     n = 0
     for p in registry.plans(host):
@@ -1163,7 +1336,7 @@ def _plan_topics(
     *,
     ask: Ask | None = None,
     sink: TopicSink | None = None,
-    registry: TopicRegistry | None = None,
+    registry: TopicRegistry | SupabaseTopicStore | None = None,
     crawl: Callable[..., SiteSnapshot] | None = None,
     dry_run: bool = False,
     refresh_profile: bool = False,
@@ -1187,12 +1360,21 @@ def _plan_topics(
     publish_host = host_key(publish_base)
     separate = publish_host != host
     ask = ask or default_ask()
-    registry = registry or TopicRegistry()
+    registry = registry or topic_store(client, site_url=url)
     sink = sink or TopicSink()
     crawl = crawl or crawl_site
 
     reg = registry.load(host)
     fresh = _profile_is_fresh(reg) and not refresh_profile
+    # The registry already sets niche, audience, tone and pillars for this client: an older saved
+    # profile is good enough for the rest (business, offerings, next step), so no profile LLM call.
+    covered_by_client = (not fresh and not refresh_profile and _client_sets_profile(client)
+                         and bool(reg.get("profile")) and reg.get("profile_version", 1) >= PROFILE_VERSION)
+    if covered_by_client:
+        fresh = True
+        _trace("step", "Saved site profile reused past its age: the client registry sets niche, audience, tone "
+                       "and content pillars", {"profile saved at": reg.get("profile_updated_at"),
+                                               "to rebuild it": "run with --refresh-profile"})
     timings: dict[str, float] = {}
 
     # No crawl when the saved data is enough (TK-1531):
@@ -1382,7 +1564,7 @@ def _plan_topics(
         _trace("skip", f"Idea dropped: {title or '(empty)'}", problem["detail"])
         return None
 
-    def accept(idea: TopicIdea, title: str, focus: str, relevance: str, source: str) -> None:
+    def accept(idea: TopicIdea, title: str, focus: str, relevance: str, source: str, plan_id: str = "") -> None:
         secondary: list[str] = []
         for raw_kw in idea.secondary_keywords:
             kw = _clean(raw_kw, 80, ellipsis=False).lower()
@@ -1392,7 +1574,8 @@ def _plan_topics(
         links, inbound, business_links = plan_links(
             idea, title, focus, secondary, targets, prompt_targets, publish_host if separate else ""
         )
-        plan_id = new_plan_id()
+        # A backlog idea keeps the plan ID it was saved under: in Supabase its backlog row becomes the plan.
+        plan_id = plan_id if is_plan_id(plan_id) else new_plan_id()
         client_id = getattr(client, "client_id", "") if client is not None else ""
         plan = TopicPlan(
             plan_id=plan_id,
@@ -1469,7 +1652,8 @@ def _plan_topics(
             ok = check(idea)   # re-checked: a topic may have been published or planned since
             if ok is None:
                 continue        # dropped from the backlog; check() logged why
-            accept(idea, *ok, source=f"taken from backlog (saved {entry.get('saved_at')})")
+            accept(idea, *ok, source=f"taken from backlog (saved {entry.get('saved_at')})",
+                   plan_id=str(entry.get("plan_id") or ""))
             usable += 1
         _trace("step", f"Backlog: {len(saved_backlog)} saved idea(s); {usable} used", {
             "kept for later": [_clean(e["idea"].get("title"), 120) for e in backlog_kept]})
@@ -1494,7 +1678,7 @@ def _plan_topics(
             title, focus, _ = ok
             index.add(KnownTopic(title, focus, "backlog", "backlog"))   # no repeat of it later in this run
             urls = [prompt_targets[i - 1]["url"] for i in idea.internal_link_ids if 1 <= i <= len(prompt_targets)]
-            backlog_kept.append({"idea": idea.model_dump(), "link_urls": urls,
+            backlog_kept.append({"plan_id": new_plan_id(), "idea": idea.model_dump(), "link_urls": urls,
                                  "publish_host": publish_host, "saved_at": _now_iso()})
             _trace("skip", f"Saved to backlog: {title}", {
                 "reason": f"the {count} topic(s) asked for were already chosen; it passed every check, so the "
@@ -1517,7 +1701,24 @@ def _plan_topics(
         logger.warning("Planned %d of %d topic(s) for %s; the rest repeated existing content", len(accepted), count, host)
     if dry_run:
         _trace("step", "Dry run: nothing was written to the sheet or the topic registry (the backlog is unchanged)")
-    elif backlog_kept or saved_backlog:
+    elif accepted:
+        # Plans first: an idea taken from the backlog leaves it by becoming a plan, and the
+        # database may refuse a topic another run stored a moment ago.
+        writes_started = time.monotonic()
+        stored = registry.add_plans(host, accepted)
+        stored_ids = {p.plan_id for p in stored}
+        for p in accepted:
+            if p.plan_id not in stored_ids:
+                _trace("skip", f"Topic not queued: {p.title}", {
+                    "reason": "another planning run stored the same title or focus keyword for this client a "
+                              "moment ago; the database allows each topic once"}, level="warning")
+                logger.warning("Topic %r was stored by another planning run; not queued twice", p.title)
+        accepted[:] = stored
+        _trace("step", f"Saved {len(accepted)} plan(s) to {registry.label}",
+               {"folder": os.environ.get("TOPIC_PLAN_DIR", "").strip() or "logs/topic_plans"}
+               if isinstance(registry, TopicRegistry) else {"client": getattr(registry, "client_id", "")})
+        timings["saving (registry and sheet)"] = time.monotonic() - writes_started
+    if not dry_run and (backlog_kept or saved_backlog):
         registry.save_backlog(host, backlog_kept)
         _trace("step", f"Backlog for {host}: {min(len(backlog_kept), BACKLOG_MAX)} idea(s) kept for the next run")
 
@@ -1530,10 +1731,8 @@ def _plan_topics(
         return result
     writes_started = time.monotonic()
 
-    # Registry first: if the sheet write fails, the topics still count as taken
-    # and are never proposed again.
-    registry.add_plans(host, accepted)
-    _trace("step", f"Saved {len(accepted)} plan(s) to the local topic registry", {"folder": os.environ.get("TOPIC_PLAN_DIR", "").strip() or "logs/topic_plans"})
+    # The registry was written first (above): if the sheet write fails, the topics
+    # still count as taken and are never proposed again.
     rows = sink.queue_rows(accepted)
     for p, row in zip(accepted, rows, strict=False):  # a partial sheet write returns fewer rows
         p.sheet_row = row
@@ -1541,17 +1740,15 @@ def _plan_topics(
     _trace("step", f"Queued {len(rows)} of {len(accepted)} topic(s) in the sheet", {"rows": rows},
            level="info" if len(rows) == len(accepted) else "warning")
     if rows:
-        data = registry.load(host)
-        by_id = {p.plan_id: p for p in accepted}
-        for d in data.get("plans") or []:
-            if d.get("plan_id") in by_id:
-                d["sheet_row"] = by_id[d["plan_id"]].sheet_row
-        registry.save(host, data)
+        try:
+            registry.set_sheet_rows(host, [p for p in accepted if p.sheet_row is not None])
+        except Exception as exc:  # noqa: BLE001 - the row number is for reference only
+            logger.warning("Could not save the sheet rows of the new plans: %s", exc)
     try:
         sink.record_plans(accepted)
     except Exception as exc:  # noqa: BLE001 - the local registry already holds them
         logger.warning("Could not mirror topic plans to the Topic_Plans sheet: %s", exc)
-    timings["saving (registry and sheet)"] = time.monotonic() - writes_started
+    timings["saving (registry and sheet)"] = timings.get("saving (registry and sheet)", 0.0) + time.monotonic() - writes_started
     return result
 
 
@@ -1625,9 +1822,22 @@ def merge_links(*groups: list[dict], limit: int = 8) -> list[dict]:
 
 
 def load_plan(plan_id: str, registry: TopicRegistry | None = None) -> TopicPlan | None:
-    """A plan by id: local registry first, then the Topic_Plans worksheet (survives a lost logs/ folder)."""
+    """A plan by id: Supabase (when the client registry is configured), then the local
+    registry, then the Topic_Plans worksheet (survives a lost logs/ folder)."""
     if not is_plan_id(plan_id):
         return None
+    if registry is None:
+        import client_registry
+
+        if client_registry.configured():
+            try:
+                row = client_registry.ClientRegistry().get_topic_plan(plan_id)
+            except client_registry.RegistryError as exc:
+                logger.warning("Could not look up topic plan %s in Supabase: %s", plan_id, exc)
+                row = None
+            plan = _plan_from_row(row) if row and row.get("status") != "backlog" else None
+            if plan is not None:
+                return plan
     plan = (registry or TopicRegistry()).find(plan_id)
     if plan is not None:
         return plan
