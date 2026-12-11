@@ -26,7 +26,7 @@ import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import UTC
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -181,7 +181,8 @@ class ClientRegistry:
         return h
 
     def _request(self, method: str, path: str, *, params: dict | None = None, json: Any = None,
-                 headers: dict | None = None, stream: bool = False) -> requests.Response:
+                 headers: dict | None = None, stream: bool = False, allow: tuple[int, ...] = ()) -> requests.Response:
+        """allow: error statuses handed back to the caller instead of raised (e.g. 404, 409)."""
         url = f"{self.url}{path}"
         last: Exception | None = None
         for attempt in range(1, self._attempts + 1):
@@ -191,7 +192,7 @@ class ClientRegistry:
             except requests.RequestException as exc:
                 last = exc
             else:
-                if resp.status_code < 400:
+                if resp.status_code < 400 or resp.status_code in allow:
                     return resp
                 detail = _error_detail(resp)
                 if resp.status_code in (401, 403):
@@ -281,6 +282,71 @@ class ClientRegistry:
                       headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
         return len(rows)
 
+    # -- publishing schedules (TK-1523, see scheduler.py) ------------------------------
+    def list_schedules(self) -> list[dict] | None:
+        """Every client's schedule row, or None when the table does not exist yet (not migrated)."""
+        resp = self._request("GET", "/rest/v1/client_schedules", params={"select": "*"}, allow=(404,))
+        if resp.status_code == 404:
+            return None
+        rows = _json_list(resp, "/client_schedules")
+        return [r for r in rows if isinstance(r, dict) and CLIENT_ID_RE.match(str(r.get("client_id") or ""))]
+
+    def list_slots(self, client_ids: Iterable[str], since: datetime) -> list[dict]:
+        ids = sorted(set(client_ids))
+        for cid in ids:
+            _check_client_id(cid)
+        if not ids:
+            return []
+        resp = self._request("GET", "/rest/v1/schedule_slots", params={
+            "select": "client_id,slot_at,status,plan_id", "client_id": f"in.({','.join(ids)})",
+            "slot_at": f"gte.{_utc_iso(since)}", "order": "slot_at.asc"})
+        return [r for r in _json_list(resp, "/schedule_slots") if isinstance(r, dict)]
+
+    def _insert_slot(self, row: dict) -> bool:
+        """True when this call created the slot; False when it already existed (another run has it)."""
+        resp = self._request("POST", "/rest/v1/schedule_slots", params={"on_conflict": "client_id,slot_at"}, json=row,
+                             headers={"Prefer": "resolution=ignore-duplicates,return=representation"}, allow=(409,))
+        if resp.status_code == 409:   # the plan already fills another slot (unique plan_id)
+            return False
+        return bool(_json_list(resp, "/schedule_slots"))
+
+    def claim_slot(self, client_id: str, slot_at: str, *, plan_id: str, blog_id: str = "", worker: str = "") -> bool:
+        _check_client_id(client_id)
+        if not PLAN_ID_RE.match(plan_id or ""):
+            raise RegistryError(f"not a plan id: {plan_id!r}")
+        return self._insert_slot({"client_id": client_id, "slot_at": slot_at, "status": "claimed", "plan_id": plan_id,
+                                  "blog_id": blog_id[:80], "claimed_by": worker[:80]})
+
+    def record_slot(self, client_id: str, slot_at: str, status: str, *, note: str = "", worker: str = "") -> bool:
+        """A slot nothing is generated for (missed, skipped)."""
+        _check_client_id(client_id)
+        if status not in ("missed", "skipped"):
+            raise RegistryError(f"not a slot status for record_slot: {status!r}")
+        return self._insert_slot({"client_id": client_id, "slot_at": slot_at, "status": status,
+                                  "note": note[:500], "claimed_by": worker[:80]})
+
+    def finish_slot(self, client_id: str, plan_id: str, status: str, *, request_id: str = "", blog_id: str = "") -> None:
+        """The claimed slot of this topic is filled or failed."""
+        _check_client_id(client_id)
+        if not PLAN_ID_RE.match(plan_id or ""):
+            raise RegistryError(f"not a plan id: {plan_id!r}")
+        if status not in ("filled", "failed"):
+            raise RegistryError(f"not a final slot status: {status!r}")
+        body = {"status": status, "updated_at": _utc_iso(datetime.now(UTC))}
+        if request_id:
+            body["request_id"] = request_id[:40]
+        if blog_id:
+            body["blog_id"] = blog_id[:80]
+        self._request("PATCH", "/rest/v1/schedule_slots",
+                      params={"client_id": f"eq.{client_id}", "plan_id": f"eq.{plan_id}", "status": "eq.claimed"},
+                      json=body, headers={"Prefer": "return=minimal"})
+
+    def update_schedule_state(self, client_id: str, *, next_slot_at: str | None, last_checked_at: str) -> None:
+        _check_client_id(client_id)
+        self._request("PATCH", "/rest/v1/client_schedules", params={"client_id": f"eq.{client_id}"},
+                      json={"next_slot_at": next_slot_at, "last_checked_at": last_checked_at},
+                      headers={"Prefer": "return=minimal"})
+
     # -- logos ------------------------------------------------------------------
     def download_logo(self, logo_path: str) -> bytes:
         """An uploaded logo from the private client-logos bucket (size-capped)."""
@@ -293,6 +359,20 @@ class ClientRegistry:
             if len(data) > _MAX_LOGO_BYTES:
                 raise RegistryError("logo file is larger than 5 MB")
         return bytes(data)
+
+
+def _utc_iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _json_list(resp: requests.Response, what: str) -> list:
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RegistryError(f"Supabase returned something that is not JSON for {what}") from exc
+    if not isinstance(data, list):
+        raise RegistryError(f"Supabase returned an unexpected reply for {what}")
+    return data
 
 
 def _check_client_id(client_id: str) -> None:

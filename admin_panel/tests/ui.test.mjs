@@ -23,6 +23,8 @@ const db = {
   ],
   blogs: [{ blog_id: 'CL-0001-tp_0123456789', client_id: 'CL-0001', title: 'GST guide', status: 'QUEUED', legacy_sheet_row: 32, published_url: '', created_at: '2026-12-10T10:00:00Z' }],
   team_members: [{ user_id: 'u1', email: 'me@team.test', role, created_at: '2026-12-01T00:00:00Z' }],
+  client_schedules: [{ client_id: 'CL-0001', enabled: true, period: 'week', blogs_per_period: 2, days: [2, 4], time_of_day: '10:00:00', timezone: 'Asia/Kolkata', start_date: null, next_slot_at: '2026-12-15T04:30:00Z' }],
+  schedule_slots: [{ client_id: 'CL-0001', slot_at: '2026-12-10T04:30:00Z', status: 'missed', blog_id: '', note: 'not filled within 6.0 h' }],
 };
 const log = [];
 let session = null;
@@ -35,6 +37,7 @@ function builder(table) {
     single() { q.single = true; return api; }, maybeSingle() { q.single = 'maybe'; return api; },
     insert(p) { q.op = 'insert'; q.payload = p; return api; },
     update(p) { q.op = 'update'; q.payload = p; return api; },
+    upsert(p) { q.op = 'upsert'; q.payload = p; return api; },
     delete() { q.op = 'delete'; return api; },
     then(res, rej) { return Promise.resolve(run(q)).then(res, rej); },
   };
@@ -49,6 +52,11 @@ function run(q) {
     db.clients.push(row); rows = [row];
   } else if (q.op === 'update') { rows.forEach((r) => Object.assign(r, q.payload)); }
   else if (q.op === 'delete') { db[q.table] = db[q.table].filter((r) => !rows.includes(r)); }
+  else if (q.op === 'upsert') {
+    const hit = db[q.table].find((r) => r.client_id === q.payload.client_id);
+    if (hit) Object.assign(hit, q.payload); else db[q.table].push({ ...q.payload });
+    rows = [];
+  }
   if (q.single) return { data: rows[0] ?? null, error: rows[0] || q.single === 'maybe' ? null : { message: 'not found' } };
   return { data: rows, error: null };
 }
@@ -113,6 +121,8 @@ if (role === 'none') {
   check('notes rendered as text, not HTML', !document.querySelector('#app img[src="x"]') && /<img src=x onerror/.test(text()));
   check('uploaded logo shown via signed URL', Boolean(document.querySelector('.logo-box img[src^="https://proj.supabase.co/sign/"]')));
   check('legacy sheet row shown for reference', /32/.test($('tbody').textContent));
+  check('schedule and recent slots on the detail page', /2 a week on Tue, Thu at 10:00 Asia\/Kolkata/.test(text())
+    && /Next slot/.test(text()) && /Missed/.test(text()) && /not filled within/.test(text()));
   check('delete only for admins', Boolean([...document.querySelectorAll('button')].find((b) => b.textContent === 'Delete')) === (role === 'admin'));
   [...document.querySelectorAll('button')].find((b) => b.textContent === 'Pause client').click();
   await tick(); await tick();
@@ -159,6 +169,36 @@ if (role === 'none') {
   $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
   await tick(); await tick(); await tick();
   check('edit saved', db.clients[1].niche === 'Workplace compliance' && db.clients[1].min_queue === null && db.clients[1].client_id === 'CL-0002');
+  check('unscheduled client: nothing saved for the schedule', !db.client_schedules.find((x) => x.client_id === 'CL-0002'));
+
+  await nav('#/clients/CL-0002/edit');
+  check('schedule fields hidden until switched on', $('#sched_count').closest('.hidden') !== null);
+  $('#sched_enabled').checked = true; $('#sched_enabled').dispatchEvent(new window.Event('change'));
+  check('schedule fields shown when switched on', $('#sched_count').closest('.hidden') === null);
+  $('#sched_count').value = '2';
+  [...document.querySelectorAll('input[name=sched_day]')].find((b) => b.value === '1').checked = true;
+  $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick();
+  check('weekly days must match the count', /Pick 2 days/.test(text()) && !db.client_schedules.find((x) => x.client_id === 'CL-0002'));
+  [...document.querySelectorAll('input[name=sched_day]')].find((b) => b.value === '5').checked = true;
+  $('#sched_tz').value = 'Mars/Base';
+  $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick();
+  check('unknown time zone refused', /Unknown time zone/.test(text()));
+  $('#sched_tz').value = 'Europe/London';
+  $('#sched_time').value = '18:30';
+  $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick(); await tick();
+  const saved = db.client_schedules.find((x) => x.client_id === 'CL-0002');
+  check('schedule saved', saved && saved.enabled === true && saved.period === 'week' && saved.blogs_per_period === 2
+    && JSON.stringify(saved.days) === '[1,5]' && saved.time_of_day === '18:30' && saved.timezone === 'Europe/London');
+
+  await nav('#/clients/CL-0002/edit');
+  check('schedule prefilled', $('#sched_enabled').checked && $('#sched_tz').value === 'Europe/London' && $('#sched_time').value === '18:30');
+  $('#sched_enabled').checked = false;
+  $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick(); await tick();
+  check('switching off keeps the rules', saved.enabled === false && saved.timezone === 'Europe/London');
 
   await nav('#/team');
   if (role === 'admin') {

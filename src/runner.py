@@ -47,11 +47,15 @@ from reliability import (
     ConfigError,
     env_flag,
     Status,
+    Trigger,
     install_discord_voice_filter,
     install_log_redaction,
     trigger_for_status,
 )
 from request_store import RequestStore
+from scheduler import HeldRow, ScheduleRun
+from scheduler import plan_days as scheduler_plan_days
+from scheduler import tick_minutes as scheduler_tick_minutes
 from sheets_client import (
     COLUMNS,
     append_execution_log,
@@ -317,6 +321,11 @@ def run_batch(
             registry, registry_error = _open_registry(notifier) if real_sheet else (None, "")
             gate = ClientGate.build(registry, registry_error)
             sites = [] if registry_error or not real_sheet else research_sites(registry=registry)
+            # Publishing schedules (TK-1523): scheduled clients' planned rows wait for their slot.
+            sched = (ScheduleRun.load(registry, {c.client_id for c in registry.active_clients()})
+                     if registry is not None and not registry_error else None)
+            if sched is not None:
+                _schedule_targets(sites, sched)
             if (auto_plan_enabled() and real_sheet and not registry_error
                     and _auto_plan_topics(rows, notifier, sites, registry=registry)):
                 rows = sheet.rows()
@@ -340,6 +349,10 @@ def run_batch(
             max_requests = _max_requests_per_run()
             deferred = 0
             waiting_on_client = 0
+            waiting_on_slot = 0
+            if sched is not None and only_rows is None and only_request_ids is None:
+                # A targeted run (--retry, --then-run) never claims slots; a full run does.
+                sched.assign(_held_rows(rows, gate, sched))
 
             for row_idx in range(2, len(rows) + 1):
                 row = rows[row_idx - 1]
@@ -362,6 +375,10 @@ def run_batch(
                         logger.info("Row %d skipped: %s", row_idx, reason)
                         waiting_on_client += 1
                         continue
+                if (sched is not None and trigger is Trigger.NEW
+                        and sched.holds(row_idx, client.client_id if client else "", req.plan_id)):
+                    waiting_on_slot += 1   # left as it is: a later run gives it a schedule slot
+                    continue
                 if max_requests and len(records) >= max_requests:
                     # Bounds LLM spend per run; untouched rows wait for the next run.
                     deferred += 1
@@ -371,6 +388,9 @@ def run_batch(
                         record = processor.process(req, trigger, index)
                         records.append(record)
                     _record_blog_status(registry, plan, record)
+                    if sched is not None and client is not None and plan is not None:
+                        sched.finish(client.client_id, plan.plan_id, record.status, record.request_id,
+                                     getattr(plan, "blog_id", ""))
                 except Exception:
                     # process() records its own failures; this only guards the loop.
                     logger.exception("Unexpected error escaped row %d; continuing with the next row", row_idx)
@@ -379,6 +399,12 @@ def run_batch(
                 logger.warning("MAX_REQUESTS_PER_RUN=%d reached; %d request(s) left for the next run", max_requests, deferred)
             if waiting_on_client:
                 logger.info("%d row(s) wait for a paused client (or the client registry) and were not generated", waiting_on_client)
+            if waiting_on_slot:
+                logger.info("%d planned row(s) wait for their client's next schedule slot", waiting_on_slot)
+            if sched is not None:
+                trace_path = sched.write_trace()
+                if trace_path:
+                    logger.info("Scheduler decision log: %s", trace_path)
             notifier.flush_suppressed()
             _log_summary(records)
     except LockHeldError as lock_exc:
@@ -406,6 +432,10 @@ class ResearchSite:
     max_per_day: int
     row: int = 0
     client: Any = field(default=None, compare=False)   # client_registry.Client
+    # High mark for this site (0 = TOPIC_PLANNER_TARGET_QUEUE): a scheduled client's
+    # upcoming slots (TK-1523), with the reason shown in the planning log.
+    target_queue: int = field(default=0, compare=False)
+    target_reason: str = field(default="", compare=False)
 
     @property
     def host(self) -> str:
@@ -609,7 +639,7 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
             logger.info("Topic planner skipped %s: %d row(s) waiting, not below the low mark of %d",
                         host, waiting, site.min_queue)
             continue
-        target = max(site.min_queue, target_queue)
+        target = max(site.min_queue, site.target_queue or target_queue)
         budget = site.max_per_day - plans_in_last_day(plan_registry, host)
         count = min(target - waiting, budget)
         if count <= 0:
@@ -617,7 +647,8 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
                         "cap of %d is reached", host, waiting, site.min_queue, site.max_per_day)
             continue
         reason = (f"{waiting} row(s) waiting, below the low mark of {site.min_queue}: planning {count} to fill "
-                  f"up to {target}" + (f" (daily cap of {site.max_per_day} leaves {budget})" if budget < target - waiting else ""))
+                  f"up to {target}" + (f" ({site.target_reason})" if site.target_queue and site.target_reason else "")
+                  + (f" (daily cap of {site.max_per_day} leaves {budget})" if budget < target - waiting else ""))
         logger.info("Topic planner for %s: %s", host, reason)
         try:
             result = plan_topics(site.url, count, sink=SheetsTopicSink(), registry=plan_registry,
@@ -679,6 +710,34 @@ def _open_registry(notifier: Notifier | None = None) -> tuple[ClientRegistry | N
                                   f"{exc}. No topics were planned and planned rows were not generated; "
                                   "they run on the next batch once the registry answers.")
         return None, str(exc)
+
+
+def _schedule_targets(sites: list[ResearchSite], sched: ScheduleRun) -> None:
+    """A scheduled client's queue is filled up to its slots in the next SCHEDULER_PLAN_DAYS."""
+    days = scheduler_plan_days()
+    for site in sites:
+        cid = getattr(site.client, "client_id", "")
+        if cid and sched.scheduled(cid):
+            site.target_queue = max(1, sched.upcoming(cid, days))
+            site.target_reason = f"its schedule has {site.target_queue} slot(s) in the next {days} days"
+
+
+def _held_rows(rows: list[list[str]], gate: "ClientGate | None", sched: ScheduleRun) -> list[HeldRow]:
+    """NEW rows with a Topic Plan ID whose client has a schedule, oldest first."""
+    held = []
+    for row_idx in range(2, len(rows) + 1):
+        row = rows[row_idx - 1]
+        if is_blank(row):
+            continue
+        req = parse_row(row_idx, row)
+        if trigger_for_status(req.status) is not Trigger.NEW or not req.plan_id:
+            continue
+        plan = _plan_of(req)
+        client = gate.client_for(req, plan) if gate else None
+        if client is None or not client.active or not sched.scheduled(client.client_id):
+            continue
+        held.append(HeldRow(row_idx, client.client_id, req.plan_id, getattr(plan, "blog_id", "") or "", req.title[:120]))
+    return held
 
 
 class ClientGate:
@@ -1017,7 +1076,13 @@ def list_failed() -> list[dict[str, str]]:
 
 
 def start_scheduler(mode: str, daily_time: str, interval_minutes: int, run_on_start: bool) -> None:
-    if mode == "interval":
+    if mode == "scheduler":
+        # Publishing schedules (TK-1523): each run fills the slots that are due, so it runs often.
+        interval_minutes = scheduler_tick_minutes()
+        logger.info("Starting the publishing scheduler: a batch every %d minutes (SCHEDULER_TICK_MINUTES).",
+                    interval_minutes)
+        schedule.every(interval_minutes).minutes.do(run_batch)
+    elif mode == "interval":
         logger.info("Starting interval scheduler every %d minutes.", interval_minutes)
         schedule.every(interval_minutes).minutes.do(run_batch)
     else:
@@ -1035,7 +1100,8 @@ def start_scheduler(mode: str, daily_time: str, interval_minutes: int, run_on_st
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="AI Content & Social Media Agent")
     parser.add_argument("--once", action="store_true", help="Run once immediately and exit")
-    parser.add_argument("--mode", choices=["daily", "interval"], default="daily")
+    parser.add_argument("--mode", choices=["daily", "interval", "scheduler"], default="daily",
+                        help="scheduler: run every SCHEDULER_TICK_MINUTES (5) and fill each client's schedule slots")
     parser.add_argument("--daily-time", default="09:00", help="HH:MM 24-hour time")
     parser.add_argument("--interval-minutes", type=int, default=30)
     parser.add_argument("--run-on-start", action="store_true")

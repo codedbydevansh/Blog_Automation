@@ -347,7 +347,8 @@ def test_batch_generates_active_clients_only_and_records_status(monkeypatch):
     plans["tp_aaaaaaaaaa"].plan_id, plans["tp_bbbbbbbbbb"].plan_id = "tp_aaaaaaaaaa", "tp_bbbbbbbbbb"
     reg = registry({("GET", "/rest/v1/clients"): Resp(200, [row("CL-0001"), row(
                         "CL-0002", website_url="https://paused.example", status="paused")]),
-                    ("POST", "/rest/v1/blogs"): Resp(201)})
+                    ("POST", "/rest/v1/blogs"): Resp(201),
+                    ("GET", "/rest/v1/client_schedules"): Resp(200, [])})   # nobody is scheduled
     monkeypatch.setattr(runner, "_open_registry", lambda notifier: (reg, ""))
     monkeypatch.setattr(runner, "research_sites", lambda **k: [])
     monkeypatch.setattr(runner, "_plan_of", lambda req: plans.get(req.plan_id))

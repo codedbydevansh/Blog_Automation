@@ -17,6 +17,27 @@ const LOGO_BUCKET = 'client-logos';
 const LOGO_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
 const MAX_LOGO_BYTES = 5 * 1024 * 1024;
 const MIN_PASSWORD = 12;
+const WEEKDAYS = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [7, 'Sun']];
+const COMMON_ZONES = ['Asia/Kolkata', 'UTC', 'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Chicago',
+  'America/Los_Angeles', 'Asia/Dubai', 'Asia/Singapore', 'Australia/Sydney'];
+const SLOT_LABEL = { claimed: 'Generating', filled: 'Filled', failed: 'Failed', missed: 'Missed', skipped: 'Skipped' };
+
+const validZone = (tz) => { try { new Intl.DateTimeFormat('en', { timeZone: tz }); return true; } catch { return false; } };
+function describeSchedule(s) {
+  if (!s || !s.enabled) return 'Not scheduled: planned topics are generated as soon as they are queued.';
+  const days = (s.days || []).map((d) => WEEKDAYS[d - 1][1]).join(', ');
+  return `${s.blogs_per_period} a ${s.period}${days ? ` on ${days}` : ''} at ${String(s.time_of_day || '').slice(0, 5)} ${s.timezone}`
+    + (s.start_date ? `, from ${s.start_date}` : '');
+}
+// Mirrors the database checks in supabase/migrations/20261212000000_client_schedules.sql.
+function scheduleProblem({ period, count, days, tz }) {
+  const max = period === 'week' ? 7 : 31;
+  if (!Number.isInteger(count) || count < 1 || count > max) return ['sched_count', `A whole number from 1 to ${max}.`];
+  if (period === 'week' && days.length && days.length !== count) return ['sched_days', `Pick ${count} day${count === 1 ? '' : 's'}, or none to spread them evenly.`];
+  if (period === 'month' && days.length && count > 4 * days.length) return ['sched_days', `${days.length} weekday${days.length === 1 ? '' : 's'} fit at most ${4 * days.length} blogs a month. Pick more days or none.`];
+  if (!validZone(tz)) return ['sched_tz', 'Unknown time zone. Use a name like Asia/Kolkata.'];
+  return null;
+}
 
 // Read before supabase-js consumes the URL: an invite or recovery link must end in "set a password".
 const landing = new URLSearchParams(location.hash.replace(/^#/, ''));
@@ -70,6 +91,7 @@ function friendly(error) {
     if (/website_url/.test(msg)) return 'That website URL is not allowed: use the public https:// address of the site (no IP address or localhost).';
     return 'One of the values is not allowed (too long, or in the wrong format).';
   }
+  if (code === '22023' && /time zone/i.test(msg)) return 'Unknown time zone. Use a name like Asia/Kolkata.';
   if (code === '42501' || /row-level security|permission denied/i.test(msg)) return 'You do not have permission to do that.';
   if (/Failed to fetch|NetworkError/i.test(msg)) return 'Could not reach Supabase. Check your connection and try again.';
   return msg;
@@ -248,7 +270,6 @@ function shell(active, content, { narrow = false } = {}) {
       h('div', { class: 'brand' }, h('div', { class: 'brand-mark', 'aria-hidden': 'true' }, 'B'), 'Blog Agent Admin'),
       link('/clients', 'Clients', 'clients'),
       h('span', { class: 'nav-off' }, 'Blogs ', h('small', {}, '· coming next')),
-      h('span', { class: 'nav-off' }, 'Schedules ', h('small', {}, '· coming next')),
       state.role === 'admin' ? link('/team', 'Team members', 'team') : null,
       h('div', { class: 'nav-foot' },
         h('span', {}, 'Signed in as'), h('strong', {}, state.email),
@@ -373,6 +394,12 @@ async function renderClientForm(clientId) {
     if (error || !data) return render(shell('clients', h('div', { class: 'notice error' }, error ? friendly(error) : `${clientId} was not found.`)));
     c = data;
   }
+  let sched = null;
+  if (editing) {
+    const { data: row, error: sErr } = await sb.from('client_schedules').select('*').eq('client_id', clientId).maybeSingle();
+    if (sErr) return render(shell('clients', h('div', { class: 'notice error' }, friendly(sErr))));
+    sched = row;
+  }
 
   const field = (id, label, input, hint) => h('label', { class: 'f', for: id }, label, input,
     hint ? h('span', { class: 'hint' }, hint) : null, h('span', { class: 'err', id: `${id}-err` }));
@@ -448,6 +475,33 @@ async function renderClientForm(clientId) {
   const minQueue = h('input', { type: 'number', id: 'min_queue', min: 0, max: 50, step: 1, value: c.min_queue ?? '', placeholder: 'Default' });
   const maxPerDay = h('input', { type: 'number', id: 'max_per_day', min: 0, max: 100, step: 1, value: c.max_per_day ?? '', placeholder: 'Default' });
 
+  // Publishing schedule (TK-1523)
+  const s0 = sched || { enabled: false, period: 'week', blogs_per_period: 2, days: [], time_of_day: '10:00', timezone: 'Asia/Kolkata', start_date: null };
+  const schedOn = h('input', { type: 'checkbox', id: 'sched_enabled', checked: Boolean(s0.enabled) });
+  const periodGroup = radios('sched_period', [['week', 'Per week'], ['month', 'Per month']], s0.period);
+  const schedCount = h('input', { type: 'number', id: 'sched_count', min: 1, max: 31, step: 1, value: s0.blogs_per_period });
+  const dayBoxes = h('div', { class: 'choices', id: 'sched_days' }, WEEKDAYS.map(([v, label]) =>
+    h('label', { class: 'choice' }, h('input', { type: 'checkbox', name: 'sched_day', value: v, checked: (s0.days || []).includes(v) }), label)));
+  const schedTime = h('input', { type: 'time', id: 'sched_time', value: String(s0.time_of_day || '10:00').slice(0, 5), required: true });
+  const schedTz = h('input', { type: 'text', id: 'sched_tz', value: s0.timezone, list: 'tz-list', maxlength: 64, autocomplete: 'off' });
+  const tzList = h('datalist', { id: 'tz-list' }, COMMON_ZONES.map((z) => h('option', { value: z })));
+  const schedStart = h('input', { type: 'date', id: 'sched_start', value: s0.start_date || '' });
+  const schedFields = h('div', { style: 'display:flex;flex-direction:column;gap:18px' },
+    h('div', { class: 'grid-2' },
+      h('fieldset', {}, h('legend', {}, 'Frequency'), periodGroup),
+      field('sched_count', 'Blogs per period', schedCount)),
+    h('fieldset', {}, h('legend', {}, 'Preferred days'), dayBoxes,
+      h('span', { class: 'hint' }, 'Weekly: pick as many days as blogs. Monthly: blogs are spread over the chosen weekdays. None = spread evenly.'),
+      h('span', { class: 'err', id: 'sched_days-err' })),
+    h('div', { class: 'grid-2' },
+      field('sched_time', 'Time of day', schedTime),
+      field('sched_tz', 'Time zone', schedTz, 'Default Asia/Kolkata (IST).')),
+    tzList,
+    h('div', { class: 'grid-2' }, field('sched_start', 'Start date (optional)', schedStart, 'No blogs are scheduled before this date.')));
+  const showSched = () => schedFields.classList.toggle('hidden', !schedOn.checked);
+  schedOn.addEventListener('change', showSched);
+  showSched();
+
   const formError = h('div', { role: 'alert' });
   function setErr(id, text) {
     const el = document.getElementById(`${id}-err`);
@@ -490,9 +544,14 @@ async function renderClientForm(clientId) {
             fileInput, removeBtn),
           field('logo_url', '…or logo URL', logoUrl, 'Used on featured images (TK-1504). An uploaded logo is used before the URL. PNG, JPEG or WebP.'))),
       field('notes', 'Notes', notes)),
+    h('section', { class: 'card pad', 'aria-labelledby': 'h-sched' },
+      h('div', {}, h('h2', { id: 'h-sched' }, 'Publishing schedule'),
+        h('p', { class: 'sub' }, 'With a schedule, planned topics wait and one is generated at each scheduled time. Without one, they are generated as soon as they are queued. Changes apply from the next scheduler run.')),
+      h('label', { class: 'choice', for: 'sched_enabled', style: 'align-self:flex-start' }, schedOn, 'Publish on a schedule'),
+      schedFields),
     h('section', { class: 'card pad', 'aria-labelledby': 'h-plan' },
       h('div', {}, h('h2', { id: 'h-plan' }, 'Planning queue (optional)'),
-        h('p', { class: 'sub' }, 'Blank uses the pipeline defaults (TOPIC_PLANNER_MIN_QUEUE / TOPIC_PLANNER_MAX_PER_DAY). Publishing frequency comes in a later ticket.')),
+        h('p', { class: 'sub' }, 'Blank uses the pipeline defaults (TOPIC_PLANNER_MIN_QUEUE / TOPIC_PLANNER_MAX_PER_DAY). With a schedule, topics are planned ahead for the next three weeks of slots.')),
       h('div', { class: 'grid-2' },
         field('min_queue', 'Keep this many planned topics waiting', minQueue),
         field('max_per_day', 'Plan at most this many topics a day', maxPerDay))),
@@ -502,7 +561,7 @@ async function renderClientForm(clientId) {
 
   async function submit() {
     formError.replaceChildren();
-    ['name', 'website_url', 'logo_url', 'min_queue', 'max_per_day', 'pillars'].forEach((id) => setErr(id, ''));
+    ['name', 'website_url', 'logo_url', 'min_queue', 'max_per_day', 'pillars', 'sched_count', 'sched_days', 'sched_tz', 'sched_time'].forEach((id) => setErr(id, ''));
     addPillars();
     const site = normalizeSiteUrl(url.value);
     const logo = normalizeLogoUrl(logoUrl.value);
@@ -514,6 +573,22 @@ async function renderClientForm(clientId) {
     if (logo.error) { setErr('logo_url', logo.error); bad = bad || logoUrl; }
     if (mq.error) { setErr('min_queue', mq.error); bad = bad || minQueue; }
     if (mpd.error) { setErr('max_per_day', mpd.error); bad = bad || maxPerDay; }
+    const schedule = {
+      enabled: schedOn.checked,
+      period: form.querySelector('input[name=sched_period]:checked')?.value || 'week',
+      blogs_per_period: Number(schedCount.value),
+      days: [...form.querySelectorAll('input[name=sched_day]:checked')].map((b) => Number(b.value)),
+      time_of_day: schedTime.value || '10:00',
+      timezone: schedTz.value.trim() || 'Asia/Kolkata',
+      start_date: schedStart.value || null,
+    };
+    if (schedule.enabled) {
+      const problem = scheduleProblem({ period: schedule.period, count: schedule.blogs_per_period, days: schedule.days, tz: schedule.timezone });
+      if (problem) {
+        setErr(problem[0], problem[1]);
+        bad = bad || { sched_count: schedCount, sched_days: dayBoxes.querySelector('input'), sched_tz: schedTz }[problem[0]];
+      }
+    }
     if (bad) { bad.focus(); return; }
     url.value = site.url;
 
@@ -538,6 +613,15 @@ async function renderClientForm(clientId) {
         return;
       }
       const id = saved.client_id;
+      // Saved only when switched on, or to switch an existing schedule off (its rules are kept).
+      if (schedule.enabled || sched) {
+        const { error: e3 } = await sb.from('client_schedules')
+          .upsert({ client_id: id, ...(schedule.enabled ? schedule : { enabled: false }) }, { onConflict: 'client_id' });
+        if (e3) {
+          toast(`Client saved, but the schedule was not: ${friendly(e3)}`, 'error');
+          return go(`/clients/${id}/edit`);
+        }
+      }
       const oldPath = c.logo_path;
       if (pendingFile) {
         const path = `${id}/logo-${Date.now()}.${LOGO_TYPES[pendingFile.type]}`;
@@ -571,11 +655,15 @@ async function renderClientForm(clientId) {
 // ---------------------------------------------------------------------------
 async function renderClientDetail(clientId) {
   render(shell('clients', h('p', { class: 'muted' }, 'Loading…')));
-  const [{ data: c, error }, blogs] = await Promise.all([
+  const [{ data: c, error }, blogs, schedRes, slots] = await Promise.all([
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,created_at')
       .eq('client_id', clientId).order('created_at', { ascending: false }).limit(200),
+    sb.from('client_schedules').select('*').eq('client_id', clientId).maybeSingle(),
+    sb.from('schedule_slots').select('slot_at,status,blog_id,note').eq('client_id', clientId)
+      .order('slot_at', { ascending: false }).limit(20),
   ]);
+  const sch = schedRes.data;
   if (error || !c) return render(shell('clients', h('div', { class: 'notice error' }, error ? friendly(error) : `${clientId} was not found.`)));
 
   const badge = (fromRegistry) => h('span', { class: `badge ${fromRegistry ? 'registry' : 'auto'}` }, fromRegistry ? 'Registry' : 'Auto-detected');
@@ -649,6 +737,18 @@ async function renderClientDetail(clientId) {
           h('div', {}, h('div', { class: 'k' }, 'CMS credentials'), h('div', { class: 'muted' }, 'Not stored here')),
           h('div', {}, h('div', { class: 'k' }, 'Planning queue'), h('div', {},
             `${c.min_queue ?? 'default'} waiting · ${c.max_per_day ?? 'default'} a day at most`))),
+        h('section', { class: 'card pad-s', 'aria-labelledby': 'h-sch' },
+          h('h2', { id: 'h-sch', style: 'font-size:15px' }, 'Publishing schedule'),
+          schedRes.error ? h('div', { class: 'notice error' }, friendly(schedRes.error)) : [
+            h('div', { class: sch && sch.enabled ? '' : 'muted' }, describeSchedule(sch)),
+            sch && sch.enabled ? h('div', {}, h('div', { class: 'k' }, 'Next slot'),
+              h('div', {}, sch.next_slot_at ? fmtDate(sch.next_slot_at) : 'Shown after the next scheduler run')) : null,
+            sch && sch.enabled && c.status === 'paused' ? h('div', { class: 'muted' }, 'Paused: no slots are filled until it is reactivated.') : null,
+            (slots.data || []).length ? h('div', {}, h('div', { class: 'k' }, 'Recent slots'),
+              h('ul', { class: 'slot-list', style: 'margin:4px 0 0;padding-left:18px' }, slots.data.map((sl) => h('li', {},
+                `${fmtDate(sl.slot_at)} · ${SLOT_LABEL[sl.status] || sl.status}`, sl.blog_id ? h('span', { class: 'muted mono' }, ` · ${sl.blog_id}`) : null,
+                sl.note ? h('div', { class: 'muted', style: 'font-size:12px' }, sl.note) : null)))) : null,
+          ]),
         h('section', { class: 'card pad-s', 'aria-labelledby': 'h-last' },
           h('h2', { id: 'h-last', style: 'font-size:15px' }, 'Last planning run'),
           c.last_planned_at ? [h('div', {}, fmtDate(c.last_planned_at)), h('div', { class: 'muted prewrap' }, c.last_result)]

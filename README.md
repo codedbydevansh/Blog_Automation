@@ -213,6 +213,7 @@ Blog_Automation/
     ├── notifier.py             # Discord failure / manual-intervention alerts
     ├── llm_client.py           # provider routing, streaming, usage + cost tracking
     ├── topic_planner.py        # site profile, topic research, de-duplication, SEO + link plans
+    ├── scheduler.py            # publishing schedules: due slots, claims, missed slots
     ├── site_crawler.py         # robots.txt, sitemaps, WordPress REST, key pages, posts
     ├── run_trace.py            # decision log of each planning run (logs/site_runs/)
     ├── safe_http.py            # SSRF-safe HTTP GET (no DNS-rebinding window)
@@ -456,6 +457,9 @@ How the providers behave:
 | `TOPIC_PLANNER_MAX_PER_DAY` | `10` | Hard cap on topics planned per site per 24 hours |
 | `TOPIC_PLANNER_PROFILE_DAYS` | `14` | Re-crawl key pages and rebuild the site profile after this many days |
 | `TOPIC_PLANNER_POSTS_HOURS` | `24` | Reuse the saved post lists instead of crawling for this many hours (a top-up the backlog covers never crawls) |
+| `SCHEDULER_TICK_MINUTES` | `5` | How often `--mode scheduler` runs a batch |
+| `SCHEDULER_GRACE_HOURS` | `6` | A schedule slot found this late is still filled; later, it is recorded as missed (no catch-up burst) |
+| `SCHEDULER_PLAN_DAYS` | `21` | A scheduled client's topic queue is filled up to its slots in this many days |
 | `TOPIC_PLAN_DIR` | `logs/topic_plans` | Local registry of site profiles and plans (also mirrored to `Topic_Plans`) |
 | `GOOGLE_TOPIC_PLAN_WORKSHEET_NAME` | `Topic_Plans` | |
 | `CRAWL_MAX_PAGES` | `12` | Pages fetched per crawl (3-60) |
@@ -555,6 +559,9 @@ python src/runner.py --mode daily --daily-time 09:00
 # Run every 30 minutes, starting immediately
 python src/runner.py --mode interval --interval-minutes 30 --run-on-start
 
+# Publishing schedules: run every 5 minutes and fill each client's due slots (see below)
+python src/runner.py --mode scheduler --run-on-start
+
 # Or let Google Sheets start runs: authenticated POST /run endpoint (HTTPS only)
 python src/trigger_server.py
 ```
@@ -562,7 +569,7 @@ python src/trigger_server.py
 | Option | Description | Default |
 |--------|-------------|---------|
 | `--once` | Run one batch immediately and exit | — |
-| `--mode` | `daily` or `interval` | `daily` |
+| `--mode` | `daily`, `interval` or `scheduler` (every `SCHEDULER_TICK_MINUTES`, fills each client's schedule slots) | `daily` |
 | `--daily-time` | `HH:MM`, 24-hour | `09:00` |
 | `--interval-minutes` | Minutes between runs in interval mode | `30` |
 | `--run-on-start` | Run one batch before the schedule starts | — |
@@ -611,10 +618,23 @@ python -m pytest tests                    # unit + reliability tests (no network
 python tests/reliability_harness.py       # reliability scenarios -> docs/reliability-test-report.md
 ```
 
-The suite covers the topic planner (de-duplication, backlog, internal links, planning speed, Sheets reads, decision logs), the LLM stream retries, SEO rules, visuals, WordPress blocks and publishing, branding, image generation, the SSRF guard and the reliability lifecycle.
+The suite covers the topic planner (de-duplication, backlog, internal links, planning speed, Sheets reads, decision logs), publishing schedules (slot times, claims, missed slots, no duplicates), the LLM stream retries, SEO rules, visuals, WordPress blocks and publishing, branding, image generation, the SSRF guard and the reliability lifecycle.
  
 ---
  
+## 🗓️ Publishing schedules
+
+Set a schedule per client in the [admin panel](admin_panel/README.md) (client → **Edit settings → Publishing schedule**): blogs per week or per month, preferred weekdays, time of day, time zone (default `Asia/Kolkata`) and an optional start date. Then run `python src/runner.py --mode scheduler`. Each run:
+
+- **Holds** a scheduled client's planned topics (rows with a Topic Plan ID). They are generated only when a slot claims them, oldest topic first. Rows typed in by hand, and clients without a schedule, are generated as soon as they are queued, as before.
+- **Claims** the client's earliest due slot in Supabase (`schedule_slots`) and generates one topic for it through the usual pipeline (quality gate, featured image, draft, sheet). At most one new slot per client per run.
+- **Never duplicates.** The slot table is unique per client and slot time, and per topic, and the run lock still applies. A restart, an overlapping run or a retry cannot fill a slot twice or use one topic twice. A slot claimed by a run that crashed is resumed with the same topic.
+- **Records missed slots** found more than `SCHEDULER_GRACE_HOURS` (6) late, instead of generating a burst of catch-up blogs. A slot whose week or month already has its blogs (after a mid-week change) is recorded as skipped.
+- **Plans ahead.** Topic planning fills a scheduled client's queue up to its slots in the next `SCHEDULER_PLAN_DAYS` (21) once it drops below the low mark.
+- **Skips paused clients.** If the schedules cannot be read, every planned row of a registry client waits; nothing is generated off schedule.
+
+Changes in the panel apply from the next run, and slots before a change never count as missed. The panel shows each client's next slot and recent slots. Each run that claims, fills or misses a slot writes a decision log to `logs/site_runs/scheduler/`.
+
 ## 🛡️ Reliability & Safety
  
 **Content generation**

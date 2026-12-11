@@ -125,6 +125,40 @@ await expectRows('outsider reads no blogs', 'authenticated', OUTSIDER, `select *
 await expectError('a client with blogs cannot be deleted (pause instead)', 'authenticated', ADMIN, `delete from public.clients where client_id = 'CL-0001'`, /foreign key/);
 await expectAffected('admin deletes a client without blogs', 'authenticated', ADMIN, `delete from public.clients where client_id = 'CL-0002'`, 1);
 
+console.log('publishing schedules');
+await expectError('anon cannot read schedules', 'anon', '', `select * from public.client_schedules`, /permission denied/);
+await expectError('anon cannot read slots', 'anon', '', `select * from public.schedule_slots`, /permission denied/);
+await expectError('outsider cannot add a schedule', 'authenticated', OUTSIDER, `insert into public.client_schedules (client_id) values ('CL-0001')`, /row-level security/);
+await expectAffected('member adds a schedule', 'authenticated', MEMBER,
+  `insert into public.client_schedules (client_id, period, blogs_per_period, days, time_of_day, timezone, next_slot_at, effective_from)
+   values ('CL-0001', 'week', 2, array[4, 2, 2]::smallint[], '10:00', 'Asia/Kolkata', '2030-01-01', '2000-01-01')`, 1);
+let sc = (await as('authenticated', MEMBER, `select days, next_slot_at, effective_from > now() - interval '1 minute' as fresh from public.client_schedules`)).rows[0];
+JSON.stringify(sc.days) === '[2,4]' ? ok('days sorted and de-duplicated') : bad('days', JSON.stringify(sc.days));
+sc.next_slot_at === null && sc.fresh ? ok('panel cannot set next_slot_at or effective_from') : bad('pipeline fields', JSON.stringify(sc));
+await expectError('unknown time zone refused', 'authenticated', MEMBER, `update public.client_schedules set timezone = 'Mars/Base'`, /time zone/);
+await expectError('weekly days must match the blog count', 'authenticated', MEMBER, `update public.client_schedules set days = array[1]::smallint[]`, /check constraint/);
+await expectError('weekday out of range refused', 'authenticated', MEMBER, `update public.client_schedules set days = array[1, 8]::smallint[]`, /check constraint/);
+await expectError('more than 7 a week refused', 'authenticated', MEMBER, `update public.client_schedules set blogs_per_period = 8, days = '{}'`, /check constraint/);
+await expectAffected('up to 4 a month per chosen weekday', 'authenticated', MEMBER, `update public.client_schedules set period = 'month', blogs_per_period = 8, days = array[1, 3]::smallint[]`, 1);
+await expectError('... and no more', 'authenticated', MEMBER, `update public.client_schedules set blogs_per_period = 9`, /check constraint/);
+await db.exec(`alter table public.client_schedules disable trigger client_schedules_before_write;
+  update public.client_schedules set effective_from = '2000-01-01';
+  alter table public.client_schedules enable trigger client_schedules_before_write;`);
+await as('service_role', '', `update public.client_schedules set next_slot_at = '2030-01-01', last_checked_at = now()`);
+sc = (await db.query(`select next_slot_at is not null as has_next, effective_from < '2001-01-01' as kept from public.client_schedules`)).rows[0];
+sc.has_next && sc.kept ? ok('pipeline writes next_slot_at; effective_from unchanged without a rule change') : bad('pipeline write', JSON.stringify(sc));
+await as('authenticated', MEMBER, `update public.client_schedules set time_of_day = '11:00'`);
+sc = (await db.query(`select effective_from > now() - interval '1 minute' as fresh, next_slot_at is not null as has_next from public.client_schedules`)).rows[0];
+sc.fresh && sc.has_next ? ok('a rule change resets effective_from; next_slot_at is kept') : bad('rule change', JSON.stringify(sc));
+await expectAffected('member cannot delete a schedule', 'authenticated', MEMBER, `delete from public.client_schedules`, 0);
+await expectError('member cannot write slots', 'authenticated', MEMBER, `insert into public.schedule_slots (client_id, slot_at, status) values ('CL-0001', now(), 'missed')`, /permission denied/);
+await expectAffected('pipeline claims a slot', 'service_role', '', `insert into public.schedule_slots (client_id, slot_at, status, plan_id) values ('CL-0001', '2026-12-15T04:30:00Z', 'claimed', 'tp_0123456789')`, 1);
+await expectAffected('a second claim of the same slot is ignored', 'service_role', '', `insert into public.schedule_slots (client_id, slot_at, status, plan_id) values ('CL-0001', '2026-12-15T04:30:00Z', 'claimed', 'tp_aaaaaaaaaa') on conflict (client_id, slot_at) do nothing`, 0);
+await expectError('one topic cannot fill two slots', 'service_role', '', `insert into public.schedule_slots (client_id, slot_at, status, plan_id) values ('CL-0001', '2026-12-17T04:30:00Z', 'claimed', 'tp_0123456789')`, /duplicate key|unique/);
+await expectRows('member reads slots', 'authenticated', MEMBER, `select * from public.schedule_slots`, 1);
+await expectRows('outsider reads no slots', 'authenticated', OUTSIDER, `select * from public.schedule_slots`, 0);
+await expectError('trigger function not callable', 'authenticated', MEMBER, `select public.client_schedules_before_write()`, /permission denied|trigger functions can only be called as triggers/);
+
 console.log('team management');
 await expectError('the last admin cannot be demoted', 'authenticated', ADMIN, `select public.set_team_member_role('${ADMIN}', 'member')`, /at least one admin/);
 await expectError('the last admin cannot be removed', 'authenticated', ADMIN, `select public.remove_team_member('${ADMIN}')`, /at least one admin/);

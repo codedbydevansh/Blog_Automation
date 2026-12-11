@@ -42,7 +42,7 @@ Plans now link to Sheet1 by ID: the **Blog ID** column (V) and the **Topic Plan 
 ### 1. Create the database
 
 1. Create a project at [supabase.com](https://supabase.com) (or use an existing one).
-2. **SQL Editor → New query**, paste [`supabase/migrations/20261211000000_client_registry.sql`](supabase/migrations/20261211000000_client_registry.sql), then **Run**. With the Supabase CLI, `supabase db push` does the same.
+2. **SQL Editor → New query**, paste each file in [`supabase/migrations/`](supabase/migrations/) in name order (client registry, function grants, publishing schedules), then **Run**. With the Supabase CLI, `supabase db push` does the same.
 
 ### 2. Lock down sign-in
 
@@ -130,9 +130,9 @@ npm test
 | Script | What it checks |
 |---|---|
 | `test:urls` | The panel's URL rules match the database: normalisation; refusing IPs, `localhost`, credentials and non-https logos |
-| `test:db` | Runs the migration on PGlite (real Postgres in-process) with Supabase's auth/storage schemas and default grants stubbed. Checks what anon, a signed-in outsider, a member, an admin and the service role can and cannot do (58 checks: reads, writes, team changes, last-admin protection, logo bucket, ID formats, duplicate sites) |
-| `test:ui` | Drives the panel in jsdom against a fake Supabase client for admin, member and non-member: sign-in, list filters, pause and reactivate, add and edit with validation, detail page, team page, and that client text is never rendered as HTML |
+| `test:db` | Runs the migration on PGlite (real Postgres in-process) with Supabase's auth/storage schemas and default grants stubbed. Checks what anon, a signed-in outsider, a member, an admin and the service role can and cannot do (80 checks: reads, writes, team changes, last-admin protection, logo bucket, ID formats, duplicate sites, publishing schedules and slot uniqueness) |
+| `test:ui` | Drives the panel in jsdom against a fake Supabase client for admin, member and non-member: sign-in, list filters, pause and reactivate, add and edit with validation, publishing schedules, detail page, team page, and that client text is never rendered as HTML |
 
-The pipeline side is covered by `python -m pytest tests/test_client_registry.py` (Supabase is faked; nothing is sent over the network).
+The pipeline side is covered by `python -m pytest tests/test_client_registry.py tests/test_scheduler.py` (Supabase is faked; nothing is sent over the network).
 
 These tests stand in for a live project, so nothing here has run against a real Supabase instance yet. After setup, sign in once as an admin and once as a member, and make a REST call with only the anon key (`curl "$SUPABASE_URL/rest/v1/clients" -H "apikey: <anon key>"` should return `permission denied for table clients`, because anon has no grants at all) to confirm it on the real project.
