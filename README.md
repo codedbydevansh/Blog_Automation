@@ -565,6 +565,8 @@ python src/runner.py --mode scheduler --run-on-start
 # Or let Google Sheets start runs: authenticated POST /run endpoint (HTTPS only)
 python src/trigger_server.py
 ```
+
+To run everything on a server instead (scheduler, trigger endpoint with HTTPS, Discord bot), see [docs/deploy-vps.md](docs/deploy-vps.md): `docker compose up -d --build`.
  
 | Option | Description | Default |
 |--------|-------------|---------|

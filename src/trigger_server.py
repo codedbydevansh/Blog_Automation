@@ -21,6 +21,12 @@ or keep the default loopback bind and put an HTTPS reverse proxy or tunnel in
 front. The server refuses to listen on a public interface without TLS, and
 refuses requests a proxy reports as plain HTTP.
 
+In Docker (docker-compose.yml) the proxy is another container, so the server
+must listen on the private container network. TRIGGER_BEHIND_PROXY=true allows
+that, and then every request to /run must come through the proxy with
+X-Forwarded-Proto: https (a request without it is refused). Never publish the
+port to the outside in that mode.
+
     python src/trigger_server.py
 """
 from __future__ import annotations
@@ -146,7 +152,8 @@ class BatchStarter:
         return self._busy.locked()
 
 
-def make_handler(starter: BatchStarter, keys_fn: Callable[[], list[ApiKey]], *, direct_tls: bool):
+def make_handler(starter: BatchStarter, keys_fn: Callable[[], list[ApiKey]], *, direct_tls: bool,
+                 behind_proxy: bool = False):
     class TriggerHandler(BaseHTTPRequestHandler):
         server_version = "BlogAutomationTrigger"
         sys_version = ""
@@ -173,8 +180,10 @@ def make_handler(starter: BatchStarter, keys_fn: Callable[[], list[ApiKey]], *, 
             self.wfile.write(data)
 
         def _insecure_hop(self) -> bool:
-            """A proxy in front said the caller used plain HTTP."""
+            """A proxy in front said the caller used plain HTTP (behind_proxy: or said nothing)."""
             proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            if behind_proxy:
+                return proto != "https"
             return bool(proto) and proto != "https"
 
         def _discard_body(self) -> bool:
@@ -251,14 +260,16 @@ def build_server(
     tls_cert: str = "",
     tls_key: str = "",
     keys_fn: Callable[[], list[ApiKey]] = load_keys,
+    behind_proxy: bool = False,
 ) -> ThreadingHTTPServer:
     direct_tls = bool(tls_cert and tls_key)
     if bool(tls_cert) != bool(tls_key):
         raise SystemExit("error: set both TRIGGER_TLS_CERT and TRIGGER_TLS_KEY, or neither")
-    if not direct_tls and not _is_loopback(host):
+    if not direct_tls and not behind_proxy and not _is_loopback(host):
         raise SystemExit(
             f"error: refusing to serve plain HTTP on {host}. Set TRIGGER_TLS_CERT/TRIGGER_TLS_KEY, "
-            "or keep TRIGGER_HOST=127.0.0.1 behind an HTTPS reverse proxy or tunnel."
+            "or keep TRIGGER_HOST=127.0.0.1 behind an HTTPS reverse proxy or tunnel "
+            "(in Docker behind the bundled proxy: TRIGGER_BEHIND_PROXY=true)."
         )
     if not keys_fn():
         raise SystemExit(f"error: {KEYS_VAR} has no usable key (each needs at least {MIN_KEY_LENGTH} characters)")
@@ -270,7 +281,8 @@ def build_server(
         ctx.load_cert_chain(tls_cert, tls_key)
 
     starter = BatchStarter(run_fn)
-    server = ThreadingHTTPServer((host, port), make_handler(starter, keys_fn, direct_tls=direct_tls))
+    server = ThreadingHTTPServer((host, port), make_handler(starter, keys_fn, direct_tls=direct_tls,
+                                                                    behind_proxy=behind_proxy and not direct_tls))
     server.starter = starter  # type: ignore[attr-defined]
     if ctx is not None:
         server.socket = ctx.wrap_socket(server.socket, server_side=True)
@@ -290,6 +302,7 @@ def main() -> None:
         port=port,
         tls_cert=os.environ.get("TRIGGER_TLS_CERT", "").strip(),
         tls_key=os.environ.get("TRIGGER_TLS_KEY", "").strip(),
+        behind_proxy=os.environ.get("TRIGGER_BEHIND_PROXY", "").strip().lower() in {"1", "true", "yes", "on"},
     )
     scheme = "https" if os.environ.get("TRIGGER_TLS_CERT") else "http (behind an HTTPS proxy)"
     labels = ", ".join(k.label for k in load_keys())

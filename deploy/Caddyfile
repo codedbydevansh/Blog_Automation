@@ -1,0 +1,20 @@
+# HTTPS in front of the trigger endpoint. Caddy gets and renews a Let's Encrypt
+# certificate for AUTOMATION_DOMAIN by itself (ports 80 and 443 must be open).
+{$AUTOMATION_DOMAIN} {
+	encode zstd gzip
+
+	# Only the two routes the trigger server has; everything else is a 404 here.
+	@app path /run /health
+	handle @app {
+		# Caddy sets X-Forwarded-Proto: https, which the trigger server requires.
+		reverse_proxy trigger:8787
+	}
+	handle {
+		respond 404
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}

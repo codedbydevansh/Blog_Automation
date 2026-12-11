@@ -166,3 +166,26 @@ def test_refuses_to_start_without_keys_or_on_public_plain_http():
         ts.build_server(lambda: None, port=0, keys_fn=lambda: [])
     with pytest.raises(SystemExit, match="plain HTTP"):
         ts.build_server(lambda: None, host="0.0.0.0", port=0, keys_fn=lambda: ts.parse_keys("a:" + "a" * 40))
+
+
+def test_behind_proxy_listens_on_the_container_network_but_needs_https_from_the_proxy(env_file):
+    import http.client
+    import threading
+
+    ran = []
+    srv = ts.build_server(lambda: ran.append(1), host="0.0.0.0", port=0, behind_proxy=True,
+                          keys_fn=lambda: ts.load_keys(env_file))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        def post(headers):
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+            conn.request("POST", "/run", headers={"Authorization": f"Bearer {GSHEET_KEY}", **headers})
+            return conn.getresponse().status
+
+        assert post({}) == 403                                   # straight to the port: refused
+        assert post({"X-Forwarded-Proto": "http"}) == 403
+        assert post({"X-Forwarded-Proto": "https"}) == 202       # through the HTTPS proxy
+    finally:
+        srv.shutdown()
+        srv.server_close()

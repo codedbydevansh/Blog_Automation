@@ -1,0 +1,8 @@
+# Only src/ and requirements.txt go into the image.
+*
+!requirements.txt
+!src/
+src/**/__pycache__
+src/**/.mypy_cache
+src/**/*.pyc
+src/**/logs

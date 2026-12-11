@@ -1,0 +1,89 @@
+# Blog automation on a VPS (TK-1465). See docs/deploy-vps.md.
+#
+#   docker compose up -d --build
+#
+# scheduler  runs a batch every SCHEDULER_TICK_MINUTES: new rows, retries, topic
+#            planning and each client's publishing schedule (TK-1523)
+# trigger    POST /run for the Google Sheet (Apps Script), behind caddy
+# caddy      HTTPS with an automatic Let's Encrypt certificate for AUTOMATION_DOMAIN
+# bot        Discord approval buttons
+#
+# All app services share one volume for logs/: the run lock there makes the
+# scheduler and a triggered run take turns, never run at once.
+
+x-app: &app
+  build: .
+  image: blog-automation:latest
+  restart: unless-stopped
+  init: true
+  # Secrets from .env next to this file, as environment variables. The settings
+  # under `environment` below win over it, so container paths are always right.
+  env_file: .env
+  volumes:
+    - blog-data:/app/logs
+    - ./service_account.json:/app/secrets/service_account.json:ro
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+x-paths: &paths
+  GOOGLE_CREDS_FILE: /app/secrets/service_account.json
+  LOG_FILE_PATH: /app/logs/agent.log
+  LOCK_FILE_PATH: /app/logs/agent.lock
+  REQUEST_STATE_DIR: /app/logs/requests
+  EXECUTION_LOG_PATH: /app/logs/executions.jsonl
+  TOPIC_PLAN_DIR: /app/logs/topic_plans
+  SITE_RUN_LOG_DIR: /app/logs/site_runs
+  DECISION_LEDGER_PATH: /app/logs/decisions.jsonl
+  INTERLINK_LOG_PATH: /app/logs/interlinks.jsonl
+
+services:
+  scheduler:
+    <<: *app
+    command: ["python", "src/runner.py", "--mode", "scheduler", "--run-on-start"]
+    environment:
+      <<: *paths
+
+  trigger:
+    <<: *app
+    command: ["python", "src/trigger_server.py"]
+    environment:
+      <<: *paths
+      # Listens on the private compose network only (no `ports:`); caddy is the
+      # one way in, and /run must arrive through it over HTTPS.
+      TRIGGER_HOST: 0.0.0.0
+      TRIGGER_PORT: "8787"
+      TRIGGER_BEHIND_PROXY: "true"
+      TRIGGER_TLS_CERT: ""
+      TRIGGER_TLS_KEY: ""
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  bot:
+    <<: *app
+    command: ["python", "src/discord_approval_bot.py"]
+    environment:
+      <<: *paths
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [trigger]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      AUTOMATION_DOMAIN: ${AUTOMATION_DOMAIN:?set AUTOMATION_DOMAIN in .env, e.g. automation.example.com}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  blog-data:
+  caddy-data:
+  caddy-config:

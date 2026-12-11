@@ -60,6 +60,7 @@ python src/trigger_server.py
 | `TRIGGER_HOST` | `127.0.0.1` | Non-loopback only with TLS set |
 | `TRIGGER_PORT` | `8787` | |
 | `TRIGGER_TLS_CERT` / `TRIGGER_TLS_KEY` | — | PEM paths; set both to serve HTTPS directly |
+| `TRIGGER_BEHIND_PROXY` | `false` | Docker only (set by `docker-compose.yml`): listen on the private container network behind the bundled Caddy proxy, and refuse any `/run` without `X-Forwarded-Proto: https`. See [deploy-vps.md](deploy-vps.md) |
 
 Google Apps Script only calls public HTTPS URLs with a valid certificate. A self-signed certificate or a `localhost` address will not work from the sheet.
 
