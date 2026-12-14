@@ -348,7 +348,7 @@ def run_batch(
             if sched is not None:
                 _schedule_targets(sites, sched)
             if (auto_plan_enabled() and real_sheet and not registry_error
-                    and _auto_plan_topics(rows, notifier, sites, registry=registry)):
+                    and _auto_plan_topics(rows, notifier, sites, registry=registry, sched=sched)):
                 rows = sheet.rows()
             if len(rows) <= 1:
                 logger.info("No rows found in worksheet.")
@@ -374,7 +374,7 @@ def run_batch(
             waiting_on_slot = 0
             if sched is not None and only_rows is None and only_request_ids is None:
                 # A targeted run (--retry, --then-run) never claims slots; a full run does.
-                sched.assign(_held_rows(rows, gate, sched))
+                sched.assign(*_held_rows(rows, gate, sched))
 
             for row_idx in range(2, len(rows) + 1):
                 row = rows[row_idx - 1]
@@ -637,9 +637,12 @@ def _site_note(site: ResearchSite, result: str) -> None:
 
 
 def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[ResearchSite] | None = None,
-                      registry: ClientRegistry | None = None) -> bool:
+                      registry: ClientRegistry | None = None, sched: ScheduleRun | None = None) -> bool:
     """Refill a site's queue once it falls below min_queue (the low mark), up to
     TOPIC_PLANNER_TARGET_QUEUE (the high mark). Returns True when rows were added.
+
+    Backlog ideas the team put in a content-calendar slot (TK-1528) are planned first,
+    and even above the low mark, so they are queued before their slot comes.
 
     Never fatal: a failed plan is alerted and the batch carries on with the rows it has.
     """
@@ -680,26 +683,31 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
             _site_note(site, f"failed: {type(exc).__name__}: {str(exc)[:200]}")
             continue
         waiting = _waiting_rows(rows, site_host(publish_url), plan_ids)
+        cid = getattr(site.client, "client_id", "")
+        wanted = sched.backlog_wanted(cid, scheduler_plan_days()) if sched is not None and cid else []
         # Low/high mark: plan only below min_queue, then fill up to the target, so research
         # runs once every several blogs instead of after each one.
-        if waiting >= site.min_queue:
+        if waiting >= site.min_queue and not wanted:
             logger.info("Topic planner skipped %s: %d row(s) waiting, not below the low mark of %d",
                         host, waiting, site.min_queue)
             continue
         target = max(site.min_queue, site.target_queue or target_queue)
         budget = site.max_per_day - done_today
-        count = min(target - waiting, budget)
+        count = min(max(target - waiting if waiting < site.min_queue else 0, len(wanted)), budget)
         if count <= 0:
             logger.info("Topic planner skipped %s: %d row(s) waiting, below the low mark of %d, but the daily "
                         "cap of %d is reached", host, waiting, site.min_queue, site.max_per_day)
             continue
-        reason = (f"{waiting} row(s) waiting, below the low mark of {site.min_queue}: planning {count} to fill "
-                  f"up to {target}" + (f" ({site.target_reason})" if site.target_queue and site.target_reason else "")
-                  + (f" (daily cap of {site.max_per_day} leaves {budget})" if budget < target - waiting else ""))
+        reason = ((f"{waiting} row(s) waiting, below the low mark of {site.min_queue}: planning {count} to fill "
+                   f"up to {target}" + (f" ({site.target_reason})" if site.target_queue and site.target_reason else "")
+                   if waiting < site.min_queue else
+                   f"{waiting} row(s) waiting, not below the low mark of {site.min_queue}: planning {count}")
+                  + (f" ({len(wanted)} backlog idea(s) the team put in the content calendar go first)" if wanted else "")
+                  + (f" (daily cap of {site.max_per_day} leaves {budget})" if budget < max(target - waiting, len(wanted)) else ""))
         logger.info("Topic planner for %s: %s", host, reason)
         try:
             result = plan_topics(site.url, count, sink=SheetsTopicSink(), registry=plan_registry,
-                                 publish_url=publish_url, client=site.client, reason=reason)
+                                 publish_url=publish_url, client=site.client, reason=reason, prefer=wanted)
         except Exception as exc:  # noqa: BLE001
             logger.exception("Topic planning failed for %s", host)
             notifier.system_alert("Topic planner failed", f"{host}: {type(exc).__name__}: {str(exc)[:500]}")
@@ -781,11 +789,12 @@ def _schedule_targets(sites: list[ResearchSite], sched: ScheduleRun) -> None:
             site.target_reason = f"its schedule has {site.target_queue} slot(s) in the next {days} days"
 
 
-def _held_rows(rows: list[list[str]], gate: "ClientGate | None", sched: ScheduleRun) -> list[HeldRow]:
-    """NEW rows with a Topic Plan ID whose client has a schedule, oldest first."""
+def _held_rows(rows: list[list[str]], gate: "ClientGate | None", sched: ScheduleRun) -> tuple[list[HeldRow], set[str]]:
+    """NEW rows with a Topic Plan ID whose client has a schedule, oldest first, and the plan IDs
+    of NEW rows whose plan could not be loaded (their calendar slots keep the topic)."""
     from topic_planner import PlanLookupError
 
-    held = []
+    held, unsure = [], set()
     for row_idx in range(2, len(rows) + 1):
         row = rows[row_idx - 1]
         if is_blank(row):
@@ -796,12 +805,13 @@ def _held_rows(rows: list[list[str]], gate: "ClientGate | None", sched: Schedule
         try:
             plan = _plan_of(req)
         except PlanLookupError:
+            unsure.add(req.plan_id)
             continue  # client unknown: the main loop holds this row until the plan loads
         client = gate.client_for(req, plan) if gate else None
         if client is None or not client.active or not sched.scheduled(client.client_id):
             continue
         held.append(HeldRow(row_idx, client.client_id, req.plan_id, getattr(plan, "blog_id", "") or "", req.title[:120]))
-    return held
+    return held, unsure
 
 
 class ClientGate:

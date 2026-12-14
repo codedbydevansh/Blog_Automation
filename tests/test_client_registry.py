@@ -377,3 +377,30 @@ def test_batch_generates_active_clients_only_and_records_status(monkeypatch):
     assert "status" not in posts[0].json[0]                   # TK-1525: only move_blog_status sets it
     moves = [(c.json["p_blog_id"], c.json["p_status"]) for c in reg._session.calls if c.url.endswith("/rpc/move_blog_status")]
     assert moves == [("CL-0001-tp_aaaaaaaaaa", "generating"), ("CL-0001-tp_aaaaaaaaaa", "in_review")]
+
+
+# ---------------------------------------------------------------------------
+# Content calendar slots (TK-1528)
+# ---------------------------------------------------------------------------
+def test_calendar_slot_calls_change_only_a_slot_that_is_still_planned():
+    reg = registry({("POST", "/rest/v1/schedule_slots"): [Resp(201, [{"slot_id": 7}]), Resp(201, [])],
+                    ("PATCH", "/rest/v1/schedule_slots"): [Resp(200, [{"slot_id": 7}]), Resp(409, {"code": "23505"}),
+                                                           Resp(200, []), Resp(200, [{"slot_id": 7}]),
+                                                           Resp(200, [{"slot_id": 7}])]})
+    assert reg.record_slot("CL-0001", "2026-12-15T04:30:00Z", "planned") == {"slot_id": 7}
+    assert reg.record_slot("CL-0001", "2026-12-15T04:30:00Z", "planned") is None      # another run wrote it
+    assert reg.set_slot_plan(7, "tp_0123456789") is True
+    assert reg.set_slot_plan(7, "tp_aaaaaaaaaa") is False                              # topic in another slot
+    assert reg.claim_planned_slot(7, "tp_0123456789", worker="w") is False             # team changed it / taken
+    assert reg.set_slot_plan(7, None, current="tp_0123456789") is True
+    assert reg.miss_slot(7, "late") is True
+    calls = [c for c in reg._session.calls if c.method == "PATCH"]
+    assert calls[0].params == {"slot_id": "eq.7", "status": "eq.planned", "plan_id": "is.null"}
+    assert calls[2].params == {"slot_id": "eq.7", "status": "eq.planned", "plan_id": "eq.tp_0123456789"}
+    assert calls[2].json["status"] == "claimed"
+    assert calls[3].json == {"plan_id": None, "blog_id": ""} and calls[3].params["plan_id"] == "eq.tp_0123456789"
+    assert calls[4].json["status"] == "missed" and calls[4].json["plan_id"] is None
+    with pytest.raises(cr.RegistryError):
+        reg.record_slot("CL-0001", "2026-12-15T04:30:00Z", "claimed")
+    with pytest.raises(cr.RegistryError):
+        reg.set_slot_plan(7, "tp_bad")

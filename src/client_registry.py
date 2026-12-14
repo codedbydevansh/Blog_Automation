@@ -431,38 +431,66 @@ class ClientRegistry:
         return [r for r in rows if isinstance(r, dict) and CLIENT_ID_RE.match(str(r.get("client_id") or ""))]
 
     def list_slots(self, client_ids: Iterable[str], since: datetime) -> list[dict]:
+        """Slots of these clients made by the rules, or planned (a moved slot keeps its rule time), since `since`."""
         ids = sorted(set(client_ids))
         for cid in ids:
             _check_client_id(cid)
         if not ids:
             return []
+        at = _utc_iso(since)
         resp = self._request("GET", "/rest/v1/schedule_slots", params={
-            "select": "client_id,slot_at,status,plan_id", "client_id": f"in.({','.join(ids)})",
-            "slot_at": f"gte.{_utc_iso(since)}", "order": "slot_at.asc"})
+            "select": "slot_id,client_id,slot_at,planned_at,status,plan_id,pinned", "client_id": f"in.({','.join(ids)})",
+            "or": f"(slot_at.gte.{at},planned_at.gte.{at})", "order": "planned_at.asc"})
         return [r for r in _json_list(resp, "/schedule_slots") if isinstance(r, dict)]
 
-    def _insert_slot(self, row: dict) -> bool:
-        """True when this call created the slot; False when it already existed (another run has it)."""
-        resp = self._request("POST", "/rest/v1/schedule_slots", params={"on_conflict": "client_id,slot_at"}, json=row,
-                             headers={"Prefer": "resolution=ignore-duplicates,return=representation"}, allow=(409,))
-        if resp.status_code == 409:   # the plan already fills another slot (unique plan_id)
+    def record_slot(self, client_id: str, slot_at: str, status: str, *, note: str = "", worker: str = "") -> dict | None:
+        """Write a slot the rules made: planned (in the content calendar), missed or skipped.
+
+        Returns the new row, or None when the slot already exists (another run wrote it).
+        """
+        _check_client_id(client_id)
+        if status not in ("planned", "missed", "skipped"):
+            raise RegistryError(f"not a slot status for record_slot: {status!r}")
+        resp = self._request("POST", "/rest/v1/schedule_slots", params={"on_conflict": "client_id,slot_at"},
+                             json={"client_id": client_id, "slot_at": slot_at, "planned_at": slot_at, "status": status,
+                                   "note": note[:500], "claimed_by": worker[:80]},
+                             headers={"Prefer": "resolution=ignore-duplicates,return=representation"})
+        rows = [r for r in _json_list(resp, "/schedule_slots") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def _patch_planned_slot(self, slot_id: int, conditions: dict, body: dict) -> bool:
+        """Change a slot that is still planned (and matches `conditions`). False = it was not."""
+        params = {"slot_id": f"eq.{int(slot_id)}", "status": "eq.planned", **conditions}
+        resp = self._request("PATCH", "/rest/v1/schedule_slots", params=params, json=body,
+                             headers={"Prefer": "return=representation"}, allow=(409,))
+        if resp.status_code == 409:   # the topic already fills another slot (unique plan_id)
             return False
         return bool(_json_list(resp, "/schedule_slots"))
 
-    def claim_slot(self, client_id: str, slot_at: str, *, plan_id: str, blog_id: str = "", worker: str = "") -> bool:
-        _check_client_id(client_id)
+    def set_slot_plan(self, slot_id: int, plan_id: str | None, *, current: str | None = None) -> bool:
+        """Give a planned slot a topic (plan_id), or take a stale one away (None).
+
+        current: the topic the slot must still have (None = it must have none), so a change
+        the team made a moment ago in the panel is never overwritten.
+        """
+        if plan_id is not None and not PLAN_ID_RE.match(plan_id):
+            raise RegistryError(f"not a plan id: {plan_id!r}")
+        if current is not None and not PLAN_ID_RE.match(current):
+            raise RegistryError(f"not a plan id: {current!r}")
+        cond = {"plan_id": f"eq.{current}" if current else "is.null"}
+        return self._patch_planned_slot(slot_id, cond, {"plan_id": plan_id, "blog_id": ""})
+
+    def claim_planned_slot(self, slot_id: int, plan_id: str, *, blog_id: str = "", worker: str = "") -> bool:
+        """Start a due planned slot with its topic. Only one run can: False = another run did, or the
+        team changed its topic since this run read the calendar."""
         if not PLAN_ID_RE.match(plan_id or ""):
             raise RegistryError(f"not a plan id: {plan_id!r}")
-        return self._insert_slot({"client_id": client_id, "slot_at": slot_at, "status": "claimed", "plan_id": plan_id,
-                                  "blog_id": blog_id[:80], "claimed_by": worker[:80]})
+        return self._patch_planned_slot(slot_id, {"plan_id": f"eq.{plan_id}"},
+                                        {"status": "claimed", "blog_id": blog_id[:80], "claimed_by": worker[:80]})
 
-    def record_slot(self, client_id: str, slot_at: str, status: str, *, note: str = "", worker: str = "") -> bool:
-        """A slot nothing is generated for (missed, skipped)."""
-        _check_client_id(client_id)
-        if status not in ("missed", "skipped"):
-            raise RegistryError(f"not a slot status for record_slot: {status!r}")
-        return self._insert_slot({"client_id": client_id, "slot_at": slot_at, "status": status,
-                                  "note": note[:500], "claimed_by": worker[:80]})
+    def miss_slot(self, slot_id: int, note: str = "") -> bool:
+        """A planned slot that was not filled in time: missed, and its topic is free for another slot."""
+        return self._patch_planned_slot(slot_id, {}, {"status": "missed", "plan_id": None, "note": note[:500]})
 
     def finish_slot(self, client_id: str, plan_id: str, status: str, *, request_id: str = "", blog_id: str = "") -> None:
         """The claimed slot of this topic is filled or failed."""

@@ -7,6 +7,7 @@
 // Data is always rendered as text (h() below); innerHTML is never used.
 
 import { normalizeLogoUrl, normalizeSiteUrl, splitList } from './urls.js';
+import { DEFAULT_ZONE, calendarWindow, editable, groupByDay, localParts, slotLabel, zonedToUtc } from './calendar.js';
 
 const cfg = window.ADMIN_CONFIG || {};
 const PLATFORMS = [
@@ -64,6 +65,7 @@ const state = {
   role: undefined,     // 'admin' | 'member' | null (not on the team)
   email: '',
   filters: { q: '', status: 'all', platform: '' },
+  calendarWeeks: 4,
 };
 let sb = null;
 const app = document.getElementById('app');
@@ -105,6 +107,7 @@ function friendly(error) {
   if (code === '23505') return 'A client with this website already exists. Search the list for it instead.';
   if (code === '23503') return 'This client has blogs on record, so it cannot be deleted. Pause it instead.';
   if (code === '23514') {
+    if (/^Calendar: /.test(msg)) { const m = msg.replace(/^Calendar: /, ''); return m.charAt(0).toUpperCase() + m.slice(1); }
     if (/blog status|live URL|scheduled blog|date and time/.test(msg)) return msg.charAt(0).toUpperCase() + msg.slice(1) + '.';
     if (/^WordPress login: /.test(msg)) { const m = msg.replace(/^WordPress login: /, ''); return m.charAt(0).toUpperCase() + m.slice(1) + '.'; }
     if (/client_wordpress/.test(msg)) return 'That WordPress site URL is not allowed: use the public https:// address of the site (no IP address or localhost).';
@@ -171,6 +174,8 @@ async function route() {
   if (path === '/clients/new') return renderClientForm(null);
   if ((m = path.match(/^\/clients\/(CL-\d{4,})\/edit$/))) return renderClientForm(m[1]);
   if ((m = path.match(/^\/clients\/(CL-\d{4,})$/))) return renderClientDetail(m[1]);
+  if (path === '/calendar') return renderCalendar('');
+  if ((m = path.match(/^\/calendar\/(CL-\d{4,})$/))) return renderCalendar(m[1]);
   if (path === '/team') return state.role === 'admin' ? renderTeam() : go('/clients');
   return go('/clients');
 }
@@ -289,6 +294,7 @@ function shell(active, content, { narrow = false } = {}) {
     h('nav', { class: 'nav', 'aria-label': 'Main' },
       h('div', { class: 'brand' }, h('div', { class: 'brand-mark', 'aria-hidden': 'true' }, 'B'), 'Blog Agent Admin'),
       link('/clients', 'Clients', 'clients'),
+      link('/calendar', 'Content calendar', 'calendar'),
       h('span', { class: 'nav-off' }, 'Blogs ', h('small', {}, '· coming next')),
       state.role === 'admin' ? link('/team', 'Team members', 'team') : null,
       h('div', { class: 'nav-foot' },
@@ -566,12 +572,12 @@ async function renderClientForm(clientId) {
       field('notes', 'Notes', notes)),
     h('section', { class: 'card pad', 'aria-labelledby': 'h-sched' },
       h('div', {}, h('h2', { id: 'h-sched' }, 'Publishing schedule'),
-        h('p', { class: 'sub' }, 'With a schedule, planned topics wait and one is generated at each scheduled time. Without one, they are generated as soon as they are queued. Changes apply from the next scheduler run.')),
+        h('p', { class: 'sub' }, 'With a schedule, the next four weeks of blogs appear in the content calendar and one topic is generated at each planned time. Without one, topics are generated as soon as they are queued. Changing these rules plans the calendar again from the next scheduler run; blogs the team moved or changed there are kept.')),
       h('label', { class: 'choice', for: 'sched_enabled', style: 'align-self:flex-start' }, schedOn, 'Publish on a schedule'),
       schedFields),
     h('section', { class: 'card pad', 'aria-labelledby': 'h-plan' },
       h('div', {}, h('h2', { id: 'h-plan' }, 'Planning queue (optional)'),
-        h('p', { class: 'sub' }, 'Blank uses the pipeline defaults (TOPIC_PLANNER_MIN_QUEUE / TOPIC_PLANNER_MAX_PER_DAY). With a schedule, topics are planned ahead for the next three weeks of slots.')),
+        h('p', { class: 'sub' }, 'Blank uses the pipeline defaults (TOPIC_PLANNER_MIN_QUEUE / TOPIC_PLANNER_MAX_PER_DAY). With a schedule, topics are planned ahead for the next four weeks of slots.')),
       h('div', { class: 'grid-2' },
         field('min_queue', 'Keep this many planned topics waiting', minQueue),
         field('max_per_day', 'Plan at most this many topics a day', maxPerDay))),
@@ -800,6 +806,7 @@ async function renderClientDetail(clientId) {
             sch && sch.enabled ? h('div', {}, h('div', { class: 'k' }, 'Next slot'),
               h('div', {}, sch.next_slot_at ? fmtDate(sch.next_slot_at) : 'Shown after the next scheduler run')) : null,
             sch && sch.enabled && c.status === 'paused' ? h('div', { class: 'muted' }, 'Paused: no slots are filled until it is reactivated.') : null,
+            sch && sch.enabled ? h('a', { href: `#/calendar/${c.client_id}` }, 'Open in the content calendar') : null,
             (slots.data || []).length ? h('div', {}, h('div', { class: 'k' }, 'Recent slots'),
               h('ul', { class: 'slot-list', style: 'margin:4px 0 0;padding-left:18px' }, slots.data.map((sl) => h('li', {},
                 `${fmtDate(sl.slot_at)} · ${SLOT_LABEL[sl.status] || sl.status}`, sl.blog_id ? h('span', { class: 'muted mono' }, ` · ${sl.blog_id}`) : null,
@@ -1012,6 +1019,202 @@ async function statusHistory(blogId) {
     r.from_status && r.from_status !== r.to_status ? `${BLOG_STATUS[r.from_status] || r.from_status} → ` : '',
     h('strong', {}, BLOG_STATUS[r.to_status] || r.to_status), ` · ${r.changed_by || 'unknown'}`,
     r.note ? h('span', { class: 'muted' }, ` · ${r.note}`) : null)));
+}
+
+// ---------------------------------------------------------------------------
+// Content calendar (TK-1528). The scheduler writes each scheduled client's coming slots
+// (schedule_slots, status planned) and gives them topics from the queue. The team moves a
+// slot, swaps two slots' topics or picks another queued topic or backlog idea through the
+// calendar_* functions, which check every change; the scheduler follows them on its next
+// run. Times are shown and entered in the client's own time zone.
+// ---------------------------------------------------------------------------
+const SLOT_STATE = { planned: 'Planned', claimed: 'Generating', filled: 'Generated', failed: 'Failed', missed: 'Missed' };
+
+async function renderCalendar(clientId) {
+  render(shell('calendar', h('p', { class: 'muted' }, 'Loading the calendar…')));
+  const now = Date.now();
+  const weeks = state.calendarWeeks;
+  const win = calendarWindow(now, weeks);
+  const one = (q) => (clientId ? q.eq('client_id', clientId) : q);
+  const results = await Promise.all([
+    sb.from('clients').select('client_id,name,status').order('client_id'),
+    sb.from('client_schedules').select('client_id,enabled,period,blogs_per_period,days,time_of_day,timezone,start_date,next_slot_at'),
+    one(sb.from('schedule_slots').select('slot_id,client_id,slot_at,planned_at,status,plan_id,blog_id,pinned,changed_by,changed_at,note'))
+      .gte('planned_at', win.from).lt('planned_at', win.to).order('planned_at'),
+    one(sb.from('topic_plans').select('plan_id,client_id,title,focus_keyword,status')).in('status', ['queued', 'backlog']).order('created_at'),
+    // Topics already in a slot anywhere (also beyond the window): not offered again.
+    sb.from('schedule_slots').select('plan_id').in('status', ['planned', 'claimed']),
+  ]);
+  const failed = results.find((r) => r.error);
+  if (failed) return render(shell('calendar', h('div', { class: 'notice error' }, friendly(failed.error))));
+  const [clientsRes, schedRes, slotsRes, topicsRes, takenRes] = results;
+  const clients = clientsRes.data || [];
+  if (clientId && !clients.some((c) => c.client_id === clientId)) {
+    return render(shell('calendar', h('div', { class: 'notice error' }, `${clientId} was not found.`)));
+  }
+  const slots = (slotsRes.data || []).filter((s) => s.status !== 'skipped');
+  const topics = new Map((topicsRes.data || []).map((t) => [t.plan_id, t]));
+  const blogIdOf = (s) => s.blog_id || (s.plan_id ? `${s.client_id}-${s.plan_id}` : '');
+  const missing = [...new Set(slots.map((s) => s.plan_id).filter((p) => p && !topics.has(p)))];
+  const blogIds = [...new Set(slots.map(blogIdOf).filter(Boolean))];
+  const [moreRes, blogsRes] = await Promise.all([
+    missing.length ? sb.from('topic_plans').select('plan_id,client_id,title,focus_keyword,status').in('plan_id', missing) : { data: [] },
+    blogIds.length ? sb.from('blogs').select('blog_id,status,review_flag').in('blog_id', blogIds) : { data: [] },
+  ]);
+  (moreRes.data || []).forEach((t) => topics.set(t.plan_id, t));
+  const blogs = new Map((blogsRes.data || []).map((b) => [b.blog_id, b]));
+  const schedules = new Map((schedRes.data || []).map((x) => [x.client_id, x]));
+  const taken = new Set((takenRes.data || []).map((r) => r.plan_id).filter(Boolean));
+  const byId = new Map(clients.map((c) => [c.client_id, c]));
+  const zoneOf = (cid) => { const z = (schedules.get(cid) || {}).timezone; return z && validZone(z) ? z : DEFAULT_ZONE; };
+  const reload = () => renderCalendar(clientId);
+  const shown = clientId ? clients.filter((c) => c.client_id === clientId) : clients;
+
+  const pick = h('select', { id: 'cal_client', onchange: (e) => go(e.target.value ? `/calendar/${e.target.value}` : '/calendar') },
+    h('option', { value: '' }, 'All clients'),
+    clients.map((c) => h('option', { value: c.client_id, selected: c.client_id === clientId }, `${c.name} (${c.client_id})`)));
+  const weekButtons = [2, 3, 4].map((w) => h('button', { type: 'button', 'aria-pressed': String(w === weeks),
+    onclick: () => { state.calendarWeeks = w; reload(); } }, `${w} weeks`));
+
+  const small = (cls, ...kids) => h('div', { class: cls, style: 'font-size:12px' }, ...kids);
+  const smallBtn = (label, onclick) => h('button', { type: 'button', class: 'link-btn', onclick }, label);
+
+  function clientCard(c) {
+    const sch = schedules.get(c.client_id);
+    const on = Boolean(sch && sch.enabled);
+    const toggle = h('button', { type: 'button', class: `btn ${c.status === 'active' ? 'btn-warn' : 'btn-ok'} btn-s` },
+      c.status === 'active' ? 'Pause client' : 'Resume client');
+    toggle.addEventListener('click', async () => { if (await setStatus(c, c.status === 'active' ? 'paused' : 'active')) reload(); });
+    const planned = slots.filter((s) => s.client_id === c.client_id && s.status === 'planned').length;
+    return h('section', { class: 'card pad-s cal-client', 'aria-label': c.name },
+      h('div', { class: 'cal-client-head' }, h('a', { class: 'name', href: `#/clients/${c.client_id}` }, c.name),
+        h('span', { class: 'id mono muted' }, c.client_id), statusPill(c.status)),
+      h('div', { class: on ? '' : 'muted' }, on ? describeSchedule(sch) : 'No schedule: its topics are generated as soon as they are queued.'),
+      c.status === 'paused' ? h('div', { class: 'bs-flag' }, 'Paused: nothing new is planned or generated. Slots that pass while it is paused are missed.')
+        : on ? small('muted', planned ? `${planned} planned in the next ${weeks} weeks` : 'Its slots appear after the next scheduler run.') : null,
+      h('div', { class: 'btn-row' }, toggle,
+        h('a', { class: 'btn btn-s', href: `#/clients/${c.client_id}/edit` }, on ? 'Schedule settings' : 'Set a schedule')));
+  }
+
+  const COLS = clientId ? 4 : 5;
+  function slotRows(s) {
+    const tz = zoneOf(s.client_id);
+    const c = byId.get(s.client_id);
+    const t = s.plan_id ? topics.get(s.plan_id) : null;
+    const blog = blogs.get(blogIdOf(s));
+    const moved = new Date(s.planned_at).getTime() !== new Date(s.slot_at).getTime();
+    const extra = h('tr', { class: 'hidden' }, h('td', { colspan: COLS }));
+    const open = (node) => { extra.firstChild.replaceChildren(node); extra.classList.remove('hidden'); };
+    const others = slots.filter((o) => o.client_id === s.client_id && o.slot_id !== s.slot_id && editable(o, now));
+    const choices = [...topics.values()].filter((x) => x.client_id === s.client_id && ['queued', 'backlog'].includes(x.status)
+      && !taken.has(x.plan_id));
+    const actions = editable(s, now) ? [
+      smallBtn('Move', () => open(moveForm(s, tz, reload))),
+      smallBtn('Change topic', () => open(topicForm(s, choices, reload))),
+      others.length ? smallBtn('Swap', () => open(swapForm(s, others, tz, (o) => (topics.get(o.plan_id) || {}).title, reload))) : null,
+    ] : [];
+
+    let status;
+    if (s.status === 'missed') status = [h('span', { class: 'pill bs-failed' }, 'Missed'), s.note ? small('muted', s.note) : null];
+    else if (s.status === 'claimed') status = h('span', { class: 'pill bs-generating' }, 'Generating');
+    else if (blog) {
+      status = [h('span', { class: `pill bs-${blog.status}` }, BLOG_STATUS[blog.status] || blog.status),
+        REVIEW_FLAG[blog.review_flag] ? h('div', { class: 'bs-flag' }, REVIEW_FLAG[blog.review_flag]) : null];
+    } else status = h('span', { class: 'pill' }, SLOT_STATE[s.status] || s.status);
+
+    const topic = t ? [h('div', { style: 'font-weight:500' }, t.title || s.plan_id),
+      t.focus_keyword ? small('muted', `Focus keyword: ${t.focus_keyword}`) : null,
+      t.status === 'backlog' ? small('bs-flag', 'Backlog idea: topic planning queues it before its slot') : null]
+      : s.plan_id ? h('span', { class: 'mono' }, s.plan_id)
+        : h('span', { class: 'muted' }, s.status === 'planned' ? 'No topic yet: the next scheduler run gives it the oldest waiting topic' : '—');
+
+    return [h('tr', { 'data-slot': s.slot_id },
+      h('th', { scope: 'row' }, h('div', { style: 'font-weight:600' }, localParts(s.planned_at, tz).time), small('muted', tz),
+        moved ? small('muted', `Moved from ${slotLabel(s.slot_at, tz)}`) : null,
+        s.pinned && s.changed_by ? small('muted', `Changed by ${s.changed_by.replace(/^panel:/, '')}`) : null),
+      clientId ? null : h('td', {}, c ? h('a', { href: `#/calendar/${c.client_id}` }, c.name) : s.client_id),
+      h('td', {}, topic),
+      h('td', {}, status),
+      h('td', {}, h('div', { class: 'actions', style: 'flex-wrap:wrap' }, actions))), extra];
+  }
+
+  const rows = [];
+  for (const [label, daySlots] of groupByDay(slots, zoneOf)) {
+    rows.push(h('tr', { class: 'cal-day' }, h('th', { scope: 'colgroup', colspan: COLS }, label)));
+    daySlots.forEach((s) => rows.push(...slotRows(s)));
+  }
+  const anyScheduled = shown.some((c) => (schedules.get(c.client_id) || {}).enabled);
+
+  render(shell('calendar', [
+    h('div', { class: 'page-head' },
+      h('div', {}, h('h1', {}, 'Content calendar'),
+        h('p', {}, 'The coming blogs of each scheduled client, made from its publishing schedule. Move a blog, swap topics or '
+          + 'pick another topic: the scheduler follows your changes on its next run. Times are in each client\'s time zone.'))),
+    h('div', { class: 'filters' },
+      h('label', { class: 'filter', for: 'cal_client' }, 'Client', pick),
+      h('div', { class: 'filter', role: 'group', 'aria-label': 'Weeks shown' }, 'Show', h('div', { class: 'seg' }, weekButtons))),
+    h('div', { class: 'cal-clients' }, shown.map(clientCard)),
+    h('section', { class: 'card', 'aria-labelledby': 'h-cal' },
+      h('div', { class: 'card-head' }, h('h2', { id: 'h-cal' }, `Next ${weeks} weeks`)),
+      h('div', { class: 'table-wrap' }, h('table', { class: 't cal', style: `min-width:${clientId ? 760 : 900}px` },
+        h('thead', {}, h('tr', {},
+          h('th', { scope: 'col', style: 'width:14%' }, 'Time'),
+          clientId ? null : h('th', { scope: 'col', style: 'width:18%' }, 'Client'),
+          h('th', { scope: 'col' }, 'Topic'), h('th', { scope: 'col', style: 'width:16%' }, 'Blog status'),
+          h('th', { scope: 'col', style: 'width:18%' }, 'Change'))),
+        h('tbody', {}, rows.length ? rows : h('tr', {}, h('td', { colspan: COLS, class: 'empty' },
+          anyScheduled ? `Nothing planned in the next ${weeks} weeks yet. The scheduler adds the slots on its next run.`
+            : 'No client shown here has a publishing schedule. Set one in a client\'s settings to plan its blogs.')))))),
+  ]));
+}
+
+function calForm(label, fields, submitLabel, onSubmit) {
+  const msg = h('div', { role: 'status' });
+  const save = h('button', { type: 'submit', class: 'btn btn-primary' }, submitLabel);
+  const form = h('form', { class: 'status-form cal-form', 'aria-label': label }, fields, h('div', {}, save), msg);
+  const fail = (text) => msg.replaceChildren(h('div', { class: 'notice error' }, text));
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    busy(save, () => onSubmit(fail));
+  });
+  return form;
+}
+
+async function calendarCall(fn, args, fail, done, message) {
+  const { error } = await sb.rpc(fn, args);
+  if (error) return fail(friendly(error));
+  toast(message);
+  done();
+}
+
+function moveForm(s, tz, done) {
+  const cur = localParts(s.planned_at, tz);
+  const date = h('input', { id: `cal_date_${s.slot_id}`, type: 'date', value: cur.date, required: true });
+  const time = h('input', { id: `cal_time_${s.slot_id}`, type: 'time', value: cur.time, required: true });
+  return calForm('Move this blog', [h('label', {}, `Date (${tz})`, date), h('label', {}, `Time (${tz})`, time)], 'Move', async (fail) => {
+    const at = zonedToUtc(date.value, time.value, tz);
+    if (!at) return fail(`Pick a date and a time that exists in ${tz}.`);
+    if (new Date(at).getTime() <= Date.now() + 5 * 60e3) return fail('Pick a date and time in the future.');
+    await calendarCall('calendar_move_slot', { p_slot_id: s.slot_id, p_planned_at: at }, fail, done, `Moved to ${slotLabel(at, tz)} (${tz}).`);
+  });
+}
+
+function topicForm(s, choices, done) {
+  if (!choices.length) return h('div', { class: 'muted' }, 'No other topic of this client is free: topic planning adds more on its next run.');
+  const group = (label, list) => (list.length ? h('optgroup', { label }, list.map((t) =>
+    h('option', { value: t.plan_id }, t.focus_keyword ? `${t.title} — ${t.focus_keyword}` : t.title))) : null);
+  const select = h('select', { id: `cal_topic_${s.slot_id}` },
+    group('Queued topics', choices.filter((t) => t.status === 'queued')),
+    group('Backlog ideas (queued before the slot)', choices.filter((t) => t.status === 'backlog')));
+  return calForm('Pick another topic', [h('label', {}, 'Topic', select)], 'Use this topic', (fail) =>
+    calendarCall('calendar_set_topic', { p_slot_id: s.slot_id, p_plan_id: select.value }, fail, done, 'Topic changed.'));
+}
+
+function swapForm(s, others, tz, titleOf, done) {
+  const select = h('select', { id: `cal_swap_${s.slot_id}` }, others.map((o) =>
+    h('option', { value: String(o.slot_id) }, `${slotLabel(o.planned_at, tz)} · ${titleOf(o) || (o.plan_id ? o.plan_id : 'no topic yet')}`)));
+  return calForm('Swap topics with another slot', [h('label', {}, 'Swap topics with', select)], 'Swap', (fail) =>
+    calendarCall('calendar_swap_topics', { p_slot_a: s.slot_id, p_slot_b: Number(select.value) }, fail, done, 'Topics swapped.'));
 }
 
 // ---------------------------------------------------------------------------

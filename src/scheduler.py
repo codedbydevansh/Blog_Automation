@@ -1,4 +1,4 @@
-"""Publishing schedules (TK-1523): which blogs are due, and for which client.
+"""Publishing schedules (TK-1523) and the content calendar (TK-1528).
 
 Each client can have a schedule in the admin panel (Supabase `client_schedules`):
 N blogs a week or a month, on chosen weekdays, at a time of day in its time zone.
@@ -6,17 +6,27 @@ The batch run (runner.run_batch) is the scheduler: run it every few minutes
 (`python src/runner.py --mode scheduler`). On each run, for every active client
 with a schedule:
 
+  * the content calendar is kept: every slot the rules give in the next
+    SCHEDULER_PLAN_DAYS is written to `schedule_slots` as planned, and each planned
+    slot without a topic gets the client's oldest waiting topic. The team can move
+    a planned slot, swap topics between slots or pick another queued topic or
+    backlog idea in the admin panel; the scheduler follows those changes;
   * its planned topics (rows with a Topic Plan ID) are held: they are generated
-    only when a slot claims them, never as soon as they are queued;
-  * the earliest due slot is claimed in `schedule_slots` and gets the client's
-    oldest waiting topic. The unique keys (client, slot time) and (plan) make a
-    second run, a restart or a retry unable to fill a slot twice or to use one
-    topic for two slots;
-  * a slot found more than SCHEDULER_GRACE_HOURS late (the scheduler was down)
-    is recorded as missed instead of generating a burst of catch-up blogs;
+    only when their planned slot comes, never as soon as they are queued;
+  * the earliest due planned slot is claimed (planned -> claimed, which only one run
+    can do) and its row is generated. The unique keys (client, slot time) and (plan)
+    make a second run, a restart or a retry unable to fill a slot twice or to put
+    one topic in two slots;
+  * a slot found more than SCHEDULER_GRACE_HOURS late (the scheduler was down, or
+    no topic was waiting) is recorded as missed instead of generating a burst of
+    catch-up blogs; its topic stays queued for a later slot;
   * a slot whose period (week or month) already has its N blogs is skipped, so a
-    schedule changed mid-week still gives N blogs that week.
+    schedule changed mid-week still gives N blogs that week. A rule change removes
+    the future planned slots the team did not touch (database trigger), and the
+    next run plans them again under the new rules.
 
+Paused clients are not scheduled: nothing new is planned or generated for them, and
+their calendar slots wait (and are missed if they pass while the client is paused).
 Clients without a schedule (or with it switched off) work as before: their
 planned topics are generated as soon as they are queued. Rows typed in by hand
 (no Topic Plan ID) are never held.
@@ -24,7 +34,8 @@ planned topics are generated as soon as they are queued. Rows typed in by hand
 Settings (.env), all optional:
   SCHEDULER_TICK_MINUTES      how often --mode scheduler runs the batch (default 5)
   SCHEDULER_GRACE_HOURS       a slot this late is still filled; later = missed (default 6)
-  SCHEDULER_PLAN_DAYS         the topic queue is filled up to the slots in this many days (default 21)
+  SCHEDULER_PLAN_DAYS         days of slots in the content calendar; the topic queue is
+                              filled up to them (default 28)
 """
 from __future__ import annotations
 
@@ -58,7 +69,7 @@ def grace() -> timedelta:
 
 
 def plan_days() -> int:
-    return _env_int("SCHEDULER_PLAN_DAYS", 21, 1, 62)
+    return _env_int("SCHEDULER_PLAN_DAYS", 28, 1, 62)
 
 
 def tick_minutes() -> int:
@@ -173,9 +184,20 @@ class Schedule:
 @dataclass
 class SlotRecord:
     client_id: str
-    slot_at: datetime
+    slot_at: datetime            # the time the rules gave it (with client_id, its key)
     status: str
     plan_id: str = ""
+    slot_id: int | None = None
+    planned_at: datetime | None = None   # when it is generated: slot_at, or where the team moved it
+    pinned: bool = False                 # changed by the team in the content calendar
+
+    def __post_init__(self) -> None:
+        if self.planned_at is None:
+            self.planned_at = self.slot_at
+
+    @property
+    def when(self) -> datetime:
+        return self.planned_at or self.slot_at
 
 
 @dataclass
@@ -205,6 +227,8 @@ class ScheduleRun:
     now: datetime
     schedules: dict[str, Schedule] = field(default_factory=dict)
     records: list[SlotRecord] = field(default_factory=list)
+    # Each scheduled client's backlog ideas (plan ids); None = could not be read this run.
+    backlog: dict[str, set[str] | None] = field(default_factory=dict)
     error: str = ""              # schedules could not be read: every planned row of a client waits
     worker: str = ""
     events: list[tuple[str, str, Any, str]] = field(default_factory=list)
@@ -239,21 +263,51 @@ class ScheduleRun:
             try:
                 for r in registry.list_slots(ids, now - RECORDS_LOOKBACK):
                     at = _parse_ts(r.get("slot_at"))
-                    if at is not None:
-                        run.records.append(SlotRecord(str(r["client_id"]), at, str(r.get("status") or ""),
-                                                      str(r.get("plan_id") or "")))
+                    if at is None:
+                        continue
+                    run.records.append(SlotRecord(
+                        str(r["client_id"]), at, str(r.get("status") or ""), str(r.get("plan_id") or ""),
+                        int(r["slot_id"]) if r.get("slot_id") is not None else None,
+                        _parse_ts(r.get("planned_at")) or at, bool(r.get("pinned"))))
             except Exception as exc:  # noqa: BLE001
                 run.error = f"{type(exc).__name__}: {str(exc)[:200]}"
                 logger.error("Could not read schedule slots (%s): planned rows of scheduled clients wait", run.error)
+                return run
+        for cid in ids:
+            # Backlog ideas the team put in a slot wait there until planning queues them.
+            try:
+                run.backlog[cid] = {str(r.get("plan_id")) for r in registry.list_topic_plans(
+                    client_id=cid, statuses=("backlog",), columns="plan_id")}
+            except Exception as exc:  # noqa: BLE001 - unknown: no slot loses its topic this run
+                run.backlog[cid] = None
+                logger.warning("Could not read the backlog of %s: %s", cid, exc)
         return run
 
     # -- questions the runner asks -------------------------------------------------------
     def scheduled(self, client_id: str) -> bool:
         return client_id in self.schedules
 
+    def _mine(self, client_id: str) -> list[SlotRecord]:
+        return [r for r in self.records if r.client_id == client_id]
+
     def upcoming(self, client_id: str, days: int) -> int:
+        """Slots in the next `days`: the calendar's planned ones plus those the rules add."""
         s = self.schedules.get(client_id)
-        return len(s.slots(self.now, self.now + timedelta(days=days))) if s else 0
+        if not s:
+            return 0
+        end = self.now + timedelta(days=days)
+        mine = self._mine(client_id)
+        recorded = {r.slot_at for r in mine}
+        planned = sum(1 for r in mine if r.status == "planned" and self.now - grace() <= r.when < end)
+        return planned + sum(1 for at in s.slots(self.now, end) if at not in recorded)
+
+    def backlog_wanted(self, client_id: str, days: int) -> list[str]:
+        """Backlog ideas the team put in a slot in the next `days`, soonest first: planning queues
+        these before any other topic, so they are in the sheet when their slot comes."""
+        ideas = self.backlog.get(client_id) or set()
+        end = self.now + timedelta(days=days)
+        return [r.plan_id for r in sorted(self._mine(client_id), key=lambda r: r.when)
+                if r.status == "planned" and r.plan_id in ideas and r.when < end]
 
     def holds(self, row: int, client_id: str, plan_id: str) -> bool:
         """True when this NEW planned row must wait (it is not this run's slot)."""
@@ -264,77 +318,150 @@ class ScheduleRun:
         return client_id in self.schedules and row not in self.assignments
 
     # -- the scheduling pass -----------------------------------------------------------
-    def assign(self, held: list[HeldRow]) -> dict[int, Assignment]:
-        """Claim this run's due slots and match each with a waiting topic. Returns {row: assignment}."""
+    def assign(self, held: list[HeldRow], unsure: set[str] | frozenset[str] = frozenset()) -> dict[int, Assignment]:
+        """Keep each client's content calendar and start its due slots. Returns {row: assignment}.
+
+        held: the NEW planned rows of scheduled clients. unsure: plan ids of NEW rows whose
+        plan could not be loaded this run (their slots keep their topic).
+        """
         if self.error:
             return {}
-        g = grace()
-        by_client: dict[str, list[HeldRow]] = {}
-        for h in held:
-            by_client.setdefault(h.client_id, []).append(h)
         for cid, schedule in self.schedules.items():
             if schedule is None:
                 continue
-            rows = sorted(by_client.get(cid, []), key=lambda h: h.row)
-            mine = [r for r in self.records if r.client_id == cid]
-            recorded = {r.slot_at for r in mine}
-            used_plans = {r.plan_id for r in mine if r.plan_id}
+            rows = sorted((h for h in held if h.client_id == cid), key=lambda h: h.row)
+            self._resume(cid, schedule, rows)
+            self._extend(cid, schedule)
+            self._tidy_topics(cid, schedule, rows, unsure)
+            self._fill_topics(cid, schedule, rows)
+            self._start_due(cid, schedule, rows)
+            self._save_state(cid, schedule)
+        return self.assignments
 
-            # 1. Slots an earlier run claimed but never finished (crash, deferral): same topic again.
-            for rec in mine:
-                if rec.status == "claimed" and rec.plan_id:
-                    row = next((h for h in rows if h.plan_id == rec.plan_id), None)
-                    if row is not None:
-                        self.assignments[row.row] = Assignment(cid, rec.slot_at, rec.plan_id, resumed=True)
-                        self._event("decide", f"{cid}: slot {self._local(schedule, rec.slot_at)} resumed with row {row.row}",
-                                    {"topic": row.title, "plan id": rec.plan_id,
-                                     "why": "claimed by an earlier run that did not finish it"})
+    def _resume(self, cid: str, schedule: Schedule, rows: list[HeldRow]) -> None:
+        """Slots an earlier run claimed but never finished (crash, deferral): same topic again."""
+        for rec in self._mine(cid):
+            if rec.status == "claimed" and rec.plan_id:
+                row = next((h for h in rows if h.plan_id == rec.plan_id), None)
+                if row is not None:
+                    self.assignments[row.row] = Assignment(cid, rec.slot_at, rec.plan_id, resumed=True)
+                    self._event("decide", f"{cid}: slot {self._local(schedule, rec.when)} resumed with row {row.row}",
+                                {"topic": row.title, "plan id": rec.plan_id,
+                                 "why": "claimed by an earlier run that did not finish it"})
 
-            window_start = max(schedule.effective_from, self.now - MISSED_LOOKBACK)
-            past = [s for s in schedule.slots(window_start, self.now + timedelta(seconds=1)) if s not in recorded]
-            claimed_now = False
-            for slot in past:
-                late = self.now - slot
-                if late > g:
-                    self._record(cid, slot, "missed", note=f"not filled within {self._hours(g)} (found {self._hours(late)} "
-                                                          "late): the scheduler was not running or no topic was waiting")
+    def _extend(self, cid: str, schedule: Schedule) -> None:
+        """Write the slots the rules give for the next SCHEDULER_PLAN_DAYS into the calendar."""
+        g = grace()
+        recorded = {r.slot_at for r in self._mine(cid)}
+        window_start = max(schedule.effective_from, self.now - MISSED_LOOKBACK)
+        added = []
+        for slot in schedule.slots(window_start, self.now + timedelta(days=plan_days())):
+            if slot in recorded:
+                continue
+            late = self.now - slot
+            if late > g:
+                if self._record(cid, slot, "missed", note=f"not filled within {self._hours(g)} (found {self._hours(late)} "
+                                                        "late): the scheduler was not running"):
                     self._event("skip", f"{cid}: slot {self._local(schedule, slot)} missed", {
                         "late by": self._hours(late), "grace (SCHEDULER_GRACE_HOURS)": self._hours(g),
                         "what happens": "nothing is generated for it, so no burst of catch-up blogs"}, "warning")
-                    continue
-                if claimed_now:
-                    continue   # at most one new slot per client per run; the next run takes the next one
-                key = schedule.period_key(slot)
-                used = sum(1 for r in self.records if r.client_id == cid and r.status in COUNTED
-                           and schedule.period_key(r.slot_at) == key)
-                if used >= schedule.blogs:
-                    self._record(cid, slot, "skipped", note=f"{used} blog(s) already scheduled this {schedule.period}")
+                continue
+            key = schedule.period_key(slot)
+            used = sum(1 for r in self._mine(cid) if r.status in COUNTED | {"planned"} and schedule.period_key(r.when) == key)
+            if used >= schedule.blogs:
+                if self._record(cid, slot, "skipped", note=f"{used} blog(s) already planned this {schedule.period}"):
                     self._event("skip", f"{cid}: slot {self._local(schedule, slot)} skipped", {
                         "why": f"this {schedule.period} already has its {schedule.blogs} blog(s) ({used} slot(s) used)"})
-                    continue
-                free = [h for h in rows if h.row not in self.assignments and h.plan_id not in used_plans]
-                if not free:
-                    self._event("skip", f"{cid}: slot {self._local(schedule, slot)} is due but no topic is waiting", {
-                        "what happens": f"topic planning refills the queue; the slot is filled by a later run while it "
-                                        f"is less than {self._hours(g)} late, and recorded as missed after that"}, "warning")
-                    claimed_now = True
-                    continue
-                topic = free[0]
-                if not self._claim(cid, slot, topic.plan_id, topic.blog_id):
-                    self._event("skip", f"{cid}: slot {self._local(schedule, slot)} was taken by another run", {
-                        "what happens": "nothing: the unique slot record means only one run fills it"})
-                    claimed_now = True
-                    continue
-                self.records.append(SlotRecord(cid, slot, "claimed", topic.plan_id))
-                used_plans.add(topic.plan_id)
-                self.assignments[topic.row] = Assignment(cid, slot, topic.plan_id)
-                claimed_now = True
-                self._event("decide", f"{cid}: slot {self._local(schedule, slot)} claimed for row {topic.row}", {
-                    "topic": topic.title, "blog id": topic.blog_id or topic.plan_id,
-                    "schedule": schedule.describe(), f"blogs this {schedule.period}": f"{used + 1} of {schedule.blogs}",
-                    "waiting topics after this": len(free) - 1})
-            self._save_state(cid, schedule)
-        return self.assignments
+                continue
+            if self._record(cid, slot, "planned"):
+                added.append(self._local(schedule, slot))
+            elif slot <= self.now:
+                self._event("skip", f"{cid}: slot {self._local(schedule, slot)} was taken by another run", {
+                    "what happens": "nothing: the unique slot record means only one run fills it"})
+        if added:
+            self._event("decide", f"{cid}: {len(added)} slot(s) added to the content calendar", {
+                "slots": added, "schedule": schedule.describe()})
+
+    def _planned(self, cid: str) -> list[SlotRecord]:
+        return sorted((r for r in self._mine(cid) if r.status == "planned" and r.slot_id is not None),
+                      key=lambda r: (r.when, r.slot_at))
+
+    def _tidy_topics(self, cid: str, schedule: Schedule, rows: list[HeldRow], unsure: set[str] | frozenset[str]) -> None:
+        """A slot whose topic is no longer waiting (generated by hand, dropped, deleted) gets another one."""
+        ideas = self.backlog.get(cid)
+        if ideas is None:
+            return
+        waiting = {h.plan_id for h in rows}
+        for rec in self._planned(cid):
+            if not rec.plan_id or rec.plan_id in waiting or rec.plan_id in ideas or rec.plan_id in unsure:
+                continue
+            if self._set_plan(rec, None, current=rec.plan_id):
+                self._event("skip", f"{cid}: slot {self._local(schedule, rec.when)} lost its topic", {
+                    "plan id": rec.plan_id, "why": "the topic is no longer waiting in the sheet or the backlog",
+                    "what happens": "the slot gets the next waiting topic"}, "warning")
+
+    def _fill_topics(self, cid: str, schedule: Schedule, rows: list[HeldRow]) -> None:
+        """Planned slots without a topic get the oldest waiting topics, soonest slot first."""
+        taken = {r.plan_id for r in self._mine(cid) if r.plan_id}
+        free = [h for h in rows if h.plan_id not in taken and h.row not in self.assignments]
+        filled = []
+        for rec in self._planned(cid):
+            if rec.plan_id:
+                continue
+            while free:
+                topic = free.pop(0)
+                if self._set_plan(rec, topic.plan_id, current=None):
+                    filled.append(f"{self._local(schedule, rec.when)}: {topic.title or topic.plan_id}")
+                    break
+            if not free:
+                break
+        if filled:
+            self._event("decide", f"{cid}: {len(filled)} calendar slot(s) given a topic", {
+                "slots": filled, "why": "oldest waiting topic first; the team can change them in the content calendar"})
+
+    def _start_due(self, cid: str, schedule: Schedule, rows: list[HeldRow]) -> None:
+        """The calendar's due slots: the first one starts its topic; one too late is missed."""
+        g = grace()
+        by_plan = {h.plan_id: h for h in rows}
+        started = any(a.client_id == cid for a in self.assignments.values())
+        for rec in self._planned(cid):
+            if rec.when > self.now:
+                break
+            late = self.now - rec.when
+            if late > g:
+                if self._call(self.registry.miss_slot, rec.slot_id,
+                              f"not filled within {self._hours(g)} (found {self._hours(late)} late): the scheduler was "
+                              "not running or no topic was waiting"):
+                    rec.status, rec.plan_id = "missed", ""
+                    self._event("skip", f"{cid}: slot {self._local(schedule, rec.when)} missed", {
+                        "late by": self._hours(late), "grace (SCHEDULER_GRACE_HOURS)": self._hours(g),
+                        "what happens": "nothing is generated for it; its topic stays queued for a later slot"}, "warning")
+                continue
+            if started:
+                continue   # at most one new slot per client per run; the next run takes the next one
+            started = True
+            topic = by_plan.get(rec.plan_id) if rec.plan_id else None
+            if topic is None or topic.row in self.assignments:
+                why = (f"its topic {rec.plan_id} is a backlog idea that is not queued yet" if rec.plan_id
+                       else "no topic is waiting")
+                self._event("skip", f"{cid}: slot {self._local(schedule, rec.when)} is due but {why}", {
+                    "what happens": f"topic planning refills the queue; the slot is filled by a later run while it "
+                                    f"is less than {self._hours(g)} late, and recorded as missed after that"}, "warning")
+                continue
+            if not self._call(self.registry.claim_planned_slot, rec.slot_id, topic.plan_id,
+                              blog_id=topic.blog_id, worker=self.worker):
+                self._event("skip", f"{cid}: slot {self._local(schedule, rec.when)} was taken by another run", {
+                    "what happens": "nothing: only one run can start a planned slot (or the team changed its topic "
+                                    "a moment ago; the next run uses the new one)"})
+                continue
+            rec.status = "claimed"
+            self.assignments[topic.row] = Assignment(cid, rec.slot_at, topic.plan_id)
+            key = schedule.period_key(rec.when)
+            used = sum(1 for r in self._mine(cid) if r.status in COUNTED and schedule.period_key(r.when) == key)
+            self._event("decide", f"{cid}: slot {self._local(schedule, rec.when)} claimed for row {topic.row}", {
+                "topic": topic.title, "blog id": topic.blog_id or topic.plan_id,
+                "schedule": schedule.describe(), f"blogs this {schedule.period}": f"{used} of {schedule.blogs}",
+                "moved by the team": "yes" if rec.when != rec.slot_at else "no"})
 
     def finish(self, client_id: str, plan_id: str, status: str, request_id: str = "", blog_id: str = "") -> None:
         """Mark the slot of this topic filled (COMPLETED) or failed (FAILED). Other statuses: still running."""
@@ -351,25 +478,34 @@ class ScheduleRun:
         self._event("decide", f"{client_id}: slot of {blog_id or plan_id} {outcome}", {"row status": status})
 
     # -- helpers -----------------------------------------------------------------------
-    def _claim(self, cid: str, slot: datetime, plan_id: str, blog_id: str) -> bool:
+    def _call(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
         try:
-            return bool(self.registry.claim_slot(cid, iso(slot), plan_id=plan_id, blog_id=blog_id, worker=self.worker))
-        except Exception as exc:  # noqa: BLE001 - an unclaimed slot is retried by the next run
-            logger.warning("Could not claim the %s slot of %s: %s", iso(slot), cid, exc)
-            return False
+            return fn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - the next run tries again
+            logger.warning("Scheduler: %s failed: %s", getattr(fn, "__name__", "call"), exc)
+            return None
 
-    def _record(self, cid: str, slot: datetime, status: str, note: str = "") -> None:
-        try:
-            self.registry.record_slot(cid, iso(slot), status, note=note, worker=self.worker)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not record the %s slot of %s as %s: %s", iso(slot), cid, status, exc)
-            return
-        self.records.append(SlotRecord(cid, slot, status))
+    def _set_plan(self, rec: SlotRecord, plan_id: str | None, *, current: str | None) -> bool:
+        if not self._call(self.registry.set_slot_plan, rec.slot_id, plan_id, current=current):
+            return False
+        rec.plan_id = plan_id or ""
+        return True
+
+    def _record(self, cid: str, slot: datetime, status: str, note: str = "") -> bool:
+        row = self._call(self.registry.record_slot, cid, iso(slot), status, note=note, worker=self.worker)
+        if not row:
+            return False
+        slot_id = row.get("slot_id") if isinstance(row, dict) else None
+        self.records.append(SlotRecord(cid, slot, status, slot_id=int(slot_id) if slot_id is not None else None))
+        return True
 
     def _save_state(self, cid: str, schedule: Schedule) -> None:
+        planned = [r.when for r in self._mine(cid) if r.status == "planned" and r.when > self.now]
         upcoming = schedule.slots(self.now + timedelta(seconds=1), self.now + NEXT_SLOT_HORIZON)
+        recorded = {r.slot_at for r in self._mine(cid)}
+        nxt = min(planned + [at for at in upcoming if at not in recorded], default=None)
         try:
-            self.registry.update_schedule_state(cid, next_slot_at=iso(upcoming[0]) if upcoming else None,
+            self.registry.update_schedule_state(cid, next_slot_at=iso(nxt) if nxt else None,
                                                 last_checked_at=iso(self.now))
         except Exception as exc:  # noqa: BLE001 - shown in the panel only
             logger.warning("Could not save the next slot of %s: %s", cid, exc)

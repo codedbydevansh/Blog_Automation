@@ -154,7 +154,7 @@ def test_unloadable_plan_is_not_held_for_a_schedule_slot(monkeypatch):
     gate = runner.ClientGate([cr.Client.from_row(row("CL-0001"))])
     sched = SimpleNamespace(scheduled=lambda cid: pytest.fail("client is unknown; must not be asked"))
     rows = [[h for _, h in MAIN_COLUMNS], _sheet_row(PLAN_ID)]
-    assert runner._held_rows(rows, gate, sched) == []
+    assert runner._held_rows(rows, gate, sched) == ([], {PLAN_ID})   # unsure: its calendar slot keeps the topic
 
 
 # -- the whole batch: a paused client's row is not generated -----------------------
