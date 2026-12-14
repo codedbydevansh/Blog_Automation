@@ -11,15 +11,21 @@ Settings (.env):
   OPENROUTER_MODEL), OPENROUTER_SITE_URL, OPENROUTER_APP_NAME,
   OPENROUTER_REASONING   off | low | medium | high (default off)
   OPENROUTER_STALL_SECONDS  give up on a call (and retry) when the model
-                         sends no output for this long (default 30). Once
-                         text is flowing, a gap of STREAM_GAP_SECONDS (15)
-                         also counts as hung. Calls are streamed, so a slow
-                         model that is still writing is never cut off, but
-                         a hung provider is noticed in seconds, not minutes.
+                         sends no output for this long (default 30). Calls
+                         are streamed, so a slow model that is still writing
+                         is never cut off, but a hung provider is noticed in
+                         seconds, not minutes.
+  OPENROUTER_GAP_SECONDS once text is flowing, a silence this long (default
+                         15, 5-600, never more than the stall limit) also
+                         counts as hung. While OpenRouter keep-alive comments
+                         keep arriving the reply is waited on up to the stall
+                         limit instead.
 
 Every LLM call (OpenRouter or Ollama) adds its provider:model, token counts
 and dollar cost to USAGE so each execution can log real spend. Ollama is
-local, so its cost is $0.
+local, so its cost is $0. An OpenRouter attempt that is abandoned mid-stream
+is still billed for what was generated: its usage is recorded when the stream
+sent it, and otherwise it is logged and counted in USAGE["unpriced_calls"].
 
 LLM_RETRY_ATTEMPTS (default 3) bounds retries of transient Ollama errors
 when no fallback provider is configured; OpenRouter retries internally.
@@ -51,6 +57,7 @@ USAGE: dict[str, Any] = {
     "completion_tokens": 0,
     "cost_usd": 0.0,
     "hosted_calls": 0,   # calls that cost money (OpenRouter)
+    "unpriced_calls": 0,  # abandoned OpenRouter attempts whose cost is unknown
     "models": [],        # "provider:model", in first-use order
 }
 
@@ -64,7 +71,9 @@ def _copy(usage: dict[str, Any]) -> dict[str, Any]:
 def reset_usage() -> dict[str, Any]:
     with _usage_lock:
         snapshot = _copy(USAGE)
-        USAGE.update(calls=0, prompt_tokens=0, completion_tokens=0, cost_usd=0.0, hosted_calls=0, models=[])
+        USAGE.update(
+            calls=0, prompt_tokens=0, completion_tokens=0, cost_usd=0.0, hosted_calls=0, unpriced_calls=0, models=[]
+        )
     return snapshot
 
 
@@ -153,31 +162,55 @@ class StreamCutOff(RuntimeError):
 
 DEFAULT_STALL_SECONDS = 30.0
 # Once the model is writing, chunks arrive many times a second: a gap this long means it hung.
-STREAM_GAP_SECONDS = 15.0
+DEFAULT_GAP_SECONDS = 15.0
+
+
+def _env_seconds(name: str, default: float, low: float, high: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        return max(low, min(float(raw), high)) if raw else default
+    except ValueError:
+        return default
 
 
 def _stall_seconds() -> float:
-    raw = os.environ.get("OPENROUTER_STALL_SECONDS", "").strip()
-    try:
-        return max(10.0, min(float(raw), 600.0)) if raw else DEFAULT_STALL_SECONDS
-    except ValueError:
-        return DEFAULT_STALL_SECONDS
+    return _env_seconds("OPENROUTER_STALL_SECONDS", DEFAULT_STALL_SECONDS, 10.0, 600.0)
 
 
-def _read_stream(resp, *, stall: float, total: float, gap: float = STREAM_GAP_SECONDS) -> dict:
+def _gap_seconds() -> float:
+    return _env_seconds("OPENROUTER_GAP_SECONDS", DEFAULT_GAP_SECONDS, 5.0, 600.0)
+
+
+def _read_stream(
+    resp,
+    *,
+    stall: float,
+    total: float,
+    gap: float | None = None,
+    progress: dict[str, Any] | None = None,
+) -> dict:
     """Collect an OpenRouter SSE stream into the non-streaming response shape.
 
     OpenRouter sends ": OPENROUTER PROCESSING" comments while it waits on the
     provider, so a quiet socket alone does not reveal a hung provider: the
     call is abandoned when no output token arrives for `stall` seconds before
-    the first one or `gap` seconds between later ones (capped at `stall`), or
-    when the whole call runs past `total` seconds.
+    the first one, or when the whole call runs past `total` seconds. Once
+    output has started, the stream is abandoned when nothing at all (output or
+    keep-alive comment) arrives for `gap` seconds (capped at `stall`), or when
+    keep-alives arrive but no output does for `stall` seconds.
 
     A stream that stops before "[DONE]" or a finish_reason was cut off (the
     connection closed mid-reply): that raises StreamCutOff so the call is
     retried, instead of returning half a JSON reply as if it were whole.
+
+    `progress`, when given, is filled as the stream is read (model, generation
+    id, usage, characters received) so a caller can still account for an
+    attempt that raises part way through.
     """
-    started = last_output = time.monotonic()
+    gap = min(_gap_seconds() if gap is None else gap, stall)
+    progress = {} if progress is None else progress
+    progress.setdefault("chars", 0)
+    started = last_output = last_alive = time.monotonic()
     first_output: float | None = None
     parts: list[str] = []
     done = False
@@ -189,13 +222,19 @@ def _read_stream(resp, *, stall: float, total: float, gap: float = STREAM_GAP_SE
     for raw_bytes in resp.iter_lines():
         raw = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else ""
         now = time.monotonic()
-        limit = stall if first_output is None else min(stall, gap)
-        if now - last_output > limit:
-            where = "before the first output" if first_output is None else "mid-reply"
-            raise StreamStalled(f"no output for {now - last_output:.0f}s {where}")
+        if first_output is None:
+            if now - last_output > stall:
+                raise StreamStalled(f"no output for {now - last_output:.0f}s before the first output")
+        elif now - last_alive > gap:
+            raise StreamStalled(f"no output for {now - last_output:.0f}s mid-reply")
+        elif now - last_output > stall:
+            raise StreamStalled(f"no output for {now - last_output:.0f}s mid-reply (keep-alives only)")
         if now - started > total:
             raise StreamStalled(f"call exceeded {total:.0f}s")
-        if not raw or raw.startswith(":") or not raw.startswith("data:"):
+        if raw.startswith(":"):
+            last_alive = now  # OpenRouter keep-alive: the provider is still working
+            continue
+        if not raw.startswith("data:"):
             continue
         payload = raw[5:].strip()
         if payload == "[DONE]":
@@ -207,15 +246,18 @@ def _read_stream(resp, *, stall: float, total: float, gap: float = STREAM_GAP_SE
             continue
         if "error" in chunk:
             return {"error": chunk["error"]}
+        if chunk.get("id"):
+            progress["id"] = chunk["id"]
         if chunk.get("model"):
-            out["model"] = chunk["model"]
+            out["model"] = progress["model"] = chunk["model"]
         if chunk.get("usage"):
-            out["usage"] = chunk["usage"]
+            out["usage"] = progress["usage"] = chunk["usage"]
         for choice in chunk.get("choices") or []:
             delta = (choice.get("delta") or {}).get("content")
             if delta:
                 parts.append(delta)
-                last_output = now
+                progress["chars"] += len(delta)
+                last_output = last_alive = now
                 if first_output is None:
                     first_output = now - started
             if choice.get("finish_reason"):
@@ -226,6 +268,34 @@ def _read_stream(resp, *, stall: float, total: float, gap: float = STREAM_GAP_SE
     out["choices"][0]["message"]["content"] = text
     out["first_output_s"] = first_output
     return out
+
+
+def _record_abandoned(model: str, schema_name: str, progress: dict[str, Any]) -> None:
+    """Account for an attempt that was abandoned after OpenRouter accepted it.
+
+    OpenRouter bills the tokens generated before a stream is cut off or
+    dropped, so the attempt goes into USAGE: with its real numbers when the
+    usage chunk arrived, otherwise counted as unpriced and logged.
+    """
+    usage = progress.get("usage") or {}
+    label = str(progress.get("model") or model)
+    if usage:
+        cost = float(usage.get("cost") or 0.0)
+        record_usage(
+            "openrouter", label,
+            int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0), cost,
+        )
+        logger.info("Abandoned OpenRouter %s attempt still billed $%.4f", schema_name, cost)
+        return
+    with _usage_lock:
+        USAGE["unpriced_calls"] += 1
+        if f"openrouter:{label}" not in USAGE["models"]:
+            USAGE["models"].append(f"openrouter:{label}")
+    logger.warning(
+        "Abandoned OpenRouter %s attempt after %d characters; cost unknown (not in the logged spend)%s",
+        schema_name, int(progress.get("chars") or 0),
+        f", generation {progress['id']}" if progress.get("id") else "",
+    )
 
 
 def openrouter_chat(
@@ -267,6 +337,7 @@ def openrouter_chat(
     stall = _stall_seconds()
     if "effort" in body["reasoning"]:
         stall = max(stall, 180.0)  # hidden reasoning sends no output while the model thinks
+    gap = _gap_seconds()
     last_err = ""
     for attempt in range(1, attempts + 1):
         try:
@@ -283,14 +354,16 @@ def openrouter_chat(
             last_err = f"request failed: {exc}"
         else:
             if resp.status_code == 200:
+                progress: dict[str, Any] = {}
                 try:
-                    data = _read_stream(resp, stall=stall, total=timeout)
+                    data = _read_stream(resp, stall=stall, total=timeout, gap=gap, progress=progress)
                 except (requests.RequestException, StreamStalled, StreamCutOff) as exc:
                     data = {"error": f"stream failed: {exc}"}
                 finally:
                     resp.close()
                 if "error" in data:
                     last_err = f"error: {str(data['error'])[:200]}"
+                    _record_abandoned(model, schema_name, progress)
                 else:
                     usage = data.get("usage") or {}
                     record_usage(

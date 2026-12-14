@@ -330,7 +330,8 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | `OPENROUTER_JUDGE_MODEL` | `OPENROUTER_MODEL` | Model for the quality judge |
 | `OPENROUTER_REASONING` | `off` | `off`, `low`, `medium` or `high`. Reasoning costs more tokens; reasoning text is never returned |
 | `OPENROUTER_SITE_URL` / `OPENROUTER_APP_NAME` | — | Optional attribution headers shown in your OpenRouter dashboard |
-| `OPENROUTER_STALL_SECONDS` | `30` | A streamed reply that sends nothing for this long (10–600) is cut off and retried; once text is flowing, a 15s gap also counts |
+| `OPENROUTER_STALL_SECONDS` | `30` | A streamed reply that sends nothing for this long (10–600) is cut off and retried; once text is flowing, see `OPENROUTER_GAP_SECONDS` |
+| `OPENROUTER_GAP_SECONDS` | `15` | Once text is flowing, a silence this long (5–600, at most the stall limit) is cut off and retried. While OpenRouter keep-alives keep arriving, the reply is given up to the stall limit instead. An abandoned attempt is still billed: its usage is recorded when OpenRouter sent it, otherwise a warning says its cost is unknown |
 | `OLLAMA_HOST` | `localhost:11434` | Ollama server address |
 
 #### Featured image

@@ -152,3 +152,70 @@ def test_no_first_output_within_stall_is_a_stall(monkeypatch):
 def test_default_stall_is_30s(monkeypatch):
     monkeypatch.delenv("OPENROUTER_STALL_SECONDS", raising=False)
     assert llm_client._stall_seconds() == 30.0
+
+
+def test_gap_is_configurable(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_GAP_SECONDS", "45")
+    assert llm_client._gap_seconds() == 45.0
+    # A 20s pause mid-reply is fine with a 45s gap (and a 60s stall limit).
+    lines = _lines(REPLY, finish="stop", done=True)
+    resp = _timed_stream(monkeypatch, lines, [0, 0, 1, 20] + [0.1] * 20)
+    out = llm_client._read_stream(resp, stall=60, total=300)
+    assert out["choices"][0]["message"]["content"] == REPLY
+
+
+def test_default_gap_is_15s(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_GAP_SECONDS", raising=False)
+    assert llm_client._gap_seconds() == 15.0
+
+
+def _with_keepalives_mid_reply(text, count):
+    """First chunk of output, then `count` keep-alive comments, then the rest."""
+    lines = _lines(text, finish="stop", done=True)
+    first_data = next(i for i, line in enumerate(lines) if line.startswith(b"data:"))
+    return lines[:first_data + 1] + [b": OPENROUTER PROCESSING"] * count + lines[first_data + 1:]
+
+
+def test_keepalives_mid_reply_are_not_a_stall(monkeypatch):
+    # Output, then 25s of keep-alives every 5s (each gap under 15s), then the rest: kept.
+    lines = _with_keepalives_mid_reply(REPLY, 5)
+    resp = _timed_stream(monkeypatch, lines, [0, 0, 1] + [5] * 5 + [0.1] * 20)
+    out = llm_client._read_stream(resp, stall=30, gap=15, total=300)
+    assert out["choices"][0]["message"]["content"] == REPLY
+
+
+def test_keepalives_mid_reply_still_bounded_by_stall(monkeypatch):
+    # Keep-alives every 5s but no output for 35s: over the 30s stall limit.
+    lines = _with_keepalives_mid_reply(REPLY, 7)
+    resp = _timed_stream(monkeypatch, lines, [0, 0, 1] + [5] * 7 + [0.1] * 20)
+    with pytest.raises(llm_client.StreamStalled, match="keep-alives only"):
+        llm_client._read_stream(resp, stall=30, gap=15, total=300)
+
+
+def test_abandoned_attempt_with_usage_is_recorded(post):
+    llm_client.reset_usage()
+    cut = _lines(REPLY[:40])
+    cut.append(b"data: " + json.dumps(
+        {"id": "gen-1", "choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 7, "cost": 0.0004}}
+    ).encode())
+    post(cut, _lines(REPLY, finish="stop", done=True))
+    assert _chat() == REPLY
+    usage = llm_client.usage_snapshot()
+    assert usage["hosted_calls"] == 2
+    assert usage["completion_tokens"] == 57
+    assert usage["cost_usd"] == pytest.approx(0.0014)
+    assert usage["unpriced_calls"] == 0
+
+
+def test_abandoned_attempt_without_usage_is_logged_as_unknown_cost(post, caplog):
+    llm_client.reset_usage()
+    cut = [b"data: " + json.dumps({"id": "gen-abc", "model": "m", "choices": [{"delta": {"content": REPLY[:40]}}]}).encode()]
+    post(cut, _lines(REPLY, finish="stop", done=True))
+    with caplog.at_level(logging.WARNING, logger="llm-client"):
+        assert _chat() == REPLY
+    usage = llm_client.usage_snapshot()
+    assert usage["hosted_calls"] == 1 and usage["unpriced_calls"] == 1
+    assert "after 40 characters; cost unknown" in caplog.text
+    assert "generation gen-abc" in caplog.text
+    assert llm_client.reset_usage()["unpriced_calls"] == 1
+    assert llm_client.usage_snapshot()["unpriced_calls"] == 0
