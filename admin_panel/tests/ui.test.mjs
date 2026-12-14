@@ -294,7 +294,7 @@ async function blogsScenario() {
   check(`${role}: cards view, with the picture or an initials tile`, document.querySelectorAll('a.blog-card').length === db.blogs.length
     && Boolean(document.querySelector('a.blog-card[data-card="CL-0002-tp_eeeeeeeeee"] img.blog-cover[src="https://poshworkplace.com/img.webp"]'))
     && Boolean(document.querySelector('a.blog-card[href="#/blog/CL-0001-tp_c000000001"] .blog-cover.is-empty'))
-    && Boolean(document.querySelector('section.blog-group[data-group="CL-0002"] h2 a[href="https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&fvid=77"]')));
+    && Boolean(document.querySelector('section.blog-group[data-group="CL-0002"] .blog-group-head > a[href="https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&fvid=77"]')));
   $('#blogview-list').click();
   check(`${role}: back to the list; titles open the blog's page`, rows().length === db.blogs.length
     && Boolean(document.querySelector('tr[data-blog="CL-0002-tp_eeeeeeeeee"] a[href="#/blog/CL-0002-tp_eeeeeeeeee"]')));

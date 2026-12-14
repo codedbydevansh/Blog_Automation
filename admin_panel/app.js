@@ -1696,11 +1696,12 @@ async function renderBlogs(clientId, inPlace = false) {
   const page = clientId ? { crumbs: [['Blogs', '/blogs']] } : {};
   if (!inPlace) renderLoading('blogs', clientId || 'Blogs', 'Loading blogs…', page);
   const one = (q) => (clientId ? q.eq('client_id', clientId) : q);
-  const [clientsRes, blogsRes, flowRes, deliveryRes] = await Promise.all([
+  const [clientsRes, blogsRes, flowRes, deliveryRes, logoRes] = await Promise.all([
     sb.from('clients').select('*').order('client_id'),
     one(sb.from('blogs').select(BLOG_COLUMNS)).order('created_at', { ascending: false }).limit(BLOG_LIMIT),
     sb.from('blog_status_transitions').select('from_status,to_status,by_team,permission'),
     one(sb.from('wordpress_deliveries').select('blog_id,state,wp_status,wp_link,wp_date,last_error,attempts')),
+    clientId ? Promise.resolve({ data: [] }) : sb.from('site_profiles').select('client_id,logo_url'),   // logos for the group headers
   ]);
   if (!here()) return undefined;
   const fatal = [clientsRes, blogsRes].find((r) => r.error);
@@ -1754,11 +1755,33 @@ async function renderBlogs(clientId, inPlace = false) {
       b.focus_keyword ? h('span', { class: 'blog-card-meta' }, b.focus_keyword) : null,
       h('span', { class: 'blog-card-meta' }, [b.word_count ? `${b.word_count.toLocaleString()} words` : null, `Changed ${fmtDate(lastChange(b))}`]
         .filter(Boolean).join(' · ')))));
-  const sheetLink = (c) => (sheetViewUrl(c.library_view_url) ? h('a', { class: 'btn btn-ghost btn-sm', href: c.library_view_url, ...newTab,
+  const sheetLink = (c) => (sheetViewUrl(c.library_view_url) ? h('a', { class: 'btn btn-sm', href: c.library_view_url, ...newTab,
     'aria-label': `${c.name} blogs in Google Sheets` }, icon('sheet'), 'Sheet') : null);
-  const groupLabel = (c, drawn, count) => [h('a', { href: `#/blogs/${c.client_id}` }, c.name), h('span', { class: 'mono text-muted' }, c.client_id),
-    c.platform ? platformBadge(c.platform) : null, c.status === 'paused' ? statusPill('paused') : null,
-    h('span', { class: 'text-muted text-xs' }, `${count} blog${count === 1 ? '' : 's'}${drawn < count ? `, ${drawn} shown` : ''}`), sheetLink(c)];
+  // Each client's logo: its own upload, else the one found on its website, else its initials. Looked up once per page.
+  const siteLogos = new Map((logoRes.data || []).map((r) => [r.client_id, httpsUrl(r.logo_url)]));
+  const logos = new Map();
+  const groupLogo = (c) => {
+    const box = h('span', { class: 'avatar is-group', 'aria-hidden': 'true' }, initials(c.name) || '·');
+    if (!logos.has(c.client_id)) logos.set(c.client_id, logoSrc(c).then((src) => src || siteLogos.get(c.client_id) || ''));
+    logos.get(c.client_id).then((src) => {
+      if (!src) return;
+      const img = logoImg(src, '');
+      img.addEventListener('error', () => { box.classList.remove('has-logo'); box.replaceChildren(initials(c.name) || '·'); });
+      box.classList.add('has-logo');
+      box.replaceChildren(img);
+    });
+    return box;
+  };
+  const groupHead = (c, drawn, count, Tag) => h('div', { class: 'blog-group-head' },
+    groupLogo(c),
+    h('div', { class: 'blog-group-text' },
+      h(Tag, { class: 'blog-group-title' }, h('a', { href: `#/blogs/${c.client_id}` }, c.name)),
+      h('div', { class: 'blog-group-meta' },
+        h('span', { class: 'mono' }, c.client_id),
+        c.platform ? h('span', {}, PLATFORM_LABEL[c.platform] || c.platform) : null,
+        h('span', {}, `${count} blog${count === 1 ? '' : 's'}${drawn < count ? `, ${drawn} shown` : ''}`),
+        c.status === 'paused' ? statusPill('paused') : null)),
+    sheetLink(c));
 
   const results = h('div');
   const count = h('p', { role: 'status' });
@@ -1807,13 +1830,13 @@ async function renderBlogs(clientId, inPlace = false) {
     if (state.blogView === 'cards') {
       results.replaceChildren(empty ? h('div', { class: 'card' }, empty) : h('div', { class: 'stack gap-6' }, groups.map(([c, list, total]) =>
         h('section', { class: 'blog-group', 'aria-label': c.name, 'data-group': c.client_id },
-          clientId ? null : h('h2', { class: 'blog-group-title cluster' }, groupLabel(c, list.length, total)),
+          clientId ? null : groupHead(c, list.length, total, 'h2'),
           h('ul', { class: 'blog-cards' }, list.map(blogCard))))));
     } else {
       const rows = [];
       for (const [c, list, total] of groups) {
         if (!clientId) rows.push(h('tr', { class: 'table-group', 'data-group': c.client_id }, h('th', { colspan: COLS, scope: 'colgroup' },
-          h('div', { class: 'cluster' }, groupLabel(c, list.length, total)))));
+          groupHead(c, list.length, total, 'span'))));
         rows.push(...list.map(row));
       }
       if (empty) rows.push(h('tr', { class: 'table-empty' }, h('td', { colspan: COLS }, empty)));
