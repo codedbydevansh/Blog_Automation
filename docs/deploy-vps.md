@@ -67,7 +67,7 @@ Follow [trigger-endpoint.md](trigger-endpoint.md) section 3 with `AUTOMATION_URL
 | Follow the logs | `docker compose logs -f scheduler trigger` |
 | The agent's own log and decision logs | `docker compose exec scheduler ls logs/ logs/site_runs` |
 | Update to the latest code | `git pull && docker compose up -d --build` |
-| Change a setting or rotate a trigger key | edit `.env`, then `docker compose up -d` (recreates the containers in seconds) |
+| Change a setting, or add, rotate or revoke a trigger key | edit `.env`, then `docker compose up -d` (recreates the containers in seconds). A revoked key keeps working until you do |
 | Stop everything | `docker compose down` (the volumes, and so all state, are kept) |
 | Back up state | `docker run --rm -v blog-automation_blog-data:/d -v "$PWD":/b busybox tar czf /b/blog-data.tgz -C /d .` |
 

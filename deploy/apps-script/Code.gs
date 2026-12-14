@@ -30,24 +30,52 @@ function onOpen() {
     .addToUi();
 }
 
+// The endpoint and key from Script Properties. Throws a clear message when one
+// is missing, or when the URL is not https:// (the key would travel in clear text).
+function endpoint_() {
+  var props = PropertiesService.getScriptProperties();
+  var url = String(props.getProperty('AUTOMATION_URL') || '').trim();
+  var key = String(props.getProperty('AUTOMATION_API_KEY') || '').trim();
+  var setup = ' (Project Settings -> Script Properties; see docs/trigger-endpoint.md section 3)';
+  if (!url) throw new Error('Script Property AUTOMATION_URL is not set' + setup);
+  if (!/^https:\/\//i.test(url)) {
+    throw new Error('AUTOMATION_URL must start with https:// so the key is never sent in clear text' + setup);
+  }
+  if (!key) throw new Error('Script Property AUTOMATION_API_KEY is not set' + setup);
+  return { url: url, key: key };
+}
+
 // POST /run. Returns the HTTP status; never shows or logs the key.
 function startRun_() {
-  var props = PropertiesService.getScriptProperties();
-  var res = UrlFetchApp.fetch(props.getProperty('AUTOMATION_URL'), {
+  var ep = endpoint_();
+  var res = UrlFetchApp.fetch(ep.url, {
     method: 'post',
-    headers: { Authorization: 'Bearer ' + props.getProperty('AUTOMATION_API_KEY') },
+    headers: { Authorization: 'Bearer ' + ep.key },
     muteHttpExceptions: true,
+    followRedirects: false,   // a redirect would resend the key to another address
   });
   return res.getResponseCode();
 }
 
+function failureMessage_(code) {
+  if (code >= 300 && code < 400) {
+    return 'Trigger failed: HTTP ' + code + ' (AUTOMATION_URL redirects; set it to the final https:// address)';
+  }
+  return 'Trigger failed: HTTP ' + code;
+}
+
 function runBlogAutomation() {
-  var code = startRun_();
-  var msg = code === 202 ? 'Blog automation started'
-          : code === 409 ? 'A run is already in progress'
-          : 'Trigger failed: HTTP ' + code;
+  var msg;
+  try {
+    var code = startRun_();
+    msg = code === 202 ? 'Blog automation started'
+        : code === 409 ? 'A run is already in progress'
+        : failureMessage_(code);
+  } catch (err) {
+    msg = err.message;
+  }
   SpreadsheetApp.getActive().toast(msg);
-  if (code !== 202 && code !== 409) throw new Error(msg);
+  if (msg !== 'Blog automation started' && msg !== 'A run is already in progress') throw new Error(msg);
 }
 
 function mainSheet_() {
@@ -77,11 +105,17 @@ function onSheetChange(e) {
     var last = Number(props.getProperty('LAST_AUTO_RUN_MS') || 0);
     // A run started less than a minute ago: the server's scheduler (every 5 min) picks up the rest.
     if (Date.now() - last < MIN_MS_BETWEEN_AUTO_RUNS) return;
-    var code = startRun_();
+    var code;
+    try {
+      code = startRun_();
+    } catch (err) {
+      console.error('Automatic run not started: ' + err.message);
+      return;
+    }
     if (code === 202 || code === 409) {
       props.setProperty('LAST_AUTO_RUN_MS', String(Date.now()));
     } else {
-      console.error('Automatic run failed: HTTP ' + code);
+      console.error('Automatic run failed: ' + failureMessage_(code));
     }
   } finally {
     lock.releaseLock();

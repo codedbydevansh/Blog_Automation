@@ -35,9 +35,11 @@ TRIGGER_API_KEYS=gsheet:PASTE_KEY_HERE
 
 Keys shorter than 32 characters are ignored. The label (`gsheet`) is what the logs record as the caller. The key itself is never logged, and the existing log redaction also masks any `Bearer …` value.
 
-**Rotate or revoke without a restart or code change.** The server reads `TRIGGER_API_KEYS` from `.env` again on every request.
+**Rotate or revoke without a code change.** When the server runs from the project folder (`python src/trigger_server.py`), it reads `TRIGGER_API_KEYS` from `.env` again on every request, so no restart is needed.
 - Rotate: add the new key next to the old one (`gsheet:OLD,gsheet-new:NEW`), update the caller, then delete the old pair.
 - Revoke: delete the pair. The next request with that key gets `403`.
+
+**In Docker a key change needs `docker compose up -d`.** The image has no `.env` (`.dockerignore`): compose passes it to the container as environment variables when the container starts, so the keys are fixed until it is recreated. After adding, rotating or revoking a key, run `docker compose up -d` (it recreates the containers in seconds, see [deploy-vps.md](deploy-vps.md)). Until then a deleted key still works. The server's startup log says which source it reads keys from.
 
 ## 2. Run it behind HTTPS
 
@@ -72,6 +74,7 @@ The key goes in **Script Properties**, not in a cell and not in the code.
 2. **Project Settings (⚙) → Script Properties → Add script property**:
    - `AUTOMATION_URL` = `https://<your-host>/run`
    - `AUTOMATION_API_KEY` = the `gsheet` key from `.env`
+   `AUTOMATION_URL` must start with `https://` and be the final address (no redirect): the script refuses any other URL rather than send the key where it could be read, and does not follow redirects.
 3. Paste the whole of [`deploy/apps-script/Code.gs`](../deploy/apps-script/Code.gs) into `Code.gs` and save. If the request tab is not called `Sheet1`, also add a Script Property `MAIN_SHEET_NAME` with its name (the same as `GOOGLE_WORKSHEET_NAME`).
 4. Reload the sheet. A **Blog automation** menu appears:
    - **Run now** starts a run straight away. Approve the permissions prompt the first time.
@@ -97,4 +100,4 @@ curl -i -X POST https://<your-host>/run                                   # 401,
 curl -i -X POST https://<your-host>/run -H "Authorization: Bearer wrong"  # 403, nothing runs
 ```
 
-`python -m pytest tests/test_trigger_server.py` covers missing, wrong and revoked keys, keys in the URL, plain HTTP through a proxy, a second trigger during a run, and that no key reaches the logs. It uses a stub batch, so nothing real runs. It also checks that the Apps Script's column positions match the sheet. `node --test deploy/apps-script/Code.test.mjs` runs the Apps Script against fakes: which rows start a run, the one-minute spacing, failed calls, and installing the trigger once.
+`python -m pytest tests/test_trigger_server.py` covers missing, wrong and revoked keys, keys in the URL, plain HTTP through a proxy, a second trigger during a run, and that no key reaches the logs. It uses a stub batch, so nothing real runs. It also checks that the Apps Script's column positions match the sheet. `node --test deploy/apps-script/Code.test.mjs` runs the Apps Script against fakes: which rows start a run, the one-minute spacing, failed calls, installing the trigger once, and that the key is never sent to a non-HTTPS URL, through a redirect, or with a Script Property missing.

@@ -290,3 +290,28 @@ def test_idle_connection_is_closed_after_the_request_timeout(env_file, monkeypat
 def test_handler_has_a_socket_timeout(env_file):
     handler = ts.make_handler(ts.BatchStarter(lambda: None), lambda: ts.load_keys(env_file), direct_tls=False)
     assert handler.timeout == ts.REQUEST_TIMEOUT_SECONDS == 10.0
+
+
+# -- where keys come from (issue #26) ------------------------------------------------
+def test_unreadable_env_file_falls_back_to_the_environment(tmp_path, monkeypatch, caplog):
+    env = tmp_path / ".env"
+    env.write_text(f"TRIGGER_API_KEYS=gsheet:{GSHEET_KEY}\n", encoding="utf-8")
+    monkeypatch.setenv("TRIGGER_API_KEYS", f"n8n:{N8N_KEY}")
+    real_read = Path.read_text
+
+    def denied(self, *a, **k):
+        if self == env:
+            raise PermissionError("denied")
+        return real_read(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    with caplog.at_level(logging.WARNING, logger="trigger-server"):
+        assert [k.label for k in ts.load_keys(env)] == ["n8n"]
+    assert "Cannot read" in caplog.text and N8N_KEY not in caplog.text
+
+
+def test_keys_source_says_whether_a_key_change_needs_a_restart(tmp_path, monkeypatch):
+    env = tmp_path / ".env"
+    env.write_text(f"TRIGGER_API_KEYS=gsheet:{GSHEET_KEY}\n", encoding="utf-8")
+    assert "no restart" in ts.keys_source(env)
+    assert "docker compose up -d" in ts.keys_source(tmp_path / "missing.env")   # Docker: no .env in the image

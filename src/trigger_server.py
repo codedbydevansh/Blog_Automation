@@ -85,10 +85,16 @@ def parse_keys(raw: str) -> list[ApiKey]:
 
 def _env_file_value(path: Path, name: str) -> str | None:
     """The value of ``name`` in a .env file, parsed the way runner.py parses it."""
-    if not path.exists():
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        # Unreadable (e.g. permissions in a container): fall back to the environment, loudly.
+        logger.warning("Cannot read %s (%s); using %s from the environment", path, type(exc).__name__, name)
         return None
     value = None
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -108,6 +114,14 @@ def load_keys(env_path: Path = ENV_PATH) -> list[ApiKey]:
     if raw is None:
         raw = os.environ.get(KEYS_VAR, "")
     return parse_keys(raw)
+
+
+def keys_source(env_path: Path = ENV_PATH) -> str:
+    """Where load_keys reads from, for the startup log: edits to .env apply at once, the environment does not."""
+    if _env_file_value(env_path, KEYS_VAR) is not None:
+        return f"{env_path} (re-read on every request: adding or revoking a key needs no restart)"
+    return ("the process environment (fixed when the server started: restart it after adding or revoking a key; "
+            "in Docker run `docker compose up -d`)")
 
 
 def match_key(presented: str, keys: list[ApiKey]) -> ApiKey | None:
@@ -341,6 +355,7 @@ def main() -> None:
     scheme = "https" if os.environ.get("TRIGGER_TLS_CERT") else "http (behind an HTTPS proxy)"
     labels = ", ".join(k.label for k in load_keys())
     logger.info("Trigger endpoint listening on %s://%s:%d%s, keys: %s", scheme, host, port, RUN_PATH, labels)
+    logger.info("Trigger keys are read from %s", keys_source())
     try:
         server.serve_forever()
     except KeyboardInterrupt:
