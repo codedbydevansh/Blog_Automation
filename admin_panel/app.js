@@ -1272,10 +1272,46 @@ async function renderClientDetail(clientId, inPlace = false) {
             : h('p', { class: 'text-muted' }, pool && pool.last_error ? `Not built: ${pool.last_error}`
               : 'Built from the client\'s own website before its next article.')),
         card('h-last', 'Last planning run', side, c.last_planned_at
-          ? h('div', {}, fmtDate(c.last_planned_at), h('div', { class: 'cell-note prewrap' }, c.last_result))
+          ? planningSummary(c, blogs.data || [])
           : h('p', { class: 'text-muted' }, 'Not planned yet.')),
         card('h-notes', 'Notes', side, h('p', { class: `prewrap${c.notes ? '' : ' text-muted'}` }, c.notes || 'No notes.')))),
   ], page));
+}
+
+// The pipeline records one line per planning run (src/runner.py _site_note):
+//   "queued 10 topic(s): CL-0002-tp_…, …" · "queued 3 topic(s) by hand" · "failed: …" · "skipped: …"
+// Shown as a sentence, with the queued topics by title instead of their IDs.
+const PLAN_SHOWN = 5;
+function planningSummary(c, blogs) {
+  const result = String(c.last_result || '').trim();
+  const when = h('div', { class: 'cell-note' }, fmtDate(c.last_planned_at));
+  const queued = /^queued (\d+) topic\(s\)( by hand)?(?::\s*(.*))?$/s.exec(result);
+  if (queued) {
+    const n = Number(queued[1]);
+    const byHand = Boolean(queued[2]);
+    const titles = new Map(blogs.map((b) => [b.blog_id, b.title]));
+    // The stored line is cut at 500 characters, so the last ID may be partial: keep whole ones only.
+    const ids = (queued[3] || '').split(',').map((s) => s.trim()).filter((s) => s && s !== '-');
+    const names = ids.map((id) => titles.get(id)).filter(Boolean);
+    const head = n === 0 ? 'No new topics were needed.'
+      : `${n} new topic${n === 1 ? '' : 's'} added to the queue${byHand ? ' (started by hand)' : ''}.`;
+    return h('div', { class: 'plan-run' },
+      h('p', {}, head), when,
+      names.length ? h('ul', { class: 'plan-run-topics' }, names.slice(0, PLAN_SHOWN).map((t) => h('li', {}, t))) : null,
+      names.length > PLAN_SHOWN ? h('div', { class: 'cell-note' }, `and ${names.length - PLAN_SHOWN} more in the blog list.`)
+        : n && !names.length ? h('div', { class: 'cell-note' }, 'They are in the blog list with status Created.') : null);
+  }
+  const failed = /^failed:\s*(.*)$/s.exec(result);
+  if (failed) {
+    return h('div', { class: 'plan-run' }, h('p', { class: 'is-danger' }, 'Planning failed. No topics were added.'), when,
+      h('div', { class: 'cell-note prewrap' }, `Reason: ${failed[1]}`));
+  }
+  const skipped = /^skipped:\s*(.*)$/s.exec(result);
+  if (skipped) {
+    return h('div', { class: 'plan-run' }, h('p', {}, 'Planning was skipped. No topics were added.'), when,
+      h('div', { class: 'cell-note prewrap' }, `Reason: ${skipped[1]}`));
+  }
+  return h('div', { class: 'plan-run' }, when, result ? h('p', { class: 'prewrap' }, result) : null);
 }
 
 function blogLinks(b) {

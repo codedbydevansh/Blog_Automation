@@ -68,6 +68,11 @@
   .cell-note { margin-top: var(--sp-1); font-size: var(--fs-xs); font-weight: 500; color: var(--text-muted); overflow-wrap: anywhere; }
   .cell-note.is-warning { color: var(--warning-fg); }
   .cell-note.is-danger { color: var(--danger-fg); }
+  /* Last planning run card on a client's page */
+  .plan-run { display: grid; gap: var(--sp-2); }
+  .plan-run > p { margin: 0; font-weight: 600; }
+  .plan-run > p.is-danger { color: var(--danger-fg); }
+  .plan-run-topics { margin: 0; padding-left: 1.1em; display: grid; gap: var(--sp-1); font-size: var(--fs-sm, 0.875rem); }
   @container table (width >= 660px) {
     .table :is(th, td):first-child { padding-left: var(--sp-6); }
     .table :is(th, td):last-child { padding-right: var(--sp-5); }
