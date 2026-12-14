@@ -4,7 +4,9 @@ One place to manage every client we write blogs for. Add a client's website, set
 
 ```
 admin_panel/
-├── index.html, app.js, urls.js, styles.css   # the panel: static files, no build step
+├── index.html, app.js, urls.js, icons.js     # the panel: static files, no build step
+├── boot.js                                   # applies the saved theme and sidebar before the first paint
+├── styles/                                   # the design system; styles/README.md documents it and how to add a page
 ├── config.example.js                         # copy to config.js (git-ignored) with your project's URL and anon key
 ├── supabase/migrations/                      # tables, Row Level Security, logo bucket: run once
 ├── tests/                                    # URL rules, database access per role, UI flows
