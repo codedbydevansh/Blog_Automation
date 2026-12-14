@@ -25,6 +25,7 @@ grant execute on function auth.uid() to anon, authenticated, service_role;
 create schema storage;
 create table storage.buckets (id text primary key, name text, public boolean, file_size_limit bigint, allowed_mime_types text[]);
 create table storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text, name text);
+create unique index bucketid_objname on storage.objects (bucket_id, name);   -- as in Supabase: what an upsert conflicts on
 alter table storage.objects enable row level security;
 grant usage on schema storage to anon, authenticated, service_role;
 grant all on storage.objects to anon, authenticated, service_role;
@@ -269,6 +270,17 @@ await as('authenticated', MEMBER, `select public.add_team_member('outsider@gmail
     `delete from storage.objects where bucket_id = 'client-logos' and name = 'CL-0001/live.png'`, 1);
   await expectAffected('a signed-in non-member deletes nothing', 'authenticated', '00000000-0000-0000-0000-0000000000ff',
     `delete from storage.objects where bucket_id = 'client-logos'`, 0);
+  // Overwriting or moving a live logo breaks it as surely as deleting it (#27 follow-up).
+  await as('service_role', '', `insert into storage.objects (bucket_id, name) values ('client-logos', 'CL-0001/live.png')`);
+  const upsertLive = `insert into storage.objects (bucket_id, name) values ('client-logos', 'CL-0001/live.png')
+    on conflict (bucket_id, name) do update set name = excluded.name`;
+  const moveLive = (to) => `update storage.objects set name = '${to}' where bucket_id = 'client-logos' and name = 'CL-0001/live.png'`;
+  await expectError('member cannot upsert over a client\'s current logo', 'authenticated', OUTSIDER, upsertLive, /row-level security/);
+  await expectAffected('member cannot move a client\'s current logo', 'authenticated', OUTSIDER, moveLive('CL-0001/moved.png'), 0);
+  await expectAffected('admin can upsert over a logo', 'authenticated', MEMBER, upsertLive, 1);
+  await expectAffected('admin can move a logo', 'authenticated', MEMBER, moveLive('CL-0001/moved.png'), 1);
+  await expectAffected('member can still upload a new logo file', 'authenticated', OUTSIDER,
+    `insert into storage.objects (bucket_id, name) values ('client-logos', 'CL-0001/new.png')`, 1);
 }
 {
   const src = (await db.query(`select prosrc from pg_proc where proname = 'keep_one_admin'`)).rows[0].prosrc;

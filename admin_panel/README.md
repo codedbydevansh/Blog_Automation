@@ -19,8 +19,8 @@ The pipeline side is [`src/client_registry.py`](../src/client_registry.py).
 |---|---|
 | Not signed in | Nothing. Every table, function and logo is refused |
 | Signed in, but not in `team_members` | Nothing. Every policy requires team membership, so queries return no rows and writes are refused |
-| **member** | View clients and blogs; change a blog's editorial status (approve, reject, schedule, mark published); add, edit, pause and reactivate clients; upload logos, and delete old logo files no client uses any more |
-| **admin** | Everything a member can do, plus delete clients (only ones with no blogs), delete any logo file, and add, remove or change team members |
+| **member** | View clients and blogs; change a blog's editorial status (approve, reject, schedule, mark published); add, edit, pause and reactivate clients; upload new logos (never over an existing file), and delete old logo files no client uses any more |
+| **admin** | Everything a member can do, plus delete clients (only ones with no blogs), overwrite, move or delete any logo file, and add, remove or change team members |
 | Pipeline (service-role key) | Reads clients; writes planning results and `blogs` records |
 
 - **There is no public sign-up.** People are invited from the Supabase dashboard, then an admin adds them to the team in the panel. Magic links never create accounts.
@@ -42,7 +42,7 @@ Plans now link to Sheet1 by ID: the **Blog ID** column (V) and the **Topic Plan 
 ### 1. Create the database
 
 1. Create a project at [supabase.com](https://supabase.com) (or use an existing one).
-2. **SQL Editor → New query**, paste each file in [`supabase/migrations/`](supabase/migrations/) in name order (client registry, function grants, publishing schedules, topic planner state, blog library, registry hardening, blog status flow and its flag-history follow-up), then **Run**. With the Supabase CLI, `supabase db push` does the same.
+2. **SQL Editor → New query**, paste each file in [`supabase/migrations/`](supabase/migrations/) in name order (client registry, function grants, publishing schedules, topic planner state, blog library, registry hardening, blog status flow and its flag-history follow-up, admin-only logo updates), then **Run**. With the Supabase CLI, `supabase db push` does the same.
 
 ### 2. Lock down sign-in
 
