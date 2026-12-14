@@ -1,4 +1,5 @@
-"""Discord approval of a WordPress client's blog (#30): the Supabase move comes first."""
+"""Discord approval of a WordPress client's blog: the Supabase move comes first (#30), and a
+failed client lookup never publishes on the test site (#31)."""
 from __future__ import annotations
 
 import asyncio
@@ -119,3 +120,30 @@ def test_withdraw_site_approval_moves_the_blog_back_to_review():
 
     assert blog_status.withdraw_site_approval("CL-0001-tp_0123456789", "vikas (1)", registry=Reg())
     assert moves == [("CL-0001-tp_0123456789", "in_review", "discord:vikas (1)")]
+
+
+def test_a_registry_error_never_publishes_on_the_test_site(calls, monkeypatch):
+    """#31: the lookup failed, so nobody knows where the blog goes: refuse, keep the card."""
+    published = []
+
+    def lookup_fails(request_id, registry=None):
+        raise client_wordpress.TargetLookupError("client registry lookup failed: RegistryError")
+
+    async def validated(interaction):
+        return True, dict(REC, wp_post_id="812")
+
+    monkeypatch.setattr(client_wordpress, "target_for_request", lookup_fails)
+    monkeypatch.setattr(bot, "publish_wordpress_post_by_id", lambda post_id: published.append(post_id) or "https://test")
+    interaction = SimpleNamespace(message=None, channel=None, user=SimpleNamespace(id=1))
+
+    async def run():
+        view = bot.ApprovalView("apr_abc", 812)
+        monkeypatch.setattr(view, "_validate_and_lock", validated)
+        await view._on_approve(interaction)
+        return view
+
+    view = asyncio.run(run())
+    assert published == [], "nothing goes live on WP_SITE_URL"
+    assert calls.log == [], "nothing is recorded in the sheet, the ledger or Supabase"
+    assert _buttons_enabled(view)
+    assert len(calls.messages) == 1 and "client registry error" in calls.messages[0] and "try again" in calls.messages[0]

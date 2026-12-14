@@ -117,25 +117,40 @@ class Target:
         return _host(str(self.login.get("site_url") or ""))
 
 
+class TargetLookupError(RuntimeError):
+    """The client registry could not say where a blog goes. Not the same as "no client
+    site" (None): the caller must not fall back to the test site (#31)."""
+
+
 def target_for_request(request_id: str, registry=None) -> Target | None:
     """The client's WordPress site this request's blog goes to, or None (copy-paste / the
-    test site, as before): not a library blog, the client not on WordPress, or no login."""
+    test site, as before): no client registry in use, not a library blog, the client not
+    on WordPress, or no login.
+
+    Raises TargetLookupError when the registry is in use but the lookup fails (Supabase
+    down, a timeout, a bad answer): then nobody knows whether the blog has a client site.
+    """
     if not request_id or not enabled():
         return None
     import client_registry
 
+    if registry is None and not client_registry.configured():
+        return None
     try:
         reg = registry or client_registry.ClientRegistry()
         blog = reg.blog_by_request(request_id)
         if not blog:
             return None
         client = reg.get_client(str(blog.get("client_id") or ""))
-        if client is None or client.platform != "wordpress":
+        if client is None:
+            # A library blog always has its client (foreign key): missing means a bad answer.
+            raise client_registry.RegistryError(f"client {blog.get('client_id')!r} of the blog not found")
+        if client.platform != "wordpress":
             return None
         login = reg.wordpress_login(client.client_id)
-    except client_registry.RegistryError as exc:
+    except Exception as exc:  # noqa: BLE001 - any failure means "unknown", never "no client site"
         logger.warning("Could not check the WordPress login for %s: %s", request_id, exc)
-        return None
+        raise TargetLookupError(f"client registry lookup failed: {type(exc).__name__}") from exc
     return Target(blog=blog, client=client, login=login) if login else None
 
 

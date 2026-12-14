@@ -478,7 +478,15 @@ class ApprovalView(discord.ui.View):
 
         # A WordPress client with a saved login (TK-1527): the blog goes to the client's own
         # site, as a draft or scheduled post, instead of being published on the test site.
-        target = await asyncio.to_thread(client_wordpress.target_for_request, rec.get("request_id", ""))
+        try:
+            target = await asyncio.to_thread(client_wordpress.target_for_request, rec.get("request_id", ""))
+        except client_wordpress.TargetLookupError:
+            # Unknown is not "no client site": never fall back to publishing on the test site (#31).
+            logger.warning("Approval of %s refused: the client registry lookup failed", self.approval_id)
+            await _safe_followup_send(
+                interaction, "Could not check where this blog goes (client registry error). Nothing was "
+                "published or recorded; the card is still open, so try again in a moment.", ephemeral=True)
+            return
         if target is not None:
             await self._approve_for_client_site(interaction, rec, target, blog_title, actor)
             return

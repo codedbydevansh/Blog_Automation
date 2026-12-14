@@ -202,6 +202,34 @@ def test_only_a_wordpress_client_with_a_login_is_a_target(site):
     assert cw.target_for_request("req_unknown12345", FakeRegistry()) is None
 
 
+@pytest.mark.parametrize("broken", ["blog_by_request", "get_client", "wordpress_login"])
+def test_a_registry_error_is_not_no_client_site(site, broken):
+    """#31: a failed lookup raises, so the approval never falls back to the test site."""
+    import client_registry
+
+    reg = FakeRegistry()
+
+    def fail(*a, **k):
+        raise client_registry.RegistryError("Supabase timed out")
+
+    setattr(reg, broken, fail)
+    with pytest.raises(cw.TargetLookupError):
+        cw.target_for_request("req_abc123def456", reg)
+
+
+def test_a_library_blog_whose_client_is_missing_is_a_lookup_error(site):
+    reg = FakeRegistry()
+    reg.get_client = lambda client_id: None
+    with pytest.raises(cw.TargetLookupError):
+        cw.target_for_request("req_abc123def456", reg)
+
+
+def test_no_client_registry_in_use_means_the_test_site(site, monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL")
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY")
+    assert cw.target_for_request("req_abc123def456") is None
+
+
 def test_the_password_never_shows_in_a_repr_or_an_error():
     s = wp.WPSite(CLIENT_SITE, "agent", PW, "CL-0001")
     t = cw.Target(blog={}, client=None, login={"app_password": PW})
