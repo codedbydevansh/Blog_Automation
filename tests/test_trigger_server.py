@@ -315,3 +315,58 @@ def test_keys_source_says_whether_a_key_change_needs_a_restart(tmp_path, monkeyp
     env.write_text(f"TRIGGER_API_KEYS=gsheet:{GSHEET_KEY}\n", encoding="utf-8")
     assert "no restart" in ts.keys_source(env)
     assert "docker compose up -d" in ts.keys_source(tmp_path / "missing.env")   # Docker: no .env in the image
+
+
+# -- issue #33 --------------------------------------------------------------------
+def _raw_post(base, content_length):
+    """A POST /run with a valid key and the given Content-Length header, as raw HTTP."""
+    port = int(base.rsplit(":", 1)[1])
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall((f"POST /run HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {GSHEET_KEY}\r\n"
+                      f"Content-Length: {content_length}\r\nConnection: close\r\n\r\n").encode())
+        data = b""
+        while chunk := sock.recv(4096):
+            data += chunk
+    return int(data.split(b" ", 2)[1])
+
+
+@pytest.mark.parametrize("value", ["abc", "-5", "1e3", "5, 5"])
+def test_a_malformed_content_length_is_400_and_does_not_run(server, value):
+    base, ran, _, _ = server
+    assert _raw_post(base, value) == 400
+    assert ran == []
+
+
+def test_a_body_over_the_limit_is_still_413(server):
+    base, ran, _, _ = server
+    assert _raw_post(base, str(ts.MAX_BODY_BYTES + 1)) == 413
+    assert ran == []
+
+
+def test_connections_past_the_cap_are_closed_and_the_server_recovers(env_file, monkeypatch):
+    monkeypatch.setattr(ts, "MAX_CONCURRENT_CONNECTIONS", 2)
+    monkeypatch.setattr(ts, "REQUEST_TIMEOUT_SECONDS", 2.0)
+    srv = ts.build_server(lambda: None, host="127.0.0.1", port=0, keys_fn=lambda: ts.load_keys(env_file))
+    port = _start(srv)
+    held = [socket.create_connection(("127.0.0.1", port)) for _ in range(2)]   # take both slots
+    try:
+        time.sleep(0.3)
+        extra = socket.create_connection(("127.0.0.1", port))
+        try:
+            assert _closed_within(extra, 1), "a connection past the cap is closed at once"
+        finally:
+            extra.close()
+        assert threading.active_count() < 50
+    finally:
+        for sock in held:
+            sock.close()
+    for _ in range(50):   # the slots come back when the held connections end
+        try:
+            if requests.get(f"http://127.0.0.1:{port}/health", timeout=2).status_code == 200:
+                break
+        except requests.RequestException:
+            time.sleep(0.1)
+    else:
+        raise AssertionError("the server did not recover after the held connections closed")
+    srv.shutdown()
+    srv.server_close()

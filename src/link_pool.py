@@ -267,7 +267,7 @@ def pool_for(registry, client, crawl: Callable[..., Any] | None = None) -> Pool 
 
 
 def published_targets(registry, client) -> list[dict]:
-    """The client's blogs marked Published with a live URL on its own site."""
+    """The client's blogs marked Published with a live https:// URL on its own site."""
     try:
         rows = registry.published_blogs(client.client_id)
     except Exception as exc:  # noqa: BLE001
@@ -276,7 +276,8 @@ def published_targets(registry, client) -> list[dict]:
     out = []
     for r in rows:
         url = str(r.get("published_url") or "")
-        if _linkable(url, client.host) and r.get("title"):
+        # A live URL is typed in by people: only https:// goes into a post (#33).
+        if url.lower().startswith("https://") and _linkable(url, client.host) and r.get("title"):
             out.append({"url": url, "title": str(r["title"])[:200], "kind": "post", "summary": "",
                         "keywords": _keywords(str(r["title"]), str(r.get("focus_keyword") or "")),
                         "source": "blog library", "blog_id": r.get("blog_id")})

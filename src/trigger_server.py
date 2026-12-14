@@ -57,6 +57,9 @@ HEALTH_PATH = "/health"
 # between reads/writes of a request. Idle or silent connections are closed,
 # so they cannot hold a worker thread (or, before, the accept loop) forever.
 HANDSHAKE_TIMEOUT_SECONDS = 10.0
+# Connections handled at once (#33). Each takes a thread; past this, new connections are
+# closed at once instead of piling up threads. The endpoint gets a few calls a day.
+MAX_CONCURRENT_CONNECTIONS = 16
 REQUEST_TIMEOUT_SECONDS = 10.0
 
 
@@ -206,16 +209,17 @@ def make_handler(starter: BatchStarter, keys_fn: Callable[[], list[ApiKey]], *, 
                 return proto != "https"
             return bool(proto) and proto != "https"
 
-        def _discard_body(self) -> bool:
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                return False
-            if length < 0 or length > MAX_BODY_BYTES:
-                return False
+        def _discard_body(self) -> str:
+            """ok, bad (Content-Length is not a length: 400) or large (over the limit: 413)."""
+            raw = (self.headers.get("Content-Length") or "0").strip()
+            if not raw.isdigit():
+                return "bad"
+            length = int(raw)
+            if length > MAX_BODY_BYTES:
+                return "large"
             if length:
                 self.rfile.read(length)
-            return True
+            return "ok"
 
         def do_GET(self):  # noqa: N802
             if urlsplit(self.path).path == HEALTH_PATH:
@@ -247,7 +251,10 @@ def make_handler(starter: BatchStarter, keys_fn: Callable[[], list[ApiKey]], *, 
                 logger.warning("Refused %s: invalid credentials", self.client_address[0])
                 return self._send(403, {"error": "invalid credentials"})
 
-            if not self._discard_body():
+            body = self._discard_body()
+            if body == "bad":
+                return self._send(400, {"error": "malformed Content-Length"})
+            if body == "large":
                 return self._send(413, {"error": "request body too large"})
             run_id = "trg_" + secrets.token_hex(5)
             if not starter.start(run_id, key.label):
@@ -273,7 +280,28 @@ class TriggerHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, address, handler, ssl_context: ssl.SSLContext | None = None):
         self.ssl_context = ssl_context
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_CONNECTIONS)
         super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        # A bounded number of worker threads (#33): a flood of connections is turned away
+        # at once instead of starting a thread each.
+        if not self._slots.acquire(blocking=False):
+            logger.warning("Refused a connection from %s: %d already open", client_address[0],
+                           MAX_CONCURRENT_CONNECTIONS)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
     def get_request(self):
         sock, addr = self.socket.accept()

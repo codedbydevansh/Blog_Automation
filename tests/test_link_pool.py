@@ -318,3 +318,15 @@ def test_backlink_suggestions_ignore_the_sites_common_words():
 def test_archive_pages_are_never_link_targets(path):
     assert not lp._linkable(f"https://law.example{path}", "law.example")
     assert lp._linkable("https://law.example/blog/divorce-tag-guide/", "law.example")
+
+
+def test_a_published_url_on_plain_http_is_not_linked():
+    """#33: live URLs are typed in by people; only https:// ones go into a post."""
+    reg = PoolRegistry(None, published=[
+        {"blog_id": "CL-0003-tp_aaaaaaaaaa", "title": "POSH Policy Template for Small Teams",
+         "published_url": "http://poshworkplace.com/blog/posh-policy-template/"},
+        {"blog_id": "CL-0003-tp_cccccccccc", "title": "POSH Committee Guide",
+         "published_url": "https://poshworkplace.com/blog/posh-committee/"},
+    ])
+    urls = [t["url"] for t in lp.published_targets(reg, POSH)]
+    assert urls == ["https://poshworkplace.com/blog/posh-committee/"]
