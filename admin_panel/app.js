@@ -71,6 +71,7 @@ const app = document.getElementById('app');
 // ---------------------------------------------------------------------------
 // Tiny DOM helpers
 // ---------------------------------------------------------------------------
+// No `style` props: the Content-Security-Policy in index.html blocks inline styles, so they belong in styles.css.
 function h(tag, props, ...children) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(props || {})) {
@@ -180,7 +181,7 @@ async function route() {
 // ---------------------------------------------------------------------------
 function authCard(title, body) {
   return h('div', { class: 'auth' }, h('main', { class: 'auth-card' },
-    h('div', { class: 'brand', style: 'padding:0' }, h('div', { class: 'brand-mark', 'aria-hidden': 'true' }, 'B'), 'Blog Agent Admin'),
+    h('div', { class: 'brand' }, h('div', { class: 'brand-mark', 'aria-hidden': 'true' }, 'B'), 'Blog Agent Admin'),
     h('div', {}, h('h1', {}, title)),
     body));
 }
@@ -199,7 +200,7 @@ function renderLogin() {
   const forgot = h('button', { type: 'button', class: 'link-btn' }, 'Forgot password?');
 
   const form = h('form', {
-    class: 'auth-form', style: 'display:flex;flex-direction:column;gap:20px', novalidate: true,
+    class: 'auth-form', novalidate: true,
     onsubmit: (e) => {
       e.preventDefault();
       if (!email.value || !password.value) return show('Enter your work email and password.', 'error');
@@ -245,7 +246,7 @@ function renderSetPassword() {
   const msg = h('div', { role: 'status' });
   const save = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save password');
   const form = h('form', {
-    style: 'display:flex;flex-direction:column;gap:20px', novalidate: true,
+    class: 'auth-form', novalidate: true,
     onsubmit: (e) => {
       e.preventDefault();
       if (pw.value.length < MIN_PASSWORD) return msg.replaceChildren(h('div', { class: 'notice error' }, `Use at least ${MIN_PASSWORD} characters.`));
@@ -325,7 +326,7 @@ async function renderClientList() {
   const f = state.filters;
 
   const tbody = h('tbody');
-  const count = h('p', { class: 'hint', style: 'margin:0', role: 'status' });
+  const count = h('p', { class: 'hint count', role: 'status' });
   const statusButtons = [['all', 'All'], ['active', 'Active'], ['paused', 'Paused']].map(([v, label]) =>
     h('button', { type: 'button', 'aria-pressed': String(f.status === v), onclick: () => { f.status = v; refresh(); } }, label));
   const search = h('input', { type: 'search', id: 'q', value: f.q, placeholder: 'Name, URL, niche or client ID',
@@ -351,13 +352,13 @@ async function renderClientList() {
         }
       });
       return h('tr', {},
-        h('th', { scope: 'row' }, h('div', { style: 'display:flex;flex-direction:column;gap:2px' },
+        h('th', { scope: 'row' }, h('div', { class: 'cell-main' },
           h('a', { class: 'name', href: `#/clients/${c.client_id}` }, c.name), h('span', { class: 'id' }, c.client_id))),
-        h('td', { class: 'muted', style: 'overflow-wrap:anywhere' }, c.website_url),
+        h('td', { class: 'muted wrap' }, c.website_url),
         h('td', {}, platformPill(c.platform)),
         h('td', {}, c.niche || h('span', { class: 'muted' }, 'Auto-detected')),
         h('td', {}, statusPill(c.status)),
-        h('td', {}, h('div', { class: 'actions' }, h('a', { href: `#/clients/${c.client_id}/edit`, style: 'font-size:13px' }, 'Edit'), toggle)));
+        h('td', {}, h('div', { class: 'actions' }, h('a', { href: `#/clients/${c.client_id}/edit` }, 'Edit'), toggle)));
     }));
     if (!shown.length) {
       tbody.append(h('tr', {}, h('td', { colspan: 6, class: 'empty' },
@@ -375,11 +376,11 @@ async function renderClientList() {
       h('label', { class: 'filter grow', for: 'q' }, 'Search', search),
       h('div', { class: 'filter', role: 'group', 'aria-label': 'Status' }, 'Status', h('div', { class: 'seg' }, statusButtons)),
       h('label', { class: 'filter', for: 'platform' }, 'Platform', platform)),
-    h('div', { class: 'card table-wrap' }, h('table', { class: 't', style: 'min-width:860px' },
+    h('div', { class: 'card table-wrap' }, h('table', { class: 't t-clients' },
       h('thead', {}, h('tr', {},
-        h('th', { scope: 'col', style: 'width:26%' }, 'Client'), h('th', { scope: 'col', style: 'width:22%' }, 'Website'),
-        h('th', { scope: 'col', style: 'width:13%' }, 'Platform'), h('th', { scope: 'col', style: 'width:17%' }, 'Niche'),
-        h('th', { scope: 'col', style: 'width:10%' }, 'Status'), h('th', { scope: 'col', style: 'width:12%' }, 'Actions'))),
+        h('th', { scope: 'col' }, 'Client'), h('th', { scope: 'col' }, 'Website'),
+        h('th', { scope: 'col' }, 'Platform'), h('th', { scope: 'col' }, 'Niche'),
+        h('th', { scope: 'col' }, 'Status'), h('th', { scope: 'col' }, 'Actions'))),
       tbody)),
     count,
   ]));
@@ -506,7 +507,7 @@ async function renderClientForm(clientId) {
   const schedTz = h('input', { type: 'text', id: 'sched_tz', value: s0.timezone, list: 'tz-list', maxlength: 64, autocomplete: 'off' });
   const tzList = h('datalist', { id: 'tz-list' }, COMMON_ZONES.map((z) => h('option', { value: z })));
   const schedStart = h('input', { type: 'date', id: 'sched_start', value: s0.start_date || '' });
-  const schedFields = h('div', { style: 'display:flex;flex-direction:column;gap:18px' },
+  const schedFields = h('div', { class: 'sched-fields' },
     h('div', { class: 'grid-2' },
       h('fieldset', {}, h('legend', {}, 'Frequency'), periodGroup),
       field('sched_count', 'Blogs per period', schedCount)),
@@ -537,7 +538,7 @@ async function renderClientForm(clientId) {
   };
 
   const save = h('button', { type: 'submit', class: 'btn btn-primary' }, editing ? 'Save changes' : 'Save client');
-  const form = h('form', { novalidate: true, style: 'display:flex;flex-direction:column;gap:24px', onsubmit: (e) => { e.preventDefault(); submit(); } },
+  const form = h('form', { class: 'client-form', novalidate: true, onsubmit: (e) => { e.preventDefault(); submit(); } },
     h('section', { class: 'card pad', 'aria-labelledby': 'h-basics' },
       h('h2', { id: 'h-basics' }, 'Basics'),
       h('div', { class: 'grid-2' },
@@ -567,7 +568,7 @@ async function renderClientForm(clientId) {
     h('section', { class: 'card pad', 'aria-labelledby': 'h-sched' },
       h('div', {}, h('h2', { id: 'h-sched' }, 'Publishing schedule'),
         h('p', { class: 'sub' }, 'With a schedule, planned topics wait and one is generated at each scheduled time. Without one, they are generated as soon as they are queued. Changes apply from the next scheduler run.')),
-      h('label', { class: 'choice', for: 'sched_enabled', style: 'align-self:flex-start' }, schedOn, 'Publish on a schedule'),
+      h('label', { class: 'choice choice-solo', for: 'sched_enabled' }, schedOn, 'Publish on a schedule'),
       schedFields),
     h('section', { class: 'card pad', 'aria-labelledby': 'h-plan' },
       h('div', {}, h('h2', { id: 'h-plan' }, 'Planning queue (optional)'),
@@ -662,7 +663,7 @@ async function renderClientForm(clientId) {
   render(shell('clients', [
     h('div', {},
       h('a', { class: 'back', href: editing ? `#/clients/${clientId}` : '#/clients' }, editing ? `← ${c.name}` : '← Clients'),
-      h('div', { class: 'page-head', style: 'margin-top:8px' }, h('div', {},
+      h('div', { class: 'page-head' }, h('div', {},
         h('h1', {}, editing ? 'Edit client' : 'Add client'),
         h('p', {}, editing ? `${clientId} · the ID never changes.` : 'A stable client ID is assigned on save. No code or .env changes needed.')))),
     form,
@@ -726,7 +727,7 @@ async function renderClientDetail(clientId) {
   }
 
   const cmd = `python src/runner.py --plan-topics --client ${c.client_id} --dry-run`;
-  const copy = h('button', { type: 'button', class: 'btn', style: 'min-height:36px;padding:0 12px' }, 'Copy');
+  const copy = h('button', { type: 'button', class: 'btn btn-s' }, 'Copy');
   copy.addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(cmd); toast('Command copied.'); } catch { toast('Select the command and copy it.', 'error'); }
   });
@@ -748,21 +749,21 @@ async function renderClientDetail(clientId) {
       : b.status === 'published' && b.published_at ? `Published ${fmtDate(b.published_at)}` : '';
     const sent = deliveryLine(deliveries[b.blog_id]);
     return [h('tr', {},
-      h('th', { scope: 'row', class: 'mono', style: 'font-weight:500;overflow-wrap:anywhere' }, b.blog_id),
+      h('th', { scope: 'row', class: 'mono wrap' }, b.blog_id),
       h('td', {}, b.published_url ? h('a', { href: b.published_url, target: '_blank', rel: 'noopener noreferrer' }, b.title || '(untitled)') : (b.title || '(untitled)')),
       h('td', {}, h('span', { class: `pill bs-${b.status}` }, BLOG_STATUS[b.status] || b.status), flag,
-        when ? h('div', { class: 'muted', style: 'font-size:12px;margin-top:4px' }, when) : null, sent),
-      h('td', { class: 'muted', style: 'font-size:13px' }, fmtDate(b.status_changed_at || b.created_at),
-        b.status_changed_by ? h('div', { style: 'overflow-wrap:anywhere' }, b.status_changed_by) : null),
+        when ? h('div', { class: 'muted small' }, when) : null, sent),
+      h('td', { class: 'muted' }, fmtDate(b.status_changed_at || b.created_at),
+        b.status_changed_by ? h('div', { class: 'wrap' }, b.status_changed_by) : null),
       h('td', { class: 'muted' }, b.legacy_sheet_row ?? '—'),
-      h('td', {}, h('div', { style: 'display:flex;gap:12px;flex-wrap:wrap' }, changeBtn, historyBtn))), extra];
+      h('td', {}, h('div', { class: 'actions' }, changeBtn, historyBtn))), extra];
   });
 
   render(shell('clients', [
     h('a', { class: 'back', href: '#/clients' }, '← Clients'),
     h('div', { class: 'detail-head' },
-      h('div', { class: 'who' }, logoBox, h('div', { style: 'min-width:0' },
-        h('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap' }, h('h1', {}, c.name), statusPill(c.status)),
+      h('div', { class: 'who' }, logoBox, h('div', { class: 'who-text' },
+        h('div', { class: 'who-name' }, h('h1', {}, c.name), statusPill(c.status)),
         h('div', { class: 'meta' }, h('span', { class: 'mono' }, c.client_id),
           h('a', { href: c.website_url, target: '_blank', rel: 'noopener noreferrer' }, c.website_url),
           h('span', {}, PLATFORM_LABEL[c.platform] || c.platform)))),
@@ -783,8 +784,8 @@ async function renderClientDetail(clientId) {
             Boolean(c.logo_path || c.logo_url), 'None — found on the website automatically'))),
       h('aside', { class: 'col-side' },
         h('section', { class: 'card pad-s', 'aria-labelledby': 'h-site' },
-          h('h2', { id: 'h-site', style: 'font-size:15px' }, 'Website & platform'),
-          h('div', {}, h('div', { class: 'k' }, 'Research site'), h('div', { style: 'overflow-wrap:anywhere' }, c.website_url)),
+          h('h2', { id: 'h-site' }, 'Website & platform'),
+          h('div', {}, h('div', { class: 'k' }, 'Research site'), h('div', { class: 'wrap' }, c.website_url)),
           h('div', {}, h('div', { class: 'k' }, 'Platform'), h('div', {}, PLATFORM_LABEL[c.platform] || c.platform)),
           h('div', {}, h('div', { class: 'k' }, 'Approved blogs go to'), h('div', {},
             c.platform === 'wordpress' && wpLogin ? `The client's WordPress site (${hostOf(wpLogin.site_url)})`
@@ -794,19 +795,19 @@ async function renderClientDetail(clientId) {
             `${c.min_queue ?? 'default'} waiting · ${c.max_per_day ?? 'default'} a day at most`))),
         wordpressCard(c, wpRes, () => renderClientDetail(clientId)),
         h('section', { class: 'card pad-s', 'aria-labelledby': 'h-sch' },
-          h('h2', { id: 'h-sch', style: 'font-size:15px' }, 'Publishing schedule'),
+          h('h2', { id: 'h-sch' }, 'Publishing schedule'),
           schedRes.error ? h('div', { class: 'notice error' }, friendly(schedRes.error)) : [
             h('div', { class: sch && sch.enabled ? '' : 'muted' }, describeSchedule(sch)),
             sch && sch.enabled ? h('div', {}, h('div', { class: 'k' }, 'Next slot'),
               h('div', {}, sch.next_slot_at ? fmtDate(sch.next_slot_at) : 'Shown after the next scheduler run')) : null,
             sch && sch.enabled && c.status === 'paused' ? h('div', { class: 'muted' }, 'Paused: no slots are filled until it is reactivated.') : null,
             (slots.data || []).length ? h('div', {}, h('div', { class: 'k' }, 'Recent slots'),
-              h('ul', { class: 'slot-list', style: 'margin:4px 0 0;padding-left:18px' }, slots.data.map((sl) => h('li', {},
+              h('ul', { class: 'slot-list' }, slots.data.map((sl) => h('li', {},
                 `${fmtDate(sl.slot_at)} · ${SLOT_LABEL[sl.status] || sl.status}`, sl.blog_id ? h('span', { class: 'muted mono' }, ` · ${sl.blog_id}`) : null,
-                sl.note ? h('div', { class: 'muted', style: 'font-size:12px' }, sl.note) : null)))) : null,
+                sl.note ? h('div', { class: 'muted small' }, sl.note) : null)))) : null,
           ]),
         h('section', { class: 'card pad-s', 'aria-labelledby': 'h-pool' },
-          h('h2', { id: 'h-pool', style: 'font-size:15px' }, 'Internal-link pool'),
+          h('h2', { id: 'h-pool' }, 'Internal-link pool'),
           poolRes.error ? h('div', { class: 'notice error' }, friendly(poolRes.error))
             : pool && pool.refreshed_at ? [
               h('div', {}, `${poolPages} page${poolPages === 1 ? '' : 's'} and ${poolTargets.length - poolPages} post`
@@ -817,25 +818,25 @@ async function renderClientDetail(clientId) {
             : h('div', { class: 'muted' }, pool && pool.last_error ? `Not built: ${pool.last_error}`
               : 'Built from the client\'s own website before its next article (or run --refresh-link-pools).')),
         h('section', { class: 'card pad-s', 'aria-labelledby': 'h-last' },
-          h('h2', { id: 'h-last', style: 'font-size:15px' }, 'Last planning run'),
+          h('h2', { id: 'h-last' }, 'Last planning run'),
           c.last_planned_at ? [h('div', {}, fmtDate(c.last_planned_at)), h('div', { class: 'muted prewrap' }, c.last_result)]
             : h('div', { class: 'muted' }, 'Not planned yet.')),
         h('section', { class: 'card pad-s', 'aria-labelledby': 'h-notes' },
-          h('h2', { id: 'h-notes', style: 'font-size:15px' }, 'Notes'),
-          h('p', { class: `prewrap${c.notes ? '' : ' muted'}`, style: 'margin:0' }, c.notes || 'No notes.')))),
+          h('h2', { id: 'h-notes' }, 'Notes'),
+          h('p', { class: `prewrap${c.notes ? '' : ' muted'}` }, c.notes || 'No notes.')))),
     h('section', { class: 'card', 'aria-labelledby': 'h-blogs' },
       h('div', { class: 'card-head' },
         h('div', {}, h('h2', { id: 'h-blogs' }, 'Blogs for this client'),
           h('p', { class: 'sub' }, 'Blog ID = client ID + plan ID, so no two clients can share a record. Old sheet rows kept for reference only.')),
-        h('div', { style: 'display:flex;flex-direction:column;gap:6px;max-width:100%' },
+        h('div', { class: 'run-cmd' },
           h('span', { class: 'k' }, 'Run topic planning for this client (drop --dry-run to queue)'),
           h('div', { class: 'cmd' }, h('span', {}, cmd), copy))),
-      blogs.error ? h('div', { class: 'notice error', style: 'margin:16px' }, friendly(blogs.error))
-        : h('div', { class: 'table-wrap' }, h('table', { class: 't', style: 'min-width:960px' },
+      blogs.error ? h('div', { class: 'notice error inset' }, friendly(blogs.error))
+        : h('div', { class: 'table-wrap' }, h('table', { class: 't t-blogs' },
           h('thead', {}, h('tr', {},
-            h('th', { scope: 'col', style: 'width:22%' }, 'Blog ID'), h('th', { scope: 'col', style: 'width:28%' }, 'Topic'),
-            h('th', { scope: 'col', style: 'width:15%' }, 'Status'), h('th', { scope: 'col', style: 'width:15%' }, 'Last change'),
-            h('th', { scope: 'col', style: 'width:8%' }, 'Legacy Sheet1 row'), h('th', { scope: 'col', style: 'width:12%' }, 'Actions'))),
+            h('th', { scope: 'col' }, 'Blog ID'), h('th', { scope: 'col' }, 'Topic'),
+            h('th', { scope: 'col' }, 'Status'), h('th', { scope: 'col' }, 'Last change'),
+            h('th', { scope: 'col' }, 'Legacy Sheet1 row'), h('th', { scope: 'col' }, 'Actions'))),
           h('tbody', {}, blogRows.length ? blogRows
             : h('tr', {}, h('td', { colspan: COLS, class: 'empty' }, 'No blogs yet. They appear here after the first planning run.')))))),
   ]));
@@ -851,7 +852,7 @@ const hostOf = (url) => { try { return new URL(url).hostname.replace(/^www\./, '
 
 function deliveryLine(d) {
   if (!d) return null;
-  const small = (cls, ...kids) => h('div', { class: cls, style: 'font-size:12px;margin-top:4px' }, ...kids);
+  const small = (cls, ...kids) => h('div', { class: `${cls} small` }, ...kids);
   if (d.state === 'pending') return small('muted', 'Waiting to be sent to the client\'s WordPress site');
   if (d.state === 'failed') return small('bs-flag error', `Sending to WordPress failed (attempt ${d.attempts}): ${d.last_error || 'no error recorded'}`);
   if (d.state === 'cancelled') return small('muted', `Not sent to WordPress: ${d.last_error || 'cancelled'}`);
@@ -875,7 +876,7 @@ function wordpressForm(c, login, done) {
     h('label', {}, 'WordPress site URL (https://)', url),
     h('label', {}, 'WordPress user name', user),
     h('label', {}, 'Application password', pw),
-    h('p', { class: 'muted', style: 'font-size:12px;margin:0' },
+    h('p', { class: 'hint' },
       'In WordPress: Users → Profile → Application Passwords. Use an Author or Editor account. '
       + 'The password is stored encrypted and cannot be read back here.'),
     h('div', { class: 'btn-row' }, save, cancel), msg);
@@ -902,9 +903,9 @@ function wordpressForm(c, login, done) {
 
 function wordpressCard(c, wpRes, refresh) {
   const login = wpRes.data;
-  const body = h('div', { style: 'display:flex;flex-direction:column;gap:10px' });
+  const body = h('div', { class: 'stack' });
   const card = h('section', { class: 'card pad-s', 'aria-labelledby': 'h-wp' },
-    h('h2', { id: 'h-wp', style: 'font-size:15px' }, 'WordPress publishing'), body);
+    h('h2', { id: 'h-wp' }, 'WordPress publishing'), body);
   const show = (node) => body.replaceChildren(node);
   if (wpRes.error) { show(h('div', { class: 'notice error' }, friendly(wpRes.error))); return card; }
 
@@ -920,20 +921,20 @@ function wordpressCard(c, wpRes, refresh) {
   });
 
   if (c.platform !== 'wordpress') {
-    show(h('div', {},
+    show(h('div', { class: 'stack' },
       h('div', { class: 'muted' }, `Copy-paste from the Blog Library tab: automatic publishing is for WordPress clients only (this one is ${PLATFORM_LABEL[c.platform] || c.platform}).`),
-      login ? [h('div', { class: 'notice warn', style: 'margin-top:8px' }, `A WordPress login for ${hostOf(login.site_url)} is saved but not used.`), removeBtn] : null));
+      login ? [h('div', { class: 'notice warn' }, `A WordPress login for ${hostOf(login.site_url)} is saved but not used.`), removeBtn] : null));
     return card;
   }
   if (!login) {
     const setup = h('button', { type: 'button', class: 'btn btn-primary' }, 'Set up WordPress publishing');
     setup.addEventListener('click', () => show(wordpressForm(c, null, refresh)));
-    show(h('div', {}, h('p', { class: 'muted', style: 'margin:0 0 8px' },
+    show(h('div', { class: 'stack' }, h('p', { class: 'muted' },
       'Not set up: approved blogs are published on the test site. With a login, they go to the client\'s own site as drafts (or scheduled posts), never published without approval.'), setup));
     return card;
   }
   const result = login.tested_at
-    ? h('div', { class: login.test_ok ? 'notice ok' : 'notice error', style: 'margin:0' },
+    ? h('div', { class: login.test_ok ? 'notice ok' : 'notice error' },
       `${login.test_ok ? 'Connection works' : 'Connection failed'}: ${login.test_message} (${fmtDate(login.tested_at)})`)
     : h('div', { class: 'muted' }, 'Not tested yet.');
   const testBtn = h('button', { type: 'button', class: 'btn btn-primary' }, 'Test connection');
@@ -949,13 +950,13 @@ function wordpressCard(c, wpRes, refresh) {
   }));
   const change = h('button', { type: 'button', class: 'btn' }, 'Change login');
   change.addEventListener('click', () => show(wordpressForm(c, login, refresh)));
-  show(h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
-    h('div', {}, h('div', { class: 'k' }, 'Site'), h('div', { style: 'overflow-wrap:anywhere' }, login.site_url)),
+  show(h('div', { class: 'stack' },
+    h('div', {}, h('div', { class: 'k' }, 'Site'), h('div', { class: 'wrap' }, login.site_url)),
     h('div', {}, h('div', { class: 'k' }, 'User'), h('div', {}, login.username)),
     h('div', {}, h('div', { class: 'k' }, 'Application password'),
       h('div', {}, `Set ${fmtDate(login.set_at)}${login.set_by ? ` by ${login.set_by.replace(/^panel:/, '')}` : ''}`)),
     result,
-    h('div', { class: 'btn-row', style: 'flex-wrap:wrap' }, testBtn, change, removeBtn)));
+    h('div', { class: 'btn-row' }, testBtn, change, removeBtn)));
   return card;
 }
 
@@ -1042,7 +1043,7 @@ async function renderTeam() {
   h('label', { class: 'filter', for: 'new-role' }, 'Role', role), add);
 
   const rows = (data || []).map((m) => {
-    const sel = h('select', { 'aria-label': `Role of ${m.email}`, style: 'height:36px;border:1px solid var(--field);border-radius:8px;padding:0 8px;font:inherit' },
+    const sel = h('select', { 'aria-label': `Role of ${m.email}`, class: 'role-select' },
       h('option', { value: 'member', selected: m.role === 'member' }, 'Member'), h('option', { value: 'admin', selected: m.role === 'admin' }, 'Admin'));
     sel.addEventListener('change', async () => {
       const { error: e } = await sb.rpc('set_team_member_role', { p_user_id: m.user_id, p_role: sel.value });
@@ -1070,7 +1071,7 @@ async function renderTeam() {
       h('div', {}, h('h2', { id: 'h-add' }, 'Add a teammate'),
         h('p', { class: 'sub' }, 'First invite them in the Supabase dashboard (Authentication → Users → Invite user). Once the invite is sent, add their email here.')),
       form, msg),
-    h('div', { class: 'card table-wrap' }, h('table', { class: 't', style: 'min-width:640px' },
+    h('div', { class: 'card table-wrap' }, h('table', { class: 't t-team' },
       h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Email'), h('th', { scope: 'col' }, 'Role'),
         h('th', { scope: 'col' }, 'Added'), h('th', { scope: 'col' }, 'Actions'))),
       h('tbody', {}, rows))),

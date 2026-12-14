@@ -178,3 +178,27 @@ legend { font-size: 13px; font-weight: 500; padding: 0 0 8px; }
 .auth-card .btn { justify-content: center; width: 100%; }
 @media (max-width: 480px) { .auth-card { padding: 28px 20px; } }
 .notice.warn { background: var(--warn-bg); color: var(--warn); }
+
+/* ---- layout that used to be inline styles, which the CSP blocks ---- */
+.auth-card .brand { padding: 0; }
+.auth-form, .stack, .sched-fields, .client-form, .wp-form { display: flex; flex-direction: column; }
+.auth-form { gap: 20px; }
+.stack, .wp-form { gap: 10px; }
+.sched-fields { gap: 18px; }
+.client-form { gap: 24px; }
+.wp-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.wp-form input, .status-form input, .status-form select, .role-select { min-height: 36px; border: 1px solid var(--field); border-radius: var(--radius); padding: 0 8px; font: inherit; background: #fff; color: var(--ink); }
+.wrap { overflow-wrap: anywhere; }
+.small { font-size: 12px; margin-top: 4px; }
+p.muted, p.hint, p.prewrap { margin: 0; }
+.cell-main { display: flex; flex-direction: column; gap: 2px; }
+.t-clients { min-width: 860px; }
+.t-blogs { min-width: 960px; }
+.t-team { min-width: 640px; }
+.choice-solo { align-self: flex-start; }
+.btn-s { min-height: 36px; padding: 0 12px; }
+.who-text { min-width: 0; }
+.who-name { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.slot-list { margin: 4px 0 0; padding-left: 18px; }
+.run-cmd { display: flex; flex-direction: column; gap: 6px; max-width: 100%; }
+.inset { margin: 16px; }

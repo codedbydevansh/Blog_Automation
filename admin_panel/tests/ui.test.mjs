@@ -3,6 +3,7 @@
 // the filters, add/edit/pause, form validation and that data is rendered as text.
 // It tests the panel's behaviour, not access control: that is the database's job
 // (tests/database.test.mjs).
+import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 
 const role = process.argv[2] || 'admin';
@@ -343,6 +344,8 @@ if (role === 'none') {
     check('members are sent back from the team page', location.hash === '#/clients');
   }
 }
+check('no inline styles (the Content-Security-Policy blocks them)', !/\bstyle:/.test(readFileSync(new URL('../app.js', import.meta.url), 'utf8'))
+  && !document.querySelector('[style]'));
 check('no runtime errors', errors.length === 0);
 if (errors.length) console.log(errors.join('\n'));
 console.log(failures ? `${failures} FAILED` : 'all UI checks passed');
