@@ -632,6 +632,9 @@ class ApprovalView(discord.ui.View):
             line = f"✅ **Approved:** **{_md(blog_title)}**: {_md(result.summary())}"
             if result.link:
                 line += f"\nOn the client's site: {_safe_url(result.link)}"
+        elif result.state == "sending":
+            line = (f"✅ **Approved:** **{_md(blog_title)}**. It is already being sent to {_md(target.host)} "
+                    "by the WordPress sync; the admin panel shows when it is there.")
         elif result.state == "failed":
             line = (f"✅ **Approved:** **{_md(blog_title)}**, but sending it to {_md(target.host)} failed: "
                     f"{_md(result.error[:300])}\nIt is retried automatically; check the client's WordPress "

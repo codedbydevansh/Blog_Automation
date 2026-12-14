@@ -160,7 +160,7 @@ def target_for_request(request_id: str, registry=None) -> Target | None:
 @dataclass
 class Result:
     blog_id: str
-    state: str                 # sent | failed | cancelled
+    state: str                 # sent | failed | cancelled | sending (another sender has it)
     host: str = ""
     status: str = ""           # draft | future (what the post is now)
     link: str = ""
@@ -172,9 +172,12 @@ class Result:
         if self.state == "sent" and self.status == "future" and self.publish_at:
             return f"scheduled on {self.host} for {self.publish_at:%Y-%m-%d %H:%M} UTC"
         if self.state == "sent":
-            return f"sent to {self.host} as a draft" + (f" ({self.note})" if self.note else "")
+            what = "as a draft" if self.status in ("", "draft") else f"(now {self.status})"
+            return f"sent to {self.host} {what}" + (f" ({self.note})" if self.note else "")
         if self.state == "cancelled":
             return f"not sent: {self.error}"
+        if self.state == "sending":
+            return f"already being sent to {self.host or 'the client site'}"
         return f"sending to {self.host or 'the client site'} failed: {self.error}"
 
 
@@ -278,14 +281,51 @@ def deliver(blog_id: str, registry=None, *, now: datetime | None = None, fetch=N
 
     reg = registry or client_registry.ClientRegistry()
     now = now or datetime.now(UTC)
-    rows = reg.wordpress_deliveries(("pending", "failed", "sent", "cancelled"), blog_id)
+    # Claim the row first (#32): only one sender (the approve path, the bot's loop or
+    # --sync-wordpress) gets a pending or failed row, so a blog is never posted twice.
+    row = reg.claim_wordpress_delivery(blog_id)
+    if row is None:
+        return _not_claimed(reg, blog_id)
+    attempts = int(row.get("attempts") or 0) + 1
+    settled = False
+
+    def settle(fields: dict) -> None:
+        nonlocal settled
+        reg.update_wordpress_delivery(blog_id, fields)
+        settled = True
+
+    try:
+        return _send_claimed(reg, blog_id, row, attempts, settle, now, fetch)
+    except Exception as exc:
+        if not settled:
+            # Never leave the claim behind: failed is retried by the next pass.
+            try:
+                reg.update_wordpress_delivery(blog_id, {"state": "failed", "attempts": attempts,
+                                                        "last_error": f"interrupted: {type(exc).__name__}"})
+            except Exception:  # noqa: BLE001 - the claim expires after 15 minutes anyway
+                logger.warning("Could not release the WordPress delivery claim on %s", blog_id)
+        raise
+
+
+def _not_claimed(reg, blog_id: str) -> Result:
+    """What another sender, or an earlier one, did with a row this one could not claim."""
+    rows = reg.wordpress_deliveries(("sending", "sent", "cancelled"), blog_id)
     if not rows:
         return Result(blog_id, "cancelled", error="not queued for WordPress")
     row = rows[0]
-    attempts = int(row.get("attempts") or 0) + 1
+    host = _host(str(row.get("site_url") or ""))
+    if row.get("state") == "sending":
+        return Result(blog_id, "sending", host=host)
+    if row.get("state") == "sent":
+        return Result(blog_id, "sent", host=host, status=str(row.get("wp_status") or ""),
+                      link=str(row.get("wp_link") or ""), publish_at=_when(row.get("wp_date")),
+                      note="already on the client's site")
+    return Result(blog_id, "cancelled", error=str(row.get("last_error") or "cancelled"))
 
+
+def _send_claimed(reg, blog_id: str, row: dict, attempts: int, settle, now: datetime, fetch) -> Result:
     def cancel(why: str) -> Result:
-        reg.update_wordpress_delivery(blog_id, {"state": "cancelled", "last_error": why})
+        settle({"state": "cancelled", "last_error": why})
         return Result(blog_id, "cancelled", error=why)
 
     blog = reg.get_blog(blog_id)
@@ -319,11 +359,10 @@ def deliver(blog_id: str, registry=None, *, now: datetime | None = None, fetch=N
     except Exception as exc:  # noqa: BLE001 - recorded and retried; the approval stands
         error = _redact(f"{type(exc).__name__}: {exc}" if not isinstance(exc, wp.WordPressError) else str(exc), login)
         logger.warning("Sending %s to %s failed (attempt %d): %s", blog_id, site.host, attempts, error)
-        reg.update_wordpress_delivery(blog_id, {"state": "failed", "attempts": attempts, "last_error": error,
-                                               "site_url": site.site_url})
+        settle({"state": "failed", "attempts": attempts, "last_error": error, "site_url": site.site_url})
         return Result(blog_id, "failed", host=site.host, error=error[:300])
     date = _when(sent.get("date_gmt")) if status == "future" else None
-    reg.update_wordpress_delivery(blog_id, {
+    settle({
         "state": "sent", "attempts": attempts, "last_error": note, "site_url": site.site_url,
         "post_id": sent["post_id"], "wp_status": sent["status"], "wp_date": _iso(date or when),
         "wp_link": sent.get("link") or "", "sent_at": _iso(now), "synced_at": _iso(now)})

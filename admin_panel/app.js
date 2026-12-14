@@ -1011,6 +1011,7 @@ function deliveryLine(d) {
   if (!d) return null;
   const small = (cls, ...kids) => h('div', { class: cls, style: 'font-size:12px;margin-top:4px' }, ...kids);
   if (d.state === 'pending') return small('muted', 'Waiting to be sent to the client\'s WordPress site');
+  if (d.state === 'sending') return small('muted', 'Being sent to the client\'s WordPress site now');
   if (d.state === 'failed') return small('bs-flag error', `Sending to WordPress failed (attempt ${d.attempts}): ${d.last_error || 'no error recorded'}`);
   if (d.state === 'cancelled') return small('muted', `Not sent to WordPress: ${d.last_error || 'cancelled'}`);
   const what = WP_STATE[d.wp_status] || d.wp_status || 'sent';
