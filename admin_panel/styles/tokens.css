@@ -1,7 +1,7 @@
 /* Design tokens: the only place raw values live. Everything else uses var(--…).
    Colours are the brand's own (synapsetechsolution.com), converted to OKLCH; the hex is beside each.
    light-dark(light, dark) picks by color-scheme, which the theme rules below set. */
-@layer tokens, base, layout, components, utilities;
+@layer tokens, base, components, layout, utilities;   /* later layers win */
 
 @layer tokens {
   :root {
@@ -64,6 +64,7 @@
     --danger-fg: light-dark(oklch(.5 .175 22), oklch(.76 .13 20));
     --danger-border: light-dark(oklch(.5984 .1808 20.3 / .4), oklch(.5984 .1808 20.3 / .5));
     --danger-dot: light-dark(var(--red), oklch(.69 .17 20.3));
+    --danger-solid: oklch(.555 .185 20.3);                                  /* white text on it is AA; the brand red is just short */
     --info-bg: light-dark(oklch(.6145 .1929 260.8 / .1), oklch(.6145 .1929 260.8 / .18));
     --info-fg: light-dark(oklch(.48 .2 262.9), oklch(.77 .12 261));
     --info-border: light-dark(oklch(.6145 .1929 260.8 / .35), oklch(.6145 .1929 260.8 / .45));
