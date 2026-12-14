@@ -162,7 +162,7 @@ if (role === 'none') {
   const plat = $('#platform'); plat.value = 'wordpress'; plat.dispatchEvent(new window.Event('change'));
   check('platform filter', document.querySelectorAll('tbody tr').length === 1 && /Bakshi/.test($('tbody').textContent));
   plat.value = ''; plat.dispatchEvent(new window.Event('change'));
-  [...document.querySelectorAll('tbody .link-btn')].find((b) => b.textContent === 'Reactivate').click();
+  [...document.querySelectorAll('tbody button')].find((b) => b.textContent === 'Reactivate').click();
   await tick();
   check('reactivate from the list', db.clients[1].status === 'active');
 
@@ -170,7 +170,7 @@ if (role === 'none') {
   check('detail page', /Content profile/.test(text()) && /CL-0001-tp_0123456789/.test(text()) && /--client CL-0001/.test(text()));
   check('registry vs auto-detected badges', /Registry/.test(text()) && /Auto-detected/.test(text()));
   check('notes rendered as text, not HTML', !document.querySelector('#app img[src="x"]') && /<img src=x onerror/.test(text()));
-  check('uploaded logo shown via signed URL', Boolean(document.querySelector('.logo-box img[src^="https://proj.supabase.co/sign/"]')));
+  check('uploaded logo shown via signed URL', Boolean(document.querySelector('.avatar img[src^="https://proj.supabase.co/sign/"]')));
   check('legacy sheet row shown for reference', /32/.test($('tbody').textContent));
   check('schedule and recent slots on the detail page', /2 a week on Tue, Thu at 10:00 Asia\/Kolkata/.test(text())
     && /Next slot/.test(text()) && /Missed/.test(text()) && /not filled within/.test(text()));
@@ -276,7 +276,7 @@ if (role === 'none') {
   btn('Try again').click();
   await tick(); await tick();
   check('trying again shows the list', /Bakshi & Associates/.test(text()));
-  const pause = () => [...document.querySelectorAll('tbody .link-btn')].find((b) => b.textContent === 'Pause');
+  const pause = () => [...document.querySelectorAll('tbody button')].find((b) => b.textContent === 'Pause');
   const toggled = pause().id;
   pause().click();
   await tick();
