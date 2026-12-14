@@ -19,7 +19,7 @@ The pipeline side is [`src/client_registry.py`](../src/client_registry.py).
 |---|---|
 | Not signed in | Nothing. Every table, function and logo is refused |
 | Signed in, but not in `team_members` | Nothing. Every policy requires team membership, so queries return no rows and writes are refused |
-| **member** | View clients and blogs; add, edit, pause and reactivate clients; upload logos, and delete old logo files no client uses any more |
+| **member** | View clients and blogs; change a blog's editorial status (approve, reject, schedule, mark published); add, edit, pause and reactivate clients; upload logos, and delete old logo files no client uses any more |
 | **admin** | Everything a member can do, plus delete clients (only ones with no blogs), delete any logo file, and add, remove or change team members |
 | Pipeline (service-role key) | Reads clients; writes planning results and `blogs` records |
 
@@ -42,7 +42,7 @@ Plans now link to Sheet1 by ID: the **Blog ID** column (V) and the **Topic Plan 
 ### 1. Create the database
 
 1. Create a project at [supabase.com](https://supabase.com) (or use an existing one).
-2. **SQL Editor → New query**, paste each file in [`supabase/migrations/`](supabase/migrations/) in name order (client registry, function grants, publishing schedules, topic planner state, blog library, registry hardening), then **Run**. With the Supabase CLI, `supabase db push` does the same.
+2. **SQL Editor → New query**, paste each file in [`supabase/migrations/`](supabase/migrations/) in name order (client registry, function grants, publishing schedules, topic planner state, blog library, registry hardening, blog status flow and its flag-history follow-up), then **Run**. With the Supabase CLI, `supabase db push` does the same.
 
 ### 2. Lock down sign-in
 
@@ -98,7 +98,8 @@ With both set:
 - **Each client's settings** feed site research and topic planning (niche, target audience, tone of voice, content pillars, keywords) and generation (the brief's brand voice and the queued row's audience and tone). A blank field keeps what research detected. The decision log for each run lists which settings came from the registry and which were detected.
 - **Its logo** (uploaded, else its URL) goes on its featured images. Without one, the logo is found on the website as before.
 - **Generation:** rows of a paused client stay untouched in the sheet and run once it is reactivated. If the registry can't be reached, nothing is planned, planned rows wait, and a Discord alert is sent. A planned row whose topic plan can't be loaded (Supabase or the `Topic_Plans` tab did not answer) also waits, so a paused or scheduled client's row is never generated just because its plan was out of reach. The pipeline never falls back to the `Sites` tab, which could research a paused client.
-- **Planned articles** get a `blogs` record (status `QUEUED`). After each generation it is updated with the row's status and request ID.
+- **Planned articles** get a `blogs` record (status Created). Each generation moves it through the status flow (Generating, then In Review or Failed) and records the request ID.
+- **Blog status (TK-1525).** A client's page shows each blog's status, its review flag or error, and who changed it last. **Change status** offers the moves allowed from there: approve, reject, schedule (date and time), mark published with the live URL (for blogs posted by hand on Webflow, Shopify or a custom site), or step back. **History** lists every change. The database (`move_blog_status`) checks each move and records who made it; members and admins can make the same moves.
 - **Planning results** are written to the client (`Last planning run` on its page).
 
 Move your existing sites across once:

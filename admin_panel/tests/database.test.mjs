@@ -205,11 +205,11 @@ await expectError('member cannot edit library content', 'authenticated', MEMBER,
   const r1 = await rev();
   r1.sheet_dirty === false && r1.revision === r0.revision && +r1.updated_at === +r0.updated_at
     ? ok('marking a blog mirrored changes nothing else') : bad('marking a blog mirrored changes nothing else', JSON.stringify(r1));
-  await as('service_role', '', `update public.blogs set status = 'COMPLETED' where blog_id = 'CL-0001-req_abcdef123456'`);
+  await as('service_role', '', `update public.blogs set title = 'Typed again' where blog_id = 'CL-0001-req_abcdef123456'`);
   const r2 = await rev();
   r2.sheet_dirty === true && r2.revision === r0.revision + 1
     ? ok('a real change bumps the revision and marks the sheet row behind') : bad('a real change bumps the revision', JSON.stringify(r2));
-  await as('service_role', '', `update public.blogs set status = 'COMPLETED' where blog_id = 'CL-0001-req_abcdef123456'`);
+  await as('service_role', '', `update public.blogs set title = 'Typed again' where blog_id = 'CL-0001-req_abcdef123456'`);
   (await rev()).revision === r2.revision ? ok('writing the same values is not a change') : bad('writing the same values is not a change', 'revision moved');
   await expectAffected('a stale mirror mark is ignored', 'service_role', '',
     `update public.blogs set sheet_dirty = false where blog_id = 'CL-0001-req_abcdef123456' and revision = ${r0.revision}`, 0);
@@ -275,6 +275,95 @@ await as('authenticated', MEMBER, `select public.add_team_member('outsider@gmail
   /pg_advisory_xact_lock/.test(src) ? ok('admin changes take the advisory lock before the check') : bad('keep_one_admin', 'no lock');
   await expectError('the last admin still cannot step down', 'authenticated', MEMBER, `select public.set_team_member_role('${MEMBER}', 'member')`, /at least one admin/);
   await expectError('trigger functions stay uncallable', 'authenticated', OUTSIDER, `select public.keep_one_admin()`, /permission denied|trigger functions can only be called as triggers/);
+}
+
+console.log('blog status flow (TK-1525)');
+{
+  const B = 'CL-0001-tp_0123456789';
+  const NOBODY = '00000000-0000-0000-0000-0000000000ff';
+  const st = async () => (await as('service_role', '', `select status, status_changed_by, review_flag, last_error, published_url,
+    published_at, scheduled_for, status_changed_at from public.blogs where blog_id = '${B}'`)).rows[0];
+  const move = (role, sub, to, extra = '') => as(role, sub, `select public.move_blog_status('${B}', '${to}'${extra}) as r`);
+  const steps = async (role, sub, to, extra = '') => (await move(role, sub, to, extra)).rows[0].r.steps;
+
+  (await st()).status === 'created' ? ok('a new blog starts as created') : bad('new blog status', (await st()).status);
+  await expectError('a new blog cannot start in another status', 'service_role', '',
+    `insert into public.blogs (blog_id, client_id, plan_id, status) values ('CL-0001-tp_bbbbbbbbbb', 'CL-0001', 'tp_bbbbbbbbbb', 'published')`, /starts as created/);
+  await expectError('status cannot be updated directly, even by the pipeline', 'service_role', '',
+    `update public.blogs set status = 'published', published_url = 'https://x.test/a' where blog_id = '${B}'`, /move_blog_status/);
+  await expectError('an unknown status is refused', 'service_role', '', `select public.move_blog_status('${B}', 'live')`, /not a blog status/);
+  await expectError('anon cannot move a blog', 'anon', '', `select public.move_blog_status('${B}', 'approved')`, /permission denied/);
+  await expectError('a signed-in non-member cannot move a blog', 'authenticated', NOBODY, `select public.move_blog_status('${B}', 'approved')`, /only team members/);
+  await expectError('the team cannot start generation', 'authenticated', MEMBER, `select public.move_blog_status('${B}', 'generating')`, /cannot go from created to generating/);
+
+  JSON.stringify(await steps('service_role', '', 'generating', `, p_by => 'pipeline'`)) === '["generating"]' ? ok('pipeline: created -> generating') : bad('created -> generating', '');
+  await move('service_role', '', 'failed', `, p_error => 'OpenRouter timed out'`);
+  let s = await st();
+  s.status === 'failed' && s.last_error === 'OpenRouter timed out' ? ok('failed keeps the error') : bad('failed', JSON.stringify(s));
+  const chain = await steps('service_role', '', 'in_review', `, p_flag => 'needs_review'`);
+  s = await st();
+  JSON.stringify(chain) === '["generating","draft","in_review"]' && s.review_flag === 'needs_review' && s.last_error === ''
+    ? ok('a retry walks failed -> generating -> draft -> in_review, flags it and clears the error') : bad('retry chain', JSON.stringify([chain, s]));
+  const hist = (await as('authenticated', MEMBER, `select from_status, to_status, changed_by from public.blog_status_history where blog_id = '${B}' order by id`)).rows;
+  hist.length === 6 && hist[0].from_status === null && hist.at(-1).to_status === 'in_review' && hist.every((h) => h.changed_by === 'pipeline')
+    ? ok('every step is in the history, readable by the team') : bad('history', JSON.stringify(hist));
+  await expectError('the team cannot write history', 'authenticated', MEMBER,
+    `insert into public.blog_status_history (blog_id, to_status) values ('${B}', 'published')`, /permission denied/);
+
+  await expectError('published needs a live URL', 'authenticated', MEMBER, `select public.move_blog_status('${B}', 'published')`, /live URL/);
+  await expectError('a live URL must be http(s)', 'authenticated', MEMBER,
+    `select public.move_blog_status('${B}', 'published', p_live_url => 'javascript:alert(1)')`, /live URL/);
+  await expectError('scheduled needs a time', 'authenticated', MEMBER, `select public.move_blog_status('${B}', 'scheduled')`, /cannot go from in_review to scheduled/);
+  await move('authenticated', MEMBER, 'approved');
+  await expectError('scheduled needs a time (from approved)', 'authenticated', MEMBER, `select public.move_blog_status('${B}', 'scheduled')`, /date and time/);
+  await move('authenticated', MEMBER, 'scheduled', `, p_scheduled_for => '2026-12-20T10:00:00Z'`);
+  s = await st();
+  s.status === 'scheduled' && s.scheduled_for && s.status_changed_by === 'panel:member@team.test' && s.review_flag === ''
+    ? ok('the team schedules it; recorded as panel:<email>, review flag cleared') : bad('schedule', JSON.stringify(s));
+  await move('authenticated', MEMBER, 'published', `, p_live_url => 'https://client.test/blog/gst', p_note => 'posted on Webflow'`);
+  s = await st();
+  s.status === 'published' && s.published_url === 'https://client.test/blog/gst' && s.published_at
+    ? ok('the team marks it published with its live URL') : bad('publish', JSON.stringify(s));
+  await move('authenticated', MEMBER, 'published', `, p_live_url => 'https://client.test/blog/gst-guide'`);
+  (await st()).published_url === 'https://client.test/blog/gst-guide' ? ok('a live URL can be corrected') : bad('url fix', '');
+  await move('authenticated', MEMBER, 'published', `, p_live_url => 'https://client.test/blog/gst-guide'`);   // same URL
+  const urlNotes = (await as('service_role', '', `select note from public.blog_status_history
+    where blog_id = '${B}' and from_status = 'published' and to_status = 'published'`)).rows.map((r) => r.note);
+  JSON.stringify(urlNotes) === '["live URL changed to https://client.test/blog/gst-guide"]'
+    ? ok('a live URL correction is in the history; resending the same URL is not') : bad('url history', JSON.stringify(urlNotes));
+  await expectError('published is final', 'service_role', '', `select public.move_blog_status('${B}', 'generating')`, /cannot go from published to generating/);
+  await expectError('published cannot go back to review', 'authenticated', MEMBER, `select public.move_blog_status('${B}', 'in_review')`, /cannot go from published/);
+
+  // A second blog for review decisions.
+  const R = 'CL-0001-req_abcdef123456';
+  const mv = (role, sub, to, extra = '') => as(role, sub, `select public.move_blog_status('${R}', '${to}'${extra}) as r`);
+  await mv('service_role', '', 'in_review');
+  await mv('service_role', '', 'in_review', `, p_flag => 'expired', p_by => 'discord:SYSTEM_TIMEOUT'`);
+  const exp = (await as('service_role', '', `select status, review_flag from public.blogs where blog_id = '${R}'`)).rows[0];
+  exp.status === 'in_review' && exp.review_flag === 'expired' ? ok('expired stays in review, flagged') : bad('expired', JSON.stringify(exp));
+  await mv('service_role', '', 'in_review', `, p_flag => 'expired', p_by => 'discord:SYSTEM_TIMEOUT'`);   // again: no change
+  const flagged = (await as('service_role', '', `select from_status, to_status, changed_by, note from public.blog_status_history
+    where blog_id = '${R}' and from_status = to_status order by id`)).rows;
+  flagged.length === 1 && flagged[0].to_status === 'in_review' && flagged[0].note === 'flagged: approval expired'
+    && flagged[0].changed_by === 'discord:SYSTEM_TIMEOUT'
+    ? ok('a flag set without a status change is in the history, once') : bad('flag history', JSON.stringify(flagged));
+  await mv('service_role', '', 'rejected', `, p_by => 'discord:vikas'`);
+  await expectError('rejected -> published is blocked', 'service_role', '', `select public.move_blog_status('${R}', 'published', p_live_url => 'https://x.test/a')`, /cannot go from rejected to published/);
+  await expectError('rejected -> approved is blocked', 'authenticated', MEMBER, `select public.move_blog_status('${R}', 'approved')`, /cannot go from rejected to approved/);
+  await expectError('the team cannot re-run a rejected blog', 'authenticated', MEMBER, `select public.move_blog_status('${R}', 'in_review')`, /cannot go from rejected/);
+  const back = (await mv('service_role', '', 'in_review')).rows[0].r.steps;
+  JSON.stringify(back) === '["generating","draft","in_review"]' ? ok('a rejected blog rewritten by the pipeline is back in review') : bad('rewrite', JSON.stringify(back));
+  const pub = (await mv('service_role', '', 'published', `, p_live_url => 'https://wp.test/p', p_by => 'discord:vikas'`)).rows[0].r.steps;
+  JSON.stringify(pub) === '["approved","published"]' ? ok('Discord approve & publish records approved, then published') : bad('discord publish', JSON.stringify(pub));
+  await expectError('approved cannot be regenerated through review', 'service_role', '',
+    `select public.move_blog_status('${R}', 'generating')`, /cannot go from published/);
+  const rev = (await as('service_role', '', `select sheet_dirty from public.blogs where blog_id = '${R}'`)).rows[0];
+  rev.sheet_dirty ? ok('a status change marks the sheet row behind') : bad('sheet_dirty', '');
+
+  const flow = (await as('authenticated', MEMBER, `select count(*)::int as n, count(*) filter (where by_team)::int as t from public.blog_status_transitions`)).rows[0];
+  flow.n === 17 && flow.t === 7 ? ok('the team reads the transition table') : bad('transitions', JSON.stringify(flow));
+  await expectError('the team cannot change the transition table', 'authenticated', MEMBER,
+    `insert into public.blog_status_transitions values ('rejected', 'published', true)`, /permission denied/);
 }
 
 console.log(failures ? `\n${failures} FAILED` : '\nall checks passed');

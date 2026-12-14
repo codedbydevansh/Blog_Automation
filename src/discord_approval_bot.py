@@ -20,6 +20,7 @@ from wp_publisher import publish_wordpress_post_by_id, revert_wordpress_post_to_
 from interlinker import link_new_post
 from content_evaluator import QualityReport
 from image_generator import featured_image_enabled
+from blog_status import record_decision
 
 
 def _load_env_override(env_path: Path) -> None:
@@ -505,6 +506,8 @@ class ApprovalView(discord.ui.View):
                 return
 
             await asyncio.to_thread(_ledger_record, self.approval_id, "APPROVED", actor)
+            # Blog library status (TK-1525): In Review -> Approved -> Published, with the live URL.
+            await asyncio.to_thread(record_decision, rec.get("request_id", ""), "APPROVED", actor, published_url)
 
             for child in self.children:
                 if isinstance(child, discord.ui.Button):
@@ -610,6 +613,7 @@ class ApprovalView(discord.ui.View):
                 return
 
             await asyncio.to_thread(_ledger_record, self.approval_id, "REJECTED", actor)
+            await asyncio.to_thread(record_decision, rec.get("request_id", ""), "REJECTED", actor)
 
             for child in self.children:
                 if isinstance(child, discord.ui.Button):
@@ -703,6 +707,7 @@ class ApprovalBotClient(discord.Client):
                         aid = rec.get("approval_id", "")
                         if aid:
                             await asyncio.to_thread(_ledger_record, aid, "EXPIRED", "SYSTEM_TIMEOUT")
+                            await asyncio.to_thread(record_decision, rec.get("request_id", ""), "EXPIRED", "SYSTEM_TIMEOUT")
             except Exception:
                 logger.exception("Error while checking 72-hour expirations")
             await asyncio.sleep(900)

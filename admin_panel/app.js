@@ -21,6 +21,23 @@ const WEEKDAYS = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6
 const COMMON_ZONES = ['Asia/Kolkata', 'UTC', 'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Chicago',
   'America/Los_Angeles', 'Asia/Dubai', 'Asia/Singapore', 'Australia/Sydney'];
 const SLOT_LABEL = { claimed: 'Generating', filled: 'Filled', failed: 'Failed', missed: 'Missed', skipped: 'Skipped' };
+// Blog status flow (TK-1525). The database decides which moves are allowed (blog_status_transitions,
+// move_blog_status); this list only names them.
+const BLOG_STATUS = { created: 'Created', generating: 'Generating', draft: 'Draft', in_review: 'In Review', approved: 'Approved',
+  scheduled: 'Scheduled', published: 'Published', rejected: 'Rejected', failed: 'Failed' };
+const REVIEW_FLAG = { needs_review: 'Needs review (quality gate)', expired: 'Approval expired' };
+const MOVE_LABEL = { approved: 'Approve', rejected: 'Reject', scheduled: 'Schedule', published: 'Mark published', in_review: 'Back to review' };
+const SAME_LABEL = { published: 'Correct the live URL', scheduled: 'Change the scheduled time' };
+
+// The moves the team can make from `status`: one step of the flow, plus "mark published" straight
+// from review (a blog posted by hand; recorded as approved, then published) and corrections.
+function teamMoves(status, transitions) {
+  const team = transitions.filter((t) => t.by_team);
+  const next = team.filter((t) => t.from_status === status).map((t) => t.to_status);
+  if (next.includes('approved') && team.some((t) => t.from_status === 'approved' && t.to_status === 'published')) next.push('published');
+  if (status in SAME_LABEL) next.unshift(status);
+  return [...new Set(next)];
+}
 
 const validZone = (tz) => { try { new Intl.DateTimeFormat('en', { timeZone: tz }); return true; } catch { return false; } };
 function describeSchedule(s) {
@@ -88,6 +105,7 @@ function friendly(error) {
   if (code === '23505') return 'A client with this website already exists. Search the list for it instead.';
   if (code === '23503') return 'This client has blogs on record, so it cannot be deleted. Pause it instead.';
   if (code === '23514') {
+    if (/blog status|live URL|scheduled blog|date and time/.test(msg)) return msg.charAt(0).toUpperCase() + msg.slice(1) + '.';
     if (/website_url/.test(msg)) return 'That website URL is not allowed: use the public https:// address of the site (no IP address or localhost).';
     return 'One of the values is not allowed (too long, or in the wrong format).';
   }
@@ -655,13 +673,15 @@ async function renderClientForm(clientId) {
 // ---------------------------------------------------------------------------
 async function renderClientDetail(clientId) {
   render(shell('clients', h('p', { class: 'muted' }, 'Loading…')));
-  const [{ data: c, error }, blogs, schedRes, slots] = await Promise.all([
+  const [{ data: c, error }, blogs, schedRes, slots, flow] = await Promise.all([
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
-    sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,created_at')
+    sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,created_at,status_changed_at,'
+      + 'status_changed_by,scheduled_for,published_at,review_flag,last_error')
       .eq('client_id', clientId).order('created_at', { ascending: false }).limit(200),
     sb.from('client_schedules').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('schedule_slots').select('slot_at,status,blog_id,note').eq('client_id', clientId)
       .order('slot_at', { ascending: false }).limit(20),
+    sb.from('blog_status_transitions').select('from_status,to_status,by_team'),
   ]);
   const sch = schedRes.data;
   if (error || !c) return render(shell('clients', h('div', { class: 'notice error' }, error ? friendly(error) : `${clientId} was not found.`)));
@@ -698,12 +718,31 @@ async function renderClientDetail(clientId) {
     try { await navigator.clipboard.writeText(cmd); toast('Command copied.'); } catch { toast('Select the command and copy it.', 'error'); }
   });
 
-  const blogRows = (blogs.data || []).map((b) => h('tr', {},
-    h('th', { scope: 'row', class: 'mono', style: 'font-weight:500;overflow-wrap:anywhere' }, b.blog_id),
-    h('td', {}, b.published_url ? h('a', { href: b.published_url, target: '_blank', rel: 'noopener noreferrer' }, b.title || '(untitled)') : (b.title || '(untitled)')),
-    h('td', { class: 'muted' }, b.legacy_sheet_row ?? '—'),
-    h('td', {}, b.status),
-    h('td', { class: 'muted' }, fmtDate(b.created_at))));
+  const transitions = flow.data || [];
+  const COLS = 6;
+  const blogRows = (blogs.data || []).flatMap((b) => {
+    const moves = teamMoves(b.status, transitions);
+    const extra = h('tr', { class: 'hidden' }, h('td', { colspan: COLS }));
+    const panel = extra.firstChild;
+    const open = (node) => { panel.replaceChildren(node); extra.classList.remove('hidden'); };
+    const changeBtn = moves.length ? h('button', { type: 'button', class: 'link-btn' }, 'Change status') : null;
+    if (changeBtn) changeBtn.addEventListener('click', () => open(statusForm(b, moves, () => renderClientDetail(clientId))));
+    const historyBtn = h('button', { type: 'button', class: 'link-btn' }, 'History');
+    historyBtn.addEventListener('click', async () => open(await statusHistory(b.blog_id)));
+    const flag = b.status === 'failed' ? h('div', { class: 'bs-flag error' }, b.last_error || 'No error recorded')
+      : REVIEW_FLAG[b.review_flag] ? h('div', { class: 'bs-flag' }, REVIEW_FLAG[b.review_flag]) : null;
+    const when = b.status === 'scheduled' && b.scheduled_for ? `Goes live ${fmtDate(b.scheduled_for)}`
+      : b.status === 'published' && b.published_at ? `Published ${fmtDate(b.published_at)}` : '';
+    return [h('tr', {},
+      h('th', { scope: 'row', class: 'mono', style: 'font-weight:500;overflow-wrap:anywhere' }, b.blog_id),
+      h('td', {}, b.published_url ? h('a', { href: b.published_url, target: '_blank', rel: 'noopener noreferrer' }, b.title || '(untitled)') : (b.title || '(untitled)')),
+      h('td', {}, h('span', { class: `pill bs-${b.status}` }, BLOG_STATUS[b.status] || b.status), flag,
+        when ? h('div', { class: 'muted', style: 'font-size:12px;margin-top:4px' }, when) : null),
+      h('td', { class: 'muted', style: 'font-size:13px' }, fmtDate(b.status_changed_at || b.created_at),
+        b.status_changed_by ? h('div', { style: 'overflow-wrap:anywhere' }, b.status_changed_by) : null),
+      h('td', { class: 'muted' }, b.legacy_sheet_row ?? '—'),
+      h('td', {}, h('div', { style: 'display:flex;gap:12px;flex-wrap:wrap' }, changeBtn, historyBtn))), extra];
+  });
 
   render(shell('clients', [
     h('a', { class: 'back', href: '#/clients' }, '← Clients'),
@@ -764,14 +803,69 @@ async function renderClientDetail(clientId) {
           h('span', { class: 'k' }, 'Run topic planning for this client (drop --dry-run to queue)'),
           h('div', { class: 'cmd' }, h('span', {}, cmd), copy))),
       blogs.error ? h('div', { class: 'notice error', style: 'margin:16px' }, friendly(blogs.error))
-        : h('div', { class: 'table-wrap' }, h('table', { class: 't', style: 'min-width:760px' },
+        : h('div', { class: 'table-wrap' }, h('table', { class: 't', style: 'min-width:960px' },
           h('thead', {}, h('tr', {},
-            h('th', { scope: 'col', style: 'width:26%' }, 'Blog ID'), h('th', { scope: 'col', style: 'width:38%' }, 'Topic'),
-            h('th', { scope: 'col', style: 'width:12%' }, 'Legacy Sheet1 row'), h('th', { scope: 'col', style: 'width:12%' }, 'Status'),
-            h('th', { scope: 'col', style: 'width:12%' }, 'Planned'))),
+            h('th', { scope: 'col', style: 'width:22%' }, 'Blog ID'), h('th', { scope: 'col', style: 'width:28%' }, 'Topic'),
+            h('th', { scope: 'col', style: 'width:15%' }, 'Status'), h('th', { scope: 'col', style: 'width:15%' }, 'Last change'),
+            h('th', { scope: 'col', style: 'width:8%' }, 'Legacy Sheet1 row'), h('th', { scope: 'col', style: 'width:12%' }, 'Actions'))),
           h('tbody', {}, blogRows.length ? blogRows
-            : h('tr', {}, h('td', { colspan: 5, class: 'empty' }, 'No blogs yet. They appear here after the first planning run.')))))),
+            : h('tr', {}, h('td', { colspan: COLS, class: 'empty' }, 'No blogs yet. They appear here after the first planning run.')))))),
   ]));
+}
+
+// Change a blog's status (TK-1525). The database checks the move and records who made it.
+function statusForm(b, moves, done) {
+  const select = h('select', { id: 'mv_status' }, moves.map((m) =>
+    h('option', { value: m }, m === b.status ? SAME_LABEL[m] : `${MOVE_LABEL[m] || BLOG_STATUS[m]} → ${BLOG_STATUS[m]}`)));
+  const url = h('input', { id: 'mv_url', type: 'url', placeholder: 'https://client-site.com/blog/post', value: b.published_url || '' });
+  const when = h('input', { id: 'mv_when', type: 'datetime-local' });
+  const note = h('input', { id: 'mv_note', type: 'text', maxlength: 1000, placeholder: 'Optional, e.g. posted on Webflow' });
+  const urlField = h('label', {}, 'Live URL', url);
+  const whenField = h('label', {}, 'Goes live (your local time)', when);
+  const msg = h('div', { role: 'status' });
+  const sync = () => {
+    urlField.classList.toggle('hidden', select.value !== 'published');
+    whenField.classList.toggle('hidden', select.value !== 'scheduled');
+  };
+  select.addEventListener('change', sync);
+  sync();
+  const save = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save');
+  const form = h('form', { class: 'status-form', 'aria-label': `Change the status of ${b.blog_id}` },
+    h('label', {}, 'New status', select), urlField, whenField, h('label', {}, 'Note', note), h('div', {}, save), msg);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const to = select.value;
+    const args = { p_blog_id: b.blog_id, p_status: to, p_note: note.value.trim() };
+    if (to === 'published') {
+      const live = url.value.trim();
+      if (!/^https?:\/\/\S+$/i.test(live)) { msg.replaceChildren(h('div', { class: 'notice error' }, 'Enter the live URL of the published blog (https://…).')); return; }
+      args.p_live_url = live;
+    }
+    if (to === 'scheduled') {
+      const at = when.value ? new Date(when.value) : null;
+      if (!at || Number.isNaN(at.getTime())) { msg.replaceChildren(h('div', { class: 'notice error' }, 'Pick the date and time it goes live.')); return; }
+      args.p_scheduled_for = at.toISOString();
+    }
+    await busy(save, async () => {
+      const { error } = await sb.rpc('move_blog_status', args);
+      if (error) { msg.replaceChildren(h('div', { class: 'notice error' }, friendly(error))); return; }
+      toast(`${b.blog_id}: ${BLOG_STATUS[to]}.`);
+      done();
+    });
+  });
+  return form;
+}
+
+async function statusHistory(blogId) {
+  const { data, error } = await sb.from('blog_status_history').select('from_status,to_status,changed_at,changed_by,note')
+    .eq('blog_id', blogId).order('changed_at', { ascending: false }).limit(50);
+  if (error) return h('div', { class: 'notice error' }, friendly(error));
+  if (!data || !data.length) return h('div', { class: 'muted' }, 'No status changes recorded yet.');
+  return h('ol', { class: 'history', reversed: true }, data.map((r) => h('li', {},
+    `${fmtDate(r.changed_at)} · `,
+    r.from_status && r.from_status !== r.to_status ? `${BLOG_STATUS[r.from_status] || r.from_status} → ` : '',
+    h('strong', {}, BLOG_STATUS[r.to_status] || r.to_status), ` · ${r.changed_by || 'unknown'}`,
+    r.note ? h('span', { class: 'muted' }, ` · ${r.note}`) : null)));
 }
 
 // ---------------------------------------------------------------------------

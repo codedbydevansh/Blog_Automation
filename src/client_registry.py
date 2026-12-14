@@ -49,6 +49,15 @@ class RegistryError(RuntimeError):
     """The registry could not be read or written (network, credentials, bad reply)."""
 
 
+class BlogStatusError(RegistryError):
+    """The database refused a status change: not an allowed transition, or a field it needs
+    is missing (TK-1525). Not retried: the same call would be refused again."""
+
+
+class BlogNotFound(RegistryError):
+    """No blogs record has this blog ID."""
+
+
 def _env(name: str) -> str:
     return os.environ.get(name, "").strip().strip('"').strip("'")
 
@@ -73,12 +82,14 @@ def blog_id_for(client_id: str, plan_id: str) -> str:
 
 
 # Library fields (TK-1524) the pipeline may set on a blog: name -> max length (text) or type.
-_BLOG_TEXT = {"title": 300, "focus_keyword": 200, "status": 40, "request_id": 40, "published_url": 1000,
+# Never "status": a blog's status changes only through move_blog_status (TK-1525).
+_BLOG_TEXT = {"title": 300, "focus_keyword": 200, "request_id": 40, "published_url": 1000,
               "slug": 200, "seo_title": 300, "meta_description": 500, "content_html": 1_000_000,
               "featured_image_url": 2000, "draft_url": 1000, "generated_at": 40}
 LIBRARY_COLUMNS = ("blog_id,client_id,plan_id,request_id,title,status,slug,seo_title,meta_description,"
                    "focus_keyword,secondary_keywords,content_html,word_count,featured_image_url,internal_links,"
-                   "wp_post_id,draft_url,published_url,generated_at,created_at,updated_at,revision")
+                   "wp_post_id,draft_url,published_url,generated_at,created_at,updated_at,revision,"
+                   "status_changed_at,status_changed_by,scheduled_for,published_at,review_flag,last_error")
 
 
 def _host(url: str) -> str:
@@ -298,9 +309,9 @@ class ClientRegistry:
         """Generated blogs for the Blog_Library tab, with the client's name. Oldest change first.
 
         only_dirty: just the blogs whose sheet row is behind (sheet_dirty); False = all of them.
-        Blogs without content yet (queued topics) are never returned.
+        Planned blogs with no content yet are included, so every blog's status shows (TK-1525).
         """
-        params = {"select": f"{LIBRARY_COLUMNS},clients(name)", "content_html": "neq.",
+        params = {"select": f"{LIBRARY_COLUMNS},clients(name)",
                   "order": "created_at.asc", "limit": str(max(1, min(1000, limit)))}
         if only_dirty:
             params["sheet_dirty"] = "is.true"
@@ -312,6 +323,54 @@ class ClientRegistry:
                 r["client_name"] = str((client or {}).get("name") or "") if isinstance(client, dict) else ""
                 out.append(r)
         return out
+
+    def move_blog_status(self, blog_id: str, status: str, *, by: str = "pipeline", note: str = "",
+                         live_url: str | None = None, scheduled_for: str | None = None,
+                         flag: str | None = None, error: str | None = None) -> dict:
+        """Move a blog to `status` through the allowed transitions (TK-1525); returns
+        {"blog_id", "from", "to", "steps"}. Same status: only the given fields change.
+
+        Raises BlogStatusError when the move is not allowed (e.g. published -> generating,
+        rejected -> published) and BlogNotFound when there is no such blog.
+        """
+        body: dict[str, Any] = {"p_blog_id": str(blog_id), "p_status": status, "p_by": str(by)[:200],
+                                "p_note": str(note or "")[:1000]}
+        if live_url is not None:
+            body["p_live_url"] = str(live_url)[:1000]
+        if scheduled_for is not None:
+            body["p_scheduled_for"] = scheduled_for
+        if flag is not None:
+            body["p_flag"] = flag
+        if error is not None:
+            body["p_error"] = str(error)[:2000]
+        resp = self._request("POST", "/rest/v1/rpc/move_blog_status", json=body, allow=(400, 404))
+        if resp.status_code >= 400:
+            detail = _error_detail(resp)
+            code = ""
+            try:
+                data = resp.json()
+                code = str(data.get("code") or "") if isinstance(data, dict) else ""
+            except ValueError:
+                pass
+            if code == "P0002" or "not found" in detail:
+                raise BlogNotFound(f"blog {blog_id} not found")
+            if code == "23514":
+                raise BlogStatusError(detail)
+            raise RegistryError(f"Supabase move_blog_status failed ({resp.status_code}): {detail}")
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise RegistryError("Supabase returned something that is not JSON for move_blog_status") from exc
+        return data if isinstance(data, dict) else {}
+
+    def blog_by_request(self, request_id: str) -> dict | None:
+        """{blog_id, status, ...} of the blog made by this request, or None."""
+        if not REQUEST_ID_RE.match(request_id or ""):
+            return None
+        resp = self._request("GET", "/rest/v1/blogs", params={
+            "select": "blog_id,client_id,status,published_url,review_flag", "request_id": f"eq.{request_id}", "limit": "1"})
+        rows = [r for r in _json_list(resp, "/blogs") if isinstance(r, dict)]
+        return rows[0] if rows else None
 
     def mark_blog_mirrored(self, blog_id: str, revision: int) -> bool:
         """Clear sheet_dirty, unless the blog changed again since `revision` was read. True = cleared."""

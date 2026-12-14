@@ -108,6 +108,16 @@ h1, h2, h3 { margin: 0; }
 .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 500; background: var(--chip); white-space: nowrap; }
 .pill.active { background: var(--ok-bg); color: var(--ok); font-weight: 600; }
 .pill.paused { background: var(--warn-bg); color: var(--warn); font-weight: 600; }
+/* Blog status (TK-1525) */
+.pill.bs-in_review, .pill.bs-approved, .pill.bs-scheduled { background: var(--primary-soft); color: var(--primary-ink); font-weight: 600; }
+.pill.bs-published { background: var(--ok-bg); color: var(--ok); font-weight: 600; }
+.pill.bs-rejected, .pill.bs-failed { background: var(--danger-bg); color: var(--danger); font-weight: 600; }
+.bs-flag { font-size: 12px; color: var(--warn); margin-top: 4px; }
+.bs-flag.error { color: var(--danger); overflow-wrap: anywhere; }
+.status-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px 14px; align-items: end; padding: 4px 0; }
+.status-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.history { margin: 0; padding-left: 18px; font-size: 13px; }
+.history li { margin: 2px 0; }
 .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
 .badge.registry { background: var(--primary-soft); color: var(--primary-ink); }
 .badge.auto { background: var(--chip-2); color: var(--chip-2-ink); }

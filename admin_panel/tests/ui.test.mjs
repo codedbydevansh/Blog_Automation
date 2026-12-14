@@ -21,7 +21,19 @@ const db = {
     { client_id: 'CL-0001', name: 'Bakshi & Associates', website_url: 'https://bakshiandassociates.com', platform: 'wordpress', niche: 'Accounting', status: 'active', tone_of_voice: '', target_audience: '', keywords: ['gst'], content_pillars: ['Tax'], logo_url: '', logo_path: 'CL-0001/logo-1.png', notes: '<img src=x onerror=alert(1)>', min_queue: null, max_per_day: null, last_planned_at: null, last_result: '' },
     { client_id: 'CL-0002', name: 'POSH Workplace', website_url: 'https://poshworkplace.com', platform: 'custom', niche: '', status: 'paused', tone_of_voice: 'Warm', target_audience: '', keywords: [], content_pillars: [], logo_url: '', logo_path: '', notes: '', min_queue: 2, max_per_day: null, last_planned_at: null, last_result: '' },
   ],
-  blogs: [{ blog_id: 'CL-0001-tp_0123456789', client_id: 'CL-0001', title: 'GST guide', status: 'QUEUED', legacy_sheet_row: 32, published_url: '', created_at: '2026-12-10T10:00:00Z' }],
+  blogs: [
+    { blog_id: 'CL-0001-tp_0123456789', client_id: 'CL-0001', title: 'GST guide', status: 'in_review', review_flag: 'needs_review', last_error: '',
+      legacy_sheet_row: 32, published_url: '', created_at: '2026-12-10T10:00:00Z', status_changed_at: '2026-12-11T10:00:00Z', status_changed_by: 'pipeline' },
+    { blog_id: 'CL-0001-tp_aaaaaaaaaa', client_id: 'CL-0001', title: 'TDS guide', status: 'failed', review_flag: '', last_error: 'wordpress_draft: 401 <b>Unauthorized</b>',
+      legacy_sheet_row: null, published_url: '', created_at: '2026-12-09T10:00:00Z', status_changed_at: '2026-12-09T11:00:00Z', status_changed_by: 'pipeline' },
+  ],
+  blog_status_transitions: [
+    ['created', 'generating', false], ['generating', 'draft', false], ['draft', 'in_review', false], ['failed', 'generating', false],
+    ['in_review', 'approved', true], ['in_review', 'rejected', true], ['approved', 'scheduled', true], ['approved', 'published', true],
+    ['approved', 'in_review', true], ['scheduled', 'published', true], ['scheduled', 'approved', true],
+  ].map(([from_status, to_status, by_team]) => ({ from_status, to_status, by_team })),
+  blog_status_history: [{ blog_id: 'CL-0001-tp_0123456789', from_status: 'draft', to_status: 'in_review', changed_at: '2026-12-11T10:00:00Z',
+    changed_by: 'pipeline', note: '<script>x</script>' }],
   team_members: [{ user_id: 'u1', email: 'me@team.test', role, created_at: '2026-12-01T00:00:00Z' }],
   client_schedules: [{ client_id: 'CL-0001', enabled: true, period: 'week', blogs_per_period: 2, days: [2, 4], time_of_day: '10:00:00', timezone: 'Asia/Kolkata', start_date: null, next_slot_at: '2026-12-15T04:30:00Z' }],
   schedule_slots: [{ client_id: 'CL-0001', slot_at: '2026-12-10T04:30:00Z', status: 'missed', blog_id: '', note: 'not filled within 6.0 h' }],
@@ -63,7 +75,17 @@ function run(q) {
 window.supabase = {
   createClient: () => ({
     from: builder,
-    rpc: async (name, args) => { log.push({ rpc: name, args }); return name === 'my_team_role' ? { data: role === 'none' ? null : role, error: null } : { data: null, error: null }; },
+    rpc: async (name, args) => {
+      log.push({ rpc: name, args });
+      if (name === 'my_team_role') return { data: role === 'none' ? null : role, error: null };
+      if (name === 'move_blog_status') {
+        const b = db.blogs.find((x) => x.blog_id === args.p_blog_id);
+        if (args.p_live_url === 'https://refused.test/x') return { data: null, error: { code: '23514', message: 'blog status cannot go from in_review to published' } };
+        Object.assign(b, { status: args.p_status, published_url: args.p_live_url || b.published_url, review_flag: '', status_changed_by: 'panel:me@team.test' });
+        return { data: { steps: [args.p_status] }, error: null };
+      }
+      return { data: null, error: null };
+    },
     auth: {
       getSession: async () => ({ data: { session } }),
       getUser: async () => ({ data: { user: { id: 'u1' } } }),
@@ -123,6 +145,40 @@ if (role === 'none') {
   check('legacy sheet row shown for reference', /32/.test($('tbody').textContent));
   check('schedule and recent slots on the detail page', /2 a week on Tue, Thu at 10:00 Asia\/Kolkata/.test(text())
     && /Next slot/.test(text()) && /Missed/.test(text()) && /not filled within/.test(text()));
+  check('blog status, flag and error shown as text', /In Review/.test(text()) && /Needs review \(quality gate\)/.test(text())
+    && /401 <b>Unauthorized<\/b>/.test(text()) && !document.querySelector('#app b'));
+  const rowOf = (id) => [...document.querySelectorAll('tbody tr')].find((r) => r.textContent.includes(id));
+  check('no status change offered for a failed blog (the pipeline retries it)',
+    ![...rowOf('CL-0001-tp_aaaaaaaaaa').querySelectorAll('button')].some((b) => b.textContent === 'Change status'));
+  [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'History').click();
+  await tick();
+  check('status history listed, notes as text', /Draft → In Review/.test(text()) && /<script>x<\/script>/.test(text()) && !document.querySelector('#app script'));
+  [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'Change status').click();
+  await tick();
+  const opts = [...$('#mv_status').options].map((o) => o.value);
+  check('from review: approve, reject or mark published', JSON.stringify(opts) === '["approved","rejected","published"]');
+  check('live URL only asked for when publishing', $('#mv_url').closest('.hidden') !== null);
+  $('#mv_status').value = 'published'; $('#mv_status').dispatchEvent(new window.Event('change'));
+  check('live URL field shown for published', $('#mv_url').closest('.hidden') === null);
+  $('#mv_url').value = 'not a url';
+  $('.status-form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick();
+  check('a bad live URL is refused before saving', /Enter the live URL/.test(text()) && !log.some((l) => l.rpc === 'move_blog_status'));
+  $('#mv_url').value = 'https://refused.test/x';
+  $('.status-form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick();
+  check('a move the database refuses is explained', /Blog status cannot go from in_review to published/.test(text()));
+  $('#mv_url').value = 'https://bakshiandassociates.com/blog/gst'; $('#mv_note').value = 'posted on Webflow';
+  $('.status-form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick(); await tick();
+  const call = log.filter((l) => l.rpc === 'move_blog_status').at(-1);
+  check('mark published sends the live URL and note', call.args.p_status === 'published'
+    && call.args.p_live_url === 'https://bakshiandassociates.com/blog/gst' && call.args.p_note === 'posted on Webflow');
+  check('published blog shows its status and live link', /Published/.test(rowOf('CL-0001-tp_0123456789').textContent)
+    && Boolean(document.querySelector('a[href="https://bakshiandassociates.com/blog/gst"]')));
+  [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'Change status').click();
+  await tick();
+  check('published: only the live URL can be corrected', JSON.stringify([...$('#mv_status').options].map((o) => o.value)) === '["published"]');
   check('delete only for admins', Boolean([...document.querySelectorAll('button')].find((b) => b.textContent === 'Delete')) === (role === 'admin'));
   [...document.querySelectorAll('button')].find((b) => b.textContent === 'Pause client').click();
   await tick(); await tick();

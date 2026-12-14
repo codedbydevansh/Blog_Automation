@@ -29,6 +29,7 @@ Design documents: [content workflow](docs/content-workflow.md) · [SEO standard]
 - [Architecture](#-architecture)
 - [Workflow Stages](#-workflow-stages)
 - [Status Lifecycle](#-status-lifecycle)
+- [Blog Status Flow](#-blog-status-flow)
 - [Tech Stack](#-tech-stack)
 - [Project Structure](#-project-structure)
 - [Google Sheets Layout](#-google-sheets-layout)
@@ -143,6 +144,8 @@ A row is only "left behind" in an in-flight status when a run was killed mid-req
 
 `PENDING_APPROVAL` (passed the quality gate) or `NEEDS_REVIEW` (failed it after automatic revisions) → `PUBLISHED` | `REJECTED` | `EXPIRED`
  
+**Blog status (one per blog, TK-1525):** see [Blog status flow](#-blog-status-flow). Sheet1 column **X** shows it for every row, worked out from D and S; Supabase `blogs.status` and the `Blog_Library` tab hold it for client blogs.
+
 **Audit log:** `PENDING → APPROVED | REJECTED | EXPIRED`. The `decided_by` column records the Discord user, or `SYSTEM_TIMEOUT` for expired drafts. All timestamps are UTC ISO-8601.
 
 > **Upgrading:** rows from before this lifecycle keep their old column-D values (`PUBLISHED`, `PENDING_APPROVAL`, ...) and are left alone. A row only needs a Topic (A) or Keywords (M); everything else is optional unless you set `REQUIRE_FULL_BRIEF`, `REQUIRE_KEYWORDS` or `REQUIRE_WEBSITE`.
@@ -270,6 +273,7 @@ Blank header cells for the agent's columns are named automatically.
 | U | Our Experience / Data | **You** (optional) | ≤ 3,000 characters. Your own results, numbers, tests and opinions on the topic (e.g. `We moved 40 client sites to static hosting; median load time fell from 3.1s to 1.2s`). The article is built around them, uses every figure exactly as given, and the quality gate fails a draft that ignores them. This is what makes a post more than a summary of what already ranks |
 | V | Blog ID (`CL-0001-tp_…`) | Topic planner / agent | Client ID + plan ID: the stable link between the row, its plan, the `blogs` record and its `Blog_Library` row. A row you type gets client ID + Request ID (`CL-0001-req_…`) once its article exists, if its Website is a client's site. Blank when the client registry is not in use (then it is the plan ID) |
 | W | WordPress Post ID | Agent | The draft's post ID, written with the WordPress URL (F) when the draft is created |
+| X | Blog Status | Agent / bot | One status from D and S: Created, Generating, Draft, In Review, Approved, Scheduled, Published, Rejected or Failed (see [Blog status flow](#-blog-status-flow)). D and S are kept as they are |
 
 **Duplicates:** a row asking for the same title, audience, tone, keywords, website and experience notes as another row (case, punctuation and keyword order ignored), or as an earlier request that already has a WordPress draft, is marked `FAILED` as a duplicate instead of generating a second article.
  
@@ -598,6 +602,7 @@ To run everything on a server instead (scheduler, trigger endpoint with HTTPS, D
 | `--then-run` | With `--plan-topics`: process the queued rows right away | — |
 | `--sync-library` | Mirror changed blogs from Supabase into the `Blog_Library` tab, then exit. Every batch does this at its end too | — |
 | `--full` | With `--sync-library`: rewrite every blog's row (e.g. after someone edited the tab) | — |
+| `--migrate-statuses` | One-off (TK-1525): fill Sheet1's Blog Status column (X) and move each library blog to the status its row implies (published / rejected / expired / needs review), then exit. With `--dry-run` it only prints what it would change | — |
 
 **Starting a run from Google Sheets.** `python src/trigger_server.py` exposes `POST /run`, which needs `Authorization: Bearer <key>` on every call. Missing or wrong keys get `401`/`403` and nothing runs. Keys live only in `.env` (`TRIGGER_API_KEYS`) and in the sheet's Apps Script **Script Properties**, never in cells, URLs or logs. Setup for Apps Script (and for n8n, if it is ever used) is in [docs/trigger-endpoint.md](docs/trigger-endpoint.md).
 
@@ -654,25 +659,62 @@ Every generated blog of a registry client is one record in Supabase `blogs` (the
 |-----|-------|
 | A | Blog ID: `CL-0001-tp_…` for a planned topic, `CL-0001-req_…` for a row typed into Sheet1 whose Website is the client's site |
 | B-C | Client ID and client name |
-| D | Status (the request's lifecycle status) |
-| E-H | Blog title, slug, meta title, meta description |
-| I-J | Focus keyword, secondary keywords (the row's other keywords, then related keywords) |
-| K | Word count |
-| L | Featured image link (Media Library URL) |
-| M | Internal links used (one URL per line) |
-| N | WordPress draft link |
-| O-P | Created (when the article was generated) and last updated, UTC |
-| Q | **Content (HTML)**: the full article, sanitised as for WordPress, with graphics as `<img>` links. Copy the cell into the CMS's HTML / code view |
+| D | **Status**: Created, Generating, Draft, In Review, Approved, Scheduled, Published, Rejected or Failed (dropdown; see [Blog status flow](#-blog-status-flow)) |
+| E | Flag / error: "Needs review (quality gate)", "Approval expired", or why it failed |
+| F-G | When the status last changed (UTC) and who changed it: `pipeline`, `discord:<user>`, `panel:<email>` |
+| H-I | Scheduled for and published at (UTC) |
+| J | Live URL |
+| K-N | Blog title, slug, meta title, meta description |
+| O-P | Focus keyword, secondary keywords (the row's other keywords, then related keywords) |
+| Q | Word count |
+| R | Featured image link (Media Library URL) |
+| S | Internal links used (one URL per line) |
+| T | WordPress draft link |
+| U-V | Created (when the article was generated) and last updated, UTC |
+| W | **Content (HTML)**: the full article, sanitised as for WordPress, with graphics as `<img>` links. Copy the cell into the CMS's HTML / code view |
 
 - **One row per blog, never duplicated.** Rows are matched by Blog ID, not row number. A re-run or retry updates the blog's record, and the next sync rewrites its row in place.
 - **Filter per client.** The tab has a filter on every column, plus a saved filter view per client (**Data → Filter views → Client: <name>**).
 - **Edits go in the admin panel, not the sheet.** The tab is protected with a warning: anything typed there is overwritten when that blog next changes, or by `--sync-library --full`.
 - **When it syncs.** At the end of every batch, for the blogs that changed (Supabase marks them; a blog that changes again mid-sync is picked up by the next one). `python src/runner.py --sync-library` syncs on demand.
-- **Who is in it.** Blogs of clients in the admin panel. A row for a site that is not a client still gets its WordPress draft, and its Error / Note cell says it is not in the library.
+- **Who is in it.** Blogs of clients in the admin panel, from the moment a topic is planned (status Created, no content yet). A row for a site that is not a client still gets its WordPress draft, and its Error / Note cell says it is not in the library.
+- **Older tabs upgrade themselves.** A tab with the TK-1524 columns gets the new headers, widths and status dropdown on the next sync, and every row is rewritten.
 - **Cell limit.** Sheets cells hold 50,000 characters. Articles are well under that (≈15-20k of HTML); a longer one shows the start with a note, and the full HTML stays in Supabase.
 - **No social captions** are generated (unless `GENERATE_SOCIAL_POSTS=true`) and none are written to the library.
 
 Table changes: [`admin_panel/supabase/migrations/20261214000000_blog_library.sql`](admin_panel/supabase/migrations/20261214000000_blog_library.sql).
+
+---
+
+## 🚥 Blog status flow
+
+Each blog has one status (TK-1525). Supabase `blogs.status` is the source of truth; the `Blog_Library` tab and Sheet1 column X show it.
+
+```
+Created → Generating → Draft → In Review → Approved → Scheduled → Published
+                                   │            └──────────────────→ Published
+                                   └→ Rejected
+Created / Generating / Draft → Failed      Failed / Rejected / In Review → Generating (rewrite)
+```
+
+| Status | Meaning | Set by |
+|--------|---------|--------|
+| Created | Topic planned and queued, nothing written yet | topic planner |
+| Generating | The pipeline is writing it | pipeline, when it starts the row |
+| Draft | Article written and saved as a WordPress draft | pipeline |
+| In Review | Waiting for approval. Flag **Needs review** = failed the quality gate; **Approval expired** = no decision within `DISCORD_APPROVAL_TIMEOUT_HOURS` | pipeline / Discord timeout |
+| Approved | Approved, not live yet | admin panel |
+| Scheduled | Approved, goes live at *Scheduled for* | admin panel |
+| Published | Live at *Live URL* | Discord **Approve & Publish**, or the admin panel (**Mark published** + live URL, for any platform) |
+| Rejected | Turned down | Discord **Reject**, or the admin panel |
+| Failed | Generation failed; the error is in *Flag / Error* | pipeline (a retry moves it back to Generating) |
+
+- **Every change is checked by the database.** `move_blog_status()` allows only the moves above; anything else is refused (e.g. Rejected → Published, or rewriting a Published blog). A row whose blog is Approved, Scheduled or Published is not regenerated: the run skips it and writes why in Error / Note.
+- **Every change is recorded.** Status moves, plus changes that keep the status (a review flag, a failed blog's error, a scheduled time, a corrected live URL). Who and when is on the blog (`status_changed_at`, `status_changed_by`), plus one row per step in `blog_status_history` (shown under **History** in the admin panel). Published and scheduled blogs also get `published_at` / `scheduled_for`.
+- **Change it in the admin panel, not the sheet.** On a client's page, **Change status** offers the moves allowed from the blog's current status. The sheet's Status column has a dropdown of the allowed values, but the sheet is a mirror: an edit there is overwritten by the next sync.
+- **Existing rows.** The migration maps old values (QUEUED → Created, COMPLETED → In Review, FAILED / RETRY_REQUIRED → Failed). Then `python src/runner.py --migrate-statuses --dry-run` shows, and without `--dry-run` applies, each row's Approval Status: `PENDING_APPROVAL` → In Review, `NEEDS_REVIEW` → In Review (flagged), `EXPIRED` → In Review (flagged expired), `PUBLISHED` → Published with column F as the live URL, `REJECTED` → Rejected. Columns D and S are kept as they are.
+
+Table changes: [`admin_panel/supabase/migrations/20261215000000_blog_status_flow.sql`](admin_panel/supabase/migrations/20261215000000_blog_status_flow.sql) and [`20261215010000_blog_status_flag_history.sql`](admin_panel/supabase/migrations/20261215010000_blog_status_flag_history.sql) (flag, error, scheduled-time and live-URL changes in the history).
 
 ## 🛡️ Reliability & Safety
  

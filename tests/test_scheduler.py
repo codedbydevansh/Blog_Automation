@@ -325,7 +325,8 @@ def test_batch_generates_only_the_slots_topic(monkeypatch):
                     ("POST", "/rest/v1/schedule_slots"): Resp(201, [claimed]),
                     ("PATCH", "/rest/v1/schedule_slots"): Resp(204),
                     ("PATCH", "/rest/v1/topic_plans"): Resp(200, []),
-                    ("POST", "/rest/v1/blogs"): Resp(201)})
+                    ("POST", "/rest/v1/blogs"): Resp(201),
+                    ("POST", "/rest/v1/rpc/move_blog_status"): Resp(200, {"steps": []})})
 
     class Sheet(GspreadSheet):
         def __init__(self, rows):

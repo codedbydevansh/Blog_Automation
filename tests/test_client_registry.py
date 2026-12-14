@@ -139,8 +139,9 @@ def test_upsert_blogs_builds_ids_and_validates():
                            "legacy_sheet_row": 32}])
     call = reg._session.calls[0]
     assert n == 1 and call.params == {"on_conflict": "blog_id"}
+    # No status: a new blog starts as created and only move_blog_status changes it (TK-1525).
     assert call.json == [{"blog_id": "CL-0002-tp_aaaaaaaaaa", "client_id": "CL-0002", "plan_id": "tp_aaaaaaaaaa",
-                          "title": "T", "status": "QUEUED", "legacy_sheet_row": 32}]
+                          "title": "T", "legacy_sheet_row": 32}]
     assert "merge-duplicates" in call.headers["Prefer"]
     with pytest.raises(cr.RegistryError):
         reg.upsert_blogs([{"client_id": "CL-0002", "plan_id": "nope"}])
@@ -348,6 +349,7 @@ def test_batch_generates_active_clients_only_and_records_status(monkeypatch):
     reg = registry({("GET", "/rest/v1/clients"): Resp(200, [row("CL-0001"), row(
                         "CL-0002", website_url="https://paused.example", status="paused")]),
                     ("POST", "/rest/v1/blogs"): Resp(201),
+                    ("POST", "/rest/v1/rpc/move_blog_status"): Resp(200, {"steps": ["in_review"]}),
                     ("GET", "/rest/v1/client_schedules"): Resp(200, [])})   # nobody is scheduled
     monkeypatch.setattr(runner, "_open_registry", lambda notifier: (reg, ""))
     monkeypatch.setattr(runner, "research_sites", lambda **k: [])
@@ -361,7 +363,7 @@ def test_batch_generates_active_clients_only_and_records_status(monkeypatch):
 
         def process(self, req, trigger, index, note=""):
             processed.append(req.plan_id)
-            return SimpleNamespace(status="PENDING_APPROVAL", request_id="req_000000000001")
+            return SimpleNamespace(status="COMPLETED", request_id="req_000000000001")
 
     monkeypatch.setattr(runner, "RequestProcessor", Processor)
     monkeypatch.setattr(runner, "_log_summary", lambda records: None)
@@ -369,6 +371,9 @@ def test_batch_generates_active_clients_only_and_records_status(monkeypatch):
     runner.run_batch(services=object(), sheet=Sheet(rows), store=object(), exec_log=object(), notifier=N(),
                      config=object(), use_lock=False, load_env=False)
     assert processed == ["tp_aaaaaaaaaa"]                     # the paused client's row waits
-    posts = [c for c in reg._session.calls if c.method == "POST"]
+    posts = [c for c in reg._session.calls if c.method == "POST" and c.url.endswith("/rest/v1/blogs")]
     assert [p.json[0]["blog_id"] for p in posts] == ["CL-0001-tp_aaaaaaaaaa"]
-    assert posts[0].json[0]["status"] == "PENDING_APPROVAL" and posts[0].json[0]["request_id"] == "req_000000000001"
+    assert posts[0].json[0]["request_id"] == "req_000000000001"
+    assert "status" not in posts[0].json[0]                   # TK-1525: only move_blog_status sets it
+    moves = [(c.json["p_blog_id"], c.json["p_status"]) for c in reg._session.calls if c.url.endswith("/rpc/move_blog_status")]
+    assert moves == [("CL-0001-tp_aaaaaaaaaa", "generating"), ("CL-0001-tp_aaaaaaaaaa", "in_review")]

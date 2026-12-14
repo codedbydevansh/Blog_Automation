@@ -32,6 +32,7 @@ _load_env_override(_ENV_PATH)
 import logging.handlers
 
 import blog_library
+import blog_status
 import branding
 import client_registry
 from client_registry import ClientRegistry, RegistryError
@@ -390,6 +391,14 @@ def run_batch(
                 if max_requests and len(records) >= max_requests:
                     # Bounds LLM spend per run; untouched rows wait for the next run.
                     deferred += 1
+                    continue
+                refused = _start_blog(registry, plan, client, req)
+                if refused:
+                    logger.warning("Row %d skipped: %s", row_idx, refused)
+                    try:
+                        sheet.update(row_idx, {"error": refused[:500], "updated_at": _now_utc_iso()})
+                    except Exception as exc:  # noqa: BLE001 - the log line above already says why
+                        logger.warning("Could not write the skip note to row %d: %s", row_idx, exc)
                     continue
                 try:
                     with branding.for_site(brand_site_for(req, sites, plan), logo=_client_logo(registry, client)):
@@ -837,7 +846,7 @@ def _client_logo(registry: ClientRegistry | None, client) -> tuple[str, Any] | N
 def _record_blogs(registry: ClientRegistry | None, plans: list) -> None:
     """One blogs record per planned article of a registry client (best effort)."""
     records = [{"client_id": p.client_id, "plan_id": p.plan_id, "title": p.title, "focus_keyword": p.focus_keyword,
-                "status": "QUEUED", "legacy_sheet_row": p.sheet_row} for p in plans if getattr(p, "client_id", "")]
+                "legacy_sheet_row": p.sheet_row} for p in plans if getattr(p, "client_id", "")]
     if not records:
         return
     try:
@@ -884,6 +893,9 @@ def _record_blog(registry: ClientRegistry | None, plan, client, req, record, sto
     blog_id = client_registry.blog_id_for(client_id, plan_id or request_id)
     try:
         registry.upsert_blogs([blog])
+        target, extra = blog_status.pipeline_target(record, state)
+        if target:
+            blog_status.move(registry, blog_id, target, by="pipeline", **extra)
         if plan_id and getattr(record, "status", "") == Status.COMPLETED.value:
             # The topic became a blog: still counts as taken, now as used rather than queued.
             registry.update_topic_plan(plan_id, {"status": "used"}, only_status="queued")
@@ -895,6 +907,49 @@ def _record_blog(registry: ClientRegistry | None, plan, client, req, record, sto
             sheet.update(getattr(req, "row", 0), {"blog_id": blog_id})
         except Exception as exc:  # noqa: BLE001 - the library record is what counts
             logger.warning("Could not write Blog ID %s to row %s: %s", blog_id, getattr(req, "row", "?"), exc)
+
+
+def _blog_id_of(plan, client, req) -> str:
+    """The blog ID a row's article is filed under ('' = none yet / not a client's)."""
+    client_id = str(getattr(plan, "client_id", "") or "") if plan is not None else ""
+    client_id = client_id or (client.client_id if client is not None else "")
+    if not client_id:
+        return ""
+    plan_id = str(getattr(plan, "plan_id", "") or "") if plan is not None else ""
+    request_id = str(getattr(req, "request_id", "") or "")
+    if plan_id:
+        return client_registry.blog_id_for(client_id, plan_id)
+    return client_registry.blog_id_for(client_id, request_id) if client_registry.REQUEST_ID_RE.match(request_id) else ""
+
+
+def _start_blog(registry: ClientRegistry | None, plan, client, req) -> str:
+    """Move the row's blog to Generating (TK-1525). Returns why the row must not run ('' = go on).
+
+    A blog the team has approved, scheduled or published is never rewritten: the database
+    refuses the move and the row is left for a person (the admin panel can send an
+    approved blog back to review first). Any other problem never stops generation.
+    """
+    if registry is None:
+        return ""
+    blog_id = _blog_id_of(plan, client, req)
+    if not blog_id:
+        return ""
+    try:
+        registry.move_blog_status(blog_id, "generating", by="pipeline")
+    except client_registry.BlogNotFound:
+        return ""   # a typed-in row's first run: the blog is filed once it has content
+    except client_registry.BlogStatusError as exc:
+        return (f"Not regenerated: blog {blog_id} is past review ({exc}). Approved or scheduled blogs can be sent "
+                "back to In Review in the admin panel; a published blog is final.")
+    except Exception as exc:  # noqa: BLE001 - best effort: only a refused move stops the row
+        logger.warning("Could not mark blog %s as generating: %s", blog_id, exc)
+    return ""
+
+
+def _now_utc_iso() -> str:
+    from sheets_client import utc_now_iso
+
+    return utc_now_iso()
 
 
 def _sync_library(registry: ClientRegistry, *, full: bool = False) -> blog_library.SyncResult | None:
@@ -920,6 +975,43 @@ def _cli_sync_library(full: bool) -> int:
         return 1
     print(f"{blog_library.tab_name()}: {result}")
     return 0
+
+
+def _cli_migrate_statuses(dry_run: bool) -> int:
+    """TK-1525: fill Sheet1's Blog Status column and bring the library's blogs to the status
+    their rows imply (Approval Status published / rejected / expired / needs review)."""
+    _load_env_override(_ENV_PATH)
+    from gspread.utils import ValueInputOption
+    from sheets_client import _retry_sheets, col_letter, ensure_main_headers, get_worksheet, read_rows
+
+    ws = get_worksheet()
+    rows = read_rows(ws)
+    col = col_letter("blog_status")
+
+    def write_cells(cells: list[tuple[int, str]]) -> None:
+        ensure_main_headers(ws, rows)
+        data = [{"range": f"{col}{r}", "values": [[v]]} for r, v in cells]
+        for i in range(0, len(data), 200):
+            chunk = data[i:i + 200]
+            _retry_sheets(lambda chunk=chunk: ws.batch_update([dict(d) for d in chunk], value_input_option=ValueInputOption.raw),
+                          what="write Blog Status")
+
+    registry = ClientRegistry() if client_registry.configured() else None
+    result = blog_status.migrate(rows, registry, apply=not dry_run, write_cells=write_cells)
+    verb = "would change" if dry_run else "changed"
+    print(f"Sheet1: {result['rows']} rows; Blog Status (column {col}) {verb} on {result['sheet_changed']}")
+    for name, n in sorted(result["by_status"].items(), key=lambda kv: -kv[1]):
+        print(f"  {name}: {n}")
+    if registry is None:
+        print("Blog library: skipped (no client registry configured)")
+    else:
+        print(f"Blog library: {result['blogs_moved']} blog(s) {'to move' if dry_run else 'moved'}, "
+              f"{result['blogs_ok']} already right")
+        if not dry_run and result["blogs_moved"]:
+            _sync_library(registry)
+    for problem in result["problems"]:
+        print(f"  ! {problem}")
+    return 1 if result["problems"] else 0
 
 
 def publish_site_url() -> str:
@@ -1250,6 +1342,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sync-library", action="store_true",
                         help="Mirror changed blogs from Supabase into the Blog_Library tab, then exit (add --full for every blog)")
     parser.add_argument("--full", action="store_true", help="With --sync-library: rewrite every blog's row")
+    parser.add_argument("--migrate-statuses", action="store_true",
+                        help="TK-1525: fill Sheet1's Blog Status column and move library blogs to the status "
+                             "their rows imply (with --dry-run: print only), then exit")
     return parser.parse_args()
 
 
@@ -1316,6 +1411,8 @@ if __name__ == "__main__":
         raise SystemExit(_cli_interlink(args.dry_run))
     if args.sync_library:
         raise SystemExit(_cli_sync_library(args.full))
+    if args.migrate_statuses:
+        raise SystemExit(_cli_migrate_statuses(args.dry_run))
     if args.list_failed:
         failed = list_failed()
         for f in failed:

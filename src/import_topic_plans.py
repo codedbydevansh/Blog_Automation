@@ -25,6 +25,7 @@ from pathlib import Path
 
 import client_registry
 import sheets_client  # noqa: F401 - loads .env, as every entry point does
+from blog_status import WRITTEN
 from client_registry import ClientRegistry, RegistryError
 from site_crawler import host_key
 from topic_planner import (
@@ -104,7 +105,8 @@ def import_file(reg: ClientRegistry, path: Path, apply: bool) -> dict:
         blog_id = f"{cid}-{plan.plan_id}"
         if plan.blog_id not in ("", plan.plan_id, blog_id):
             plan.blog_id = blog_id
-        status = "used" if done.get(plan.plan_id) == "COMPLETED" else "queued"
+        # The blog was written (TK-1525 statuses; COMPLETED before the status flow).
+        status = "used" if done.get(plan.plan_id) in WRITTEN | {"COMPLETED"} else "queued"
         row = {"plan_id": plan.plan_id, "client_id": cid, "title": plan.title[:300],
                "focus_keyword": plan.focus_keyword[:120], "status": status, "publish_host": _host(plan.website),
                "plan": plan.to_dict(), "blog_id": blog_id if plan.blog_id == blog_id else ""}

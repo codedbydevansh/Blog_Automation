@@ -101,6 +101,7 @@ MAIN_COLUMNS: list[tuple[str, str]] = [
     ("experience", "Our Experience / Data"),  # U  you (optional): first-hand results, numbers, opinions the post must use
     ("blog_id", "Blog ID"),                   # V  set by the topic planner: client ID + plan ID (CL-0001-tp_...)
     ("wp_post_id", "WordPress Post ID"),      # W  set with the WordPress URL when the draft is created
+    ("blog_status", "Blog Status"),           # X  TK-1525: one status from D + S (Created ... Published, Failed)
 ]
 COLUMNS: dict[str, int] = {key: i for i, (key, _) in enumerate(MAIN_COLUMNS)}
 
@@ -323,6 +324,9 @@ def update_row_fields(worksheet: Worksheet, row_idx: int, fields: dict[str, str]
     """Write named main-sheet fields of one row in a single API call (RAW, never formulas)."""
     if not fields:
         return
+    from blog_status import with_sheet_status
+
+    fields = with_sheet_status(fields)   # Blog Status (X) follows Status (D) / Approval Status (S)
     data = [
         {"range": f"{col_letter(key)}{row_idx}", "values": [[str(value)[:49000]]]}
         for key, value in fields.items()
@@ -846,11 +850,12 @@ def finalize_audit_status(
             # the processing lifecycle status (COMPLETED).
             main_ws = get_worksheet()
             if status == "APPROVED":
-                _set_cell_raw(main_ws, f"{APPROVAL_COLUMN}{sheet_row}", "PUBLISHED")
+                fields = {"approval_status": "PUBLISHED"}
                 if published_url:
-                    _set_cell_raw(main_ws, f"F{sheet_row}", published_url)
+                    fields["wp_url"] = published_url
+                update_row_fields(main_ws, sheet_row, fields)
             elif status in {"REJECTED", "EXPIRED"}:
-                _set_cell_raw(main_ws, f"{APPROVAL_COLUMN}{sheet_row}", status)
+                update_row_fields(main_ws, sheet_row, {"approval_status": status})
         except Exception as exc:
             logger.warning(
                 "Audit status %s recorded for %s, but updating main sheet row %d failed: %s",
@@ -902,7 +907,7 @@ def expire_stale_approvals(max_age_hours: float = 72.0) -> list[dict[str, str]]:
             if sheet_row >= 2:
                 try:
                     main_ws = get_worksheet()
-                    _set_cell_raw(main_ws, f"{APPROVAL_COLUMN}{sheet_row}", "EXPIRED")
+                    update_row_fields(main_ws, sheet_row, {"approval_status": "EXPIRED"})
                 except Exception as exc:
                     logger.warning(
                         "Audit record %s expired, but updating main sheet row %d failed: %s",

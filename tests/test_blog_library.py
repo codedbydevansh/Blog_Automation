@@ -132,7 +132,7 @@ def test_blog_record_without_content_is_status_only():
 # Supabase writes
 # ---------------------------------------------------------------------------
 def _posts(reg):
-    return [c for c in reg._session.calls if c.method == "POST"]
+    return [c for c in reg._session.calls if c.method == "POST" and c.url.endswith("/rest/v1/blogs")]
 
 
 def test_typed_in_rows_get_a_client_plus_request_blog_id():
@@ -161,13 +161,14 @@ def test_records_with_different_fields_go_in_separate_requests():
     assert len(posts) == 2 and all(len({tuple(sorted(r)) for r in p.json}) == 1 for p in posts)
 
 
-def test_library_query_reads_only_changed_generated_blogs():
+def test_library_query_reads_only_changed_blogs_planned_ones_included():
     blog = {"blog_id": "CL-0001-tp_0123456789", "client_id": "CL-0001", "revision": 3, "clients": {"name": "Acme"}}
     reg = registry({("GET", "/rest/v1/blogs"): Resp(200, [blog])})
     [got] = reg.library_blogs()
     assert got["client_name"] == "Acme" and "clients" not in got
     params = reg._session.calls[-1].params
-    assert params["sheet_dirty"] == "is.true" and params["content_html"] == "neq."
+    # TK-1525: planned blogs (no content yet) are listed too, so their Created status shows.
+    assert params["sheet_dirty"] == "is.true" and "content_html" not in params
     reg.library_blogs(only_dirty=False)
     assert "sheet_dirty" not in reg._session.calls[-1].params
 
@@ -380,13 +381,17 @@ def test_typed_in_row_of_a_client_site_is_filed_with_its_blog_id(tmp_path):
 
     store = RequestStore(tmp_path)
     store.save(_state())
-    reg = registry({("POST", "/rest/v1/blogs"): Resp(201)})
+    reg = registry({("POST", "/rest/v1/blogs"): Resp(201),
+                    ("POST", "/rest/v1/rpc/move_blog_status"): Resp(200, {"steps": ["generating", "draft", "in_review"]})})
     sheet = SpySheet()
     req = SimpleNamespace(row=7, website="https://client.example")
     runner._record_blog(reg, None, _client(), req, SimpleNamespace(status="COMPLETED", request_id="req_abcdef123456"),
                         store, sheet)
     [blog] = _blog_posts(reg)
-    assert blog["blog_id"] == "CL-0001-req_abcdef123456" and blog["content_html"]
+    assert blog["blog_id"] == "CL-0001-req_abcdef123456" and blog["content_html"] and "status" not in blog
+    [move] = [c.json for c in reg._session.calls if c.url.endswith("/rpc/move_blog_status")]
+    assert move["p_blog_id"] == "CL-0001-req_abcdef123456" and move["p_status"] == "in_review"
+    assert move["p_flag"] == "" and move["p_by"] == "pipeline"     # passed the quality gate: no flag
     assert sheet.updates == [(7, {"blog_id": "CL-0001-req_abcdef123456"})]
 
 

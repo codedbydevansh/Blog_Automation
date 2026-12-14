@@ -11,7 +11,10 @@ writes the blog there by blog ID (a retry updates the same record). The
     a sheet edit is overwritten by the next sync. The tab is protected with a
     warning to say so;
   * a filter on every column, plus one saved filter view per client
-    ("Client: <name>") in Data > Filter views.
+    ("Client: <name>") in Data > Filter views;
+  * one Status per blog (TK-1525, see blog_status.py) with a dropdown of the allowed
+    values, when and by whom it last changed, the review flag or error, the scheduled
+    time and the live URL. Planned blogs show as Created before they are written.
 
 Which blogs: articles of a registry client. A planned topic's blog ID is
 client ID + plan ID; a row typed into Sheet1 whose Website is a client's site gets
@@ -41,25 +44,37 @@ CELL_LIMIT = 49_000
 
 LIBRARY_COLUMNS: list[tuple[str, str]] = [
     ("blog_id", "Blog ID"),                         # A  the key every sync matches on
-    ("client_id", "Client ID"),                     # B
+    ("client_id", "Client ID"),                     # B  the client filter views match on this
     ("client", "Client"),                           # C
-    ("status", "Status"),                           # D
-    ("title", "Blog Title"),                        # E
-    ("slug", "Slug"),                               # F
-    ("seo_title", "Meta Title"),                    # G
-    ("meta_description", "Meta Description"),       # H
-    ("focus_keyword", "Focus Keyword"),             # I
-    ("secondary_keywords", "Secondary Keywords"),   # J
-    ("word_count", "Word Count"),                   # K
-    ("featured_image_url", "Featured Image"),       # L
-    ("internal_links", "Internal Links"),           # M
-    ("draft_url", "WordPress Draft"),               # N
-    ("created_at", "Created (UTC)"),                # O
-    ("updated_at", "Last Updated (UTC)"),           # P
-    ("content_html", "Content (HTML)"),             # Q  last: the widest cell
+    ("status", "Status"),                           # D  TK-1525: dropdown of blog_status.LABELS
+    ("flag", "Flag / Error"),                       # E  needs review / approval expired / why it failed
+    ("status_changed_at", "Status Changed (UTC)"),  # F
+    ("status_changed_by", "Changed By"),            # G  pipeline / discord:<user> / panel:<email>
+    ("scheduled_for", "Scheduled For (UTC)"),       # H
+    ("published_at", "Published At (UTC)"),         # I
+    ("published_url", "Live URL"),                  # J
+    ("title", "Blog Title"),                        # K
+    ("slug", "Slug"),                               # L
+    ("seo_title", "Meta Title"),                    # M
+    ("meta_description", "Meta Description"),       # N
+    ("focus_keyword", "Focus Keyword"),             # O
+    ("secondary_keywords", "Secondary Keywords"),   # P
+    ("word_count", "Word Count"),                   # Q
+    ("featured_image_url", "Featured Image"),       # R
+    ("internal_links", "Internal Links"),           # S
+    ("draft_url", "WordPress Draft"),               # T
+    ("created_at", "Created (UTC)"),                # U
+    ("updated_at", "Last Updated (UTC)"),           # V
+    ("content_html", "Content (HTML)"),             # W  last: the widest cell
 ]
+_WIDTHS = {"blog_id": 150, "client_id": 80, "client": 160, "status": 110, "flag": 220, "status_changed_at": 140,
+           "status_changed_by": 180, "scheduled_for": 140, "published_at": 140, "published_url": 240, "title": 280,
+           "slug": 200, "seo_title": 260, "meta_description": 320, "focus_keyword": 160, "secondary_keywords": 220,
+           "word_count": 80, "featured_image_url": 220, "internal_links": 260, "draft_url": 220, "created_at": 140,
+           "updated_at": 140, "content_html": 420}
 HEADERS = [label for _, label in LIBRARY_COLUMNS]
 CONTENT_COL = len(LIBRARY_COLUMNS) - 1
+STATUS_COL = [key for key, _ in LIBRARY_COLUMNS].index("status")
 _LAST_COL = chr(ord("A") + len(LIBRARY_COLUMNS) - 1)
 _FILTER_VIEW_PREFIX = "Client: "
 _HREF_RE = re.compile(r'<a\b[^>]*\bhref="([^"]+)"[^>]*>(.*?)</a>', re.IGNORECASE | re.DOTALL)
@@ -176,13 +191,29 @@ def _date(value: Any) -> str:
     return text[:19].replace("T", " ") if text else ""
 
 
+def _flag(blog: dict) -> str:
+    from blog_status import FLAG_LABELS
+
+    if str(blog.get("status") or "") == "failed":
+        return str(blog.get("last_error") or "Failed (no error recorded)")
+    return FLAG_LABELS.get(str(blog.get("review_flag") or ""), "")
+
+
 def sheet_row(blog: dict) -> list[str]:
+    from blog_status import label
+
     links = blog.get("internal_links") or []
     values = {
         "blog_id": blog.get("blog_id") or "",
         "client_id": blog.get("client_id") or "",
         "client": blog.get("client_name") or "",
-        "status": blog.get("status") or "",
+        "status": label(str(blog.get("status") or "")),
+        "flag": _flag(blog),
+        "status_changed_at": _date(blog.get("status_changed_at")),
+        "status_changed_by": blog.get("status_changed_by") or "",
+        "scheduled_for": _date(blog.get("scheduled_for")),
+        "published_at": _date(blog.get("published_at")),
+        "published_url": blog.get("published_url") or "",
         "title": blog.get("title") or "",
         "slug": blog.get("slug") or "",
         "seo_title": blog.get("seo_title") or "",
@@ -243,8 +274,6 @@ class LibrarySheet:
         ws = _retry_sheets(lambda: sp.add_worksheet(title=tab_name(), rows=200, cols=len(HEADERS)), what="add blog library tab")
         _retry_sheets(lambda: ws.update(range_name="A1", values=[HEADERS], value_input_option=ValueInputOption.raw))
         sid = ws.id
-        width = [(0, 150), (1, 80), (2, 160), (3, 130), (4, 280), (5, 200), (6, 260), (7, 320), (8, 160), (9, 220),
-                 (10, 80), (11, 220), (12, 260), (13, 220), (14, 140), (15, 140), (16, 420)]
         requests: list[dict] = [
             {"updateSheetProperties": {"properties": {"sheetId": sid, "gridProperties": {"frozenRowCount": 1}},
                                        "fields": "gridProperties.frozenRowCount"}},
@@ -262,11 +291,7 @@ class LibrarySheet:
                 "range": {"sheetId": sid}, "warningOnly": True,
                 "description": "Mirror of the blog library in Supabase: edit blogs in the admin panel. "
                                "Changes made here are overwritten by the next sync."}}},
-        ] + [
-            {"updateDimensionProperties": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": i, "endIndex": i + 1},
-                                           "properties": {"pixelSize": px}, "fields": "pixelSize"}}
-            for i, px in width
-        ]
+        ] + _width_requests(sid) + [_status_dropdown(sid, ws.row_count)]
         try:
             _retry_sheets(lambda: sp.batch_update({"requests": requests}), what="format blog library tab")
         except Exception as exc:  # noqa: BLE001
@@ -275,6 +300,26 @@ class LibrarySheet:
                 raise
         logger.info("Created the %s tab", tab_name())
         return ws
+
+    def ensure_layout(self) -> bool:
+        """Bring a tab made with an older column layout up to date (headers, widths, filter,
+        status dropdown). True = it changed: every row must be rewritten."""
+        from gspread.utils import ValueInputOption
+        from sheets_client import _retry_sheets
+
+        ws = self.worksheet()
+        header = _retry_sheets(lambda: ws.row_values(1), what="read blog library headers")
+        if not header or header == HEADERS:
+            return False
+        if ws.col_count < len(HEADERS):
+            _retry_sheets(lambda: ws.add_cols(len(HEADERS) - ws.col_count), what="widen blog library tab")
+        _retry_sheets(lambda: ws.update(range_name="A1", values=[HEADERS], value_input_option=ValueInputOption.raw),
+                      what="write blog library headers")
+        sp = self._spreadsheet or ws.spreadsheet
+        _retry_sheets(lambda: sp.batch_update({"requests": _width_requests(ws.id)}), what="size blog library columns")
+        self._extend_filters(ws)
+        logger.info("Updated the %s tab to the current column layout", tab_name())
+        return True
 
     def _extend_filters(self, ws) -> None:
         """Stretch the filter and the client views over the whole tab after it grew
@@ -290,7 +335,7 @@ class LibrarySheet:
                  for v in sh.get("filterViews", [])]
         requests: list[dict] = [{"setBasicFilter": {"filter": {"range": full}}}] + [
             {"updateFilterView": {"filter": {"filterViewId": vid, "range": full}, "fields": "range"}} for vid in views
-        ]
+        ] + [_status_dropdown(ws.id, ws.row_count)]
         _retry_sheets(lambda: sp.batch_update({"requests": requests}), what="extend blog library filters")
 
     def blog_rows(self) -> tuple[dict[str, int], int]:
@@ -368,17 +413,40 @@ class LibrarySheet:
         return len(requests)
 
 
+def _width_requests(sid: int) -> list[dict]:
+    return [{"updateDimensionProperties": {
+        "range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": i, "endIndex": i + 1},
+        "properties": {"pixelSize": _WIDTHS.get(key, 160)}, "fields": "pixelSize"}}
+        for i, (key, _) in enumerate(LIBRARY_COLUMNS)]
+
+
+def _status_dropdown(sid: int, rows: int) -> dict:
+    """Status column: only the TK-1525 statuses can be picked or typed (strict)."""
+    from blog_status import LABELS
+
+    return {"setDataValidation": {
+        "range": {"sheetId": sid, "startRowIndex": 1, "endRowIndex": max(rows, 2),
+                  "startColumnIndex": STATUS_COL, "endColumnIndex": STATUS_COL + 1},
+        "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in LABELS.values()]},
+                 "strict": True, "showCustomUi": True,
+                 "inputMessage": "Change a blog's status in the admin panel: edits here are overwritten by the next sync."}}}
+
+
 def sync(registry, sheet: LibrarySheet | None = None, *, full: bool = False, limit: int = 200) -> SyncResult:
     """Mirror changed blogs (all of them with full=True) from Supabase into the Blog_Library tab.
 
     Sheet first, then each blog is marked as mirrored at the revision that was written,
     so a blog changed meanwhile stays due and a failed sheet write loses nothing.
     """
-    blogs = registry.library_blogs(only_dirty=not full, limit=limit)
+    sheet = sheet or LibrarySheet()
+    try:
+        full = sheet.ensure_layout() or full
+    except Exception as exc:  # noqa: BLE001 - a new tab gets the layout when it is created
+        logger.warning("Could not check the %s column layout: %s", tab_name(), exc)
+    blogs = registry.library_blogs(only_dirty=not full, limit=1000 if full else limit)
     result = SyncResult()
     if not blogs:
         return result
-    sheet = sheet or LibrarySheet()
     result.updated, result.added = sheet.write([sheet_row(b) for b in blogs])
     for b in blogs:
         if not registry.mark_blog_mirrored(str(b["blog_id"]), int(b.get("revision") or 0)):
