@@ -93,7 +93,8 @@ h1:focus, h2:focus { outline: none; }   /* focus is moved here after navigation;
 .crumbs { min-width: 0; font-size: var(--t-s); }
 .crumbs ol { display: flex; align-items: center; gap: var(--s-2); margin: 0; padding: 0; list-style: none; }
 .crumbs li { display: flex; align-items: center; gap: var(--s-2); min-width: 0; color: var(--muted); }
-.crumbs li > :last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crumbs li:last-child { flex: none; max-width: 100%; }
+.crumbs li > :is(a, span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .crumbs li:last-child { color: var(--ink); font-weight: 500; }
 .crumbs a { color: var(--muted); text-decoration: none; border-radius: var(--r); padding: var(--s-1); margin: calc(var(--s-1) * -1); }
 .crumbs a:hover { color: var(--ink); }
