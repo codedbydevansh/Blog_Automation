@@ -200,3 +200,93 @@ def test_apps_script_columns_match_the_sheet():
     src = (Path(__file__).resolve().parent.parent / "deploy" / "apps-script" / "Code.gs").read_text(encoding="utf-8")
     col = dict(re.findall(r"(\w+): (\d+)", re.search(r"var COL = \{([^}]*)\}", src).group(1)))
     assert col and {k: int(v) for k, v in col.items()} == {k: COLUMNS[k] + 1 for k in col}
+
+
+# -- silent and idle connections (issue #24) ---------------------------------------
+import shutil  # noqa: E402
+import socket  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+
+
+@pytest.fixture
+def tls_files(tmp_path):
+    """A throwaway self-signed certificate for 127.0.0.1."""
+    openssl = shutil.which("openssl")
+    if not openssl:
+        pytest.skip("openssl is not installed")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(
+        [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-keyout", str(key), "-out", str(cert), "-subj", "/CN=127.0.0.1",
+         "-addext", "subjectAltName=IP:127.0.0.1"],
+        check=True, capture_output=True,
+    )
+    return cert, key
+
+
+def _start(srv):
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv.server_address[1]
+
+
+def _closed_within(sock, seconds):
+    """True when the server closes the connection within `seconds`."""
+    sock.settimeout(seconds)
+    try:
+        return sock.recv(1) == b""
+    except ConnectionResetError:
+        return True
+    except socket.timeout:
+        return False
+
+
+def test_silent_tcp_client_does_not_block_tls_requests(env_file, tls_files):
+    cert, key = tls_files
+    srv = ts.build_server(lambda: None, host="127.0.0.1", port=0, tls_cert=str(cert), tls_key=str(key),
+                          keys_fn=lambda: ts.load_keys(env_file))
+    port = _start(srv)
+    silent = socket.create_connection(("127.0.0.1", port))  # connects, never sends a ClientHello
+    try:
+        time.sleep(0.2)  # let the server accept it first
+        resp = requests.post(f"https://127.0.0.1:{port}/run", headers={"Authorization": f"Bearer {GSHEET_KEY}"},
+                             verify=str(cert), timeout=5)
+        assert resp.status_code == 202
+    finally:
+        silent.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_silent_tls_client_is_dropped_after_the_handshake_timeout(env_file, tls_files, monkeypatch):
+    monkeypatch.setattr(ts, "HANDSHAKE_TIMEOUT_SECONDS", 0.3)
+    cert, key = tls_files
+    srv = ts.build_server(lambda: None, host="127.0.0.1", port=0, tls_cert=str(cert), tls_key=str(key),
+                          keys_fn=lambda: ts.load_keys(env_file))
+    port = _start(srv)
+    silent = socket.create_connection(("127.0.0.1", port))
+    try:
+        assert _closed_within(silent, 5)
+    finally:
+        silent.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_idle_connection_is_closed_after_the_request_timeout(env_file, monkeypatch):
+    monkeypatch.setattr(ts, "REQUEST_TIMEOUT_SECONDS", 0.3)
+    srv = ts.build_server(lambda: None, host="127.0.0.1", port=0, keys_fn=lambda: ts.load_keys(env_file))
+    port = _start(srv)
+    idle = socket.create_connection(("127.0.0.1", port))  # sends no request line
+    try:
+        assert _closed_within(idle, 5)
+        assert requests.get(f"http://127.0.0.1:{port}/health", timeout=5).status_code == 200
+    finally:
+        idle.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_handler_has_a_socket_timeout(env_file):
+    handler = ts.make_handler(ts.BatchStarter(lambda: None), lambda: ts.load_keys(env_file), direct_tls=False)
+    assert handler.timeout == ts.REQUEST_TIMEOUT_SECONDS == 10.0

@@ -45,7 +45,7 @@ The server only accepts HTTPS. Pick one of these:
 
 **A. Behind an HTTPS reverse proxy or tunnel (recommended).** Keep the default `TRIGGER_HOST=127.0.0.1` so the server isn't reachable from outside, and put something with a real certificate in front of it. For example, Cloudflare Tunnel (`cloudflared tunnel --url http://127.0.0.1:8787`), or Caddy/nginx forwarding `https://automation.example.com` to `127.0.0.1:8787`. The proxy should send `X-Forwarded-Proto`. A request the proxy received over plain `http` is refused with `403`.
 
-**B. Serve TLS directly.** Set `TRIGGER_TLS_CERT` and `TRIGGER_TLS_KEY` to a certificate and private key (PEM). TLS 1.2+ only. In this mode you may set `TRIGGER_HOST=0.0.0.0`.
+**B. Serve TLS directly.** Set `TRIGGER_TLS_CERT` and `TRIGGER_TLS_KEY` to a certificate and private key (PEM). TLS 1.2+ only. In this mode you may set `TRIGGER_HOST=0.0.0.0`. Each connection's TLS handshake runs in its own thread and must finish within 10 seconds, and a connection that sends nothing for 10 seconds is closed, so idle or half-open clients cannot stall the endpoint.
 
 The server refuses to start on a non-loopback address without TLS, and refuses to start with no usable key.
 

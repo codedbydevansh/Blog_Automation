@@ -53,6 +53,11 @@ MIN_KEY_LENGTH = 32
 MAX_BODY_BYTES = 8192
 RUN_PATH = "/run"
 HEALTH_PATH = "/health"
+# A client gets this long to finish the TLS handshake, and then this long
+# between reads/writes of a request. Idle or silent connections are closed,
+# so they cannot hold a worker thread (or, before, the accept loop) forever.
+HANDSHAKE_TIMEOUT_SECONDS = 10.0
+REQUEST_TIMEOUT_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -157,6 +162,7 @@ def make_handler(starter: BatchStarter, keys_fn: Callable[[], list[ApiKey]], *, 
     class TriggerHandler(BaseHTTPRequestHandler):
         server_version = "BlogAutomationTrigger"
         sys_version = ""
+        timeout = REQUEST_TIMEOUT_SECONDS  # an idle keep-alive connection is closed, freeing its thread
 
         # --- logging: path only, never the query string or headers ---
         def log_message(self, fmt, *args):  # noqa: A003 - BaseHTTPRequestHandler API
@@ -243,6 +249,36 @@ def make_handler(starter: BatchStarter, keys_fn: Callable[[], list[ApiKey]], *, 
     return TriggerHandler
 
 
+class TriggerHTTPServer(ThreadingHTTPServer):
+    """Threaded HTTP server that, with TLS, runs each handshake in the connection's own thread.
+
+    Wrapping the listening socket instead would run the handshake inside
+    accept() on the single serving thread: one client that connects and never
+    sends a ClientHello would block every later request.
+    """
+
+    def __init__(self, address, handler, ssl_context: ssl.SSLContext | None = None):
+        self.ssl_context = ssl_context
+        super().__init__(address, handler)
+
+    def get_request(self):
+        sock, addr = self.socket.accept()
+        if self.ssl_context is not None:
+            # Wrap only: the handshake waits for finish_request in the worker thread.
+            sock = self.ssl_context.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+        return sock, addr
+
+    def finish_request(self, request, client_address):
+        if self.ssl_context is not None:
+            request.settimeout(HANDSHAKE_TIMEOUT_SECONDS)
+            try:
+                request.do_handshake()
+            except (ssl.SSLError, OSError) as exc:
+                logger.info("TLS handshake with %s failed: %s", client_address[0], type(exc).__name__)
+                return  # process_request_thread closes the socket
+        super().finish_request(request, client_address)
+
+
 def _is_loopback(host: str) -> bool:
     if host == "localhost":
         return True
@@ -261,7 +297,7 @@ def build_server(
     tls_key: str = "",
     keys_fn: Callable[[], list[ApiKey]] = load_keys,
     behind_proxy: bool = False,
-) -> ThreadingHTTPServer:
+) -> TriggerHTTPServer:
     direct_tls = bool(tls_cert and tls_key)
     if bool(tls_cert) != bool(tls_key):
         raise SystemExit("error: set both TRIGGER_TLS_CERT and TRIGGER_TLS_KEY, or neither")
@@ -281,11 +317,9 @@ def build_server(
         ctx.load_cert_chain(tls_cert, tls_key)
 
     starter = BatchStarter(run_fn)
-    server = ThreadingHTTPServer((host, port), make_handler(starter, keys_fn, direct_tls=direct_tls,
-                                                                    behind_proxy=behind_proxy and not direct_tls))
+    handler = make_handler(starter, keys_fn, direct_tls=direct_tls, behind_proxy=behind_proxy and not direct_tls)
+    server = TriggerHTTPServer((host, port), handler, ssl_context=ctx)
     server.starter = starter  # type: ignore[attr-defined]
-    if ctx is not None:
-        server.socket = ctx.wrap_socket(server.socket, server_side=True)
     return server
 
 
