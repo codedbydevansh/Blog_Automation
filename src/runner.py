@@ -366,10 +366,16 @@ def run_batch(
                     continue
                 if only_request_ids is not None and req.request_id not in only_request_ids:
                     continue
-                plan = _plan_of(req)
+                plan_error = ""
+                from topic_planner import PlanLookupError
+
+                try:
+                    plan = _plan_of(req)
+                except PlanLookupError as exc:
+                    plan, plan_error = None, str(exc)
                 client = gate.client_for(req, plan) if gate else None
                 if gate:
-                    reason = gate.blocked(req, plan)
+                    reason = gate.blocked(req, plan, plan_error)
                     if reason:
                         # Left exactly as it is: the row runs once the client is reactivated.
                         logger.info("Row %d skipped: %s", row_idx, reason)
@@ -685,22 +691,34 @@ def brand_site_for(req, sites: list[ResearchSite], plan: Any = _NO_PLAN) -> str:
     site, when there is exactly one ('' = the usual LOGO_SITE_URL / WordPress lookup).
     """
     if plan is _NO_PLAN:
-        plan = _plan_of(req)
+        from topic_planner import PlanLookupError
+
+        try:
+            plan = _plan_of(req)
+        except PlanLookupError:
+            plan = None
     if plan is not None:
         return plan.research_site or plan.website
     return sites[0].url if len(sites) == 1 else ""
 
 
 def _plan_of(req):
-    """The topic plan behind a row, or None (typed-in row, or the plan cannot be found)."""
+    """The topic plan behind a row, or None (typed-in row, or no source has the plan).
+
+    Raises PlanLookupError when the plan was not found because a lookup failed
+    (Supabase or the sheet did not answer): the row's client is then unknown,
+    and pause and schedule checks must wait rather than treat it as unplanned.
+    """
     if not getattr(req, "plan_id", ""):
         return None
-    from topic_planner import load_plan
+    from topic_planner import PlanLookupError, load_plan
 
     try:
-        return load_plan(req.plan_id)
-    except Exception:  # noqa: BLE001 - a missing plan is never worth failing a row for
-        return None
+        return load_plan(req.plan_id, strict=True)
+    except PlanLookupError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - any other lookup crash is a failed lookup too
+        raise PlanLookupError(f"topic plan {req.plan_id} could not be loaded ({type(exc).__name__}: {str(exc)[:150]})") from exc
 
 
 def _open_registry(notifier: Notifier | None = None) -> tuple[ClientRegistry | None, str]:
@@ -732,6 +750,8 @@ def _schedule_targets(sites: list[ResearchSite], sched: ScheduleRun) -> None:
 
 def _held_rows(rows: list[list[str]], gate: "ClientGate | None", sched: ScheduleRun) -> list[HeldRow]:
     """NEW rows with a Topic Plan ID whose client has a schedule, oldest first."""
+    from topic_planner import PlanLookupError
+
     held = []
     for row_idx in range(2, len(rows) + 1):
         row = rows[row_idx - 1]
@@ -740,7 +760,10 @@ def _held_rows(rows: list[list[str]], gate: "ClientGate | None", sched: Schedule
         req = parse_row(row_idx, row)
         if trigger_for_status(req.status) is not Trigger.NEW or not req.plan_id:
             continue
-        plan = _plan_of(req)
+        try:
+            plan = _plan_of(req)
+        except PlanLookupError:
+            continue  # client unknown: the main loop holds this row until the plan loads
         client = gate.client_for(req, plan) if gate else None
         if client is None or not client.active or not sched.scheduled(client.client_id):
             continue
@@ -775,11 +798,18 @@ class ClientGate:
                     return c
         return None
 
-    def blocked(self, req, plan) -> str:
-        """Why this row must not be generated now ('' = go ahead)."""
+    def blocked(self, req, plan, plan_error: str = "") -> str:
+        """Why this row must not be generated now ('' = go ahead).
+
+        plan_error: why the row's topic plan could not be loaded ('' = it
+        loaded, or the row has none).
+        """
         if self.error:
             # Without the registry a planned row's client cannot be checked: wait, never guess.
             return f"the client registry is unavailable ({self.error[:150]})" if getattr(req, "plan_id", "") else ""
+        if plan_error and getattr(req, "plan_id", ""):
+            # Same rule for one row: without its plan the client (paused? scheduled?) is unknown.
+            return f"its topic plan is unavailable, waiting ({plan_error[:150]})"
         client = self.client_for(req, plan)
         if client is None:
             planned_for = str(getattr(plan, "client_id", "") or "") if plan is not None else ""

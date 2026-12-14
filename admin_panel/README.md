@@ -97,7 +97,7 @@ With both set:
 - **Research and planning** use the registry's **active** clients instead of the `Sites` tab and `RESEARCH_SITE_URL`. Paused clients are never researched.
 - **Each client's settings** feed site research and topic planning (niche, target audience, tone of voice, content pillars, keywords) and generation (the brief's brand voice and the queued row's audience and tone). A blank field keeps what research detected. The decision log for each run lists which settings came from the registry and which were detected.
 - **Its logo** (uploaded, else its URL) goes on its featured images. Without one, the logo is found on the website as before.
-- **Generation:** rows of a paused client stay untouched in the sheet and run once it is reactivated. If the registry can't be reached, nothing is planned, planned rows wait, and a Discord alert is sent. The pipeline never falls back to the `Sites` tab, which could research a paused client.
+- **Generation:** rows of a paused client stay untouched in the sheet and run once it is reactivated. If the registry can't be reached, nothing is planned, planned rows wait, and a Discord alert is sent. A planned row whose topic plan can't be loaded (Supabase or the `Topic_Plans` tab did not answer) also waits, so a paused or scheduled client's row is never generated just because its plan was out of reach. The pipeline never falls back to the `Sites` tab, which could research a paused client.
 - **Planned articles** get a `blogs` record (status `QUEUED`). After each generation it is updated with the row's status and request ID.
 - **Planning results** are written to the client (`Last planning run` on its page).
 

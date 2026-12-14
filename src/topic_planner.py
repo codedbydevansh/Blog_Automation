@@ -1821,11 +1821,22 @@ def merge_links(*groups: list[dict], limit: int = 8) -> list[dict]:
     return out[:limit]
 
 
-def load_plan(plan_id: str, registry: TopicRegistry | None = None) -> TopicPlan | None:
+class PlanLookupError(RuntimeError):
+    """A topic plan was not found because a lookup failed, not because it does not exist."""
+
+
+def load_plan(plan_id: str, registry: TopicRegistry | None = None, *, strict: bool = False) -> TopicPlan | None:
     """A plan by id: Supabase (when the client registry is configured), then the local
-    registry, then the Topic_Plans worksheet (survives a lost logs/ folder)."""
+    registry, then the Topic_Plans worksheet (survives a lost logs/ folder).
+
+    None means no source has the plan. With strict=True, a plan that is not
+    found while Supabase or the sheet could not be asked raises
+    PlanLookupError instead, so a caller can wait rather than treat the row
+    as unplanned.
+    """
     if not is_plan_id(plan_id):
         return None
+    failures: list[str] = []
     if registry is None:
         import client_registry
 
@@ -1834,6 +1845,7 @@ def load_plan(plan_id: str, registry: TopicRegistry | None = None) -> TopicPlan 
                 row = client_registry.ClientRegistry().get_topic_plan(plan_id)
             except client_registry.RegistryError as exc:
                 logger.warning("Could not look up topic plan %s in Supabase: %s", plan_id, exc)
+                failures.append(f"Supabase: {str(exc)[:120]}")
                 row = None
             plan = _plan_from_row(row) if row and row.get("status") != "backlog" else None
             if plan is not None:
@@ -1847,9 +1859,14 @@ def load_plan(plan_id: str, registry: TopicRegistry | None = None) -> TopicPlan 
         data = find_topic_plan(plan_id)
     except Exception as exc:  # noqa: BLE001 - generation still works from the row alone
         logger.warning("Could not look up topic plan %s in the sheet: %s", plan_id, exc)
+        failures.append(f"sheet: {str(exc)[:120]}")
+        data = None
+    if not data:
+        if strict and failures:
+            raise PlanLookupError(f"topic plan {plan_id} could not be loaded ({'; '.join(failures)})")
         return None
     try:
-        return TopicPlan.from_dict(data) if data else None
+        return TopicPlan.from_dict(data)
     except (TypeError, ValueError) as exc:
         logger.warning("Topic plan %s in the sheet is damaged (%s); generating from the row alone", plan_id, exc)
         return None
