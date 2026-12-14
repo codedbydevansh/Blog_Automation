@@ -209,6 +209,8 @@
   .list:focus-visible { outline-offset: -3px; animation: none; }
   .list > li { display: grid; gap: var(--sp-2); padding: var(--sp-4) var(--sp-6); border-top: 1px solid var(--border); }
   .list > .is-read { color: var(--text-muted); }
+  .link-list { display: grid; justify-items: start; }
+  .link-list > a { padding-block: 3px; }   /* stacked links stay 24px apart, so each can be tapped */
   .avatar { display: grid; place-items: center; width: 34px; height: 34px; flex: none; overflow: hidden; border: 1px solid var(--border); border-radius: var(--r-full); background: var(--surface-3); color: var(--text); font-size: var(--fs-xs); font-weight: 700; letter-spacing: .02em; }
   .avatar.is-tile { width: 56px; height: 56px; border-radius: var(--r-lg); font-size: var(--fs-lg); }
   .avatar.is-drop { width: 120px; height: 120px; border: 1px dashed var(--border-field); border-radius: var(--r-lg); color: var(--text-muted); font-weight: 600; }

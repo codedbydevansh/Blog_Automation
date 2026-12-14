@@ -23,7 +23,7 @@ const MIN_PASSWORD = 12;
 const WEEKDAYS = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [7, 'Sun']];
 const COMMON_ZONES = ['Asia/Kolkata', 'UTC', 'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Chicago',
   'America/Los_Angeles', 'Asia/Dubai', 'Asia/Singapore', 'Australia/Sydney'];
-const SLOT_LABEL = { claimed: 'Generating', filled: 'Filled', failed: 'Failed', missed: 'Missed', skipped: 'Skipped' };
+const SLOT_LABEL = { planned: 'Planned', claimed: 'Generating', filled: 'Filled', failed: 'Failed', missed: 'Missed', skipped: 'Skipped' };
 // Blog status flow (TK-1525). The database decides which moves are allowed (blog_status_transitions,
 // move_blog_status); this list only names them.
 const BLOG_STATUS = { created: 'Created', generating: 'Generating', draft: 'Draft', in_review: 'In Review', approved: 'Approved',
@@ -1272,8 +1272,8 @@ async function renderClientDetail(clientId, inPlace = false) {
 function blogLinks(b) {
   const lib = libraryLink(b.library_row_url);
   const live = /^https?:\/\/\S+$/.test(b.published_url || '') ? b.published_url : '';
-  const link = (href, label) => (href ? h('div', {}, h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label)) : null);
-  return h('div', {}, lib || live ? [link(lib, 'Library row'), link(live, 'Live page')] : h('span', { class: 'text-muted' }, 'After the next library sync'),
+  const link = (href, label) => (href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label) : null);
+  return h('div', { class: 'link-list' }, lib || live ? [link(lib, 'Library row'), link(live, 'Live page')] : h('span', { class: 'text-muted' }, 'After the next library sync'),
     b.legacy_sheet_row ? note('', `Old Sheet1 row ${b.legacy_sheet_row}`) : null);
 }
 
