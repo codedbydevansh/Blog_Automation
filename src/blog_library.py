@@ -61,16 +61,17 @@ LIBRARY_COLUMNS: list[tuple[str, str]] = [
     ("secondary_keywords", "Secondary Keywords"),   # P
     ("word_count", "Word Count"),                   # Q
     ("featured_image_url", "Featured Image"),       # R
-    ("internal_links", "Internal Links"),           # S
-    ("draft_url", "WordPress Draft"),               # T
-    ("created_at", "Created (UTC)"),                # U
-    ("updated_at", "Last Updated (UTC)"),           # V
-    ("content_html", "Content (HTML)"),             # W  last: the widest cell
+    ("internal_links", "Internal Links"),           # S  links in the article to the client's own site
+    ("backlinks", "Suggested Back-links"),          # T  TK-1526: older client posts to link here (by hand)
+    ("draft_url", "WordPress Draft"),               # U
+    ("created_at", "Created (UTC)"),                # V
+    ("updated_at", "Last Updated (UTC)"),           # W
+    ("content_html", "Content (HTML)"),             # X  last: the widest cell
 ]
 _WIDTHS = {"blog_id": 150, "client_id": 80, "client": 160, "status": 110, "flag": 220, "status_changed_at": 140,
            "status_changed_by": 180, "scheduled_for": 140, "published_at": 140, "published_url": 240, "title": 280,
            "slug": 200, "seo_title": 260, "meta_description": 320, "focus_keyword": 160, "secondary_keywords": 220,
-           "word_count": 80, "featured_image_url": 220, "internal_links": 260, "draft_url": 220, "created_at": 140,
+           "word_count": 80, "featured_image_url": 220, "internal_links": 260, "backlinks": 320, "draft_url": 220, "created_at": 140,
            "updated_at": 140, "content_html": 420}
 HEADERS = [label for _, label in LIBRARY_COLUMNS]
 CONTENT_COL = len(LIBRARY_COLUMNS) - 1
@@ -144,7 +145,10 @@ def blog_record(state: dict | None, *, client_id: str, plan_id: str, request_id:
     import visuals as vis
 
     raw = state.get("article_html") or vis.strip_placeholders(pkg["blog_html"])
-    html = sanitize_post_html(raw, site_host=publish_host)
+    # Internal links are links to the client's own site (TK-1526): they stay followed in
+    # the HTML the team pastes there. Without a client: the publishing site, as before.
+    link_host = client_host or publish_host
+    html = sanitize_post_html(raw, site_host=link_host)
     report = content.get("report")
     stats = report.get("stats") if isinstance(report, dict) else None
     words = stats.get("word_count") if isinstance(stats, dict) else None
@@ -162,7 +166,9 @@ def blog_record(state: dict | None, *, client_id: str, plan_id: str, request_id:
         "content_html": html,
         "word_count": int(words) if isinstance(words, int) else count_words(html),
         "featured_image_url": str(media.get("source_url") or ""),
-        "internal_links": internal_links(html, {publish_host, client_host}),
+        # Kept so the image keeps its alt text when the post is sent to the client's site (TK-1527).
+        "featured_image_alt": str((state.get("image") or {}).get("alt_text") or "") if media.get("source_url") else "",
+        "internal_links": internal_links(html, {link_host}),
         "draft_url": str(wp.get("preview_url") or ""),
     })
     if content.get("generated_at"):
@@ -199,6 +205,16 @@ def _flag(blog: dict) -> str:
     return FLAG_LABELS.get(str(blog.get("review_flag") or ""), "")
 
 
+def _backlinks(items: list) -> str:
+    """One line per older post: its URL, then the phrases to look for and link to this blog."""
+    lines = []
+    for b in items:
+        if isinstance(b, dict) and b.get("source_url"):
+            anchors = " / ".join(f'"{a}"' for a in b.get("anchors") or [])
+            lines.append(f"{b['source_url']}" + (f"  (anchor: {anchors})" if anchors else ""))
+    return "\n".join(lines)
+
+
 def sheet_row(blog: dict) -> list[str]:
     from blog_status import label
 
@@ -223,6 +239,7 @@ def sheet_row(blog: dict) -> list[str]:
         "word_count": "" if blog.get("word_count") is None else str(blog["word_count"]),
         "featured_image_url": blog.get("featured_image_url") or "",
         "internal_links": "\n".join(str(link.get("url") or "") for link in links if isinstance(link, dict)),
+        "backlinks": _backlinks(blog.get("backlink_suggestions") or []),
         "draft_url": blog.get("draft_url") or "",
         "created_at": _date(blog.get("generated_at") or blog.get("created_at")),
         "updated_at": _date(blog.get("updated_at")),

@@ -103,7 +103,10 @@ def test_blog_record_carries_every_library_field():
     assert rec["focus_keyword"] == "error logs"
     assert rec["secondary_keywords"] == ["log alerts", "log retention"]       # never the focus; no repeats
     assert "<script" not in rec["content_html"] and "<h2>" in rec["content_html"]   # sanitised like WordPress
-    assert [link["url"] for link in rec["internal_links"]] == ["https://client.example/guide/", "https://pub.example/post/"]
+    # TK-1526: a client's internal links are links to its own site, and they stay followed.
+    assert [link["url"] for link in rec["internal_links"]] == ["https://client.example/guide/"]
+    assert '<a href="https://client.example/guide/">' in rec["content_html"]
+    assert 'href="https://pub.example/post/" rel="noopener noreferrer nofollow"' in rec["content_html"]
     assert rec["internal_links"][0]["text"] == "our guide"
     assert rec["word_count"] == 812 and rec["wp_post_id"] == 225
     assert rec["featured_image_url"].endswith("featured.webp")
@@ -197,7 +200,7 @@ def test_sheet_row_has_every_column_and_no_captions():
     assert cells["Blog ID"] == "CL-0001-tp_0123456789" and cells["Client"] == "Acme" and cells["Client ID"] == "CL-0001"
     assert cells["Meta Title"] == "Logs that help | Acme" and cells["Word Count"] == "812"
     assert cells["Secondary Keywords"] == "log alerts, log retention"
-    assert cells["Internal Links"] == "https://client.example/guide/\nhttps://pub.example/post/"
+    assert cells["Internal Links"] == "https://client.example/guide/"    # the client's own site only (TK-1526)
     assert cells["Created (UTC)"] == "2026-12-13 10:00:00"           # when the article was generated
     assert cells["Last Updated (UTC)"] == "2026-12-13 10:05:00"
     assert cells["Content (HTML)"].startswith("<h2>")

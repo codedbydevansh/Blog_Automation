@@ -26,12 +26,22 @@ const db = {
       legacy_sheet_row: 32, published_url: '', created_at: '2026-12-10T10:00:00Z', status_changed_at: '2026-12-11T10:00:00Z', status_changed_by: 'pipeline' },
     { blog_id: 'CL-0001-tp_aaaaaaaaaa', client_id: 'CL-0001', title: 'TDS guide', status: 'failed', review_flag: '', last_error: 'wordpress_draft: 401 <b>Unauthorized</b>',
       legacy_sheet_row: null, published_url: '', created_at: '2026-12-09T10:00:00Z', status_changed_at: '2026-12-09T11:00:00Z', status_changed_by: 'pipeline' },
+    { blog_id: 'CL-0001-tp_bbbbbbbbbb', client_id: 'CL-0001', title: 'ITR guide', status: 'scheduled', review_flag: '', last_error: '', scheduled_for: '2026-12-20T04:30:00Z',
+      legacy_sheet_row: null, published_url: '', created_at: '2026-12-08T10:00:00Z', status_changed_at: '2026-12-12T11:00:00Z', status_changed_by: 'wordpress:bakshiandassociates.com' },
   ],
+  client_wordpress: [],
+  wordpress_deliveries: [{ blog_id: 'CL-0001-tp_bbbbbbbbbb', client_id: 'CL-0001', state: 'sent', wp_status: 'future',
+    wp_link: 'https://bakshiandassociates.com/?p=812', wp_date: '2026-12-20T04:30:00Z', last_error: '', attempts: 1 },
+  { blog_id: 'CL-0001-tp_aaaaaaaaaa', client_id: 'CL-0001', state: 'failed', wp_status: '', wp_link: '', wp_date: null,
+    last_error: 'WordPress refused <i>login</i> (401)', attempts: 2 }],
   blog_status_transitions: [
     ['created', 'generating', false], ['generating', 'draft', false], ['draft', 'in_review', false], ['failed', 'generating', false],
     ['in_review', 'approved', true], ['in_review', 'rejected', true], ['approved', 'scheduled', true], ['approved', 'published', true],
     ['approved', 'in_review', true], ['scheduled', 'published', true], ['scheduled', 'approved', true],
   ].map(([from_status, to_status, by_team]) => ({ from_status, to_status, by_team })),
+  client_link_pools: [{ client_id: 'CL-0001', website_host: 'bakshiandassociates.com', sources: ['sitemap'], notes: [], last_error: '',
+    refreshed_at: '2026-12-14T08:00:00Z', targets: [{ url: 'https://bakshiandassociates.com/services/', title: 'Services', kind: 'page' },
+      { url: 'https://bakshiandassociates.com/blog/gst/', title: 'GST', kind: 'post' }, { url: 'https://bakshiandassociates.com/blog/tds/', title: 'TDS', kind: 'post' }] }],
   blog_status_history: [{ blog_id: 'CL-0001-tp_0123456789', from_status: 'draft', to_status: 'in_review', changed_at: '2026-12-11T10:00:00Z',
     changed_by: 'pipeline', note: '<script>x</script>' }],
   team_members: [{ user_id: 'u1', email: 'me@team.test', role, created_at: '2026-12-01T00:00:00Z' }],
@@ -84,7 +94,23 @@ window.supabase = {
         Object.assign(b, { status: args.p_status, published_url: args.p_live_url || b.published_url, review_flag: '', status_changed_by: 'panel:me@team.test' });
         return { data: { steps: [args.p_status] }, error: null };
       }
+      if (name === 'set_client_wordpress') {
+        if (!/^https:\/\//.test(args.p_site_url)) return { data: null, error: { code: '23514', message: 'WordPress login: the site URL must start with https://' } };
+        const row = { client_id: args.p_client_id, site_url: args.p_site_url, username: args.p_username, set_at: '2026-12-14T09:00:00Z',
+          set_by: 'panel:me@team.test', tested_at: null, test_ok: null, test_message: '' };
+        db.client_wordpress = db.client_wordpress.filter((r) => r.client_id !== args.p_client_id).concat([row]);
+        return { data: { client_id: row.client_id, site_url: row.site_url, username: row.username }, error: null };
+      }
+      if (name === 'remove_client_wordpress') { db.client_wordpress = db.client_wordpress.filter((r) => r.client_id !== args.p_client_id); return { data: true, error: null }; }
       return { data: null, error: null };
+    },
+    functions: {
+      invoke: async (fn, { body }) => {
+        log.push({ fn, body });
+        const row = db.client_wordpress.find((r) => r.client_id === body.client_id);
+        Object.assign(row, { tested_at: '2026-12-14T09:05:00Z', test_ok: true, test_message: 'Connected as agent (author): can write, schedule and upload images' });
+        return { data: { ok: true, message: row.test_message }, error: null };
+      },
     },
     auth: {
       getSession: async () => ({ data: { session } }),
@@ -179,10 +205,60 @@ if (role === 'none') {
   [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'Change status').click();
   await tick();
   check('published: only the live URL can be corrected', JSON.stringify([...$('#mv_status').options].map((o) => o.value)) === '["published"]');
+  check('link pool shown on the client page', /Internal-link pool/.test(text()) && /1 page and 2 posts on bakshiandassociates.com/.test(text())
+    && /From sitemap/.test(text()));
+  // WordPress publishing (TK-1527)
+  const btn = (label) => [...document.querySelectorAll('button')].find((b) => b.textContent === label);
+  check('WordPress client without a login: test site, and a set-up button', /Not set up: approved blogs are published on the test site/.test(text())
+    && /The test site, until a WordPress login is saved/.test(text()) && Boolean(btn('Set up WordPress publishing')));
+  check('a sent blog shows its post on the client\'s site', Boolean(document.querySelector('a[href="https://bakshiandassociates.com/?p=812"]'))
+    && /On the client's site: scheduled for/.test(text()));
+  check('a failed send shows its error as text', /Sending to WordPress failed \(attempt 2\): WordPress refused <i>login<\/i> \(401\)/.test(text())
+    && !document.querySelector('#app i'));
+  btn('Set up WordPress publishing').click();
+  await tick();
+  check('login form prefilled with the website, password masked', $('#wp_url').value === 'https://bakshiandassociates.com' && $('#wp_pw').type === 'password'
+    && $('#wp_pw').autocomplete === 'new-password');
+  const wpForm = () => document.querySelector('.wp-form');
+  $('#wp_url').value = 'http://bakshiandassociates.com'; $('#wp_user').value = 'agent'; $('#wp_pw').value = 'abcd EFGH 1234 ijkl MNOP 5678';
+  wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick();
+  check('http:// refused before saving', /must start with https:\/\//.test(text()) && !log.some((l) => l.rpc === 'set_client_wordpress'));
+  $('#wp_url').value = 'https://bakshiandassociates.com'; $('#wp_pw').value = 'hunter2';
+  wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick();
+  check('a value that is not an application password is refused', /not an application password/.test(text()) && !log.some((l) => l.rpc === 'set_client_wordpress'));
+  $('#wp_pw').value = 'abcd EFGH 1234 ijkl MNOP 5678';
+  wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick(); await tick();
+  const setCall = log.filter((l) => l.rpc === 'set_client_wordpress').at(-1);
+  check('saving sends the login once, spaces dropped', setCall && setCall.args.p_app_password === 'abcdEFGH1234ijklMNOP5678'
+    && setCall.args.p_site_url === 'https://bakshiandassociates.com' && setCall.args.p_username === 'agent');
+  check('the password is never shown', !document.body.innerHTML.includes('abcdEFGH1234') && !document.body.innerHTML.includes('abcd EFGH 1234'));
+  check('the card shows the login without its password', /Application password/.test(text()) && /Set .* by me@team.test/.test(text())
+    && /Not tested yet/.test(text()) && /The client's WordPress site \(bakshiandassociates.com\)/.test(text()));
+  btn('Test connection').click();
+  await tick(); await tick(); await tick();
+  check('test connection runs the edge function and shows the result', log.some((l) => l.fn === 'wp-connection-test' && l.body.client_id === 'CL-0001')
+    && /Connection works: Connected as agent \(author\)/.test(text()));
+  btn('Change login').click();
+  await tick();
+  check('changing the login keeps the saved password unless a new one is typed', /Leave blank to keep the saved password/.test($('#wp_pw').placeholder));
+  $('#wp_user').value = 'editor';
+  wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick(); await tick();
+  check('a blank password is sent as null (kept)', log.filter((l) => l.rpc === 'set_client_wordpress').at(-1).args.p_app_password === null);
+  btn('Remove login').click();
+  await tick(); await tick(); await tick();
+  check('remove login', log.some((l) => l.rpc === 'remove_client_wordpress') && /Set up WordPress publishing/.test(text()));
   check('delete only for admins', Boolean([...document.querySelectorAll('button')].find((b) => b.textContent === 'Delete')) === (role === 'admin'));
   [...document.querySelectorAll('button')].find((b) => b.textContent === 'Pause client').click();
   await tick(); await tick();
   check('pause from detail', db.clients[0].status === 'paused' && /Paused: research/.test(text()));
+
+  await nav('#/clients/CL-0002');
+  check('a client on another platform stays copy-paste', /automatic publishing is for WordPress clients only/.test(text())
+    && /Copy-paste from the Blog Library tab/.test(text()) && !document.querySelector('#wp_pw'));
 
   await nav('#/clients/new');
   check('add form', /Add client/.test(text()) && $('#website_url'));

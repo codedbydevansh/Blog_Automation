@@ -2,6 +2,10 @@ import hashlib
 import logging
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from html import unescape
 from urllib.parse import urlsplit
 
@@ -40,9 +44,11 @@ def _href_filter(tag: str, attr: str, value: str) -> "str | None":
             return None
     if tag == "img" and attr == "src":
         # Only images from this site's own Media Library (the graphics the
-        # pipeline uploaded); never hotlinked or tracking images.
+        # pipeline uploaded); never hotlinked or tracking images. "This site" is
+        # the client's site while sending to it (TK-1527).
         parts = urlsplit(value)
-        own = _site_host()
+        active = _site.get()
+        own = active.host if active is not None else _site_host()
         host = (parts.hostname or "").lower().removeprefix("www.")
         if parts.scheme != "https" or not own or host != own or "\\" in value:
             return None
@@ -98,6 +104,51 @@ def sanitize_post_title(title: str) -> str:
     return nh3.clean(title, tags=set()).strip()
 
 
+# ---------------------------------------------------------------------------
+# Which WordPress site (TK-1527)
+#
+# By default every call goes to the publishing site in .env (WP_SITE_URL: the test
+# site). Inside `with using_site(site):` they go to a client's own WordPress site with
+# the login the team saved in the admin panel. A client's URL is typed in by people, so
+# those requests go through safe_http: only public addresses, checked at connect time.
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class WPSite:
+    site_url: str
+    username: str
+    app_password: str = field(repr=False)   # never in a repr, log line or error message
+    client_id: str = ""
+
+    @property
+    def host(self) -> str:
+        return (urlsplit(self.site_url).hostname or "").lower().removeprefix("www.")
+
+
+_site: ContextVar[WPSite | None] = ContextVar("wp_site", default=None)
+
+
+@contextmanager
+def using_site(site: WPSite):
+    token = _site.set(site)
+    try:
+        yield site
+    finally:
+        _site.reset(token)
+
+
+def active_site() -> WPSite | None:
+    return _site.get()
+
+
+def _http():
+    """The HTTP client for the current site: `requests` for the .env site, safe_http for a client's."""
+    if _site.get() is None:
+        return requests
+    import safe_http
+
+    return safe_http
+
+
 def _get_required_env(name: str) -> str:
     value = os.environ.get(name, "").strip().strip('"').strip("'")
     if not value:
@@ -106,6 +157,18 @@ def _get_required_env(name: str) -> str:
 
 
 def _wp_auth_and_url() -> tuple[str, tuple[str, str], dict[str, str]]:
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "ContentAgent/1.0",
+    }
+    site = _site.get()
+    if site is not None:
+        url = site.site_url.strip().rstrip("/")
+        if not url.lower().startswith("https://"):
+            raise WordPressError(
+                f"The WordPress site URL of {site.client_id or 'this client'} must use https:// "
+                "(refusing to send credentials over plain HTTP)", retryable=False, kind="config")
+        return url, (site.username, site.app_password.replace(" ", "")), headers
     site_url = _get_required_env("WP_SITE_URL").rstrip("/")
     if "://" not in site_url:
         site_url = f"https://{site_url}"
@@ -120,10 +183,6 @@ def _wp_auth_and_url() -> tuple[str, tuple[str, str], dict[str, str]]:
 
     username = _get_required_env("WP_USERNAME")
     app_password = _get_required_env("WP_APP_PASSWORD").replace(" ", "")
-    headers = {
-        "Accept": "application/json",
-        "User-Agent": "ContentAgent/1.0",
-    }
     return site_url, (username, app_password), headers
 
 
@@ -181,7 +240,7 @@ def current_user_id() -> int:
     if key in _own_user_id:
         return _own_user_id[key]
     try:
-        resp = requests.get(f"{site_url}/wp-json/wp/v2/users/me", auth=auth, headers=headers, timeout=30)
+        resp = _http().get(f"{site_url}/wp-json/wp/v2/users/me", auth=auth, headers=headers, timeout=30)
     except requests.RequestException as exc:
         raise WordPressError(f"WordPress users/me request failed: {exc}") from exc
     if resp.status_code != 200:
@@ -194,8 +253,11 @@ def current_user_id() -> int:
     return user_id
 
 
-def find_post_by_request_id(request_id: str) -> dict | None:
+def find_post_by_request_id(request_id: str, statuses: tuple[str, ...] = ("draft",)) -> dict | None:
     """The draft this agent created earlier for this request, if any.
+
+    statuses: the post statuses to look in (a client's site: any status the agent's own
+    post may have reached, so a re-send updates it instead of making a second one).
 
     Only drafts authored by the agent's own WordPress user are trusted: request
     IDs are visible in the sheet, so another author could otherwise plant a
@@ -209,14 +271,14 @@ def find_post_by_request_id(request_id: str) -> dict | None:
     endpoint = f"{site_url}/wp-json/wp/v2/posts"
     params: dict[str, str | int] = {
         "search": request_id,
-        "status": "draft",
+        "status": ",".join(statuses),
         "author": own_id,
         "context": "edit",
         "per_page": 10,
         "_fields": "id,status,link,content,author,featured_media",
     }
     try:
-        resp = requests.get(endpoint, auth=auth, headers=headers, params=params, timeout=30)
+        resp = _http().get(endpoint, auth=auth, headers=headers, params=params, timeout=30)
     except requests.RequestException as exc:
         raise WordPressError(f"WordPress lookup for {request_id} failed: {exc}") from exc
     if resp.status_code == 400:
@@ -237,7 +299,7 @@ def find_post_by_request_id(request_id: str) -> dict | None:
         content = post.get("content") or {}
         raw = content.get("raw", "") if isinstance(content, dict) else str(content)
         # Re-check server-side filters: a plugin could ignore author/status params.
-        if post.get("author") != own_id or post.get("status") != "draft":
+        if post.get("author") != own_id or post.get("status") not in statuses:
             continue
         if marker in raw:
             post_id = int(post["id"])
@@ -277,7 +339,7 @@ def related_posts(query: str, limit: int = 8, focus: str = "") -> list[dict]:
     for extra, per_page in (({"search": query}, 20), ({"orderby": "date", "order": "desc"}, 50)):
         params: dict[str, str | int] = {"status": "publish", "per_page": per_page, "_fields": "title,link", **extra}
         try:
-            resp = requests.get(endpoint, auth=auth, headers=headers, params=params, timeout=20)
+            resp = _http().get(endpoint, auth=auth, headers=headers, params=params, timeout=20)
             items = resp.json() if resp.status_code == 200 else []
         except (requests.RequestException, ValueError) as exc:
             logger.warning("Could not load published posts for internal links: %s", exc)
@@ -343,7 +405,7 @@ def own_published_posts(limit: int = 300) -> list[dict]:
             "orderby": "date", "order": "desc", "_fields": "id,link,title,content,author,status,modified_gmt",
         }
         try:
-            resp = requests.get(endpoint, auth=auth, headers=headers, params=params, timeout=45)
+            resp = _http().get(endpoint, auth=auth, headers=headers, params=params, timeout=45)
         except requests.RequestException as exc:
             raise WordPressError(f"WordPress published-post listing failed: {exc}") from exc
         if resp.status_code == 400 and page > 1:
@@ -372,7 +434,7 @@ def get_own_post(post_id: int) -> dict | None:
     site_url, auth, headers = _wp_auth_and_url()
     own_id = current_user_id()
     try:
-        resp = requests.get(
+        resp = _http().get(
             f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}", auth=auth, headers=headers,
             params={"context": "edit", "_fields": "id,link,title,content,author,status,modified_gmt"}, timeout=30,
         )
@@ -398,7 +460,7 @@ def update_post_content(post_id: int, content: str) -> None:
     attempts = _attempts()
     for attempt in range(1, attempts + 1):
         try:
-            resp = requests.post(endpoint, auth=auth, headers=headers, json={"content": content}, timeout=45)
+            resp = _http().post(endpoint, auth=auth, headers=headers, json={"content": content}, timeout=45)
         except requests.RequestException as exc:
             error = WordPressError(f"WordPress content update failed for post {post_id}: {exc}")
         else:
@@ -462,7 +524,7 @@ def find_media_by_request_id(request_id: str, digest: str) -> dict | None:
         "_fields": "id,author,source_url,title,description",
     }
     try:
-        resp = requests.get(f"{site_url}/wp-json/wp/v2/media", auth=auth, headers=headers, params=params, timeout=30)
+        resp = _http().get(f"{site_url}/wp-json/wp/v2/media", auth=auth, headers=headers, params=params, timeout=30)
     except requests.RequestException as exc:
         raise WordPressError(f"WordPress media lookup for {request_id} failed: {exc}") from exc
     if resp.status_code == 400:
@@ -507,7 +569,7 @@ def _update_media_details(
     attempts = _attempts()
     for attempt in range(1, attempts + 1):
         try:
-            resp = requests.post(endpoint, auth=auth, headers=headers, json=payload, timeout=45)
+            resp = _http().post(endpoint, auth=auth, headers=headers, json=payload, timeout=45)
         except requests.RequestException as exc:
             error = WordPressError(f"WordPress media update failed for {media_id}: {exc}")
         else:
@@ -571,7 +633,7 @@ def upload_featured_image(
     resp: requests.Response | None = None
     for attempt in range(1, attempts + 1):
         try:
-            resp = requests.post(endpoint, auth=auth, headers=upload_headers, data=data, timeout=120)
+            resp = _http().post(endpoint, auth=auth, headers=upload_headers, data=data, timeout=120)
         except requests.RequestException as exc:
             error = WordPressError(f"WordPress media upload failed: {exc}")
         else:
@@ -611,7 +673,7 @@ def set_post_featured_media(post_id: int, media_id: int) -> None:
     attempts = _attempts()
     for attempt in range(1, attempts + 1):
         try:
-            resp = requests.post(
+            resp = _http().post(
                 endpoint, auth=auth, headers=headers, json={"featured_media": int(media_id)}, timeout=45
             )
         except requests.RequestException as exc:
@@ -689,7 +751,7 @@ def create_wordpress_draft(
     resp: requests.Response | None = None
     for attempt in range(1, attempts + 1):
         try:
-            resp = requests.post(
+            resp = _http().post(
                 endpoint,
                 auth=auth,
                 headers=headers,
@@ -753,7 +815,7 @@ def _set_wordpress_post_status(post_id: int, status: str) -> str:
     attempts = _attempts()
     for attempt in range(1, attempts + 1):
         try:
-            resp = requests.post(
+            resp = _http().post(
                 endpoint,
                 auth=auth,
                 headers=headers,
@@ -782,4 +844,229 @@ def publish_wordpress_post_by_id(post_id: int) -> str:
 
 def revert_wordpress_post_to_draft(post_id: int) -> None:
     _set_wordpress_post_status(post_id, "draft")
+
+
+# ---------------------------------------------------------------------------
+# A client's own WordPress site (TK-1527): drafts and scheduled posts, never published
+# ---------------------------------------------------------------------------
+SEND_STATUSES = ("draft", "future")
+_ANY_OWN_STATUS = ("draft", "pending", "future", "private", "publish")
+# A scheduled post must still be in the future when WordPress receives it: WordPress
+# publishes a "future" post whose date has passed straight away.
+MIN_SCHEDULE_LEAD = timedelta(minutes=5)
+
+
+def _gmt(value: datetime) -> str:
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def post_state(post_id: int) -> dict | None:
+    """{"id", "status", "date_gmt", "link", "author", "modified_gmt"} of a post in any status,
+    trash included; None when it is gone (404 / 410). Raises WordPressError otherwise."""
+    site_url, auth, headers = _wp_auth_and_url()
+    try:
+        resp = _http().get(
+            f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}", auth=auth, headers=headers,
+            params={"context": "edit", "_fields": "id,status,date_gmt,link,author,modified_gmt"}, timeout=30,
+        )
+    except requests.RequestException as exc:
+        raise WordPressError(f"WordPress fetch of post {post_id} failed: {exc}") from exc
+    if resp.status_code in (404, 410):
+        return None
+    if resp.status_code != 200:
+        raise WordPressError(f"WordPress fetch of post {post_id} HTTP {resp.status_code}: {resp.text[:200]}", resp.status_code)
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise WordPressError(f"WordPress fetch of post {post_id} returned invalid JSON: {resp.text[:200]}") from exc
+    if not isinstance(data, dict) or "status" not in data:
+        raise WordPressError(f"WordPress fetch of post {post_id} returned no status: {resp.text[:200]}")
+    return {
+        "id": int(data.get("id") or post_id),
+        "status": str(data.get("status") or ""),
+        "date_gmt": str(data.get("date_gmt") or ""),
+        "link": str(data.get("link") or ""),
+        "author": data.get("author"),
+        "modified_gmt": str(data.get("modified_gmt") or ""),
+    }
+
+
+def _save(endpoint: str, payload: dict, what: str, *, retry_lookup=None) -> dict:
+    """POST payload with retries (network errors, timeouts, 429, 5xx). retry_lookup: called
+    before each retry of a create; a post it returns means the create did go through."""
+    _, auth, headers = _wp_auth_and_url()
+    attempts = _attempts()
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = _http().post(endpoint, auth=auth, headers=headers, json=payload, timeout=45)
+        except requests.RequestException as exc:
+            error = WordPressError(f"WordPress {what} failed: {exc}")
+        else:
+            if resp.status_code in (200, 201):
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    raise WordPressError(f"WordPress {what} returned invalid JSON: {resp.text[:250]}", resp.status_code) from exc
+                if isinstance(data, dict) and data.get("id"):
+                    return data
+                raise WordPressError(f"WordPress {what} returned no post: {resp.text[:250]}", resp.status_code)
+            error = WordPressError(f"WordPress {what} HTTP {resp.status_code}: {resp.text[:250]}", resp.status_code)
+        if not error.retryable or attempt >= attempts:
+            raise error
+        _backoff(attempt)
+        if retry_lookup is not None:
+            found = retry_lookup()
+            if found:
+                return found
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def send_post(
+    title: str,
+    html_content: str,
+    *,
+    request_id: str,
+    status: str = "draft",
+    publish_at: datetime | None = None,
+    post_id: int | None = None,
+    featured_media: int | None = None,
+    slug: str = "",
+    excerpt: str = "",
+    table_style: str = "",
+) -> dict:
+    """Create or update the agent's post on the active site as a draft or a scheduled post.
+
+    Never published: status is "draft", or "future" with publish_at (at least
+    MIN_SCHEDULE_LEAD ahead). post_id: the post sent before, updated in place. Without it
+    the post carrying this request's marker is looked up first, in any status, and
+    updated; only when there is none is a new post created (no duplicates on re-send).
+    Returns {"post_id", "status", "date_gmt", "link", "created"}.
+    """
+    if status not in SEND_STATUSES:
+        raise WordPressError(f"Refusing to send a post with status {status!r}", retryable=False, kind="content")
+    if status == "future" and (publish_at is None or publish_at - datetime.now(UTC) < MIN_SCHEDULE_LEAD):
+        raise WordPressError("A scheduled post needs a publish time at least 5 minutes ahead",
+                             retryable=False, kind="content")
+    site_url, _, _ = _wp_auth_and_url()
+    site = _site.get()
+    host = site.host if site is not None else _site_host()
+    clean_title = sanitize_post_title(title)
+    clean_html = sanitize_post_html(html_content, site_host=host)
+    if not clean_title or not clean_html:
+        raise WordPressError("Post title or content is empty after HTML sanitisation; refusing to send it.",
+                             retryable=False, kind="content")
+    if env_flag("WP_BLOCK_MARKUP", True):
+        from wp_blocks import to_blocks
+
+        clean_html = to_blocks(clean_html, table_style)
+    clean_html = f"{clean_html}\n{request_marker(request_id)}"
+    payload: dict[str, str | int] = {"title": clean_title, "content": clean_html, "status": status}
+    if status == "future" and publish_at is not None:
+        payload["date_gmt"] = _gmt(publish_at)
+    if featured_media:
+        payload["featured_media"] = int(featured_media)
+    if slug:
+        from seo import make_slug
+
+        clean_slug = make_slug(slug)
+        if clean_slug:
+            payload["slug"] = clean_slug
+    if excerpt:
+        payload["excerpt"] = sanitize_post_title(excerpt)
+
+    created = False
+    if not post_id:
+        existing = find_post_by_request_id(request_id, _ANY_OWN_STATUS)
+        post_id = int(existing["post_id"]) if existing else None
+    if post_id:
+        data = _save(f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}", payload, f"update of post {post_id}")
+    else:
+        def lookup() -> dict | None:
+            found = find_post_by_request_id(request_id, _ANY_OWN_STATUS)
+            return {"id": found["post_id"], "status": found["status"], "link": found["preview_url"]} if found else None
+
+        data = _save(f"{site_url}/wp-json/wp/v2/posts", payload, "post create", retry_lookup=lookup)
+        created = True
+    saved_id = int(data["id"])
+    saved_status = str(data.get("status") or "")
+    if saved_status != status:
+        # e.g. a plugin that publishes on save, or a schedule in the past: say so, loudly.
+        raise WordPressError(
+            f"WordPress saved post {saved_id} as {saved_status!r} instead of {status!r}; check the site "
+            "for plugins that change a post's status on save.", retryable=False, kind="wordpress_state")
+    return {
+        "post_id": saved_id,
+        "status": saved_status,
+        "date_gmt": str(data.get("date_gmt") or ""),
+        "link": str(data.get("link") or f"{site_url}/?p={saved_id}"),
+        "created": created,
+    }
+
+
+def schedule_post(post_id: int, status: str, publish_at: datetime | None = None) -> dict:
+    """Move one of the agent's posts between draft and scheduled (never to published)."""
+    if status not in SEND_STATUSES:
+        raise WordPressError(f"Refusing to set status {status!r}", retryable=False, kind="content")
+    payload: dict[str, str] = {"status": status}
+    if status == "future":
+        if publish_at is None or publish_at - datetime.now(UTC) < MIN_SCHEDULE_LEAD:
+            raise WordPressError("A scheduled post needs a publish time at least 5 minutes ahead",
+                                 retryable=False, kind="content")
+        payload["date_gmt"] = _gmt(publish_at)
+    site_url, _, _ = _wp_auth_and_url()
+    data = _save(f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}", payload, f"schedule change of post {post_id}")
+    if str(data.get("status") or "") != status:
+        raise WordPressError(f"WordPress set post {post_id} to {data.get('status')!r} instead of {status!r}",
+                             retryable=False, kind="wordpress_state")
+    return {"post_id": int(data["id"]), "status": status, "date_gmt": str(data.get("date_gmt") or ""),
+            "link": str(data.get("link") or "")}
+
+
+# What the agent needs on a client's site: write posts, schedule them, upload images.
+REQUIRED_CAPABILITIES = {
+    "edit_posts": "write posts",
+    "publish_posts": "schedule posts",
+    "upload_files": "upload images",
+}
+
+
+def check_login() -> tuple[bool, str]:
+    """Connection test for the active site: can this login reach the REST API and do what
+    the agent needs? (ok, message for the team). Never includes the password."""
+    try:
+        site_url, auth, headers = _wp_auth_and_url()
+    except WordPressError as exc:
+        return False, str(exc)
+    endpoint = f"{site_url}/wp-json/wp/v2/users/me"
+    try:
+        resp = _http().get(endpoint, auth=auth, headers=headers, params={"context": "edit"},
+                           timeout=20, allow_redirects=False)
+    except requests.RequestException as exc:
+        return False, f"Could not reach {site_url}: {type(exc).__name__}"
+    except ValueError as exc:   # safe_http: a private address
+        return False, f"Refused: {exc}"
+    if resp.status_code in (301, 302, 303, 307, 308):
+        where = resp.headers.get("Location", "")
+        return False, f"{site_url} redirects to {where[:120] or 'another address'}: save the final https:// address instead"
+    if resp.status_code == 401:
+        return False, "WordPress refused the user name or application password (401)"
+    if resp.status_code == 403:
+        return False, "WordPress refused access (403): a security plugin may block the REST API or application passwords"
+    if resp.status_code == 404:
+        return False, f"No WordPress REST API at {site_url}/wp-json (404): check the site URL"
+    if resp.status_code != 200:
+        return False, f"WordPress answered HTTP {resp.status_code}"
+    try:
+        me = resp.json()
+    except ValueError:
+        return False, "The site answered, but not with WordPress REST API data"
+    caps = me.get("capabilities") if isinstance(me, dict) else None
+    if not isinstance(caps, dict):
+        return False, "WordPress did not return the user's permissions (is this a WordPress site?)"
+    missing = [what for cap, what in REQUIRED_CAPABILITIES.items() if not caps.get(cap)]
+    name = str(me.get("username") or me.get("slug") or me.get("name") or "?")[:80]
+    roles = ", ".join(str(r) for r in (me.get("roles") or []))[:80] or "no role"
+    if missing:
+        return False, f"Connected as {name} ({roles}), but this user cannot {', '.join(missing)}: use an Author or Editor account"
+    return True, f"Connected as {name} ({roles}): can write, schedule and upload images"
 

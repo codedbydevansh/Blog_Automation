@@ -136,3 +136,8 @@ def get(url: str, **kwargs) -> requests.Response:
     whether a redirect is acceptable at all.
     """
     return _session().get(url, **kwargs)
+
+
+def post(url: str, **kwargs) -> requests.Response:
+    """requests.post() that only ever connects to public addresses (see get())."""
+    return _session().post(url, **kwargs)

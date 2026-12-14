@@ -336,12 +336,14 @@ def finalize_links(html: str, internal_links: "list[dict] | None" = None) -> str
     The anchor words stay in the text; only the <a> goes. External links are
     left as written; the approver sees every linked domain on the Discord card.
     """
-    site_host = seo.site_host()
+    site_host = seo.link_host()   # the client's site while a client's article is written (TK-1526)
+    # A client's article never links to the WordPress site its draft is stored on (a shared test site).
+    draft_host = seo.site_host() if site_host != seo.site_host() else ""
     allowed = {seo.normalize_url(link["url"]) for link in internal_links or []}
 
     def keep(href: str) -> bool:
         host = seo.host_of(href)
-        if not host:
+        if not host or (draft_host and host == draft_host):
             return False
         if site_host and host == site_host:
             return seo.normalize_url(href) in allowed

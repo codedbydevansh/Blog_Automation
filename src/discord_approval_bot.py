@@ -21,6 +21,7 @@ from interlinker import link_new_post
 from content_evaluator import QualityReport
 from image_generator import featured_image_enabled
 from blog_status import record_decision
+import client_wordpress
 
 
 def _load_env_override(env_path: Path) -> None:
@@ -475,6 +476,13 @@ class ApprovalView(discord.ui.View):
         blog_title = rec.get("blog_title") or f"Post #{wp_post_id}"
         actor = f"{interaction.user} ({interaction.user.id})"
 
+        # A WordPress client with a saved login (TK-1527): the blog goes to the client's own
+        # site, as a draft or scheduled post, instead of being published on the test site.
+        target = await asyncio.to_thread(client_wordpress.target_for_request, rec.get("request_id", ""))
+        if target is not None:
+            await self._approve_for_client_site(interaction, rec, target, blog_title, actor)
+            return
+
         try:
             published_url = await asyncio.to_thread(publish_wordpress_post_by_id, wp_post_id)
             try:
@@ -549,6 +557,66 @@ class ApprovalView(discord.ui.View):
                 f"Failed to publish: {exc}",
                 ephemeral=True,
             )
+
+    async def _approve_for_client_site(
+        self, interaction: discord.Interaction, rec: dict[str, str], target: "client_wordpress.Target",
+        blog_title: str, actor: str,
+    ) -> None:
+        """Approve a WordPress client's blog: record it, then send it to the client's site.
+
+        The test-site draft stays a draft. Nothing is published: the post is a draft (or
+        scheduled, when the team scheduled the blog) on the client's site, and the blog's
+        status follows what happens to it there (client_wordpress.sync).
+        """
+        try:
+            updated = await asyncio.to_thread(
+                finalize_audit_status, self.approval_id, "APPROVED", actor, "", "SENT_TO_SITE")
+        except Exception:
+            logger.exception("Audit_Log update failed for %s", self.approval_id)
+            updated = False
+        if not updated:
+            await _safe_followup_send(
+                interaction, "Could not record the approval in the Audit_Log (already decided, or Sheets error). "
+                "Nothing was sent to the client's site.", ephemeral=True)
+            return
+        await asyncio.to_thread(_ledger_record, self.approval_id, "APPROVED", actor)
+        # Approved in Supabase queues the blog for the client's site (database trigger).
+        await asyncio.to_thread(record_decision, rec.get("request_id", ""), "APPROVED_FOR_SITE", actor)
+        try:
+            result = await asyncio.to_thread(client_wordpress.deliver, str(target.blog["blog_id"]))
+        except Exception as exc:  # noqa: BLE001 - the approval stands; the bot's sync loop retries
+            logger.exception("Sending %s to %s failed", target.blog.get("blog_id"), target.host)
+            result = client_wordpress.Result(str(target.blog.get("blog_id")), "failed", host=target.host,
+                                             error=type(exc).__name__)
+
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+        if interaction.message and interaction.message.embeds:
+            emb = interaction.message.embeds[0].copy()
+            emb.color = discord.Color.green()
+            emb.add_field(name="Approval Decision", value=f"✅ APPROVED by {actor} — for {target.host}", inline=False)
+            await interaction.message.edit(embed=emb, view=self)
+
+        if result.state == "sent":
+            line = f"✅ **Approved:** **{_md(blog_title)}**: {_md(result.summary())}"
+            if result.link:
+                line += f"\nOn the client's site: {_safe_url(result.link)}"
+        elif result.state == "failed":
+            line = (f"✅ **Approved:** **{_md(blog_title)}**, but sending it to {_md(target.host)} failed: "
+                    f"{_md(result.error[:300])}\nIt is retried automatically; check the client's WordPress "
+                    "login in the admin panel (Test connection).")
+        else:
+            line = f"✅ **Approved:** **{_md(blog_title)}**. Not sent to {_md(target.host)}: {_md(result.error[:300])}"
+        announced = False
+        if isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
+            try:
+                await interaction.channel.send(line, suppress_embeds=True)
+                announced = True
+            except discord.HTTPException:
+                logger.warning("Could not post the approval message for %s", self.approval_id)
+        if not announced:
+            await _safe_followup_send(interaction, line, ephemeral=True)
 
     async def _interlink(
         self, interaction: discord.Interaction, wp_post_id: int, url: str, title: str, request_id: str
@@ -653,9 +721,24 @@ class ApprovalBotClient(discord.Client):
         intents = discord.Intents.default()
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self._expiry_task: asyncio.Task | None = None
+        self._wordpress_task: asyncio.Task | None = None
 
     async def setup_hook(self) -> None:
         self._expiry_task = asyncio.create_task(self._expiry_loop())
+        self._wordpress_task = asyncio.create_task(self._wordpress_loop())
+
+    async def _wordpress_loop(self) -> None:
+        """TK-1527: send approved blogs to their clients' WordPress sites (and retry failed
+        sends), and keep each blog's status in step with its post, every WP_SYNC_MINUTES."""
+        await self.wait_until_ready()
+        while not self.is_closed():
+            if client_wordpress.enabled():
+                try:
+                    for line in await asyncio.to_thread(client_wordpress.run):
+                        logger.info("WordPress: %s", line)
+                except Exception:
+                    logger.exception("WordPress send/sync pass failed")
+            await asyncio.sleep(client_wordpress.sync_minutes() * 60)
 
     async def on_interaction(self, interaction: discord.Interaction) -> None:
         if interaction.type == discord.InteractionType.component and interaction.data:

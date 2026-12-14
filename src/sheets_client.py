@@ -825,7 +825,13 @@ def finalize_audit_status(
     status: str,
     decided_by: str,
     published_url: str = "",
+    sheet_approval: str = "",
 ) -> bool:
+    """Record the decision in the Audit_Log and Sheet1's Approval Status (S).
+
+    sheet_approval: S for an approval when it is not PUBLISHED, e.g. SENT_TO_SITE for a
+    WordPress client's blog sent to its own site as a draft (TK-1527).
+    """
     found = get_audit_record(approval_id)
     if not found:
         return False
@@ -850,7 +856,7 @@ def finalize_audit_status(
             # the processing lifecycle status (COMPLETED).
             main_ws = get_worksheet()
             if status == "APPROVED":
-                fields = {"approval_status": "PUBLISHED"}
+                fields = {"approval_status": sheet_approval or "PUBLISHED"}
                 if published_url:
                     fields["wp_url"] = published_url
                 update_row_fields(main_ws, sheet_row, fields)

@@ -30,6 +30,8 @@ Design documents: [content workflow](docs/content-workflow.md) · [SEO standard]
 - [Workflow Stages](#-workflow-stages)
 - [Status Lifecycle](#-status-lifecycle)
 - [Blog Status Flow](#-blog-status-flow)
+- [Internal Links on Any Platform](#-internal-links-on-any-platform)
+- [WordPress Publishing for WordPress Clients](#-wordpress-publishing-for-wordpress-clients)
 - [Tech Stack](#-tech-stack)
 - [Project Structure](#-project-structure)
 - [Google Sheets Layout](#-google-sheets-layout)
@@ -471,6 +473,11 @@ How the providers behave:
 | `GENERATE_SOCIAL_POSTS` | `false` | `true` writes LinkedIn, X and Instagram posts (columns G-I) and scores them in the quality gate |
 | `BLOG_LIBRARY_ENABLED` | `true` | Store generated blogs in Supabase `blogs` and mirror them to the `Blog_Library` tab. Needs the client registry (`SUPABASE_URL` + key) |
 | `BLOG_LIBRARY_TAB` | `Blog_Library` | Name of the mirror tab (created on first sync) |
+| `LINK_POOL_ENABLED` | `true` | A registry client's articles link to the client's own website, from its link pool (TK-1526). Needs the client registry |
+| `LINK_POOL_HOURS` | `24` | Rebuild a client's link pool before an article when it is older than this (1-720) |
+| `WP_CLIENT_PUBLISHING` | `true` | Approved blogs of clients on WordPress with a saved login go to their own site as a draft or scheduled post (TK-1527). Needs the client registry. `false`: every client stays copy-paste |
+| `WP_SYNC_MINUTES` | `15` | How often the Discord bot sends due posts and syncs post status back from client sites (5-1440) |
+| `LINK_POOL_VERIFY` | `true` | Fetch each link candidate first; only pages answering 200 on the client's site are offered |
 | `TOPIC_PLAN_DIR` | `logs/topic_plans` | Local registry of site profiles and plans, for sites that are not registry clients (clients use Supabase `site_profiles` / `topic_plans`; see [docs/topic-planner.md](docs/topic-planner.md#where-the-planner-keeps-its-state)) |
 | `GOOGLE_TOPIC_PLAN_WORKSHEET_NAME` | `Topic_Plans` | |
 | `CRAWL_MAX_PAGES` | `12` | Pages fetched per crawl (3-60) |
@@ -602,6 +609,9 @@ To run everything on a server instead (scheduler, trigger endpoint with HTTPS, D
 | `--then-run` | With `--plan-topics`: process the queued rows right away | — |
 | `--sync-library` | Mirror changed blogs from Supabase into the `Blog_Library` tab, then exit. Every batch does this at its end too | — |
 | `--full` | With `--sync-library`: rewrite every blog's row (e.g. after someone edited the tab) | — |
+| `--refresh-link-pools` | TK-1526: rebuild the internal-link pool of every active client (or each `--client CL-…`) from its own website, then exit. Pools also rebuild themselves before an article when older than `LINK_POOL_HOURS` | — |
+| `--sync-wordpress` | TK-1527: send approved blogs of WordPress clients to their own sites and sync post status (draft / scheduled / published / deleted) back, then exit. The Discord bot does this every `WP_SYNC_MINUTES` | — |
+| `--test-wordpress` | TK-1527: with `--client CL-…`: check that client's saved WordPress login (HTTPS, sign-in, capabilities) and record the result | — |
 | `--migrate-statuses` | One-off (TK-1525): fill Sheet1's Blog Status column (X) and move each library blog to the status its row implies (published / rejected / expired / needs review), then exit. With `--dry-run` it only prints what it would change | — |
 
 **Starting a run from Google Sheets.** `python src/trigger_server.py` exposes `POST /run`, which needs `Authorization: Bearer <key>` on every call. Missing or wrong keys get `401`/`403` and nothing runs. Keys live only in `.env` (`TRIGGER_API_KEYS`) and in the sheet's Apps Script **Script Properties**, never in cells, URLs or logs. Setup for Apps Script (and for n8n, if it is ever used) is in [docs/trigger-endpoint.md](docs/trigger-endpoint.md).
@@ -668,10 +678,11 @@ Every generated blog of a registry client is one record in Supabase `blogs` (the
 | O-P | Focus keyword, secondary keywords (the row's other keywords, then related keywords) |
 | Q | Word count |
 | R | Featured image link (Media Library URL) |
-| S | Internal links used (one URL per line) |
-| T | WordPress draft link |
-| U-V | Created (when the article was generated) and last updated, UTC |
-| W | **Content (HTML)**: the full article, sanitised as for WordPress, with graphics as `<img>` links. Copy the cell into the CMS's HTML / code view |
+| S | Internal links used: links to the client's own site (one URL per line) |
+| T | Suggested back-links: older posts on the client's site that should link to this blog, with anchor phrases (added by hand) |
+| U | WordPress draft link |
+| V-W | Created (when the article was generated) and last updated, UTC |
+| X | **Content (HTML)**: the full article, sanitised as for WordPress, with graphics as `<img>` links. Copy the cell into the CMS's HTML / code view |
 
 - **One row per blog, never duplicated.** Rows are matched by Blog ID, not row number. A re-run or retry updates the blog's record, and the next sync rewrites its row in place.
 - **Filter per client.** The tab has a filter on every column, plus a saved filter view per client (**Data → Filter views → Client: <name>**).
@@ -715,6 +726,34 @@ Created / Generating / Draft → Failed      Failed / Rejected / In Review → G
 - **Existing rows.** The migration maps old values (QUEUED → Created, COMPLETED → In Review, FAILED / RETRY_REQUIRED → Failed). Then `python src/runner.py --migrate-statuses --dry-run` shows, and without `--dry-run` applies, each row's Approval Status: `PENDING_APPROVAL` → In Review, `NEEDS_REVIEW` → In Review (flagged), `EXPIRED` → In Review (flagged expired), `PUBLISHED` → Published with column F as the live URL, `REJECTED` → Rejected. Columns D and S are kept as they are.
 
 Table changes: [`admin_panel/supabase/migrations/20261215000000_blog_status_flow.sql`](admin_panel/supabase/migrations/20261215000000_blog_status_flow.sql) and [`20261215010000_blog_status_flag_history.sql`](admin_panel/supabase/migrations/20261215010000_blog_status_flag_history.sql) (flag, error, scheduled-time and live-URL changes in the history).
+
+## 🔗 Internal links on any platform
+
+A registry client's articles link to **the client's own website**, whatever it runs on (WordPress, Webflow, Shopify or custom), never to another client's site or to the WordPress test site the drafts are stored on (TK-1526).
+
+- **Link pool.** Each client has a pool of the pages and posts on its website, in Supabase `client_link_pools`: URL, title, page or post, a short summary and keywords. It is built with the site crawler: the WordPress REST API when the site has one, else its `sitemap.xml` (and sitemap index files), else a crawl of its key pages and blog listing. robots.txt and the private-address guard apply. The home page, drafts, previews and other sites are left out.
+- **Refresh.** Before a client's article, its pool is rebuilt when older than `LINK_POOL_HOURS` (24 h). `python src/runner.py --refresh-link-pools` rebuilds them on demand. If the site cannot be read, the last pool is kept and the error shows on the client's page in the admin panel. Blogs marked **Published** with a live URL on the client's site join the pool immediately.
+- **Relevance.** The planner's rule (TK-1503), made site-aware: a post or page is offered when it shares 2+ meaningful words with the article's title, focus and secondary keywords and content pillar, or a word of the focus keyword. Words found in 8%+ of the client's own titles (on a Faridabad law firm's site: "lawyer", "faridabad", "legal", "court"…) don't count, since every page shares them. Up to two service / business pages sharing a specific title word (or two specific keywords) are offered too. Never the article itself, nor tag, category, author or feed archive pages. Each candidate is fetched first: only a 200 answer on the client's site is offered.
+- **"This site" is the client's site.** While a client's article is written, the writer gets only those candidates, links to other pages of the client's site that are not in the pool are removed, links to the WordPress test site are removed, and the quality gate counts links to the client's site as internal. In the `Blog_Library` HTML these links stay followed (no `nofollow`).
+- **Recorded in the library.** The `Internal Links` column lists the links to the client's site. `Suggested Back-links` lists older posts on the client's site that should link to the new blog, with anchor phrases to look for: the pipeline cannot edit a client's site, so the team adds them by hand. Automatic back-links on the WordPress site (`src/interlinker.py`) still run when a draft is approved there.
+- **Rows without a client** (a site that is not in the admin panel) work as before: links come from the WordPress site.
+
+Table changes: [`admin_panel/supabase/migrations/20261216000000_client_link_pools.sql`](admin_panel/supabase/migrations/20261216000000_client_link_pools.sql).
+
+## 🌐 WordPress publishing for WordPress clients
+
+A client whose platform is **WordPress** can have its approved blogs sent straight to **its own site** (TK-1527). Every other client (Webflow, Shopify, custom) stays copy-paste from the sheet, as before.
+
+- **Optional, per client.** It only happens for a client with platform WordPress *and* a saved login. Without one, nothing changes.
+- **The login.** In the admin panel, a client's **WordPress publishing** card takes the site URL (HTTPS only; `http://`, IP addresses and `localhost` are refused), a WordPress user and an [application password](https://make.wordpress.org/core/2020/11/05/application-passwords-integration-guide/) (Users → Profile → Application Passwords). The password is encrypted in Supabase Vault. It is never written to the sheet, logs, decision logs or Discord, and never returned to the panel: the card shows only the site, the user, when it was set and by whom, and the last test. **Change login** rotates it (leave the password blank to keep the saved one), **Remove login** deletes it from Vault and cancels anything waiting to be sent.
+- **Test connection.** The card's button (or `python src/runner.py --test-wordpress --client CL-0001`) signs in and checks the user can create posts, publish them and upload media. The result shows on the card.
+- **On approval.** Approving in Discord (or moving the blog to Approved in the panel) queues it. The post is created on the client's site as a **draft**, or as a **scheduled** post (`future`) when the blog has a publish date at least 5 minutes ahead. The pipeline never publishes: going live is WordPress's own scheduler or a person pressing Publish. Images are uploaded to the client's media library; the featured image keeps its alt text. Each post carries the request ID, so a retry or a second approval updates the same post instead of creating a duplicate. Sheet1's Approval Status becomes `SENT_TO_SITE` or `SCHEDULED`. Blogs still in review, rejected or sent back are never sent.
+- **Sync back.** Every `WP_SYNC_MINUTES` (15) the Discord bot sends what is due and reads each sent post's status: **published** → the blog becomes Published with the live URL; **scheduled** → Scheduled; **draft** → Approved; **trashed or deleted** → back to In Review ("approve it again to send it again"). The other way round, a date set in the panel schedules the post, and taking a blog back from Scheduled turns the post back into a draft. `python src/runner.py --sync-wordpress` does one round on demand.
+- **Failures.** A failed send is retried after 15, 30, 45… minutes, up to 5 times; the reason (with the login removed) shows under the blog on the client's page. Approving again starts over.
+
+Table changes: [`admin_panel/supabase/migrations/20261217000000_client_wordpress.sql`](admin_panel/supabase/migrations/20261217000000_client_wordpress.sql). The panel's test button uses the [`wp-connection-test`](admin_panel/supabase/functions/wp-connection-test/) Edge Function.
+
+---
 
 ## 🛡️ Reliability & Safety
  

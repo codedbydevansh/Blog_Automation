@@ -33,6 +33,7 @@ import logging.handlers
 
 import blog_library
 import blog_status
+import link_pool
 import branding
 import client_registry
 from client_registry import ClientRegistry, RegistryError
@@ -202,18 +203,36 @@ def _generate(req) -> Generated:
     # outline stage chooses a focus keyword (keywords_text would substitute the title).
     keywords = ", ".join(req.keywords)
     topic = req.title or keywords
-    # Published posts on the site the article may link to (SEO standard: 2-5 internal links).
-    candidates = related_posts(f"{topic} {keywords}".strip(), focus=req.keywords[0] if req.keywords else "")
     brief = ""
+    plan = None
     if req.plan_id:
         # Row queued by the topic planner: its brief and planned links (key
         # service pages + related posts) steer the outline and draft.
-        from topic_planner import brief_text, load_plan, merge_links, plan_link_candidates
+        from topic_planner import load_plan
 
         plan = load_plan(req.plan_id)
         if plan is None:
             logger.warning("Row %d: topic plan %s not found; generating from the row alone", req.row, req.plan_id)
-        else:
+    focus = req.keywords[0] if req.keywords else (plan.focus_keyword if plan is not None else "")
+    # A registry client's article links to the client's own website (TK-1526), from its link pool.
+    candidates = link_pool.candidates_for_article(
+        title=topic, focus=focus,
+        secondary=list(plan.secondary_keywords) if plan is not None else list(req.keywords[1:]),
+        pillar=plan.pillar if plan is not None else "")
+    if candidates is not None:
+        if plan is not None:
+            from dataclasses import replace
+
+            from topic_planner import brief_text
+
+            # The client's own pages are internal links now, not business pages to cite.
+            brief = brief_text(replace(plan, business_links=[]))
+    else:
+        # Not a registry client: published posts on the WordPress site (SEO standard: 2-5 internal links).
+        candidates = related_posts(f"{topic} {keywords}".strip(), focus=focus)
+        if plan is not None:
+            from topic_planner import brief_text, merge_links, plan_link_candidates
+
             brief = brief_text(plan)
             candidates = merge_links(plan_link_candidates(plan, site_host(os.environ.get("WP_SITE_URL", ""))), candidates)
     pkg = generate_content_package(
@@ -401,7 +420,8 @@ def run_batch(
                         logger.warning("Could not write the skip note to row %d: %s", row_idx, exc)
                     continue
                 try:
-                    with branding.for_site(brand_site_for(req, sites, plan), logo=_client_logo(registry, client)):
+                    with (branding.for_site(brand_site_for(req, sites, plan), logo=_client_logo(registry, client)),
+                          link_pool.for_client(registry, client)):
                         record = processor.process(req, trigger, index, note=_library_note(registry, client, req, plan))
                         records.append(record)
                     _record_blog(registry, plan, client, req, record, store, sheet)
@@ -890,6 +910,16 @@ def _record_blog(registry: ClientRegistry | None, plan, client, req, record, sto
     )
     if not plan_id and "content_html" not in blog:
         return   # a typed-in row with no article yet (e.g. it failed validation): nothing to file
+    if client is not None and "content_html" in blog and link_pool.enabled():
+        # Older posts on the client's site that should link to this blog: for the team (TK-1526).
+        state_pkg = ((state or {}).get("content") or {}).get("package") or {}
+        try:
+            blog["backlink_suggestions"] = link_pool.backlink_suggestions(
+                link_pool.all_targets(registry, client), title=str(blog.get("title") or ""),
+                focus=str(blog.get("focus_keyword") or ""), long_tail=str((state_pkg.get("plan") or {}).get("long_tail_keyword") or ""),
+                lsi=list(state_pkg.get("lsi_keywords") or []), pillar=str(getattr(plan, "pillar", "") or ""))
+        except Exception as exc:  # noqa: BLE001 - suggestions are a convenience
+            logger.warning("Could not suggest back-links for %s: %s", request_id, exc)
     blog_id = client_registry.blog_id_for(client_id, plan_id or request_id)
     try:
         registry.upsert_blogs([blog])
@@ -975,6 +1005,71 @@ def _cli_sync_library(full: bool) -> int:
         return 1
     print(f"{blog_library.tab_name()}: {result}")
     return 0
+
+
+def _cli_refresh_link_pools(client_ids: list[str]) -> int:
+    """TK-1526: rebuild the internal-link pool of each active client (or the --client ones)."""
+    _load_env_override(_ENV_PATH)
+    if not client_registry.configured():
+        print("error: link pools need the client registry (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)")
+        return 1
+    registry = ClientRegistry()
+    clients = [c for c in registry.list_clients() if (c.client_id in client_ids if client_ids else c.active)]
+    missing = sorted(set(client_ids) - {c.client_id for c in clients})
+    for cid in missing:
+        print(f"! {cid}: not in the client registry")
+    failed = bool(missing)
+    for c in clients:
+        try:
+            pool = link_pool.refresh(registry, c)
+        except Exception as exc:  # noqa: BLE001 - reported per client
+            print(f"! {c.client_id} {c.host}: no link pool ({exc})")
+            failed = True
+            continue
+        pages = sum(1 for t in pool.targets if t.get("kind") == "page")
+        state = f"kept the pool of {pool.refreshed_at} ({pool.last_error})" if pool.last_error else "refreshed"
+        print(f"{c.client_id} {c.host}: {state}: {pages} page(s), {len(pool.targets) - pages} post(s) via "
+              f"{', '.join(pool.sources) or '-'}")
+        for note in pool.notes:
+            print(f"    note: {note}")
+        failed = failed or bool(pool.last_error)
+    return 1 if failed else 0
+
+
+def _cli_sync_wordpress() -> int:
+    """TK-1527: send approved blogs of WordPress clients to their sites, retry failed sends,
+    and sync each post's status back (the Discord bot also does this on a timer)."""
+    _load_env_override(_ENV_PATH)
+    import client_wordpress
+
+    if not client_wordpress.enabled():
+        print("WordPress publishing is off (WP_CLIENT_PUBLISHING) or the client registry is not configured")
+        return 1
+    lines = client_wordpress.run()
+    for line in lines:
+        print(line)
+    print(f"{len(lines)} change(s)" if lines else "Nothing to send or sync.")
+    return 1 if any("failed" in line for line in lines) else 0
+
+
+def _cli_test_wordpress(client_ids: list[str]) -> int:
+    """TK-1527: check each client's saved WordPress login (URL, password, permissions)."""
+    _load_env_override(_ENV_PATH)
+    import client_wordpress
+
+    if not client_registry.configured():
+        print("error: needs the client registry (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)")
+        return 1
+    if not client_ids:
+        print("error: name the client(s) with --client CL-0001")
+        return 1
+    registry = ClientRegistry()
+    failed = False
+    for cid in client_ids:
+        ok, message = client_wordpress.test_connection(cid, registry)
+        print(f"{'OK  ' if ok else 'FAIL'} {cid}: {message}")
+        failed = failed or not ok
+    return 1 if failed else 0
 
 
 def _cli_migrate_statuses(dry_run: bool) -> int:
@@ -1342,6 +1437,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sync-library", action="store_true",
                         help="Mirror changed blogs from Supabase into the Blog_Library tab, then exit (add --full for every blog)")
     parser.add_argument("--full", action="store_true", help="With --sync-library: rewrite every blog's row")
+    parser.add_argument("--sync-wordpress", action="store_true",
+                        help="Send approved blogs of WordPress clients to their own sites and sync their status back (TK-1527).")
+    parser.add_argument("--test-wordpress", action="store_true",
+                        help="Check the saved WordPress login of the --client client(s) (TK-1527).")
+    parser.add_argument("--refresh-link-pools", action="store_true",
+                        help="TK-1526: rebuild the internal-link pool of every active client (or each --client), "
+                             "from its own website's sitemap or a crawl, then exit")
     parser.add_argument("--migrate-statuses", action="store_true",
                         help="TK-1525: fill Sheet1's Blog Status column and move library blogs to the status "
                              "their rows imply (with --dry-run: print only), then exit")
@@ -1411,6 +1513,12 @@ if __name__ == "__main__":
         raise SystemExit(_cli_interlink(args.dry_run))
     if args.sync_library:
         raise SystemExit(_cli_sync_library(args.full))
+    if args.refresh_link_pools:
+        raise SystemExit(_cli_refresh_link_pools(list(_cli_clients)))
+    if args.sync_wordpress:
+        raise SystemExit(_cli_sync_wordpress())
+    if args.test_wordpress:
+        raise SystemExit(_cli_test_wordpress(list(_cli_clients)))
     if args.migrate_statuses:
         raise SystemExit(_cli_migrate_statuses(args.dry_run))
     if args.list_failed:

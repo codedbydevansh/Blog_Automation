@@ -788,7 +788,7 @@ def check_seo_meta(pkg: ContentPackage, request: ContentRequest) -> AutoResult:
 
 def check_contextual_links(view: ArticleView, pkg: ContentPackage, request: ContentRequest) -> AutoResult:
     """Internal / external link counts, anchor quality and spread (src/seo.py)."""
-    internal, external = seo.split_links(view.html, seo.site_host())
+    internal, external = seo.split_links(view.html, seo.link_host())
     links = internal + external
     score = 100.0
     issues: list[str] = []
@@ -898,7 +898,7 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
     density = hits * max(1, len(words_of(kw))) / max(1, view.word_count)
     add(density <= seo.DENSITY_MAX, "Keyword density",
         f"{density * 100:.2f}% ({hits}x in {view.word_count} words; aim {seo.DENSITY_MIN * 100:.1f}-{seo.DENSITY_MAX * 100:.1f}%)")
-    internal, external = seo.split_links(view.html, seo.site_host())
+    internal, external = seo.split_links(view.html, seo.link_host())
     need = seo.required_links(len(request.internal_links))
     add(len(internal) + len(external) >= need, "Contextual links",
         f"{len(internal)} internal + {len(external)} external (need {need}"

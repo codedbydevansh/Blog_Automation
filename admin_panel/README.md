@@ -27,7 +27,7 @@ The pipeline side is [`src/client_registry.py`](../src/client_registry.py).
 - **Access is enforced in the database** by Postgres Row Level Security, not by hiding buttons. A direct REST call with the anon key gets exactly what the panel would: nothing without a team login. `tests/database.test.mjs` checks this for every role.
 - The browser only ever holds the **anon (publishable) key**. The **service-role key** bypasses RLS, so it lives only in the pipeline's `.env`.
 - **Logos are in a private bucket.** The panel shows them through 10-minute signed URLs, and uploads are limited to PNG, JPEG or WebP under 5 MB.
-- **No CMS credentials are stored here.** The Notes field says so, and credential handling belongs to the auto-publishing ticket.
+- **WordPress logins (TK-1527)** are the only CMS credentials kept, and only for clients on WordPress. The application password is stored in Supabase Vault; the team can set, rotate and remove it but never read it back (the panel sees only site, user, when it was set and the last test). Only the pipeline's service role can read it. The Notes field must still never hold credentials.
 - **Website URLs** are normalised (https://, lower-case host, no trailing slash) and validated in the browser *and* in the database. IP addresses, `localhost` and `user:password@` addresses are refused. The crawler still applies its own SSRF checks (TK-1508) on every fetch.
 
 ## IDs
@@ -42,7 +42,7 @@ Plans now link to Sheet1 by ID: the **Blog ID** column (V) and the **Topic Plan 
 ### 1. Create the database
 
 1. Create a project at [supabase.com](https://supabase.com) (or use an existing one).
-2. **SQL Editor → New query**, paste each file in [`supabase/migrations/`](supabase/migrations/) in name order (client registry, function grants, publishing schedules, topic planner state, blog library, registry hardening, blog status flow and its flag-history follow-up, admin-only logo updates), then **Run**. With the Supabase CLI, `supabase db push` does the same.
+2. **SQL Editor → New query**, paste each file in [`supabase/migrations/`](supabase/migrations/) in name order (client registry, function grants, publishing schedules, topic planner state, blog library, registry hardening, blog status flow and its flag-history follow-up, client link pools, client WordPress logins, admin-only logo updates), then **Run**. With the Supabase CLI, `supabase db push` does the same.
 
 ### 2. Lock down sign-in
 
@@ -83,7 +83,17 @@ cd admin_panel && python -m http.server 8788 --bind 127.0.0.1
 
 `index.html` sets a strict Content-Security-Policy. supabase-js is pinned to one version with a Subresource Integrity hash, so a changed CDN file is refused. If your host lets you set headers, also send `X-Frame-Options: DENY` (a meta tag can't do that). If you point the panel at a local Supabase stack on another port, add that port to `connect-src`.
 
-### 6. Connect the pipeline
+### 6. Deploy the connection-test function (WordPress clients only)
+
+The **Test connection** button on a client's WordPress card calls the `wp-connection-test` Edge Function, which checks the caller is on the team, reads the saved login with the service role and signs in to the client's site. Deploy it once:
+
+```bash
+supabase functions deploy wp-connection-test --project-ref YOUR-PROJECT
+```
+
+It uses the `SUPABASE_URL`, `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` that Supabase provides to every function; nothing else to set. Without it, use `python src/runner.py --test-wordpress --client CL-0001` instead.
+
+### 7. Connect the pipeline
 
 Add these to the pipeline's `.env`, using the values from **Project Settings → API**:
 
@@ -100,6 +110,7 @@ With both set:
 - **Generation:** rows of a paused client stay untouched in the sheet and run once it is reactivated. If the registry can't be reached, nothing is planned, planned rows wait, and a Discord alert is sent. A planned row whose topic plan can't be loaded (Supabase or the `Topic_Plans` tab did not answer) also waits, so a paused or scheduled client's row is never generated just because its plan was out of reach. The pipeline never falls back to the `Sites` tab, which could research a paused client.
 - **Planned articles** get a `blogs` record (status Created). Each generation moves it through the status flow (Generating, then In Review or Failed) and records the request ID.
 - **Blog status (TK-1525).** A client's page shows each blog's status, its review flag or error, and who changed it last. **Change status** offers the moves allowed from there: approve, reject, schedule (date and time), mark published with the live URL (for blogs posted by hand on Webflow, Shopify or a custom site), or step back. **History** lists every change. The database (`move_blog_status`) checks each move and records who made it; members and admins can make the same moves.
+- **WordPress clients (TK-1527).** With a login saved on a WordPress client's page, approved blogs are sent to that site as drafts or scheduled posts, and their status (scheduled, published, deleted) comes back into the status flow. Each blog shows where its post is. See the main README's *WordPress publishing for WordPress clients*.
 - **Planning results** are written to the client (`Last planning run` on its page).
 
 Move your existing sites across once:
@@ -132,6 +143,7 @@ npm test
 |---|---|
 | `test:urls` | The panel's URL rules match the database: normalisation; refusing IPs, `localhost`, credentials and non-https logos |
 | `test:db` | Runs the migration on PGlite (real Postgres in-process) with Supabase's auth/storage schemas and default grants stubbed. Checks what anon, a signed-in outsider, a member, an admin and the service role can and cannot do (80 checks: reads, writes, team changes, last-admin protection, logo bucket, ID formats, duplicate sites, publishing schedules and slot uniqueness) |
+| `test:wp` | The connection test's sign-in check: HTTPS only, redirects refused, 401/403/404 and missing capabilities reported in plain words, and the password never in a message |
 | `test:ui` | Drives the panel in jsdom against a fake Supabase client for admin, member and non-member: sign-in, list filters, pause and reactivate, add and edit with validation, publishing schedules, detail page, team page, and that client text is never rendered as HTML |
 
 The pipeline side is covered by `python -m pytest tests/test_client_registry.py tests/test_scheduler.py` (Supabase is faked; nothing is sent over the network).

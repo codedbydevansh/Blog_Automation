@@ -29,6 +29,16 @@ create unique index bucketid_objname on storage.objects (bucket_id, name);   -- 
 alter table storage.objects enable row level security;
 grant usage on schema storage to anon, authenticated, service_role;
 grant all on storage.objects to anon, authenticated, service_role;
+-- Supabase Vault stand-in (TK-1527): same functions, the secret kept in plain text here.
+-- As on Supabase, only the owner (postgres) reaches the vault schema.
+create schema vault;
+create table vault.secrets (id uuid primary key default gen_random_uuid(), name text unique, description text default '', secret text not null);
+create view vault.decrypted_secrets as select id, name, description, secret, secret as decrypted_secret from vault.secrets;
+create function vault.create_secret(new_secret text, new_name text default null, new_description text default '', new_key_id uuid default null)
+  returns uuid language sql as $$ insert into vault.secrets (secret, name, description) values (new_secret, new_name, new_description) returning id $$;
+create function vault.update_secret(secret_id uuid, new_secret text default null, new_name text default null, new_description text default null, new_key_id uuid default null)
+  returns void language sql as $$ update vault.secrets set secret = coalesce(new_secret, secret), name = coalesce(new_name, name) where id = secret_id $$;
+revoke all on schema vault from public;
 grant usage on schema public to anon, authenticated, service_role;
 -- Supabase's defaults: new public objects are granted to anon and authenticated.
 alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
@@ -376,6 +386,113 @@ console.log('blog status flow (TK-1525)');
   flow.n === 17 && flow.t === 7 ? ok('the team reads the transition table') : bad('transitions', JSON.stringify(flow));
   await expectError('the team cannot change the transition table', 'authenticated', MEMBER,
     `insert into public.blog_status_transitions values ('rejected', 'published', true)`, /permission denied/);
+}
+
+console.log('client link pools (TK-1526)');
+await expectAffected('pipeline saves a link pool', 'service_role', '',
+  `insert into public.client_link_pools (client_id, website_host, targets, sources, refreshed_at)
+   values ('CL-0001', 'bakshiandassociates.com', '[{"url": "https://bakshiandassociates.com/services/", "title": "Services", "kind": "page"}]', '{sitemap}', now())`, 1);
+await expectRows('member reads link pools', 'authenticated', MEMBER, `select * from public.client_link_pools`, 1);
+await expectError('anon cannot read link pools', 'anon', '', `select * from public.client_link_pools`, /permission denied/);
+await expectRows('a signed-in non-member reads no link pools', 'authenticated', '00000000-0000-0000-0000-0000000000ff', `select * from public.client_link_pools`, 0);
+await expectError('member cannot write link pools', 'authenticated', MEMBER, `update public.client_link_pools set targets = '[]'`, /permission denied/);
+await expectError('targets must be a list', 'service_role', '', `update public.client_link_pools set targets = '{}'`, /check constraint/);
+await expectAffected('back-link suggestions are stored on the blog', 'service_role', '',
+  `update public.blogs set backlink_suggestions = '[{"source_url": "https://bakshiandassociates.com/blog/a/", "anchors": ["gst audit"]}]' where blog_id = 'CL-0001-tp_0123456789'`, 1);
+await expectError('back-link suggestions must be a list', 'service_role', '',
+  `update public.blogs set backlink_suggestions = '"x"' where blog_id = 'CL-0001-tp_0123456789'`, /check constraint/);
+
+console.log('WordPress publishing (TK-1527)');
+{
+  const PW = 'abcdEFGH1234ijklMNOP5678';
+  const NOBODY = '00000000-0000-0000-0000-0000000000ff';
+  const login = (who, url, user = 'agent', pw = PW) =>
+    as('authenticated', who, `select public.set_client_wordpress('CL-0001', $1, $2, $3) as r`, [url, user, pw]);
+  await expectError('anon cannot set a WordPress login', 'anon', '',
+    `select public.set_client_wordpress('CL-0001', 'https://bakshiandassociates.com', 'agent', '${PW}')`, /permission denied/);
+  await expectError('a signed-in non-member cannot set a login', 'authenticated', NOBODY,
+    `select public.set_client_wordpress('CL-0001', 'https://bakshiandassociates.com', 'agent', '${PW}')`, /only team members/);
+  try { await login(MEMBER, 'http://bakshiandassociates.com'); bad('http:// is refused', 'saved'); }
+  catch (e) { /https:\/\//.test(e.message) ? ok('an http:// WordPress URL is refused') : bad('http refused', e.message); }
+  try { await login(MEMBER, 'https://127.0.0.1'); bad('IP is refused', 'saved'); }
+  catch (e) { /check constraint/.test(e.message) ? ok('an IP-address WordPress URL is refused') : bad('ip refused', e.message); }
+  try { await login(MEMBER, 'https://bakshiandassociates.com', 'agent', 'hunter2'); bad('weak password refused', 'saved'); }
+  catch (e) { /application password/.test(e.message) ? ok('a value that is not an application password is refused') : bad('pw format', e.message); }
+  const SHOP = (await db.query(`insert into public.clients (name, website_url, platform) values ('Shop', 'https://shop-client.example', 'shopify') returning client_id`)).rows[0].client_id;
+  try { await as('authenticated', MEMBER, `select public.set_client_wordpress('${SHOP}', 'https://shop-client.example', 'a', '${PW}')`); bad('non-WP client refused', 'saved'); }
+  catch (e) { /platform is WordPress/.test(e.message) ? ok('a client on another platform cannot get a WordPress login') : bad('platform', e.message); }
+
+  const r = (await login(MEMBER, ' HTTPS://BakshiAndAssociates.com/ ', ' agent ', 'abcd EFGH 1234 ijkl MNOP 5678')).rows[0].r;
+  r.site_url === 'https://bakshiandassociates.com' && r.username === 'agent' && !JSON.stringify(r).includes(PW)
+    ? ok('a member saves a login (URL normalised, spaces in the password dropped, no secret returned)') : bad('save login', JSON.stringify(r));
+  const row = (await as('authenticated', MEMBER, `select site_url, username, set_by, test_ok from public.client_wordpress`)).rows[0];
+  row && row.set_by === 'panel:member@team.test' ? ok('the team sees the login and who set it') : bad('team read', JSON.stringify(row));
+  await expectError('the team cannot read the Vault id', 'authenticated', MEMBER, `select secret_id from public.client_wordpress`, /permission denied/);
+  await expectError('the team cannot read Vault', 'authenticated', MEMBER, `select * from vault.decrypted_secrets`, /permission denied/);
+  await expectError('the team cannot read the password through the pipeline function', 'authenticated', MEMBER,
+    `select * from public.client_wordpress_login('CL-0001')`, /permission denied/);
+  await expectError('anon cannot read the password', 'anon', '', `select * from public.client_wordpress_login('CL-0001')`, /permission denied/);
+  await expectError('the team cannot write logins directly', 'authenticated', MEMBER,
+    `update public.client_wordpress set site_url = 'https://evil.test'`, /permission denied/);
+  await expectError('the team cannot record a test result', 'authenticated', MEMBER,
+    `select public.record_client_wordpress_test('CL-0001', true, 'ok')`, /permission denied/);
+  const pl = (await as('service_role', '', `select * from public.client_wordpress_login('CL-0001')`)).rows[0];
+  pl && pl.app_password === PW && pl.site_url === 'https://bakshiandassociates.com' ? ok('the pipeline reads the login with its password') : bad('pipeline login', JSON.stringify(pl));
+  const stored = (await db.query(`select count(*)::int as n, bool_and(secret = '${PW}') as same from vault.secrets`)).rows[0];
+  stored.n === 1 && stored.same ? ok('the password is kept in Vault, once') : bad('vault', JSON.stringify(stored));
+
+  await as('service_role', '', `select public.record_client_wordpress_test('CL-0001', true, 'Connected as agent (author)')`);
+  await login(MEMBER, 'https://bakshiandassociates.com', 'agent', '');
+  const kept = (await as('authenticated', MEMBER, `select test_ok from public.client_wordpress`)).rows[0];
+  const same = (await as('service_role', '', `select app_password from public.client_wordpress_login('CL-0001')`)).rows[0];
+  kept.test_ok === true && same.app_password === PW ? ok('saving without a password keeps it (and an unchanged login keeps its test result)') : bad('keep password', JSON.stringify([kept, same]));
+  const NEWPW = 'zyxwVUTS9876rqpoNMLK5432';
+  await login(MEMBER, 'https://bakshiandassociates.com', 'agent', NEWPW);
+  const rot = (await as('service_role', '', `select app_password from public.client_wordpress_login('CL-0001')`)).rows[0];
+  const after = (await as('authenticated', MEMBER, `select test_ok, set_by from public.client_wordpress`)).rows[0];
+  rot.app_password === NEWPW && after.test_ok === null && after.set_by === 'panel:member@team.test'
+    && (await db.query(`select count(*)::int as n from vault.secrets`)).rows[0].n === 1
+    ? ok('rotating the password replaces it in Vault and clears the old test result') : bad('rotate', JSON.stringify([rot, after]));
+
+  // A blog reaching Approved is queued for the client's site; one sent back is not sent.
+  const B = 'CL-0001-tp_ab00000001';
+  await as('service_role', '', `insert into public.blogs (blog_id, client_id, plan_id, title) values ('${B}', 'CL-0001', 'tp_ab00000001', 'WP')`);
+  await as('service_role', '', `select public.move_blog_status('${B}', 'in_review')`);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
+  const q = (await as('authenticated', MEMBER, `select state, client_id from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0];
+  q && q.state === 'pending' ? ok('approving a WordPress client\'s blog queues it for the client\'s site') : bad('queue', JSON.stringify(q));
+  await expectError('the team cannot write deliveries', 'authenticated', MEMBER,
+    `update public.wordpress_deliveries set state = 'sent'`, /permission denied/);
+  await expectError('anon cannot read deliveries', 'anon', '', `select * from public.wordpress_deliveries`, /permission denied/);
+  await expectRows('a signed-in non-member reads no deliveries', 'authenticated', NOBODY, `select * from public.wordpress_deliveries`, 0);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'in_review')`);
+  const c1 = (await as('service_role', '', `select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0];
+  c1.state === 'cancelled' ? ok('sending it back to review before it was sent cancels it') : bad('cancel', c1.state);
+  await as('service_role', '', `update public.wordpress_deliveries set state = 'failed', attempts = 3, last_error = 'x' where blog_id = '${B}'`);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
+  const re = (await as('service_role', '', `select state, attempts, last_error from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0];
+  re.state === 'pending' && re.attempts === 0 && re.last_error === '' ? ok('approving it again queues it again, with a clean slate') : bad('requeue', JSON.stringify(re));
+  await expectError('a delivery state must be known', 'service_role', '',
+    `update public.wordpress_deliveries set state = 'published' where blog_id = '${B}'`, /check constraint/);
+
+  // Another client's blogs (not on WordPress) are never queued.
+  const SB = `${SHOP}-tp_ab00000002`;
+  await as('service_role', '', `insert into public.blogs (blog_id, client_id, plan_id, title) values ('${SB}', '${SHOP}', 'tp_ab00000002', 'X')`);
+  await as('service_role', '', `select public.move_blog_status('${SB}', 'in_review')`);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${SB}', 'approved')`);
+  await expectRows('a client on another platform is never queued', 'service_role', '',
+    `select * from public.wordpress_deliveries where blog_id = '${SB}'`, 0);
+
+  await expectError('a non-member cannot remove a login', 'authenticated', NOBODY, `select public.remove_client_wordpress('CL-0001')`, /only team members/);
+  await as('authenticated', MEMBER, `select public.remove_client_wordpress('CL-0001')`);
+  const gone = (await db.query(`select (select count(*)::int from vault.secrets) as secrets, (select count(*)::int from public.client_wordpress) as logins,
+    (select state from public.wordpress_deliveries where blog_id = '${B}') as state`)).rows[0];
+  gone.secrets === 0 && gone.logins === 0 && gone.state === 'cancelled'
+    ? ok('removing a login deletes its Vault secret and cancels unsent blogs') : bad('remove', JSON.stringify(gone));
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'in_review')`);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
+  const none = (await as('service_role', '', `select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0];
+  none.state === 'cancelled' ? ok('without a login, an approved blog is not queued') : bad('no login', none.state);
 }
 
 console.log(failures ? `\n${failures} FAILED` : '\nall checks passed');

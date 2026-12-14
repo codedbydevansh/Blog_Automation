@@ -106,6 +106,8 @@ function friendly(error) {
   if (code === '23503') return 'This client has blogs on record, so it cannot be deleted. Pause it instead.';
   if (code === '23514') {
     if (/blog status|live URL|scheduled blog|date and time/.test(msg)) return msg.charAt(0).toUpperCase() + msg.slice(1) + '.';
+    if (/^WordPress login: /.test(msg)) { const m = msg.replace(/^WordPress login: /, ''); return m.charAt(0).toUpperCase() + m.slice(1) + '.'; }
+    if (/client_wordpress/.test(msg)) return 'That WordPress site URL is not allowed: use the public https:// address of the site (no IP address or localhost).';
     if (/website_url/.test(msg)) return 'That website URL is not allowed: use the public https:// address of the site (no IP address or localhost).';
     return 'One of the values is not allowed (too long, or in the wrong format).';
   }
@@ -673,7 +675,7 @@ async function renderClientForm(clientId) {
 // ---------------------------------------------------------------------------
 async function renderClientDetail(clientId) {
   render(shell('clients', h('p', { class: 'muted' }, 'Loading…')));
-  const [{ data: c, error }, blogs, schedRes, slots, flow] = await Promise.all([
+  const [{ data: c, error }, blogs, schedRes, slots, flow, poolRes, wpRes, deliveryRes] = await Promise.all([
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,created_at,status_changed_at,'
       + 'status_changed_by,scheduled_for,published_at,review_flag,last_error')
@@ -682,7 +684,18 @@ async function renderClientDetail(clientId) {
     sb.from('schedule_slots').select('slot_at,status,blog_id,note').eq('client_id', clientId)
       .order('slot_at', { ascending: false }).limit(20),
     sb.from('blog_status_transitions').select('from_status,to_status,by_team'),
+    sb.from('client_link_pools').select('website_host,targets,sources,notes,refreshed_at,attempted_at,last_error')
+      .eq('client_id', clientId).maybeSingle(),
+    sb.from('client_wordpress').select('site_url,username,set_at,set_by,tested_at,test_ok,test_message')
+      .eq('client_id', clientId).maybeSingle(),
+    sb.from('wordpress_deliveries').select('blog_id,state,wp_status,wp_link,wp_date,last_error,attempts')
+      .eq('client_id', clientId),
   ]);
+  const wpLogin = wpRes.data;
+  const deliveries = Object.fromEntries((deliveryRes.data || []).map((d) => [d.blog_id, d]));
+  const pool = poolRes.data;
+  const poolTargets = (pool && pool.targets) || [];
+  const poolPages = poolTargets.filter((t) => t.kind === 'page').length;
   const sch = schedRes.data;
   if (error || !c) return render(shell('clients', h('div', { class: 'notice error' }, error ? friendly(error) : `${clientId} was not found.`)));
 
@@ -733,11 +746,12 @@ async function renderClientDetail(clientId) {
       : REVIEW_FLAG[b.review_flag] ? h('div', { class: 'bs-flag' }, REVIEW_FLAG[b.review_flag]) : null;
     const when = b.status === 'scheduled' && b.scheduled_for ? `Goes live ${fmtDate(b.scheduled_for)}`
       : b.status === 'published' && b.published_at ? `Published ${fmtDate(b.published_at)}` : '';
+    const sent = deliveryLine(deliveries[b.blog_id]);
     return [h('tr', {},
       h('th', { scope: 'row', class: 'mono', style: 'font-weight:500;overflow-wrap:anywhere' }, b.blog_id),
       h('td', {}, b.published_url ? h('a', { href: b.published_url, target: '_blank', rel: 'noopener noreferrer' }, b.title || '(untitled)') : (b.title || '(untitled)')),
       h('td', {}, h('span', { class: `pill bs-${b.status}` }, BLOG_STATUS[b.status] || b.status), flag,
-        when ? h('div', { class: 'muted', style: 'font-size:12px;margin-top:4px' }, when) : null),
+        when ? h('div', { class: 'muted', style: 'font-size:12px;margin-top:4px' }, when) : null, sent),
       h('td', { class: 'muted', style: 'font-size:13px' }, fmtDate(b.status_changed_at || b.created_at),
         b.status_changed_by ? h('div', { style: 'overflow-wrap:anywhere' }, b.status_changed_by) : null),
       h('td', { class: 'muted' }, b.legacy_sheet_row ?? '—'),
@@ -772,10 +786,13 @@ async function renderClientDetail(clientId) {
           h('h2', { id: 'h-site', style: 'font-size:15px' }, 'Website & platform'),
           h('div', {}, h('div', { class: 'k' }, 'Research site'), h('div', { style: 'overflow-wrap:anywhere' }, c.website_url)),
           h('div', {}, h('div', { class: 'k' }, 'Platform'), h('div', {}, PLATFORM_LABEL[c.platform] || c.platform)),
-          h('div', {}, h('div', { class: 'k' }, 'Publishing target'), h('div', {}, 'Test site (WP_SITE_URL, TK-1517) until the publishing ticket')),
-          h('div', {}, h('div', { class: 'k' }, 'CMS credentials'), h('div', { class: 'muted' }, 'Not stored here')),
+          h('div', {}, h('div', { class: 'k' }, 'Approved blogs go to'), h('div', {},
+            c.platform === 'wordpress' && wpLogin ? `The client's WordPress site (${hostOf(wpLogin.site_url)})`
+              : c.platform === 'wordpress' ? 'The test site, until a WordPress login is saved below'
+                : 'Copy-paste from the Blog Library tab')),
           h('div', {}, h('div', { class: 'k' }, 'Planning queue'), h('div', {},
             `${c.min_queue ?? 'default'} waiting · ${c.max_per_day ?? 'default'} a day at most`))),
+        wordpressCard(c, wpRes, () => renderClientDetail(clientId)),
         h('section', { class: 'card pad-s', 'aria-labelledby': 'h-sch' },
           h('h2', { id: 'h-sch', style: 'font-size:15px' }, 'Publishing schedule'),
           schedRes.error ? h('div', { class: 'notice error' }, friendly(schedRes.error)) : [
@@ -788,6 +805,17 @@ async function renderClientDetail(clientId) {
                 `${fmtDate(sl.slot_at)} · ${SLOT_LABEL[sl.status] || sl.status}`, sl.blog_id ? h('span', { class: 'muted mono' }, ` · ${sl.blog_id}`) : null,
                 sl.note ? h('div', { class: 'muted', style: 'font-size:12px' }, sl.note) : null)))) : null,
           ]),
+        h('section', { class: 'card pad-s', 'aria-labelledby': 'h-pool' },
+          h('h2', { id: 'h-pool', style: 'font-size:15px' }, 'Internal-link pool'),
+          poolRes.error ? h('div', { class: 'notice error' }, friendly(poolRes.error))
+            : pool && pool.refreshed_at ? [
+              h('div', {}, `${poolPages} page${poolPages === 1 ? '' : 's'} and ${poolTargets.length - poolPages} post`
+                + `${poolTargets.length - poolPages === 1 ? '' : 's'} on ${pool.website_host}`),
+              h('div', { class: 'muted' }, `From ${(pool.sources || []).join(', ') || 'a crawl'} · refreshed ${fmtDate(pool.refreshed_at)}`),
+              pool.last_error ? h('div', { class: 'bs-flag error' }, `Last refresh failed: ${pool.last_error}`) : null,
+            ]
+            : h('div', { class: 'muted' }, pool && pool.last_error ? `Not built: ${pool.last_error}`
+              : 'Built from the client\'s own website before its next article (or run --refresh-link-pools).')),
         h('section', { class: 'card pad-s', 'aria-labelledby': 'h-last' },
           h('h2', { id: 'h-last', style: 'font-size:15px' }, 'Last planning run'),
           c.last_planned_at ? [h('div', {}, fmtDate(c.last_planned_at)), h('div', { class: 'muted prewrap' }, c.last_result)]
@@ -811,6 +839,124 @@ async function renderClientDetail(clientId) {
           h('tbody', {}, blogRows.length ? blogRows
             : h('tr', {}, h('td', { colspan: COLS, class: 'empty' }, 'No blogs yet. They appear here after the first planning run.')))))),
   ]));
+}
+
+// ---------------------------------------------------------------------------
+// WordPress publishing (TK-1527). The application password goes to the database once,
+// through set_client_wordpress(), which keeps it in Supabase Vault. The panel can never
+// read it back: it shows only that one is set, when, and by whom.
+// ---------------------------------------------------------------------------
+const WP_STATE = { draft: 'draft', pending: 'pending review', private: 'private', future: 'scheduled', publish: 'published', trash: 'in the trash', deleted: 'deleted' };
+const hostOf = (url) => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return url; } };
+
+function deliveryLine(d) {
+  if (!d) return null;
+  const small = (cls, ...kids) => h('div', { class: cls, style: 'font-size:12px;margin-top:4px' }, ...kids);
+  if (d.state === 'pending') return small('muted', 'Waiting to be sent to the client\'s WordPress site');
+  if (d.state === 'failed') return small('bs-flag error', `Sending to WordPress failed (attempt ${d.attempts}): ${d.last_error || 'no error recorded'}`);
+  if (d.state === 'cancelled') return small('muted', `Not sent to WordPress: ${d.last_error || 'cancelled'}`);
+  const what = WP_STATE[d.wp_status] || d.wp_status || 'sent';
+  const label = `On the client's site: ${what}${d.wp_status === 'future' && d.wp_date ? ` for ${fmtDate(d.wp_date)}` : ''}`;
+  return small('muted', d.wp_link && /^https:\/\//.test(d.wp_link)
+    ? h('a', { href: d.wp_link, target: '_blank', rel: 'noopener noreferrer' }, label) : label,
+  d.last_error ? h('div', { class: 'bs-flag error' }, d.last_error) : null);
+}
+
+function wordpressForm(c, login, done) {
+  const url = h('input', { id: 'wp_url', type: 'url', required: true, value: login ? login.site_url : c.website_url, autocomplete: 'off' });
+  const user = h('input', { id: 'wp_user', type: 'text', required: true, maxlength: 200, value: login ? login.username : '', autocomplete: 'off' });
+  const pw = h('input', { id: 'wp_pw', type: 'password', autocomplete: 'new-password', spellcheck: 'false',
+    placeholder: login ? 'Leave blank to keep the saved password' : 'xxxx xxxx xxxx xxxx xxxx xxxx' });
+  const msg = h('div', { role: 'status' });
+  const save = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save login');
+  const cancel = h('button', { type: 'button', class: 'btn' }, 'Cancel');
+  cancel.addEventListener('click', done);
+  const form = h('form', { class: 'wp-form', 'aria-label': 'WordPress login' },
+    h('label', {}, 'WordPress site URL (https://)', url),
+    h('label', {}, 'WordPress user name', user),
+    h('label', {}, 'Application password', pw),
+    h('p', { class: 'muted', style: 'font-size:12px;margin:0' },
+      'In WordPress: Users → Profile → Application Passwords. Use an Author or Editor account. '
+      + 'The password is stored encrypted and cannot be read back here.'),
+    h('div', { class: 'btn-row' }, save, cancel), msg);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fail = (text) => msg.replaceChildren(h('div', { class: 'notice error' }, text));
+    const site = url.value.trim();
+    const secret = pw.value.replace(/\s/g, '');
+    if (!/^https:\/\//i.test(site)) return fail('The site URL must start with https:// (the password is never sent over plain http).');
+    if (!user.value.trim()) return fail('Enter the WordPress user name.');
+    if (!login && !secret) return fail('Enter the application password.');
+    if (secret && !/^[A-Za-z0-9]{16,128}$/.test(secret)) return fail('That is not an application password: it is 24 letters and digits, shown once when you create it in WordPress.');
+    await busy(save, async () => {
+      const { error } = await sb.rpc('set_client_wordpress', {
+        p_client_id: c.client_id, p_site_url: site, p_username: user.value.trim(), p_app_password: secret || null });
+      pw.value = '';
+      if (error) return fail(friendly(error));
+      toast('WordPress login saved. Test the connection next.');
+      done();
+    });
+  });
+  return form;
+}
+
+function wordpressCard(c, wpRes, refresh) {
+  const login = wpRes.data;
+  const body = h('div', { style: 'display:flex;flex-direction:column;gap:10px' });
+  const card = h('section', { class: 'card pad-s', 'aria-labelledby': 'h-wp' },
+    h('h2', { id: 'h-wp', style: 'font-size:15px' }, 'WordPress publishing'), body);
+  const show = (node) => body.replaceChildren(node);
+  if (wpRes.error) { show(h('div', { class: 'notice error' }, friendly(wpRes.error))); return card; }
+
+  const removeBtn = h('button', { type: 'button', class: 'btn btn-danger' }, 'Remove login');
+  removeBtn.addEventListener('click', async () => {
+    if (!window.confirm(`Remove the WordPress login of ${c.name}?\n\nApproved blogs not sent yet will not be sent. Posts already on the site stay there.`)) return;
+    await busy(removeBtn, async () => {
+      const { error } = await sb.rpc('remove_client_wordpress', { p_client_id: c.client_id });
+      if (error) return toast(friendly(error), 'error');
+      toast('WordPress login removed.');
+      refresh();
+    });
+  });
+
+  if (c.platform !== 'wordpress') {
+    show(h('div', {},
+      h('div', { class: 'muted' }, `Copy-paste from the Blog Library tab: automatic publishing is for WordPress clients only (this one is ${PLATFORM_LABEL[c.platform] || c.platform}).`),
+      login ? [h('div', { class: 'notice warn', style: 'margin-top:8px' }, `A WordPress login for ${hostOf(login.site_url)} is saved but not used.`), removeBtn] : null));
+    return card;
+  }
+  if (!login) {
+    const setup = h('button', { type: 'button', class: 'btn btn-primary' }, 'Set up WordPress publishing');
+    setup.addEventListener('click', () => show(wordpressForm(c, null, refresh)));
+    show(h('div', {}, h('p', { class: 'muted', style: 'margin:0 0 8px' },
+      'Not set up: approved blogs are published on the test site. With a login, they go to the client\'s own site as drafts (or scheduled posts), never published without approval.'), setup));
+    return card;
+  }
+  const result = login.tested_at
+    ? h('div', { class: login.test_ok ? 'notice ok' : 'notice error', style: 'margin:0' },
+      `${login.test_ok ? 'Connection works' : 'Connection failed'}: ${login.test_message} (${fmtDate(login.tested_at)})`)
+    : h('div', { class: 'muted' }, 'Not tested yet.');
+  const testBtn = h('button', { type: 'button', class: 'btn btn-primary' }, 'Test connection');
+  testBtn.addEventListener('click', () => busy(testBtn, async () => {
+    const { data, error } = await sb.functions.invoke('wp-connection-test', { body: { client_id: c.client_id } });
+    if (error || !data) {
+      toast(`Could not run the test (${(error && error.message) || 'no answer'}). Is the wp-connection-test function deployed? `
+        + `Or run: python src/runner.py --test-wordpress --client ${c.client_id}`, 'error');
+      return;
+    }
+    toast(data.message, data.ok ? 'ok' : 'error');
+    refresh();
+  }));
+  const change = h('button', { type: 'button', class: 'btn' }, 'Change login');
+  change.addEventListener('click', () => show(wordpressForm(c, login, refresh)));
+  show(h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
+    h('div', {}, h('div', { class: 'k' }, 'Site'), h('div', { style: 'overflow-wrap:anywhere' }, login.site_url)),
+    h('div', {}, h('div', { class: 'k' }, 'User'), h('div', {}, login.username)),
+    h('div', {}, h('div', { class: 'k' }, 'Application password'),
+      h('div', {}, `Set ${fmtDate(login.set_at)}${login.set_by ? ` by ${login.set_by.replace(/^panel:/, '')}` : ''}`)),
+    result,
+    h('div', { class: 'btn-row', style: 'flex-wrap:wrap' }, testBtn, change, removeBtn)));
+  return card;
 }
 
 // Change a blog's status (TK-1525). The database checks the move and records who made it.

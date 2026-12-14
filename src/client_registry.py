@@ -85,11 +85,12 @@ def blog_id_for(client_id: str, plan_id: str) -> str:
 # Never "status": a blog's status changes only through move_blog_status (TK-1525).
 _BLOG_TEXT = {"title": 300, "focus_keyword": 200, "request_id": 40, "published_url": 1000,
               "slug": 200, "seo_title": 300, "meta_description": 500, "content_html": 1_000_000,
-              "featured_image_url": 2000, "draft_url": 1000, "generated_at": 40}
+              "featured_image_url": 2000, "featured_image_alt": 500, "draft_url": 1000, "generated_at": 40}
 LIBRARY_COLUMNS = ("blog_id,client_id,plan_id,request_id,title,status,slug,seo_title,meta_description,"
                    "focus_keyword,secondary_keywords,content_html,word_count,featured_image_url,internal_links,"
                    "wp_post_id,draft_url,published_url,generated_at,created_at,updated_at,revision,"
-                   "status_changed_at,status_changed_by,scheduled_for,published_at,review_flag,last_error")
+                   "status_changed_at,status_changed_by,scheduled_for,published_at,review_flag,last_error,"
+                   "backlink_suggestions")
 
 
 def _host(url: str) -> str:
@@ -372,6 +373,47 @@ class ClientRegistry:
         rows = [r for r in _json_list(resp, "/blogs") if isinstance(r, dict)]
         return rows[0] if rows else None
 
+    # -- WordPress publishing (TK-1527) ------------------------------------------------
+    def get_blog(self, blog_id: str, select: str = "*") -> dict | None:
+        resp = self._request("GET", "/rest/v1/blogs", params={"select": select, "blog_id": f"eq.{blog_id}", "limit": "1"})
+        rows = [r for r in _json_list(resp, "/blogs") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def wordpress_login(self, client_id: str) -> dict | None:
+        """{client_id, site_url, username, app_password} of the client's WordPress login, or
+        None. The password comes from Supabase Vault; keep it out of logs and messages."""
+        _check_client_id(client_id)
+        resp = self._request("POST", "/rest/v1/rpc/client_wordpress_login", json={"p_client_id": client_id})
+        rows = [r for r in _json_list(resp, "client_wordpress_login") if isinstance(r, dict)]
+        return rows[0] if rows and rows[0].get("app_password") else None
+
+    def wordpress_login_status(self, client_id: str) -> dict | None:
+        """The login without its password (site_url, username, set_at, test result), or None."""
+        _check_client_id(client_id)
+        resp = self._request("GET", "/rest/v1/client_wordpress", params={
+            "select": "client_id,site_url,username,set_at,tested_at,test_ok,test_message", "client_id": f"eq.{client_id}"})
+        rows = [r for r in _json_list(resp, "/client_wordpress") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def record_wordpress_test(self, client_id: str, ok: bool, message: str) -> None:
+        _check_client_id(client_id)
+        self._request("POST", "/rest/v1/rpc/record_client_wordpress_test",
+                      json={"p_client_id": client_id, "p_ok": bool(ok), "p_message": str(message)[:500]})
+
+    def wordpress_deliveries(self, states: tuple[str, ...], blog_id: str = "") -> list[dict]:
+        params = {"select": "*", "state": f"in.({','.join(states)})", "order": "queued_at.asc", "limit": "200"}
+        if blog_id:
+            params["blog_id"] = f"eq.{blog_id}"
+        resp = self._request("GET", "/rest/v1/wordpress_deliveries", params=params)
+        return [r for r in _json_list(resp, "/wordpress_deliveries") if isinstance(r, dict)]
+
+    def update_wordpress_delivery(self, blog_id: str, fields: dict) -> None:
+        body = {**fields, "updated_at": _utc_iso(datetime.now(UTC))}
+        if "last_error" in body:
+            body["last_error"] = str(body["last_error"] or "")[:1000]
+        self._request("PATCH", "/rest/v1/wordpress_deliveries", params={"blog_id": f"eq.{blog_id}"}, json=body,
+                      headers={"Prefer": "return=minimal"})
+
     def mark_blog_mirrored(self, blog_id: str, revision: int) -> bool:
         """Clear sheet_dirty, unless the blog changed again since `revision` was read. True = cleared."""
         resp = self._request("PATCH", "/rest/v1/blogs",
@@ -491,6 +533,28 @@ class ClientRegistry:
             params["created_at"] = f"gte.{_utc_iso(since)}"
         resp = self._planner_request("GET", "topic_plans", params=params)
         return [r for r in _json_list(resp, "/topic_plans") if isinstance(r, dict)]
+
+    # -- internal-link pools (TK-1526, see link_pool.py) --------------------------
+    def get_link_pool(self, client_id: str) -> dict | None:
+        _check_client_id(client_id)
+        resp = self._request("GET", "/rest/v1/client_link_pools", params={"select": "*", "client_id": f"eq.{client_id}"})
+        rows = [r for r in _json_list(resp, "/client_link_pools") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def save_link_pool(self, row: dict) -> None:
+        """Upsert by client_id; only the fields given are written."""
+        _check_client_id(str(row.get("client_id") or ""))
+        body = {**row, "updated_at": _utc_iso(datetime.now(UTC))}
+        self._request("POST", "/rest/v1/client_link_pools", params={"on_conflict": "client_id"}, json=body,
+                      headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
+
+    def published_blogs(self, client_id: str) -> list[dict]:
+        """The client's blogs marked Published, with their live URL (newest first)."""
+        _check_client_id(client_id)
+        resp = self._request("GET", "/rest/v1/blogs", params={
+            "select": "blog_id,title,focus_keyword,published_url", "client_id": f"eq.{client_id}",
+            "status": "eq.published", "order": "published_at.desc.nullslast", "limit": "500"})
+        return [r for r in _json_list(resp, "/blogs") if isinstance(r, dict)]
 
     def blog_statuses(self, client_id: str) -> dict[str, str]:
         """{plan_id: status} of the client's blogs records."""
@@ -615,6 +679,11 @@ def _blog_row(r: dict) -> dict:
         row["featured_image_url"] = ""
     if r.get("secondary_keywords") is not None:
         row["secondary_keywords"] = [str(k)[:200] for k in r["secondary_keywords"] if str(k).strip()][:30]
+    if r.get("backlink_suggestions") is not None:
+        row["backlink_suggestions"] = [
+            {"source_url": str(b.get("source_url") or "")[:1000], "source_title": str(b.get("source_title") or "")[:300],
+             "anchors": [str(a)[:120] for a in (b.get("anchors") or [])][:5]}
+            for b in r["backlink_suggestions"] if isinstance(b, dict) and b.get("source_url")][:20]
     if r.get("internal_links") is not None:
         row["internal_links"] = [{"text": str(link.get("text") or "")[:300], "url": str(link.get("url") or "")[:1000]}
                                  for link in r["internal_links"] if isinstance(link, dict) and link.get("url")][:50]

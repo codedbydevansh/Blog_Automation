@@ -11,7 +11,8 @@ published blog and the time for a scheduled one. Who moves a blog:
 
   * the pipeline: Generating when it starts a row, In Review (flagged "needs review"
     when the quality gate failed) when it finishes, Failed with the error otherwise;
-  * Discord: Approve & Publish -> Published with the live URL, Reject -> Rejected,
+  * Discord: Approve & Publish -> Published with the live URL (a WordPress client with a
+    login: Approved, then sent to its own site, TK-1527), Reject -> Rejected,
     no decision within the approval window -> stays In Review, flagged "expired";
   * the team, in the admin panel: approve, reject, schedule, mark published with the
     live URL (any platform), or step back.
@@ -59,6 +60,9 @@ _FROM_APPROVAL = {
     "NEEDS_REVIEW": ("in_review", "needs_review"),
     "PENDING_APPROVAL": ("in_review", ""),
     "PENDING": ("in_review", ""),
+    # A WordPress client's blog (TK-1527): approved and sent to its own site, then scheduled there.
+    "SENT_TO_SITE": ("approved", ""),
+    "SCHEDULED": ("scheduled", ""),
 }
 _FROM_LIFECYCLE = {
     "": "created",
@@ -178,6 +182,9 @@ def record_decision(request_id: str, decision: str, actor: str, live_url: str = 
     if d == "APPROVED":
         return move(reg, blog["blog_id"], "published", by=by, live_url=live_url or None,
                     note="Approve & Publish in Discord")
+    if d == "APPROVED_FOR_SITE":
+        # A WordPress client with a login (TK-1527): Approved, which queues it for its site.
+        return move(reg, blog["blog_id"], "approved", by=by, note="Approved in Discord: sent to the client's WordPress site")
     if d == "REJECTED":
         return move(reg, blog["blog_id"], "rejected", by=by, note="Rejected in Discord")
     if d == "EXPIRED":

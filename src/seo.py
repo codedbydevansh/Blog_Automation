@@ -10,6 +10,8 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from html import unescape
 from html.parser import HTMLParser
@@ -117,6 +119,29 @@ def site_host(site: str | None = None) -> str:
     """'https://www.Example.com/blog' -> 'example.com' (from WP_SITE_URL by default)."""
     base = _base(site_url() if site is None else site)
     return host_of(base) if base else ""
+
+
+_link_host: ContextVar[str] = ContextVar("seo_link_host", default="")
+
+
+def link_host() -> str:
+    """The site whose pages count as internal links for the article being written.
+
+    The client's own website while a registry client's article is written (TK-1526:
+    links go to the client's site, wherever the draft is stored); otherwise the
+    WordPress site (WP_SITE_URL).
+    """
+    return _link_host.get() or site_host()
+
+
+@contextmanager
+def links_on(host: str):
+    """Treat `host` as "this site" for internal links inside this block ('' = WP_SITE_URL)."""
+    token = _link_host.set((host or "").lower().removeprefix("www."))
+    try:
+        yield
+    finally:
+        _link_host.reset(token)
 
 
 def post_url_length(slug: str, site: str | None = None) -> int:
