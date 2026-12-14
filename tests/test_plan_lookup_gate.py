@@ -77,6 +77,55 @@ def test_a_failed_source_does_not_matter_when_another_has_the_plan(sources):
     assert tp.load_plan(PLAN_ID, strict=True).client_id == "CL-0002"
 
 
+def _damaged_sheet(plan_id):
+    return ["not", "a", "plan"]     # TopicPlan.from_dict raises TypeError
+
+
+def test_supabase_down_and_a_damaged_sheet_copy_counts_as_failed(sources):
+    sources(_Supabase(error="timeout"), _damaged_sheet)
+    assert tp.load_plan(PLAN_ID) is None                     # old callers: generate from the row alone
+    with pytest.raises(tp.PlanLookupError, match="Supabase: timeout.*damaged row"):
+        tp.load_plan(PLAN_ID, strict=True)
+
+
+def test_supabase_down_and_a_sheet_dict_from_dict_rejects_counts_as_failed(sources, monkeypatch):
+    def reject(data):
+        raise ValueError("bad plan field")
+
+    monkeypatch.setattr(tp.TopicPlan, "from_dict", staticmethod(reject))
+    sources(_Supabase(error="timeout"), lambda plan_id: {"plan_id": PLAN_ID, "title": "T"})
+    assert tp.load_plan(PLAN_ID) is None                     # non-strict callers still get None
+    with pytest.raises(tp.PlanLookupError, match="Supabase: timeout.*damaged row: bad plan field"):
+        tp.load_plan(PLAN_ID, strict=True)
+
+
+def test_a_damaged_supabase_plan_with_no_other_copy_counts_as_failed(sources):
+    damaged = {"plan_id": PLAN_ID, "status": "planned", "plan": ["not", "a", "plan"]}
+    sources(_Supabase(row_=damaged), lambda plan_id: None)
+    assert tp.load_plan(PLAN_ID) is None                     # old callers: generate from the row alone
+    with pytest.raises(tp.PlanLookupError, match="Supabase: damaged plan row"):
+        tp.load_plan(PLAN_ID, strict=True)
+
+
+def test_a_damaged_supabase_plan_is_recovered_from_the_sheet(sources):
+    plan = _plan("CL-0002")
+    plan.plan_id = PLAN_ID
+    damaged = {"plan_id": PLAN_ID, "status": "planned", "plan": "not a dict"}
+    sources(_Supabase(row_=damaged), lambda plan_id: plan.to_dict())
+    assert tp.load_plan(PLAN_ID, strict=True).client_id == "CL-0002"
+
+
+def test_a_backlog_idea_in_supabase_is_not_a_lookup_failure(sources):
+    idea = {"plan_id": PLAN_ID, "status": "backlog", "plan": "not a dict"}
+    sources(_Supabase(row_=idea), lambda plan_id: None)
+    assert tp.load_plan(PLAN_ID, strict=True) is None
+
+
+def test_a_damaged_sheet_copy_alone_is_not_a_lookup_failure(sources):
+    sources(_Supabase(row_=None), _damaged_sheet)            # Supabase answered: no such plan
+    assert tp.load_plan(PLAN_ID, strict=True) is None
+
+
 def test_plan_of_turns_any_lookup_crash_into_plan_lookup_error(monkeypatch):
     def crash(plan_id, registry=None, strict=False):
         raise OSError("disk gone")
@@ -118,6 +167,20 @@ def _sheet_row(plan_id):
 
 
 def test_paused_clients_planned_row_is_not_generated_when_load_plan_raises(monkeypatch):
+    def failed_lookup(plan_id):
+        raise tp.PlanLookupError(f"topic plan {plan_id} could not be loaded (Supabase: timeout)")
+
+    _run_paused_batch(monkeypatch, failed_lookup)
+
+
+def test_paused_clients_planned_row_is_not_generated_when_supabase_is_down_and_sheet_copy_damaged(
+        monkeypatch, sources):
+    real_load_plan = tp.load_plan
+    _run_paused_batch(monkeypatch, lambda plan_id: real_load_plan(plan_id, strict=True),
+                      install=lambda: sources(_Supabase(error="timeout"), _damaged_sheet))
+
+
+def _run_paused_batch(monkeypatch, paused_lookup, install=lambda: None):
     from pipeline import GspreadSheet
 
     class Sheet(GspreadSheet):
@@ -144,14 +207,15 @@ def test_paused_clients_planned_row_is_not_generated_when_load_plan_raises(monke
     active.plan_id = "tp_aaaaaaaaaa"
 
     def load_plan(plan_id, registry=None, strict=False):
-        if plan_id == PLAN_ID:   # the paused client's plan: Supabase timed out, the sheet missed
-            raise tp.PlanLookupError(f"topic plan {plan_id} could not be loaded (Supabase: timeout)")
+        if plan_id == PLAN_ID:   # the paused client's plan cannot be loaded
+            return paused_lookup(plan_id)
         return active
 
     reg = registry({("GET", "/rest/v1/clients"): Resp(200, [row("CL-0001"), row(
                         "CL-0002", website_url="https://paused.example", status="paused")]),
                     ("POST", "/rest/v1/blogs"): Resp(201),
                     ("GET", "/rest/v1/client_schedules"): Resp(200, [])})
+    install()    # after the fake registry is built: it may replace cr.ClientRegistry
     monkeypatch.setattr(runner, "_open_registry", lambda notifier: (reg, ""))
     monkeypatch.setattr(runner, "research_sites", lambda **k: [])
     monkeypatch.setattr(tp, "load_plan", load_plan)

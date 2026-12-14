@@ -1847,9 +1847,14 @@ def load_plan(plan_id: str, registry: TopicRegistry | None = None, *, strict: bo
                 logger.warning("Could not look up topic plan %s in Supabase: %s", plan_id, exc)
                 failures.append(f"Supabase: {str(exc)[:120]}")
                 row = None
-            plan = _plan_from_row(row) if row and row.get("status") != "backlog" else None
-            if plan is not None:
-                return plan
+            if row and row.get("status") != "backlog":
+                plan = _plan_from_row(row)
+                if plan is not None:
+                    return plan
+                # Supabase has this plan but its stored copy is unreadable: the plan
+                # exists, so a strict caller waits unless another source has it.
+                logger.warning("Topic plan %s in Supabase is damaged; trying the other sources", plan_id)
+                failures.append("Supabase: damaged plan row")
     plan = (registry or TopicRegistry()).find(plan_id)
     if plan is not None:
         return plan
@@ -1868,6 +1873,13 @@ def load_plan(plan_id: str, registry: TopicRegistry | None = None, *, strict: bo
     try:
         return TopicPlan.from_dict(data)
     except (TypeError, ValueError) as exc:
+        if strict and failures:
+            # Supabase could not be asked and the sheet copy is unreadable: the plan
+            # may well exist, so make the caller wait instead of treating it as missing.
+            raise PlanLookupError(
+                f"topic plan {plan_id} could not be loaded "
+                f"({'; '.join(failures)}; sheet: damaged row: {str(exc)[:120]})"
+            ) from exc
         logger.warning("Topic plan %s in the sheet is damaged (%s); generating from the row alone", plan_id, exc)
         return None
 
