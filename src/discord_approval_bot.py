@@ -20,7 +20,7 @@ from wp_publisher import publish_wordpress_post_by_id, revert_wordpress_post_to_
 from interlinker import link_new_post
 from content_evaluator import QualityReport
 from image_generator import featured_image_enabled
-from blog_status import record_decision
+from blog_status import record_decision, withdraw_site_approval
 import client_wordpress
 
 
@@ -567,7 +567,23 @@ class ApprovalView(discord.ui.View):
         The test-site draft stays a draft. Nothing is published: the post is a draft (or
         scheduled, when the team scheduled the blog) on the client's site, and the blog's
         status follows what happens to it there (client_wordpress.sync).
+
+        The blog is moved to Approved in Supabase first (#30): that move is what queues it
+        for the client's site (database trigger). Only when it worked are the Audit_Log and
+        the ledger finalized; when it fails, nothing is recorded and the card stays usable.
         """
+        blog_id = str(target.blog.get("blog_id") or "")
+        was_approved = str(target.blog.get("status") or "") in ("approved", "scheduled")
+        moved = await asyncio.to_thread(record_decision, rec.get("request_id", ""), "APPROVED_FOR_SITE", actor)
+        if not moved:
+            logger.warning("Blog %s of %s could not be moved to Approved; approval not recorded",
+                           blog_id, self.approval_id)
+            await _safe_followup_send(
+                interaction, "Could not mark the blog **Approved** in the blog library (Supabase error, or its "
+                f"status does not allow it). Nothing was recorded or sent to {_md(target.host)}; "
+                "the card is still open, so you can try again. If it keeps failing, check the blog's "
+                "status in the admin panel.", ephemeral=True)
+            return
         try:
             updated = await asyncio.to_thread(
                 finalize_audit_status, self.approval_id, "APPROVED", actor, "", "SENT_TO_SITE")
@@ -575,13 +591,19 @@ class ApprovalView(discord.ui.View):
             logger.exception("Audit_Log update failed for %s", self.approval_id)
             updated = False
         if not updated:
+            # Undo the move, which also cancels the queued delivery, unless the blog was
+            # already approved (in the panel) before this click.
+            undone = was_approved or await asyncio.to_thread(withdraw_site_approval, blog_id, actor)
+            if not undone:
+                logger.error("Blog %s is Approved in Supabase but %s was not recorded in the Audit_Log, "
+                             "and the approval could not be withdrawn", blog_id, self.approval_id)
             await _safe_followup_send(
                 interaction, "Could not record the approval in the Audit_Log (already decided, or Sheets error). "
-                "Nothing was sent to the client's site.", ephemeral=True)
+                + ("Nothing was sent to the client's site." if undone else
+                   f"**The blog is still Approved in the blog library and may be sent to {_md(target.host)}: "
+                   "send it back to review in the admin panel.**"), ephemeral=True)
             return
         await asyncio.to_thread(_ledger_record, self.approval_id, "APPROVED", actor)
-        # Approved in Supabase queues the blog for the client's site (database trigger).
-        await asyncio.to_thread(record_decision, rec.get("request_id", ""), "APPROVED_FOR_SITE", actor)
         try:
             result = await asyncio.to_thread(client_wordpress.deliver, str(target.blog["blog_id"]))
         except Exception as exc:  # noqa: BLE001 - the approval stands; the bot's sync loop retries
