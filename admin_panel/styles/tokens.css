@@ -1,0 +1,123 @@
+/* Design tokens: the only place raw values live. Everything else uses var(--…).
+   Colours are the brand's own (synapsetechsolution.com), converted to OKLCH; the hex is beside each.
+   light-dark(light, dark) picks by color-scheme, which the theme rules below set. */
+@layer tokens, base, layout, components, utilities;
+
+@layer tokens {
+  :root {
+    /* ---- brand palette ---- */
+    --black: oklch(0 0 0);                    /* #000000 */
+    --ink: oklch(.1505 .0042 285.9);          /* #0b0b0d */
+    --graphite: oklch(.2264 0 0);             /* #1c1c1c */
+    --charcoal: oklch(.2562 0 0);             /* #232323 */
+    --gray-ink: oklch(.4202 0 0);             /* #4d4d4d */
+    --gray: oklch(.5693 0 0);                 /* #777777 */
+    --gray-soft: oklch(.7252 0 0);            /* #a6a6a6 */
+    --off-white: oklch(.9461 0 0);            /* #ededed */
+    --light: oklch(.977 .004 286.3);          /* #f7f7fa */
+    --white: oklch(1 0 0);                    /* #ffffff */
+    --foreground: oklch(.213 .0085 264.4);    /* #17191d */
+    --blue: oklch(.6145 .1929 260.8);         /* #3a7ef6 */
+    --blue-bright: oklch(.6827 .1673 261);    /* #5b96ff */
+    --blue-deep: oklch(.5194 .2304 262.9);    /* #1557ea */
+    --purple: oklch(.5089 .214 290.2);        /* #6b3fd4 */
+    --violet: oklch(.5351 .2249 285.9);       /* #6a48e6 */
+    --green: oklch(.7895 .1865 139.5);        /* #74d65a */
+    --red: oklch(.5984 .1808 20.3);           /* #d64550 */
+    --amber: oklch(.79 .165 75);              /* derived: between the green and the red in chroma */
+    --accent-from: oklch(.5075 .2094 291.7);  /* #6d3fd0 */
+    --accent-to: oklch(.542 .2084 268.6);     /* #3f5ee6 */
+    --gradient: linear-gradient(95deg in srgb, var(--accent-from), var(--accent-to));   /* the signature: use sparingly */
+
+    /* ---- surfaces and text ---- */
+    --bg: light-dark(var(--light), var(--ink));
+    --bg-sidebar: light-dark(var(--white), var(--black));
+    --surface: light-dark(var(--white), var(--graphite));
+    --surface-2: light-dark(var(--light), var(--charcoal));                 /* insets, table heads, hover */
+    --surface-3: light-dark(var(--off-white), oklch(.31 0 0));              /* hover on an inset */
+    --text: light-dark(var(--foreground), var(--white));
+    --text-muted: light-dark(var(--gray-ink), var(--gray-soft));
+    --border: light-dark(oklch(0 0 0 / .1), oklch(1 0 0 / .14));
+    --border-strong: light-dark(oklch(0 0 0 / .18), oklch(1 0 0 / .24));    /* secondary buttons */
+    --border-field: light-dark(oklch(.63 0 0), oklch(.58 0 0));             /* inputs: 3:1 on any surface */
+    --pill-bg: light-dark(oklch(0 0 0 / .03), oklch(1 0 0 / .04));
+    --pill-border: light-dark(oklch(0 0 0 / .16), oklch(1 0 0 / .22));
+    --backdrop: oklch(0 0 0 / .55);
+    --bar: light-dark(oklch(.977 .004 286.3 / .78), oklch(.1505 .0042 285.9 / .72));   /* sticky bars, over a blur */
+
+    /* ---- roles ---- */
+    --primary: var(--blue);
+    --link: light-dark(var(--blue-deep), var(--blue-bright));
+    --ring: light-dark(var(--blue-deep), var(--blue-bright));
+    --on-accent: var(--white);
+    --selected-bg: light-dark(oklch(.6145 .1929 260.8 / .1), oklch(.6145 .1929 260.8 / .18));
+    /* each tone: -bg (tint), -fg (AA text on the tint and on a surface), -border, -dot */
+    --success-bg: light-dark(oklch(.7895 .1865 139.5 / .2), oklch(.7895 .1865 139.5 / .14));
+    --success-fg: light-dark(oklch(.42 .12 141), oklch(.84 .16 139.5));
+    --success-border: light-dark(oklch(.62 .16 140 / .45), oklch(.7895 .1865 139.5 / .32));
+    --success-dot: light-dark(oklch(.6 .17 140), var(--green));
+    --warning-bg: light-dark(oklch(.79 .165 75 / .2), oklch(.79 .165 75 / .14));
+    --warning-fg: light-dark(oklch(.46 .1 65), oklch(.84 .14 78));
+    --warning-border: light-dark(oklch(.68 .15 72 / .5), oklch(.79 .165 75 / .32));
+    --warning-dot: light-dark(oklch(.66 .155 68), var(--amber));
+    --danger-bg: light-dark(oklch(.5984 .1808 20.3 / .1), oklch(.5984 .1808 20.3 / .18));
+    --danger-fg: light-dark(oklch(.5 .175 22), oklch(.76 .13 20));
+    --danger-border: light-dark(oklch(.5984 .1808 20.3 / .4), oklch(.5984 .1808 20.3 / .5));
+    --danger-dot: light-dark(var(--red), oklch(.69 .17 20.3));
+    --info-bg: light-dark(oklch(.6145 .1929 260.8 / .1), oklch(.6145 .1929 260.8 / .18));
+    --info-fg: light-dark(oklch(.48 .2 262.9), oklch(.77 .12 261));
+    --info-border: light-dark(oklch(.6145 .1929 260.8 / .35), oklch(.6145 .1929 260.8 / .45));
+    --info-dot: light-dark(var(--blue), var(--blue-bright));
+
+    /* ---- type: Urbanist for everything, mono only for IDs and code ---- */
+    --font: Urbanist, "Helvetica Neue", Arial, system-ui, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --fs-xs: .75rem;
+    --fs-sm: clamp(.8125rem, .8rem + .06vw, .84375rem);
+    --fs-md: clamp(.9063rem, .885rem + .1vw, .9375rem);
+    --fs-lg: clamp(1.0625rem, 1.03rem + .14vw, 1.125rem);
+    --fs-xl: clamp(1.25rem, 1.18rem + .3vw, 1.375rem);
+    --fs-2xl: clamp(1.625rem, 1.45rem + .8vw, 2rem);
+    --lh: 1.5;
+    --lh-tight: 1.2;
+    --track-tight: -.025em;
+    --track-caps: .08em;
+
+    /* ---- space (4px base), radius, size ---- */
+    --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 20px; --sp-6: 24px; --sp-8: 32px; --sp-10: 40px; --sp-12: 48px; --sp-16: 64px;
+    --r-sm: 6px; --r-md: 10px; --r-lg: 14px; --r-xl: 20px; --r-full: 999px;
+    --control: 38px;
+    --control-sm: 30px;
+    --sidebar-open: 260px;
+    --sidebar-rail: 72px;
+    --sidebar-w: var(--sidebar-open);
+    --bar-h: 60px;
+    --content: 1320px;
+    --content-narrow: 920px;
+
+    /* ---- elevation ---- */
+    --shadow-1: 0 1px 2px light-dark(oklch(.2 .02 265 / .06), oklch(0 0 0 / .4));
+    --shadow-2: 0 1px 2px light-dark(oklch(.2 .02 265 / .05), oklch(0 0 0 / .4)), 0 6px 16px -4px light-dark(oklch(.2 .02 265 / .1), oklch(0 0 0 / .5));
+    --shadow-3: 0 2px 4px light-dark(oklch(.2 .02 265 / .05), oklch(0 0 0 / .4)), 0 12px 24px -6px light-dark(oklch(.2 .02 265 / .12), oklch(0 0 0 / .5)), 0 32px 64px -16px light-dark(oklch(.2 .02 265 / .18), oklch(0 0 0 / .7));
+    --z-sticky: 5; --z-bar: 10; --z-sidebar: 20; --z-toast: 40;
+
+    /* ---- motion ---- */
+    --dur-1: 120ms; --dur-2: 200ms; --dur-3: 320ms;
+    --stagger: 25ms;
+    --shift: 8px;       /* how far things slide in */
+    --press: .98;       /* how far a button gives */
+    --ease-out: cubic-bezier(.16, 1, .3, 1);
+    --ease-spring: linear(0, .009, .035 2.1%, .141, .281 6.7%, .723 12.9%, .938 16.7%, 1.017, 1.041, 1.05 24.3%, 1.043 29%, 1.01 38%, .998 46%, 1);
+
+    /* Dark is the hero theme, and the default when the system states no preference. */
+    color-scheme: dark;
+  }
+  @media (prefers-color-scheme: light) { :root { color-scheme: light; } }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
+
+  @media (width >= 900px) { :root[data-sidebar="collapsed"] { --sidebar-w: var(--sidebar-rail); } }
+  @media (pointer: coarse) { :root { --control: 44px; --control-sm: 40px; } }
+  /* Reduced motion: everything that moves uses these, so it becomes instant. Loops are switched off where they are defined. */
+  @media (prefers-reduced-motion: reduce) { :root { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; --stagger: 0ms; --shift: 0px; --press: 1; } }
+}

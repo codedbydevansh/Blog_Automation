@@ -1,0 +1,28 @@
+/* Reset, typography and the parts of the browser that show: focus, selection, caret, scrollbars. */
+@layer base {
+  *, ::before, ::after { box-sizing: border-box; }
+  :root { scroll-padding: calc(var(--bar-h) + var(--sp-4)) 0 96px; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+  body { margin: 0; min-height: 100dvh; font: 450 var(--fs-md)/var(--lh) var(--font); color: var(--text); background: var(--bg); accent-color: var(--primary); caret-color: var(--link); scrollbar-color: var(--border-field) transparent; -webkit-font-smoothing: antialiased; }
+  h1, h2, h3, p, ul, ol, dl, dd, figure { margin: 0; }
+  ul, ol { padding: 0; list-style: none; }
+  h1, h2, h3 { font-weight: 700; line-height: var(--lh-tight); letter-spacing: var(--track-tight); text-wrap: balance; overflow-wrap: anywhere; }
+  h1 { font-size: var(--fs-2xl); }
+  h2 { font-size: var(--fs-lg); }
+  h3 { font-size: var(--fs-md); }
+  p { text-wrap: pretty; }
+  strong { font-weight: 650; }
+  a { color: var(--link); text-decoration-thickness: 1px; text-underline-offset: 3px; text-decoration-color: color-mix(in oklab, currentColor 40%, transparent); }
+  button, input, select, textarea { font: inherit; color: inherit; letter-spacing: inherit; }
+  button, a, label, summary { -webkit-tap-highlight-color: transparent; }
+  img, svg { display: block; max-width: 100%; }
+  fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+  legend { padding: 0; }
+  dialog, [popover] { color: inherit; }
+  ::selection { background: var(--blue-deep); color: var(--white); }
+  ::placeholder { color: var(--text-muted); opacity: 1; }
+
+  /* The focus ring floats in from a little further out. */
+  :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; animation: ring var(--dur-2) var(--ease-out); }
+  @keyframes ring { from { outline-offset: 6px; outline-color: transparent; } }
+  h1:focus, h2:focus { outline: none; animation: none; }   /* focus is moved here after navigation; not a control */
+}
