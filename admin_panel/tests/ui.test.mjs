@@ -363,6 +363,15 @@ if (role === 'none') {
     $('#new-email').value = 'new@team.test';
     $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
     await tick(); await tick();
+    const roleSelect = () => $('select[aria-label="Role of me@team.test"]');
+    const pick = async (value) => { roleSelect().value = value; roleSelect().dispatchEvent(new window.Event('change')); await tick(); await tick(); };
+    const roleCalls = () => log.filter((l) => l.rpc === 'set_team_member_role');
+    window.confirm = () => false;
+    await pick('member');
+    check('a role change that is not confirmed is put back', roleSelect().value === 'admin' && roleCalls().length === 0);
+    window.confirm = () => true;
+    await pick('member');
+    check('a confirmed role change is saved', roleCalls().length === 1 && roleCalls()[0].args.p_user_id === 'u1' && roleCalls()[0].args.p_role === 'member');
     check('add teammate calls the admin-only function', log.some((l) => l.rpc === 'add_team_member' && l.args.p_email === 'new@team.test'));
   } else {
     check('members are sent back from the team page', location.hash === '#/clients');

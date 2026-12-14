@@ -1173,8 +1173,14 @@ async function renderTeam() {
     const sel = h('select', { 'aria-label': `Role of ${m.email}`, class: 'role-select' },
       h('option', { value: 'member', selected: m.role === 'member' }, 'Member'), h('option', { value: 'admin', selected: m.role === 'admin' }, 'Admin'));
     sel.addEventListener('change', async () => {
+      const self = m.user_id === myId ? 'This is you. ' : '';
+      const sure = sel.value === 'admin'
+        ? await ask(`Make ${m.email} an admin?\n\nAdmins can delete clients and add, remove or change team members.`, 'Make admin', true)
+        : await ask(`Make ${m.email} a member?\n\n${self}Members can no longer delete clients or manage the team.`, 'Make member', true);
+      if (!sure) { sel.value = m.role; return; }
       const { error: e } = await sb.rpc('set_team_member_role', { p_user_id: m.user_id, p_role: sel.value });
       if (e) { toast(friendly(e), 'error'); sel.value = m.role; return; }
+      m.role = sel.value;
       toast(`${m.email} is now ${sel.value === 'admin' ? 'an admin' : 'a member'}.`);
       if (m.user_id === myId) { state.role = undefined; route(); }
     });
