@@ -167,7 +167,7 @@ function friendly(error) {
   }
   if (code === '22023' && /time zone/i.test(msg)) return 'Unknown time zone. Use a name like Asia/Kolkata.';
   if (code === '42501' || /row-level security|permission denied/i.test(msg)) return 'You do not have permission to do that.';
-  if (/Failed to fetch|NetworkError/i.test(msg)) return 'Could not reach Supabase. Check your connection and try again.';
+  if (/Failed to fetch|NetworkError/i.test(msg)) return 'Could not reach the server. Check your connection and try again.';
   return msg;
 }
 
@@ -310,8 +310,7 @@ function renderLogin() {
   render(authCard('Sign in', [
     h('p', {}, 'Team members only. Accounts are added by an admin; there is no public sign-up.'),
     msg, form, magic, h('div', { class: 'actions' }, forgot),
-    h('div', { class: 'notice info' }, 'Supabase Auth signs you in; your account must also be on the team list. ',
-      'Row Level Security blocks every table for anyone else, including direct API calls.'),
+    h('div', { class: 'notice info' }, 'Your account must also be on the team list. Nobody else can see or change any data.'),
   ]));
   email.focus();
 }
@@ -531,7 +530,7 @@ async function renderClientForm(clientId) {
 
   const name = h('input', { type: 'text', id: 'name', value: c.name, maxlength: 200, placeholder: 'e.g. POSH Workplace', required: true });
   const url = h('input', { type: 'url', id: 'website_url', value: c.website_url, maxlength: 500, placeholder: 'https://example.com', required: true });
-  const urlHint = 'Saved as https://, lower-case host, no trailing slash. Crawled with SSRF protection (TK-1508).';
+  const urlHint = 'The public address of the site to research. It is tidied up when you save.';
   url.addEventListener('blur', () => {
     const r = normalizeSiteUrl(url.value);
     if (r.url) { url.value = r.url; setErr('website_url', ''); }
@@ -666,16 +665,16 @@ async function renderClientForm(clientId) {
         h('div', { class: 'logo-side' },
           h('div', { class: 'btn-row' },
             fileInput, h('label', { class: 'btn', for: 'logo-file' }, 'Upload logo'), removeBtn),
-          field('logo_url', '…or logo URL', logoUrl, 'Used on featured images (TK-1504). An uploaded logo is used before the URL. PNG, JPEG or WebP.'))),
+          field('logo_url', '…or logo URL', logoUrl, 'Used on featured images. An uploaded logo is used before the URL. PNG, JPEG or WebP.'))),
       field('notes', 'Notes', notes)),
     h('section', { class: 'card pad', 'aria-labelledby': 'h-sched' },
       h('div', {}, h('h2', { id: 'h-sched' }, 'Publishing schedule'),
-        h('p', { class: 'sub' }, 'With a schedule, planned topics wait and one is generated at each scheduled time. Without one, they are generated as soon as they are queued. Changes apply from the next scheduler run.')),
+        h('p', { class: 'sub' }, 'With a schedule, planned topics wait and one is generated at each scheduled time. Without one, they are generated as soon as they are queued. Changes apply from the next scheduled run.')),
       h('label', { class: 'choice choice-solo', for: 'sched_enabled' }, schedOn, 'Publish on a schedule'),
       schedFields),
     h('section', { class: 'card pad', 'aria-labelledby': 'h-plan' },
       h('div', {}, h('h2', { id: 'h-plan' }, 'Planning queue (optional)'),
-        h('p', { class: 'sub' }, 'Blank uses the pipeline defaults (TOPIC_PLANNER_MIN_QUEUE / TOPIC_PLANNER_MAX_PER_DAY). With a schedule, topics are planned ahead for the next three weeks of slots.')),
+        h('p', { class: 'sub' }, 'Leave blank to use the defaults. With a schedule, topics are planned ahead for the next three weeks of slots.')),
       h('div', { class: 'grid-2' },
         field('min_queue', 'Keep this many planned topics waiting', minQueue),
         field('max_per_day', 'Plan at most this many topics a day', maxPerDay))),
@@ -766,7 +765,7 @@ async function renderClientForm(clientId) {
   const title = editing ? 'Edit client' : 'Add client';
   render(shell('clients', title, [
     h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, title),
-      h('p', {}, editing ? `${clientId} · the ID never changes.` : 'A stable client ID is assigned on save. No code or .env changes needed.'))),
+      h('p', {}, editing ? `${clientId} · the ID never changes.` : 'The client gets its ID when you save.'))),
     form,
   ], page));
   name.focus();
@@ -804,7 +803,7 @@ async function renderClientDetail(clientId) {
   if (!c) return renderProblem('clients', 'Client not found', `${clientId} was not found.`, page, false);
 
   const badge = (fromRegistry) => h('span', { class: `pill${fromRegistry ? ' registry' : ''}` }, fromRegistry ? 'Registry' : 'Auto-detected');
-  const view = (label, value, fromRegistry, blankText = 'Blank — uses site research (TK-1502)') => h('div', { class: 'field-view' },
+  const view = (label, value, fromRegistry, blankText = 'Blank — uses site research') => h('div', { class: 'field-view' },
     h('div', { class: 'label' }, label, badge(fromRegistry)),
     fromRegistry ? value : h('div', { class: 'muted' }, blankText));
   const chipList = (items) => h('div', { class: 'chips' }, items.map((t) => h('span', { class: 'chip' }, t)));
@@ -897,8 +896,8 @@ async function renderClientDetail(clientId) {
       'Paused: research, topic planning and generation skip this client. Its queued rows wait until it is reactivated.') : null,
     h('div', { class: 'cols' },
       h('section', { class: 'card pad', 'aria-labelledby': 'h-used' },
-        h('div', {}, h('h2', { id: 'h-used' }, 'Content profile used by the pipeline'),
-          h('p', { class: 'sub' }, 'Each field shows where the pipeline gets it: set here, or detected by site research.')),
+        h('div', {}, h('h2', { id: 'h-used' }, 'Content profile'),
+          h('p', { class: 'sub' }, 'Used to research, plan and write blogs. Each field is either set here or detected by site research.')),
         h('div', { class: 'grid-2' },
           view('Niche / industry', h('div', {}, c.niche), Boolean(c.niche)),
           view('Tone of voice', h('div', {}, c.tone_of_voice), Boolean(c.tone_of_voice)),
@@ -924,7 +923,7 @@ async function renderClientDetail(clientId) {
           schedRes.error ? h('div', { class: 'notice error' }, friendly(schedRes.error)) : [
             h('div', { class: sch && sch.enabled ? '' : 'muted' }, describeSchedule(sch)),
             sch && sch.enabled ? h('div', {}, h('div', { class: 'k' }, 'Next slot'),
-              h('div', {}, sch.next_slot_at ? fmtDate(sch.next_slot_at) : 'Shown after the next scheduler run')) : null,
+              h('div', {}, sch.next_slot_at ? fmtDate(sch.next_slot_at) : 'Shown after the next scheduled run')) : null,
             sch && sch.enabled && c.status === 'paused' ? h('div', { class: 'muted' }, 'Paused: no slots are filled until it is reactivated.') : null,
             slots.error ? h('div', { class: 'notice error', role: 'alert' }, `Could not load recent slots: ${friendly(slots.error)}`) : null,
             (slots.data || []).length ? h('div', {}, h('div', { class: 'k' }, 'Recent slots'),
@@ -942,7 +941,7 @@ async function renderClientDetail(clientId) {
               pool.last_error ? h('div', { class: 'bs-flag error' }, `Last refresh failed: ${pool.last_error}`) : null,
             ]
             : h('div', { class: 'muted' }, pool && pool.last_error ? `Not built: ${pool.last_error}`
-              : 'Built from the client\'s own website before its next article (or run --refresh-link-pools).')),
+              : 'Built from the client\'s own website before its next article.')),
         h('section', { class: 'card pad-s', 'aria-labelledby': 'h-last' },
           h('h2', { id: 'h-last' }, 'Last planning run'),
           c.last_planned_at ? [h('div', {}, fmtDate(c.last_planned_at)), h('div', { class: 'muted prewrap' }, c.last_result)]

@@ -167,7 +167,7 @@ if (role === 'none') {
   check('reactivate from the list', db.clients[1].status === 'active');
 
   await nav('#/clients/CL-0001');
-  check('detail page', /Content profile used by the pipeline/.test(text()) && /CL-0001-tp_0123456789/.test(text()) && /--client CL-0001/.test(text()));
+  check('detail page', /Content profile/.test(text()) && /CL-0001-tp_0123456789/.test(text()) && /--client CL-0001/.test(text()));
   check('registry vs auto-detected badges', /Registry/.test(text()) && /Auto-detected/.test(text()));
   check('notes rendered as text, not HTML', !document.querySelector('#app img[src="x"]') && /<img src=x onerror/.test(text()));
   check('uploaded logo shown via signed URL', Boolean(document.querySelector('.logo-box img[src^="https://proj.supabase.co/sign/"]')));
@@ -370,6 +370,7 @@ if (role === 'none') {
 }
 check('no inline styles (the Content-Security-Policy blocks them)', !/\bstyle:/.test(readFileSync(new URL('../app.js', import.meta.url), 'utf8'))
   && !document.querySelector('[style]'));
+check('no ticket numbers or setting names in what people read', !/'[^'\n]*(TK-\d|TOPIC_PLANNER|SSRF|Row Level)[^'\n]*'/.test(readFileSync(new URL('../app.js', import.meta.url), 'utf8')));
 check('no runtime errors', errors.length === 0);
 if (errors.length) console.log(errors.join('\n'));
 console.log(failures ? `${failures} FAILED` : 'all UI checks passed');
