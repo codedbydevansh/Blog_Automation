@@ -158,6 +158,14 @@ class FakeRegistry:
         d = self.delivery
         return [dict(d)] if d and d["state"] in states and (not blog_id or blog_id == d["blog_id"]) else []
 
+    def claim_wordpress_delivery(self, blog_id):
+        # As claim_wordpress_delivery() in the database: pending or failed -> sending, atomically.
+        d = self.delivery
+        if not d or d["blog_id"] != blog_id or d["state"] not in ("pending", "failed"):
+            return None
+        d["state"] = "sending"
+        return dict(d)
+
     def update_wordpress_delivery(self, blog_id, fields):
         self.delivery.update(fields)
 
@@ -200,6 +208,34 @@ def test_only_a_wordpress_client_with_a_login_is_a_target(site):
     assert cw.target_for_request("req_abc123def456", FakeRegistry(platform="webflow")) is None
     assert cw.target_for_request("req_abc123def456", FakeRegistry(login=False)) is None
     assert cw.target_for_request("req_unknown12345", FakeRegistry()) is None
+
+
+@pytest.mark.parametrize("broken", ["blog_by_request", "get_client", "wordpress_login"])
+def test_a_registry_error_is_not_no_client_site(site, broken):
+    """#31: a failed lookup raises, so the approval never falls back to the test site."""
+    import client_registry
+
+    reg = FakeRegistry()
+
+    def fail(*a, **k):
+        raise client_registry.RegistryError("Supabase timed out")
+
+    setattr(reg, broken, fail)
+    with pytest.raises(cw.TargetLookupError):
+        cw.target_for_request("req_abc123def456", reg)
+
+
+def test_a_library_blog_whose_client_is_missing_is_a_lookup_error(site):
+    reg = FakeRegistry()
+    reg.get_client = lambda client_id: None
+    with pytest.raises(cw.TargetLookupError):
+        cw.target_for_request("req_abc123def456", reg)
+
+
+def test_no_client_registry_in_use_means_the_test_site(site, monkeypatch):
+    monkeypatch.delenv("SUPABASE_URL")
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY")
+    assert cw.target_for_request("req_abc123def456") is None
 
 
 def test_the_password_never_shows_in_a_repr_or_an_error():
@@ -331,6 +367,45 @@ def _sent(site) -> tuple[FakeRegistry, dict]:
     reg = FakeRegistry()
     cw.deliver(reg.blog["blog_id"], reg, now=NOW, fetch=fetch)
     return reg, next(iter(site.posts.values()))
+
+
+def test_two_senders_of_the_same_row_post_it_once(site, monkeypatch):
+    """#32: the approve path and the sync loop deliver the same pending row at once."""
+    reg = FakeRegistry()
+    second: list = []
+    real_send = wp.send_post
+
+    def send_while_another_sender_runs(*args, **kwargs):
+        if not second:   # the other sender starts while this one is posting
+            second.append(cw.deliver(reg.blog["blog_id"], reg, now=NOW, fetch=fetch))
+        return real_send(*args, **kwargs)
+
+    monkeypatch.setattr(wp, "send_post", send_while_another_sender_runs)
+    first = cw.deliver(reg.blog["blog_id"], reg, now=NOW, fetch=fetch)
+    assert first.state == "sent" and second[0].state == "sending"
+    assert len(site.posts) == 1 and reg.delivery["state"] == "sent" and reg.delivery["attempts"] == 1
+    assert "already being sent" in second[0].summary()
+
+
+def test_a_row_already_sent_is_reported_not_sent_again(site):
+    reg, _ = _sent(site)
+    site.calls.clear()
+    res = cw.deliver(reg.blog["blog_id"], reg, now=NOW, fetch=fetch)
+    assert res.state == "sent" and "already on the client's site" in res.summary()
+    assert site.calls == [] and len(site.posts) == 1
+
+
+def test_a_sender_that_crashes_releases_its_claim(site):
+    reg = FakeRegistry()
+
+    def broken(*a, **k):
+        raise RuntimeError("registry went away")
+
+    reg.get_blog = broken
+    with pytest.raises(RuntimeError):
+        cw.deliver(reg.blog["blog_id"], reg, now=NOW, fetch=fetch)
+    assert reg.delivery["state"] == "failed" and reg.delivery["attempts"] == 1
+    assert "interrupted: RuntimeError" in reg.delivery["last_error"]
 
 
 def test_a_post_sent_to_the_old_site_is_not_updated_by_id_on_the_new_one(site):

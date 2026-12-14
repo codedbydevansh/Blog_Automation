@@ -407,6 +407,13 @@ class ClientRegistry:
         resp = self._request("GET", "/rest/v1/wordpress_deliveries", params=params)
         return [r for r in _json_list(resp, "/wordpress_deliveries") if isinstance(r, dict)]
 
+    def claim_wordpress_delivery(self, blog_id: str) -> dict | None:
+        """Take a pending or failed delivery for sending (state -> 'sending'), atomically:
+        the row, or None when another sender has it or it is not waiting (#32)."""
+        resp = self._request("POST", "/rest/v1/rpc/claim_wordpress_delivery", json={"p_blog_id": str(blog_id)})
+        rows = [r for r in _json_list(resp, "claim_wordpress_delivery") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
     def update_wordpress_delivery(self, blog_id: str, fields: dict) -> None:
         body = {**fields, "updated_at": _utc_iso(datetime.now(UTC))}
         if "last_error" in body:

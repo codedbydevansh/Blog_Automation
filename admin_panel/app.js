@@ -1308,6 +1308,7 @@ function deliveryLine(d) {
   if (!d) return null;
   const small = (cls, ...kids) => h('div', { class: `cell-note ${cls}`.trim() }, ...kids);
   if (d.state === 'pending') return small('', 'Waiting to be sent to the client\'s WordPress site');
+  if (d.state === 'sending') return small('', 'Being sent to the client\'s WordPress site now');
   if (d.state === 'failed') return small('is-danger', `Sending to WordPress failed (attempt ${d.attempts}): ${d.last_error || 'no error recorded'}`);
   if (d.state === 'cancelled') return small('', `Not sent to WordPress: ${d.last_error || 'cancelled'}`);
   const what = WP_STATE[d.wp_status] || d.wp_status || 'sent';

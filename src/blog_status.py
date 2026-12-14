@@ -193,6 +193,22 @@ def record_decision(request_id: str, decision: str, actor: str, live_url: str = 
     return False
 
 
+def withdraw_site_approval(blog_id: str, actor: str, registry=None) -> bool:
+    """Undo an APPROVED_FOR_SITE move whose Audit_Log update then failed (#30): back to In
+    Review, which also cancels its WordPress delivery (database trigger). False = not undone."""
+    import client_registry
+
+    if not blog_id or (registry is None and not client_registry.configured()):
+        return False
+    try:
+        reg = registry or client_registry.ClientRegistry()
+    except client_registry.RegistryError as exc:
+        logger.warning("Could not withdraw the approval of %s: %s", blog_id, exc)
+        return False
+    return move(reg, blog_id, "in_review", by=f"discord:{actor}"[:200],
+                note="Approval withdrawn: the Audit_Log could not record it")
+
+
 # ---------------------------------------------------------------------------
 # One-off migration of existing rows: python src/runner.py --migrate-statuses [--dry-run]
 # ---------------------------------------------------------------------------

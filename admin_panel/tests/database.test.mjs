@@ -510,6 +510,26 @@ console.log('WordPress publishing (TK-1527)');
   await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
   (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'pending'
     ? ok('... and approving one again sends it to the new site') : bad('requeue after move', 'not pending');
+  // #32: one sender per delivery. The claim takes a pending row once; a second claim gets nothing.
+  const claim = async () => (await as('service_role', '', `select * from public.claim_wordpress_delivery('${B}')`)).rows;
+  const first = await claim();
+  const again = await claim();
+  first.length === 1 && first[0].state === 'sending' && again.length === 0
+    ? ok('claiming a delivery takes it once: a second sender gets nothing') : bad('claim', JSON.stringify([first, again]));
+  await expectError('the team cannot claim a delivery', 'authenticated', MEMBER,
+    `select * from public.claim_wordpress_delivery('${B}')`, /permission denied/);
+  await expectError('anon cannot claim a delivery', 'anon', '', `select * from public.claim_wordpress_delivery('${B}')`, /permission denied/);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'in_review')`);
+  (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'sending'
+    ? ok('withdrawing the approval leaves a send in progress to its sender') : bad('withdraw while sending', 'changed');
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
+  (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'sending'
+    ? ok('approving again while it is being sent does not hand it to a second sender') : bad('requeue while sending', 'pending');
+  await db.query(`update public.wordpress_deliveries set updated_at = now() - interval '16 minutes' where blog_id = '${B}'`);
+  (await claim()).length === 1 ? ok('a claim left by a crashed sender is taken over after 15 minutes') : bad('stale claim', 'not taken');
+  await as('service_role', '', `update public.wordpress_deliveries set state = 'failed' where blog_id = '${B}'`);
+  (await claim()).length === 1 ? ok('a failed delivery can be claimed for its retry') : bad('claim failed', 'not taken');
+  await as('service_role', '', `update public.wordpress_deliveries set state = 'pending' where blog_id = '${B}'`);
   await expectError('a delivery state must be known', 'service_role', '',
     `update public.wordpress_deliveries set state = 'published' where blog_id = '${B}'`, /check constraint/);
 
