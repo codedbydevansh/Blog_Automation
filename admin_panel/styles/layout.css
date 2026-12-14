@@ -105,7 +105,7 @@
   .form-error:empty { display: none; }
   @container page (width >= 900px) {
     .detail.is-form { grid-template-columns: minmax(0, 1fr) 348px; align-items: start; }
-    .summary { position: sticky; top: calc(var(--bar-h) + var(--sp-5)); max-height: calc(100dvh - var(--bar-h) - 2 * var(--sp-5)); display: flex; flex-direction: column; overflow: clip; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--shadow-2); }
+    .summary { position: sticky; top: calc(var(--bar-h) + var(--sp-5)); max-height: calc(100dvh - var(--bar-h) - var(--sp-5) - var(--sp-16)); display: flex; flex-direction: column; overflow: clip; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--shadow-2); }
     .summary-card { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; border: 0; border-radius: 0; box-shadow: none; }
     .form-actions { position: static; flex: none; margin: 0; padding: var(--sp-4) var(--sp-5); background: none; backdrop-filter: none; }
     .form-actions > .btn { flex: 1; }

@@ -30,6 +30,7 @@
   /* ---- cards ---- */
   .card { min-width: 0; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--shadow-1); overflow: clip; }
   .card-body { padding: var(--sp-6); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-5); }
+  .card-body > [role="status"]:empty { display: none; }
   .card.is-compact > .card-body { padding: var(--sp-5); gap: var(--sp-4); }
   .card.is-compact .card-title { font-size: var(--fs-md); }
   .card.is-interactive { transition: box-shadow var(--dur-2), border-color var(--dur-2); }
@@ -42,10 +43,7 @@
   .card-body + .table-wrap { border-top: 1px solid var(--border); }
   .table { width: 100%; border-collapse: separate; border-spacing: 0; font-variant-numeric: tabular-nums; }
   .table :is(th, td) { padding: 14px var(--sp-3); text-align: left; vertical-align: middle; font-weight: inherit; }
-  .table :is(th, td):first-child { padding-left: var(--sp-6); }
-  .table :is(th, td):last-child { padding-right: var(--sp-5); }
   .table thead th { position: sticky; top: var(--bar-h); z-index: var(--z-sticky); padding-block: 10px; background: var(--surface-2); border-bottom: 1px solid var(--border); font-size: var(--fs-xs); font-weight: 650; color: var(--text-muted); vertical-align: bottom; }
-  .table tbody tr:not(:first-child) > * { border-top: 1px solid var(--border); }
   .table tbody tr > * { transition: background-color var(--dur-1); }
   .table tbody tr:not(.table-empty):hover > * { background: color-mix(in oklab, var(--surface-2) 70%, transparent); }
   .table.is-top tbody :is(th, td) { vertical-align: top; }
@@ -58,6 +56,11 @@
   .cell-note { margin-top: var(--sp-1); font-size: var(--fs-xs); font-weight: 500; color: var(--text-muted); overflow-wrap: anywhere; }
   .cell-note.is-warning { color: var(--warning-fg); }
   .cell-note.is-danger { color: var(--danger-fg); }
+  @container table (width >= 660px) {
+    .table :is(th, td):first-child { padding-left: var(--sp-6); }
+    .table :is(th, td):last-child { padding-right: var(--sp-5); }
+    .table tbody tr:not(:first-child) > * { border-top: 1px solid var(--border); }
+  }
   @container table (width < 660px) {
     .table, .table :is(tbody, tr, th, td) { display: block; }
     .table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -74,7 +77,7 @@
   .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--tone-dot); }
   .pill.is-live::before { animation: pulse 2.4s ease-out infinite; }
   @keyframes pulse { from { box-shadow: 0 0 0 0 color-mix(in oklab, var(--tone-dot) 60%, transparent); } 60%, to { box-shadow: 0 0 0 6px transparent; } }
-  .badge { display: inline-flex; align-items: center; gap: 5px; padding: 0 var(--sp-2); border-radius: var(--r-full); background: var(--surface-3); color: var(--text-muted); font-size: var(--fs-xs); font-weight: 600; line-height: 20px; white-space: nowrap; }
+  .badge { justify-self: start; display: inline-flex; align-items: center; gap: 5px; padding: 0 var(--sp-2); border-radius: var(--r-full); background: var(--surface-3); color: var(--text-muted); font-size: var(--fs-xs); font-weight: 600; line-height: 20px; white-space: nowrap; }
   .badge.is-accent { background: var(--selected-bg); color: var(--info-fg); }
   /* The site's pill: section eyebrows, and where a value came from. */
   .eyebrow, .source { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--pill-border); border-radius: var(--r-full); background: var(--pill-bg); color: var(--text-muted); font-weight: 600; white-space: nowrap; }
