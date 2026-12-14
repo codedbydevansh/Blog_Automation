@@ -66,3 +66,40 @@ test('only http(s) links are opened', () => {
   assert.equal(safeUrl('https://example.com/a'), 'https://example.com/a');
   for (const bad of ['javascript:alert(1)', 'data:text/html,x', '', null, 'https://a b', '//example.com']) assert.equal(safeUrl(bad), '', String(bad));
 });
+
+test('blog page IDs', async () => {
+  const { BLOG_ID_RE } = await import('../blogs.js');
+  for (const ok of ['CL-0001-tp_0123456789', 'CL-12345-req_abcdef123456']) assert.ok(BLOG_ID_RE.test(ok), ok);
+  for (const bad of ['CL-0001-tp_XYZ', 'CL-01-tp_0123456789', 'CL-0001-tp_0123456789/x', 'x']) assert.ok(!BLOG_ID_RE.test(bad), bad);
+});
+
+test('sheet view links: Google Sheets filter views only', async () => {
+  const { sheetViewUrl } = await import('../blogs.js');
+  const good = 'https://docs.google.com/spreadsheets/d/abc_DEF-1/edit#gid=99&fvid=41';
+  assert.equal(sheetViewUrl(good), good);
+  const plain = 'https://docs.google.com/spreadsheets/d/abc_DEF-1#gid=99&fvid=41';   // as the sync writes it
+  assert.equal(sheetViewUrl(plain), plain);
+  for (const bad of ['javascript:alert(1)', 'https://evil.example/spreadsheets/d/a/edit#gid=1&fvid=1', `${good} x`, '', null]) assert.equal(sheetViewUrl(bad), '');
+});
+
+test('reading time', async () => {
+  const { readingMinutes } = await import('../blogs.js');
+  assert.deepEqual([readingMinutes(0), readingMinutes(null), readingMinutes(90), readingMinutes(1450)], [0, 0, 1, 7]);
+});
+
+test('SEO checks: lengths and the focus keyword, nothing before it is written', async () => {
+  const { seoChecks } = await import('../blogs.js');
+  assert.deepEqual(seoChecks({ title: 'x' }), []);
+  const b = { seo_title: 'GST Return Filing: A Complete Guide for Small Firms 2026', focus_keyword: 'GST return filing',
+    meta_description: 'Learn GST return filing step by step: due dates, forms, late fees and the mistakes that cost small businesses money every single quarter.',
+    slug: 'gst-return-filing-guide' };
+  const by = Object.fromEntries(seoChecks(b, 'Every business that files a GST return…').map((c) => [c.key, c]));
+  assert.ok(by.title_length.ok && by.meta_length.ok && by.kw_title.ok && by.kw_meta.ok && by.kw_slug.ok);
+  assert.equal(by.kw_opening.ok, false);
+  const long = seoChecks({ ...b, seo_title: 'x'.repeat(70), meta_description: 'short', slug: 'other' });
+  const l = Object.fromEntries(long.map((c) => [c.key, c]));
+  assert.ok(!l.title_length.ok && /70 characters: Google cuts/.test(l.title_length.detail));
+  assert.ok(!l.meta_length.ok && /short/.test(l.meta_length.detail) && !l.kw_slug.ok && !l.kw_title.ok);
+  assert.ok(!('kw_opening' in l), 'no opening paragraph given: not checked');
+  assert.equal(seoChecks({ ...b, focus_keyword: '' }).length, 2);
+});

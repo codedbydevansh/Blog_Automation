@@ -258,6 +258,31 @@ For five or more choices with a count each, use the stage bar. `is-attention` co
 <ol class="timeline"><li>Published<div class="cell-note">12 Dec 2026 · pipeline</div><p class="timeline-note">A note.</p></li></ol>
 ```
 
+### Blog cover, blog cards, search preview, checks, article (`blogCover`, `parseArticle`)
+
+```html
+<img class="blog-cover" src="https://…/image.webp" alt="">                 <!-- 72px thumbnail in a table row -->
+<div class="blog-cover is-empty" aria-hidden="true"><span class="blog-cover-mark">LA</span></div>
+<ul class="blog-cards">
+  <li><a class="blog-card" href="#/blog/CL-0002-tp_0123456789">
+    <img class="blog-cover" src="https://…" alt="">
+    <div class="blog-card-body"><div class="cluster"><span class="pill is-info">In Review</span></div>
+      <span class="blog-card-title">API key leaked in your AI app</span><span class="blog-card-meta">api key leaked</span></div>
+  </a></li>
+</ul>
+<div class="serp">
+  <div class="serp-site"><span class="serp-icon" aria-hidden="true">LA</span><div><div class="serp-name">letmecheck.ai</div><div class="serp-url">letmecheck.ai › api-key-leaked</div></div></div>
+  <div class="serp-title">API Key Leaked? 5 Steps to Fix It Now</div><p class="serp-desc">Revoke it, check usage, …</p>
+</div>
+<ul class="check-list" aria-label="SEO checks">
+  <li class="is-pass"><svg class="icon">…</svg><span>SEO title length</span><span class="check-detail">47 characters</span></li>
+  <li class="is-warn"><svg class="icon">…</svg><span>Focus keyword in the opening paragraph</span><span class="check-detail">No</span></li>
+</ul>
+<div class="article is-folded">…the article, rebuilt by parseArticle()…</div>
+```
+
+`is-big` on a cover fills its card (a blog's page). Never put stored HTML in the page with `innerHTML`: `parseArticle()` rebuilds it from an allow-list.
+
 ### Avatar, empty state, skeleton (`emptyState`, `bone`)
 
 ```html

@@ -81,3 +81,43 @@ export function firstRows(groups, limit) {
 
 // Only links a browser should open: http(s), nothing else.
 export const safeUrl = (url) => (/^https?:\/\/[^\s]+$/i.test(String(url || '')) ? url : '');
+
+// A blog's own page: #/blog/<blog ID>. A blog ID is the client ID and the plan (tp_…) or request (req_…) ID.
+export const BLOG_ID_RE = /^CL-\d{4,}-(?:tp|req)_[0-9a-f]{6,20}$/;
+
+// A client's own view of the Blog_Library tab, as the database's check allows it.
+export const sheetViewUrl = (url) =>
+  (/^https:\/\/docs\.google\.com\/spreadsheets\/d\/[A-Za-z0-9_-]+(?:\/[^\s#]*)?#gid=\d+&fvid=\d+$/.test(String(url || '')) ? url : '');
+
+export const readingMinutes = (words) => (Number(words) > 0 ? Math.max(1, Math.round(Number(words) / 220)) : 0);
+
+const norm = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const slugOf = (s) => norm(s).replace(/ /g, '-');
+
+// What Google shows: the checks a reviewer looks at before approving. `opening` is the article's first paragraph.
+// Each check is { key, label, ok, detail }; none before the blog is written.
+export function seoChecks(b, opening = '') {
+  if (!b || !b.seo_title) return [];
+  const kw = norm(b.focus_keyword);
+  const title = String(b.seo_title);
+  const meta = String(b.meta_description || '');
+  const range = (n, lo, hi, what) => ({
+    ok: n >= lo && n <= hi,
+    detail: n < lo ? `${n} characters: short; aim for ${lo} to ${hi}` : n > hi ? `${n} characters: Google cuts ${what} past about ${hi}` : `${n} characters`,
+  });
+  const has = (text) => Boolean(kw) && norm(text).includes(kw);
+  const out = [
+    { key: 'title_length', label: 'SEO title length', ...range(title.length, 30, 60, 'titles') },
+    { key: 'meta_length', label: 'Meta description length', ...range(meta.length, 120, 160, 'descriptions') },
+  ];
+  if (kw) {
+    out.push(
+      { key: 'kw_title', label: 'Focus keyword in the SEO title', ok: has(title), detail: has(title) ? 'Yes' : 'No' },
+      { key: 'kw_meta', label: 'Focus keyword in the meta description', ok: has(meta), detail: has(meta) ? 'Yes' : 'No' },
+      { key: 'kw_slug', label: 'Focus keyword in the URL', ok: Boolean(b.slug) && slugOf(b.slug).includes(slugOf(b.focus_keyword)),
+        detail: b.slug ? `/${b.slug}/` : 'No slug' },
+    );
+    if (opening) out.push({ key: 'kw_opening', label: 'Focus keyword in the opening paragraph', ok: has(opening), detail: has(opening) ? 'Yes' : 'No' });
+  }
+  return out;
+}

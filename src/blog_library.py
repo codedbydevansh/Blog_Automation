@@ -268,6 +268,8 @@ class LibrarySheet:
     def __init__(self, worksheet=None, spreadsheet=None):
         self._ws = worksheet
         self._spreadsheet = spreadsheet
+        # Set by ensure_client_views: {client_id: link to that client's filter view}.
+        self.view_urls: dict[str, str] = {}
 
     def worksheet(self):
         if self._ws is None:
@@ -407,33 +409,47 @@ class LibrarySheet:
                                             value_input_option=ValueInputOption.raw), what="append blog library rows")
         return len(updates), len(new)
 
-    def row_url(self, row: int) -> str:
-        """A link that opens the tab at this row (TK-1529: the admin panel links to it). '' if unknown."""
+    def _tab_url(self) -> str:
+        """The tab's own link (…/edit#gid=N), or '' when it is not a Google Sheets link."""
         try:
             base = str(getattr(self.worksheet(), "url", "") or "")
         except Exception:  # noqa: BLE001 - a link is a convenience
             return ""
         if not base.startswith("https://docs.google.com/spreadsheets/") or "#gid=" not in base:
             return ""
-        return f"{base}&range=A{int(row)}"
+        return base
+
+    def row_url(self, row: int) -> str:
+        """A link that opens the tab at this row (TK-1529: the admin panel links to it). '' if unknown."""
+        base = self._tab_url()
+        return f"{base}&range=A{int(row)}" if base else ""
+
+    def view_url(self, filter_view_id: int) -> str:
+        """A link that opens the tab through one saved filter view. '' if unknown."""
+        base = self._tab_url()
+        return f"{base}&fvid={int(filter_view_id)}" if base else ""
 
     def ensure_client_views(self, clients: dict[str, str]) -> int:
-        """A saved filter view per client ({client_id: name}); only missing ones are added. Returns how many."""
+        """A saved filter view per client ({client_id: name}); only missing ones are added. Returns how many.
+
+        Each client's view link is left in self.view_urls, for the admin panel (clients.library_view_url)."""
         from sheets_client import _retry_sheets
 
         ws = self.worksheet()
         sp = self._spreadsheet or ws.spreadsheet
-        meta = _retry_sheets(lambda: sp.fetch_sheet_metadata({"fields": "sheets(properties(sheetId),filterViews(title))"}),
-                             what="read filter views")
-        have: set[str] = set()
+        meta = _retry_sheets(lambda: sp.fetch_sheet_metadata(
+            {"fields": "sheets(properties(sheetId),filterViews(filterViewId,title))"}), what="read filter views")
+        have: dict[str, int] = {}
         for sheet in meta.get("sheets", []):
             if sheet.get("properties", {}).get("sheetId") == ws.id:
-                have = {v.get("title", "") for v in sheet.get("filterViews", [])}
-        requests = []
+                have = {v.get("title", ""): v.get("filterViewId") for v in sheet.get("filterViews", [])}
+        requests, wanted = [], []
         for cid, name in sorted(clients.items()):
             title = f"{_FILTER_VIEW_PREFIX}{name or cid}"[:100]
             if title in have:
+                self._note_view(cid, have[title])
                 continue
+            wanted.append(cid)
             requests.append({"addFilterView": {"filter": {
                 "title": title,
                 "range": {"sheetId": ws.id, "startRowIndex": 0, "startColumnIndex": 0, "endColumnIndex": len(HEADERS)},
@@ -441,8 +457,17 @@ class LibrarySheet:
                     "condition": {"type": "TEXT_EQ", "values": [{"userEnteredValue": cid}]}}}],
             }}})
         if requests:
-            _retry_sheets(lambda: sp.batch_update({"requests": requests}), what="add client filter views")
+            reply = _retry_sheets(lambda: sp.batch_update({"requests": requests}), what="add client filter views")
+            replies = reply.get("replies", []) if isinstance(reply, dict) else []
+            for cid, r in zip(wanted, replies):
+                self._note_view(cid, ((r or {}).get("addFilterView") or {}).get("filter", {}).get("filterViewId"))
         return len(requests)
+
+    def _note_view(self, client_id: str, filter_view_id) -> None:
+        if isinstance(filter_view_id, int) and filter_view_id >= 0:
+            url = self.view_url(filter_view_id)
+            if url:
+                self.view_urls[client_id] = url
 
 
 def _width_requests(sid: int) -> list[dict]:
@@ -490,4 +515,10 @@ def sync(registry, sheet: LibrarySheet | None = None, *, full: bool = False, lim
         sheet.ensure_client_views({str(b["client_id"]): str(b.get("client_name") or "") for b in blogs})
     except Exception as exc:  # noqa: BLE001 - the views are a convenience; the rows are what matter
         logger.warning("Could not add client filter views to %s: %s", tab_name(), exc)
+    views = getattr(sheet, "view_urls", None) or {}
+    if views and hasattr(registry, "set_library_views"):
+        try:
+            registry.set_library_views(views)
+        except Exception as exc:  # noqa: BLE001 - a link in the panel; the rows are what matter
+            logger.warning("Could not record the clients' %s view links: %s", tab_name(), exc)
     return result

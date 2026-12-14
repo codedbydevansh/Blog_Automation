@@ -277,6 +277,27 @@ class ClientRegistry:
         self._clients = None
         return Client.from_row(rows[0] if isinstance(rows, list) else rows)
 
+    def set_library_views(self, urls: dict[str, str]) -> int:
+        """clients.library_view_url: each client's own view of the Blog_Library tab (the admin
+        panel opens it). Only changed links are written. Returns how many were written; 0 when
+        the column does not exist yet (its migration is not applied)."""
+        written = 0
+        for client_id, url in sorted(urls.items()):
+            _check_client_id(client_id)
+            if not _VIEW_URL_RE.match(url or ""):
+                logger.warning("Not a Google Sheets filter view link for %s: %r", client_id, (url or "")[:120])
+                continue
+            resp = self._request("PATCH", "/rest/v1/clients",
+                                 params={"client_id": f"eq.{client_id}", "library_view_url": f"neq.{url}"},
+                                 json={"library_view_url": url}, headers={"Prefer": "return=representation"}, allow=(400,))
+            if resp.status_code == 400:
+                if "library_view_url" in _error_detail(resp):
+                    logger.info("clients.library_view_url does not exist yet: apply its migration to link each client's sheet view")
+                    return written
+                raise RegistryError(f"Supabase PATCH /rest/v1/clients failed (400): {_error_detail(resp)}")
+            written += len(_json_list(resp, "/clients"))
+        return written
+
     def record_planning(self, client_id: str, result: str) -> None:
         """last_planned_at / last_result on the client (shown in the panel)."""
         _check_client_id(client_id)
@@ -732,6 +753,10 @@ def _json_list(resp: requests.Response, what: str) -> list:
     if not isinstance(data, list):
         raise RegistryError(f"Supabase returned an unexpected reply for {what}")
     return data
+
+
+# As the clients.library_view_url check in the database.
+_VIEW_URL_RE = re.compile(r"^https://docs\.google\.com/spreadsheets/d/[A-Za-z0-9_-]+(?:/[^\s#]*)?#gid=[0-9]+&fvid=[0-9]+$")
 
 
 def _check_client_id(client_id: str) -> None:

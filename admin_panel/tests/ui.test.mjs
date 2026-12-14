@@ -115,8 +115,17 @@ db.blogs.push({ blog_id: 'CL-0001-tp_c000000001', client_id: 'CL-0001', title: '
   legacy_sheet_row: null, published_url: '', created_at: '2026-12-13T10:00:00Z', status_changed_at: '2026-12-13T10:00:00Z', status_changed_by: 'pipeline' });
 db.blogs.push({ blog_id: 'CL-0002-tp_eeeeeeeeee', client_id: 'CL-0002', title: 'Workplace policy', focus_keyword: 'posh policy', status: 'published',
   review_flag: '', last_error: '', legacy_sheet_row: null, published_url: 'https://poshworkplace.com/policy/', published_at: '2026-12-05T10:00:00Z',
-  featured_image_url: 'https://poshworkplace.com/img.webp', seo_title: 'POSH policy', word_count: 1450,
+  featured_image_url: 'https://poshworkplace.com/img.webp', featured_image_alt: 'A <b>meeting</b> room', seo_title: 'POSH policy guide for small offices in India',
+  meta_description: 'What a POSH policy must cover, who sits on the committee and how a complaint is handled, step by step for small offices in India.',
+  slug: 'posh-policy-guide', secondary_keywords: ['internal committee'], word_count: 1450, request_id: 'req_abcdef123456', wp_post_id: 812,
+  library_row_url: 'https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&range=A9',
+  content_html: '<p>Every POSH policy needs a committee.<script>window.hacked = 1</script><a href="javascript:alert(2)">bad link</a></p>'
+    + '<h2>Who is covered</h2><p onclick="window.hacked = 2">Staff <img src="http://insecure.test/x.png" alt="x"> and '
+    + '<a href="https://poshworkplace.com/committee/" onclick="x()">committee guide</a></p>'
+    + '<table><tr><th scope="col">Role</th></tr><tr><td>Chair</td></tr></table><iframe src="https://evil.test"></iframe><h2>Next steps</h2>',
+  internal_links: [{ text: 'committee guide', url: 'https://poshworkplace.com/committee/' }, { text: 'bad', url: 'javascript:alert(1)' }],
   created_at: '2026-12-01T10:00:00Z', status_changed_at: '2026-12-05T10:00:00Z', status_changed_by: 'panel:me@team.test' });
+db.clients[1].library_view_url = 'https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&fvid=77';
 const log = [];
 let session = null;
 let authCb = () => {};
@@ -271,14 +280,44 @@ async function blogsScenario() {
   const failedRow = document.querySelector('tr[data-blog="CL-0001-tp_aaaaaaaaaa"]');
   check(`${role}: errors shown as text, unsafe links dropped`, /401 <b>Unauthorized<\/b>/.test(failedRow.textContent)
     && !failedRow.querySelector('b, i') && !failedRow.querySelector('a[href^="javascript"]'));
-  $('#details-CL-0002-tp_eeeeeeeeee').click();
+  $('#blogview-cards').click();
+  check(`${role}: cards view, with the picture or an initials tile`, document.querySelectorAll('a.blog-card').length === db.blogs.length
+    && Boolean(document.querySelector('a.blog-card[data-card="CL-0002-tp_eeeeeeeeee"] img.blog-cover[src="https://poshworkplace.com/img.webp"]'))
+    && Boolean(document.querySelector('a.blog-card[href="#/blog/CL-0001-tp_c000000001"] .blog-cover.is-empty'))
+    && Boolean(document.querySelector('section.blog-group[data-group="CL-0002"] h2 a[href="https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&fvid=77"]')));
+  $('#blogview-list').click();
+  check(`${role}: back to the list; titles open the blog's page`, rows().length === db.blogs.length
+    && Boolean(document.querySelector('tr[data-blog="CL-0002-tp_eeeeeeeeee"] a[href="#/blog/CL-0002-tp_eeeeeeeeee"]')));
+
+  await nav('#/blog/CL-0002-tp_eeeeeeeeee');
   await tick();
-  const dlg = document.querySelector('dialog');
-  check(`${role}: details dialog`, Boolean(dlg) && /Blog details/.test(dlg.textContent) && /posh policy/.test(dlg.textContent)
-    && /1,450 words/.test(dlg.textContent) && Boolean(dlg.querySelector('a[href="https://poshworkplace.com/policy/"]'))
-    && Boolean(dlg.querySelector('img.blog-image[src="https://poshworkplace.com/img.webp"]')));
-  dlg.querySelector('button[aria-label="Close"]').click();
-  await tick();
+  const art = $('#article-body');
+  check(`${role}: blog page with its picture and alt text`, $('h1').textContent === 'Workplace policy'
+    && Boolean(document.querySelector('img.blog-cover.is-big[src="https://poshworkplace.com/img.webp"]'))
+    && /Alt text: A <b>meeting<\/b> room/.test(text()) && document.querySelector('nav a[aria-current="page"]').textContent === 'Blogs'
+    && [...document.querySelectorAll('.breadcrumb a')].map((a) => a.textContent).join('|') === 'Blogs|POSH Workplace');
+  check(`${role}: Google Sheets row and the client's own view`,
+    Boolean(document.querySelector('a.btn-primary[href="https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&range=A9"][target="_blank"]'))
+    && Boolean(document.querySelector('a[href="https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&fvid=77"]')));
+  check(`${role}: Google search preview with its checks`, $('.serp-title').textContent === 'POSH policy guide for small offices in India'
+    && /poshworkplace.com › posh-policy-guide/.test($('.serp-url').textContent)
+    && document.querySelectorAll('.check-list > li').length === 6 && /6 of 6 checks pass/.test($('#seo-score').textContent));
+  check(`${role}: the article is rebuilt safely`, /Every POSH policy needs a committee/.test(art.textContent)
+    && !art.querySelector('script, iframe, img, [onclick]') && !document.querySelector('a[href^="javascript"]')
+    && Boolean(art.querySelector('a[href="https://poshworkplace.com/committee/"][rel="noopener noreferrer"]'))
+    && Boolean(art.querySelector('.article-table th[scope="col"]')) && !window.hacked && /2 sections/.test(text()));
+  $('#article-toggle').click();
+  check(`${role}: the whole article unfolds`, !art.classList.contains('is-folded') && $('#article-toggle').getAttribute('aria-expanded') === 'true');
+  check(`${role}: internal links, keywords and history`, document.querySelectorAll('.link-table > li').length === 1
+    && /internal committee/.test(text()) && /req_abcdef123456/.test(text()) && /#812/.test(text()) && /7 min read/.test(text()));
+  await nav('#/blog/CL-0001-tp_c000000001');
+  check(`${role}: a queued blog says what comes later`, /Not written yet/.test(text()) && Boolean(document.querySelector('.blog-cover.is-big.is-empty'))
+    && /The featured image is made when the blog is written/.test(text()) && /--sync-library/.test(text()) && !$('.serp'));
+  await nav('#/blog/CL-0001-tp_ffffffffff');
+  check(`${role}: unknown blog`, /Blog not found/.test(text()));
+  await nav('#/blog/not-a-blog');
+  check(`${role}: a malformed blog link goes nowhere`, location.hash === '#/clients');
+  await nav('#/blogs');
   check(`${role}: status changes only with the permission`, Boolean($('#change-CL-0001-tp_0123456789')) === PERMS[role].includes('blogs.review'));
   await nav('#/blogs/CL-0002');
   check(`${role}: one client's blogs, without group rows`, rows().length === 1 && !document.querySelector('tr.table-group')

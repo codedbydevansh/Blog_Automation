@@ -371,6 +371,79 @@ def test_sync_records_each_blogs_row_link():
     assert FakeLibrarySheet(ws).row_url(2) == ""
 
 
+class ViewSpreadsheet:
+    """Answers the filter-view metadata read and the add, as the Sheets API does."""
+
+    def __init__(self, existing):
+        self.existing, self.added = existing, []
+
+    def fetch_sheet_metadata(self, params):
+        assert "filterViewId" in params["fields"]
+        return {"sheets": [{"properties": {"sheetId": 99}, "filterViews": self.existing},
+                           {"properties": {"sheetId": 5}, "filterViews": [{"filterViewId": 1, "title": "Client: Acme"}]}]}
+
+    def batch_update(self, body):
+        self.added += [r["addFilterView"]["filter"]["title"] for r in body["requests"]]
+        return {"replies": [{"addFilterView": {"filter": {"filterViewId": 700 + i}}} for i in range(len(body["requests"]))]}
+
+
+def test_client_views_leave_each_clients_view_link(monkeypatch):
+    import sheets_client
+
+    monkeypatch.setattr(sheets_client, "_retry_sheets", lambda fn, **k: fn())
+    ws = FakeWorksheet([bl.HEADERS])
+    ws.url = "https://docs.google.com/spreadsheets/d/abc/edit#gid=99"
+    sp = ViewSpreadsheet([{"filterViewId": 41, "title": "Client: Acme"}])
+    sheet = bl.LibrarySheet(worksheet=ws, spreadsheet=sp)
+    assert sheet.ensure_client_views({"CL-0001": "Acme", "CL-0002": "Beta"}) == 1
+    assert sp.added == ["Client: Beta"]                       # the other tab's "Client: Acme" is not this tab's
+    assert sheet.view_urls == {"CL-0001": "https://docs.google.com/spreadsheets/d/abc/edit#gid=99&fvid=41",
+                               "CL-0002": "https://docs.google.com/spreadsheets/d/abc/edit#gid=99&fvid=700"}
+    ws.url = "javascript:alert(1)"                             # never a link that is not Google Sheets
+    other = bl.LibrarySheet(worksheet=ws, spreadsheet=ViewSpreadsheet([{"filterViewId": 41, "title": "Client: Acme"}]))
+    other.ensure_client_views({"CL-0001": "Acme"})
+    assert other.view_urls == {}
+
+
+def test_sync_records_the_clients_view_links_and_survives_a_failure():
+    class Views(FakeLibrarySheet):
+        def ensure_client_views(self, clients):
+            self.view_urls = {cid: f"https://docs.google.com/spreadsheets/d/abc/edit#gid=99&fvid={i}" for i, cid in enumerate(sorted(clients))}
+            return 0
+
+    class Reg(FakeRegistry):
+        def set_library_views(self, urls):
+            self.views = urls
+            if getattr(self, "fail", False):
+                raise cr.RegistryError("Supabase down")
+            return len(urls)
+
+    reg = Reg([_library_blog(), _library_blog(blog_id="CL-0002-tp_aaaaaaaaaa", client_id="CL-0002", client_name="Beta")])
+    bl.sync(reg, Views(FakeWorksheet([bl.HEADERS])))
+    assert reg.views == {"CL-0001": "https://docs.google.com/spreadsheets/d/abc/edit#gid=99&fvid=0",
+                         "CL-0002": "https://docs.google.com/spreadsheets/d/abc/edit#gid=99&fvid=1"}
+    reg.fail = True
+    assert bl.sync(reg, Views(FakeWorksheet([bl.HEADERS]))).added == 2     # the rows still count
+
+
+def test_registry_writes_only_changed_valid_view_links_and_waits_for_the_migration():
+    plain = "https://docs.google.com/spreadsheets/d/abc#gid=99&fvid=41"     # as gspread gives a tab's link
+    reg = registry({("PATCH", "/rest/v1/clients"): Resp(200, [{"client_id": "CL-0001"}])})
+    assert reg.set_library_views({"CL-0001": plain}) == 1
+    url = "https://docs.google.com/spreadsheets/d/abc/edit#gid=99&fvid=41"
+    reg = registry({("PATCH", "/rest/v1/clients"): Resp(200, [{"client_id": "CL-0001"}])})
+    assert reg.set_library_views({"CL-0001": url, "CL-0002": "https://evil.example/#gid=1&fvid=2"}) == 1
+    call = reg._session.calls[-1]
+    assert call.params == {"client_id": "eq.CL-0001", "library_view_url": f"neq.{url}"} and call.json == {"library_view_url": url}
+    assert len(reg._session.calls) == 1                         # the bad link was never sent
+    reg = registry({("PATCH", "/rest/v1/clients"): Resp(400, {"code": "PGRST204",
+                                                              "message": "Could not find the 'library_view_url' column of 'clients'"})})
+    assert reg.set_library_views({"CL-0001": url, "CL-0002": url}) == 0
+    assert len(reg._session.calls) == 1                         # stops after the first: the column is missing
+    with pytest.raises(cr.RegistryError):
+        reg.set_library_views({"CL-0001; drop": url})
+
+
 def test_sync_full_reads_every_blog_and_does_nothing_when_none_changed():
     reg = FakeRegistry([])
     assert str(bl.sync(reg, FakeLibrarySheet(FakeWorksheet([bl.HEADERS])), full=True)) == "0 added, 0 updated"

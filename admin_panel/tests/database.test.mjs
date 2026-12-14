@@ -893,5 +893,28 @@ console.log('roles and permissions (TK-1530)');
   }
 }
 
+console.log('client sheet view link');
+{
+  const VIEW = 'https://docs.google.com/spreadsheets/d/abc_DEF-123/edit#gid=99&fvid=12345';
+  const cid = (await db.query(`select client_id from public.clients order by client_id limit 1`)).rows[0].client_id;
+  await as('service_role', '', `update public.clients set library_view_url = '${VIEW}' where client_id = '${cid}'`);
+  const set = (await db.query(`select library_view_url from public.clients where client_id = '${cid}'`)).rows[0];
+  set.library_view_url === VIEW ? ok('the pipeline records a client\'s sheet view link') : bad('view link write', JSON.stringify(set));
+  const PLAIN = 'https://docs.google.com/spreadsheets/d/abc_DEF-123#gid=99&fvid=12345';   // as the sync writes it
+  await as('service_role', '', `update public.clients set library_view_url = '${PLAIN}' where client_id = '${cid}'`);
+  (await db.query(`select library_view_url from public.clients where client_id = '${cid}'`)).rows[0].library_view_url === PLAIN
+    ? ok('the link without /edit is accepted too') : bad('plain view link', 'refused');
+  await as('service_role', '', `update public.clients set library_view_url = '${VIEW}' where client_id = '${cid}'`);
+  await as('authenticated', MEMBER, `update public.clients set library_view_url = 'https://docs.google.com/spreadsheets/d/evil/edit#gid=1&fvid=1', notes = 'x' where client_id = '${cid}'`);
+  const kept = (await db.query(`select library_view_url from public.clients where client_id = '${cid}'`)).rows[0];
+  kept.library_view_url === VIEW ? ok('a panel edit keeps the sheet view link') : bad('view link kept', JSON.stringify(kept));
+  const made = (await as('authenticated', MEMBER, `insert into public.clients (name, website_url, library_view_url)
+    values ('View test', 'https://view-test.example', '${VIEW}') returning library_view_url`)).rows[0];
+  made.library_view_url === '' ? ok('a panel insert cannot set the sheet view link') : bad('view link on insert', JSON.stringify(made));
+  for (const badUrl of ['javascript:alert(1)', 'https://evil.example/spreadsheets/d/a/edit#gid=1&fvid=1', `${VIEW} x`]) {
+    await expectError(`not a sheet view link: ${badUrl}`, 'service_role', '', `update public.clients set library_view_url = '${badUrl}' where client_id = '${cid}'`, /check constraint/);
+  }
+}
+
 console.log(failures ? `\n${failures} FAILED` : '\nall checks passed');
 process.exit(failures ? 1 : 0);

@@ -11,7 +11,8 @@ import { normalizeLogoUrl, normalizeSiteUrl, splitList } from './urls.js';
 import { DEFAULT_ZONE, calendarWindow, editable, groupByDay, localParts, slotLabel, zonedToUtc } from './calendar.js';
 import { ALERT_KIND, COUNT_COLUMNS, frequency, libraryLink, sortAlerts, total, track } from './overview.js';
 import { ATTEMPT_LABEL, AUDIT_LABEL, ROLES, ROLE_HELP, ROLE_LABEL, can as hasPerm, teamMoves } from './roles.js';
-import { SORTS, STAGES, firstRows, groupByClient, inStage, lastChange, matches, safeUrl, sortBlogs, stageCounts } from './blogs.js';
+import { BLOG_ID_RE, SORTS, STAGES, firstRows, groupByClient, inStage, lastChange, matches, readingMinutes, safeUrl, seoChecks, sheetViewUrl,
+  sortBlogs, stageCounts } from './blogs.js';
 
 const cfg = window.ADMIN_CONFIG || {};
 const PLATFORMS = [
@@ -66,6 +67,7 @@ const state = {
   filters: { q: '', status: 'all', platform: '' },
   calendarWeeks: 4,
   blogFilters: { q: '', stage: 'all', sort: 'changed' },
+  blogView: null,   // 'list' or 'cards': read from localStorage on the first visit
   overviewPeriod: 'week',
 };
 let sb = null;
@@ -370,6 +372,7 @@ async function route() {
   if ((m = path.match(/^\/calendar\/(CL-\d{4,})$/))) return renderCalendar(m[1]);
   if (path === '/blogs') return can('blogs.read') ? renderBlogs('') : go('/clients');
   if ((m = path.match(/^\/blogs\/(CL-\d{4,})$/))) return can('blogs.read') ? renderBlogs(m[1]) : go('/clients');
+  if ((m = path.match(/^\/blog\/([^/]+)$/)) && BLOG_ID_RE.test(m[1])) return can('blogs.read') ? renderBlog(m[1]) : go('/clients');
   if (path === '/team') return can('users.manage') ? renderTeam() : go('/clients');
   return go('/clients');
 }
@@ -1190,7 +1193,7 @@ async function renderClientDetail(clientId, inPlace = false) {
     const title = b.title || '(untitled)';
     return h('tr', {},
       h('th', { scope: 'row' }, h('div', { class: 'cell-title' },
-        b.published_url ? h('a', { href: b.published_url, target: '_blank', rel: 'noopener noreferrer' }, title) : h('span', {}, title),
+        h('a', { href: blogHref(b) }, title),
         h('span', { class: 'mono text-muted' }, b.blog_id))),
       h('td', { 'data-label': 'Status' }, blogStatus(b, deliveries[b.blog_id])),
       h('td', { class: 'text-muted text-sm', 'data-label': 'Last change' }, h('div', {}, fmtDate(b.status_changed_at || b.created_at),
@@ -1232,7 +1235,9 @@ async function renderClientDetail(clientId, inPlace = false) {
               h('div', {}, h('h2', { class: 'card-title', id: 'h-blogs' }, 'Blogs for this client'),
                 h('p', { class: 'card-desc' }, 'Blog ID = client ID + plan ID, so no two clients can share a record. Links open the blog\'s '
                   + 'row in the Blog_Library tab and its live page.')),
-              linkButton('Open in Blogs', `#/blogs/${c.client_id}`, { icon: 'blogs', kind: 'btn-sm', id: 'open-blogs' })),
+              h('div', { class: 'cluster' },
+                sheetViewUrl(c.library_view_url) ? sheetButton('Google Sheets', c.library_view_url, 'btn-sm') : null,
+                linkButton('Open in Blogs', `#/blogs/${c.client_id}`, { icon: 'blogs', kind: 'btn-sm', id: 'open-blogs' }))),
             h('div', { class: 'stack gap-2' },
               h('span', { class: 'field-label' }, 'Run topic planning for this client (drop --dry-run to queue)'),
               h('div', { class: 'code-block' }, h('code', {}, cmd), copy)),
@@ -1519,34 +1524,35 @@ function statusDialog(b, moves, done) {
   select.focus();
 }
 
-// Every status a blog has had, newest first.
+// Every status a blog has had, newest first, in a dialog.
 async function historyDialog(b) {
   const list = h('div', { class: 'dialog-scroll', tabindex: '0', role: 'group', 'aria-label': 'Status changes', 'aria-busy': 'true' },
     h('p', { class: 'sr-only', role: 'status' }, 'Loading…'), h('div', { class: 'stack', 'aria-hidden': 'true' }, bone('is-medium'), bone('is-short'), bone('is-medium')));
   subjectDialog(blogSubject(b), 'hist-title', 'History', list, 'is-wide');
-  const { data, error } = await sb.from('blog_status_history').select('from_status,to_status,changed_at,changed_by,note')
+  const res = await sb.from('blog_status_history').select('from_status,to_status,changed_at,changed_by,note')
     .eq('blog_id', b.blog_id).order('changed_at', { ascending: false }).limit(50);
-  const status = (key) => pill(BLOG_STATUS[key] || key, key);
   list.removeAttribute('aria-busy');
-  list.replaceChildren(error ? alertBox('danger', friendly(error))
-    : !data || !data.length ? emptyState('history', 'No status changes recorded yet.')
-      : h('ol', { class: 'timeline history', reversed: true }, data.map((r) => h('li', {},
-        h('div', { class: 'cluster' }, r.from_status && r.from_status !== r.to_status ? [status(r.from_status), ' → '] : null, status(r.to_status)),
-        h('div', { class: 'cell-note' }, `${fmtDate(r.changed_at)} · ${r.changed_by || 'unknown'}`),
-        r.note ? h('p', { class: 'timeline-note' }, r.note) : null))));
+  list.replaceChildren(historyTimeline(res));
 }
 
 // ---------------------------------------------------------------------------
 // Blogs: every blog of every client, grouped by client, or one client's at /blogs/CL-….
-// The rules (stages, search, sort, grouping) are in blogs.js. Status changes go through
-// move_blog_status, exactly as on a client's page.
+// Each blog has its own page at /blog/<blog ID>. The rules (stages, search, sort, grouping,
+// SEO checks) are in blogs.js. Status changes go through move_blog_status, exactly as on a
+// client's page.
 // ---------------------------------------------------------------------------
 const BLOG_LIMIT = 1000;   // newest first; the page says so when there may be more
-const BLOG_PAGE = 100;     // rows drawn at first, then this many more at a time
+const BLOG_PAGE = 100;     // blogs drawn at first, then this many more at a time
 const BLOG_COLUMNS = 'blog_id,client_id,title,focus_keyword,secondary_keywords,status,review_flag,last_error,request_id,'
   + 'legacy_sheet_row,published_url,library_row_url,draft_url,featured_image_url,slug,seo_title,meta_description,word_count,'
   + 'generated_at,created_at,status_changed_at,status_changed_by,scheduled_for,published_at';
+// A blog's own page also reads its article, image alt text, internal links and WordPress post.
+const BLOG_PAGE_COLUMNS = `${BLOG_COLUMNS},content_html,featured_image_alt,internal_links,wp_post_id`;
 const changedBy = (who) => String(who || '').replace(/^panel:/, '').replace(/^wordpress:/, 'WordPress: ');
+const newTab = { target: '_blank', rel: 'noopener noreferrer' };
+const blogHref = (b) => `#/blog/${b.blog_id}`;
+const VIEW_KEY = 'blog-admin-blog-view';
+const savedView = () => { try { return window.localStorage.getItem(VIEW_KEY) === 'cards' ? 'cards' : 'list'; } catch { return 'list'; } };
 
 // Status pill, then what the team needs to know about it: the error, the review flag, when it goes or went live,
 // and where its WordPress post is.
@@ -1558,36 +1564,68 @@ function blogStatus(b, delivery) {
   return h('div', {}, pill(BLOG_STATUS[b.status] || b.status, b.status), flag, when ? note('', when) : null, deliveryLine(delivery));
 }
 
-// Everything recorded about one blog, without its article text.
-function blogDetails(b, clientName, delivery) {
-  const missing = (text = 'Not yet') => h('span', { class: 'text-muted' }, text);
-  const val = (v) => (v === null || v === undefined || v === '' ? missing() : v);
-  const link = (href, label) => (href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label) : null);
-  const links = [link(libraryLink(b.library_row_url), 'Blog_Library row'), link(safeUrl(b.draft_url), 'WordPress draft'),
-    link(safeUrl(b.published_url), 'Live page')].filter(Boolean);
-  const image = /^https:\/\//i.test(b.featured_image_url || '') ? safeUrl(b.featured_image_url) : '';
-  const keywords = b.secondary_keywords || [];
-  const content = h('div', { class: 'dialog-scroll', tabindex: '0', role: 'group', 'aria-label': 'Blog details' }, h('div', { class: 'stack gap-4' },
-    image ? h('img', { class: 'blog-image', src: image, alt: `Featured image of ${b.title || b.blog_id}`, referrerpolicy: 'no-referrer', loading: 'lazy' }) : null,
-    kv([
-      ['Client', h('a', { href: `#/clients/${b.client_id}` }, clientName), ' ', h('span', { class: 'mono text-muted' }, b.client_id)],
-      ['Status', blogStatus(b, delivery)],
-      ['Focus keyword', val(b.focus_keyword)],
-      keywords.length ? ['Other keywords', h('div', { class: 'chips' }, keywords.map((k) => h('span', { class: 'chip' }, k)))] : null,
-      ['SEO title', val(b.seo_title)],
-      ['Meta description', val(b.meta_description)],
-      ['Slug', b.slug ? h('span', { class: 'mono break' }, b.slug) : missing()],
-      ['Length', b.word_count ? `${Number(b.word_count).toLocaleString()} words` : missing()],
-      ['Planned', fmtDate(b.created_at)],
-      ['Written', b.generated_at ? fmtDate(b.generated_at) : missing()],
-      ['Last change', fmtDate(lastChange(b)), b.status_changed_by ? ` · ${changedBy(b.status_changed_by)}` : ''],
-      ['Links', links.length ? h('div', { class: 'link-list' }, links) : missing('After the next library sync')],
-      b.request_id ? ['Request ID', h('span', { class: 'mono' }, b.request_id)] : null,
-      b.legacy_sheet_row ? ['Old Sheet1 row', String(b.legacy_sheet_row)] : null,
-    ]),
-    b.status === 'created' ? h('p', { class: 'text-muted text-sm' }, 'Only the topic is known so far: the SEO fields, length and links are filled in once it is written.') : null));
-  subjectDialog(blogSubject(b), 'bd-title', 'Blog details', content, 'is-wide');
+// The featured image, or a tile with the client's initials when there is none. `big` on the blog's page.
+function blogCover(b, clientName, big = false) {
+  const src = /^https:\/\//i.test(b.featured_image_url || '') ? safeUrl(b.featured_image_url) : '';
+  const cls = `blog-cover${big ? ' is-big' : ''}`;
+  if (src) {
+    return h('img', { class: cls, src, alt: big ? (b.featured_image_alt || `Featured image of ${b.title || b.blog_id}`) : '',
+      loading: big ? null : 'lazy', referrerpolicy: 'no-referrer' });
+  }
+  const why = ['created', 'generating'].includes(b.status) ? 'The featured image is made when the blog is written.' : 'Written without a featured image.';
+  return h('div', { class: `${cls} is-empty`, role: big ? 'img' : null, 'aria-label': big ? `No featured image. ${why}` : null, 'aria-hidden': big ? null : 'true' },
+    h('span', { class: 'blog-cover-mark' }, initials(clientName) || '·'),
+    big ? h('span', { class: 'blog-cover-text', 'aria-hidden': 'true' }, icon('image'), why) : null);
 }
+
+// The article, rebuilt from its HTML as plain elements: only the tags the pipeline writes (src/wp_publisher.py)
+// and a few harmless ones, links to http(s) only, images over https only. Nothing is run and no attribute is kept
+// unless listed here. DOMParser makes an inert document: its scripts never run and its images never load.
+const ARTICLE_TAGS = new Set(['h2', 'h3', 'h4', 'p', 'ul', 'ol', 'li', 'strong', 'em', 'b', 'i', 'a', 'code', 'blockquote', 'br',
+  'table', 'caption', 'thead', 'tbody', 'tr', 'th', 'td', 'figure', 'figcaption', 'img']);
+const DROP_TAGS = new Set(['script', 'style', 'iframe', 'object', 'embed', 'template', 'noscript', 'svg', 'math', 'form', 'input',
+  'button', 'select', 'textarea', 'link', 'meta', 'title', 'head', 'video', 'audio', 'canvas']);
+function parseArticle(html) {
+  const doc = new window.DOMParser().parseFromString(String(html || ''), 'text/html');
+  const walk = (node) => {
+    if (node.nodeType === 3) return node.textContent;
+    if (node.nodeType !== 1) return null;
+    const tag = node.tagName.toLowerCase();
+    if (DROP_TAGS.has(tag)) return null;
+    const kids = [...node.childNodes].map(walk);
+    if (!ARTICLE_TAGS.has(tag)) return kids;   // unknown wrapper: keep what is inside
+    if (tag === 'a') {
+      const href = safeUrl((node.getAttribute('href') || '').trim());
+      return href ? h('a', { href, ...newTab }, kids) : h('span', {}, kids);
+    }
+    if (tag === 'img') {
+      const src = (node.getAttribute('src') || '').trim();
+      return /^https:\/\/\S+$/i.test(src) ? h('img', { src, alt: node.getAttribute('alt') || '', loading: 'lazy', referrerpolicy: 'no-referrer' }) : null;
+    }
+    if (tag === 'th') return h('th', { scope: ['col', 'row'].includes(node.getAttribute('scope')) ? node.getAttribute('scope') : null }, kids);
+    if (tag === 'table') return h('div', { class: 'article-table' }, h('table', {}, kids));
+    return h({ b: 'strong', i: 'em' }[tag] || tag, {}, kids);
+  };
+  const first = doc.body.querySelector('p');
+  return {
+    nodes: [...doc.body.childNodes].map(walk),
+    opening: first ? first.textContent.trim() : '',
+    sections: [...doc.body.querySelectorAll('h2')].map((x) => x.textContent.trim()).filter(Boolean),
+  };
+}
+
+// Every status a blog has had, newest first: in the History dialog and on the blog's page.
+function historyTimeline(res) {
+  const status = (key) => pill(BLOG_STATUS[key] || key, key);
+  if (res.error) return alertBox('danger', friendly(res.error));
+  if (!res.data || !res.data.length) return emptyState('history', 'No status changes recorded yet.');
+  return h('ol', { class: 'timeline history', reversed: true }, res.data.map((r) => h('li', {},
+    h('div', { class: 'cluster' }, r.from_status && r.from_status !== r.to_status ? [status(r.from_status), ' → '] : null, status(r.to_status)),
+    h('div', { class: 'cell-note' }, `${fmtDate(r.changed_at)} · ${changedBy(r.changed_by) || 'unknown'}`),
+    r.note ? h('p', { class: 'timeline-note' }, r.note) : null)));
+}
+
+const sheetButton = (label, href, kind = '') => linkButton(label, href, { icon: 'sheet', kind, ...newTab });
 
 async function renderBlogs(clientId, inPlace = false) {
   const here = stillHere();
@@ -1595,7 +1633,7 @@ async function renderBlogs(clientId, inPlace = false) {
   if (!inPlace) renderLoading('blogs', clientId || 'Blogs', 'Loading blogs…', page);
   const one = (q) => (clientId ? q.eq('client_id', clientId) : q);
   const [clientsRes, blogsRes, flowRes, deliveryRes] = await Promise.all([
-    sb.from('clients').select('client_id,name,platform,status').order('client_id'),
+    sb.from('clients').select('*').order('client_id'),
     one(sb.from('blogs').select(BLOG_COLUMNS)).order('created_at', { ascending: false }).limit(BLOG_LIMIT),
     sb.from('blog_status_transitions').select('from_status,to_status,by_team,permission'),
     one(sb.from('wordpress_deliveries').select('blog_id,state,wp_status,wp_link,wp_date,last_error,attempts')),
@@ -1611,6 +1649,7 @@ async function renderBlogs(clientId, inPlace = false) {
   const transitions = flowRes.error ? [] : flowRes.data || [];
   const deliveries = Object.fromEntries((deliveryRes.data || []).map((d) => [d.blog_id, d]));
   const f = state.blogFilters;
+  if (!state.blogView) state.blogView = savedView();
   const COLS = 5;
   let limit = BLOG_PAGE;
 
@@ -1630,24 +1669,34 @@ async function renderBlogs(clientId, inPlace = false) {
       'aria-label': `Change status: ${subject}` }, icon('status'), 'Change status') : null;
     if (change) change.addEventListener('click', () => statusDialog(b, moves, () => reload(`change-${id}`)));
     return h('tr', { 'data-blog': id },
-      h('th', { scope: 'row' }, h('div', { class: 'cell-title' }, h('span', {}, b.title || '(untitled)'),
-        h('span', { class: 'mono text-muted' }, id), b.focus_keyword ? note('', `Keyword: ${b.focus_keyword}`) : null)),
+      h('th', { scope: 'row' }, h('div', { class: 'blog-row' }, blogCover(b, names.get(b.client_id)),
+        h('div', { class: 'cell-title' }, h('a', { href: blogHref(b) }, b.title || '(untitled)'),
+          h('span', { class: 'mono text-muted' }, id), b.focus_keyword ? note('', `Keyword: ${b.focus_keyword}`) : null))),
       h('td', { 'data-label': 'Status' }, blogStatus(b, deliveries[id])),
       h('td', { class: 'text-muted text-sm', 'data-label': 'Last change' }, h('div', {}, fmtDate(lastChange(b)),
         b.status_changed_by ? note('', changedBy(b.status_changed_by)) : null)),
       h('td', { class: 'text-sm', 'data-label': 'Links' }, blogLinks(b)),
       h('td', {}, h('div', { class: 'table-actions' }, change,
-        h('button', { type: 'button', class: 'btn btn-ghost btn-sm', id: `details-${id}`, 'aria-haspopup': 'dialog', 'aria-label': `Details: ${subject}`,
-          onclick: () => blogDetails(b, names.get(b.client_id) || b.client_id, deliveries[id]) }, icon('view'), 'Details'),
+        linkButton('Open', blogHref(b), { icon: 'view', kind: 'btn-ghost btn-sm', id: `open-${id}`, 'aria-label': `Open: ${subject}` }),
         h('button', { type: 'button', class: 'btn btn-ghost btn-sm', id: `history-${id}`, 'aria-haspopup': 'dialog', 'aria-label': `History: ${subject}`,
           onclick: () => historyDialog(b) }, icon('history'), 'History'))));
   };
-  const groupRow = (c, drawn, count) => h('tr', { class: 'table-group', 'data-group': c.client_id }, h('th', { colspan: COLS, scope: 'colgroup' },
-    h('div', { class: 'cluster' }, h('a', { href: `#/blogs/${c.client_id}` }, c.name), h('span', { class: 'mono text-muted' }, c.client_id),
-      c.platform ? platformBadge(c.platform) : null, c.status === 'paused' ? statusPill('paused') : null,
-      h('span', { class: 'text-muted text-xs' }, `${count} blog${count === 1 ? '' : 's'}${drawn < count ? `, ${drawn} shown` : ''}`))));
+  const blogCard = (b) => h('li', {}, h('a', { class: 'blog-card', href: blogHref(b), 'data-card': b.blog_id },
+    blogCover(b, names.get(b.client_id)),
+    h('div', { class: 'blog-card-body' },
+      h('div', { class: 'cluster' }, pill(BLOG_STATUS[b.status] || b.status, b.status),
+        REVIEW_FLAG[b.review_flag] ? h('span', { class: 'badge' }, REVIEW_FLAG[b.review_flag]) : null),
+      h('span', { class: 'blog-card-title' }, b.title || '(untitled)'),
+      b.focus_keyword ? h('span', { class: 'blog-card-meta' }, b.focus_keyword) : null,
+      h('span', { class: 'blog-card-meta' }, [b.word_count ? `${b.word_count.toLocaleString()} words` : null, `Changed ${fmtDate(lastChange(b))}`]
+        .filter(Boolean).join(' · ')))));
+  const sheetLink = (c) => (sheetViewUrl(c.library_view_url) ? h('a', { class: 'btn btn-ghost btn-sm', href: c.library_view_url, ...newTab,
+    'aria-label': `${c.name} blogs in Google Sheets` }, icon('sheet'), 'Sheet') : null);
+  const groupLabel = (c, drawn, count) => [h('a', { href: `#/blogs/${c.client_id}` }, c.name), h('span', { class: 'mono text-muted' }, c.client_id),
+    c.platform ? platformBadge(c.platform) : null, c.status === 'paused' ? statusPill('paused') : null,
+    h('span', { class: 'text-muted text-xs' }, `${count} blog${count === 1 ? '' : 's'}${drawn < count ? `, ${drawn} shown` : ''}`), sheetLink(c)];
 
-  const tbody = h('tbody');
+  const results = h('div');
   const count = h('p', { role: 'status' });
   const help = h('p', { class: 'stage-help', id: 'stage-help' });
   const more = button('Show more', { kind: 'btn-sm', id: 'blogs-more', onclick: () => { limit += BLOG_PAGE; refresh(); } });
@@ -1664,6 +1713,11 @@ async function renderBlogs(clientId, inPlace = false) {
     SORTS.map(([v, label]) => h('option', { value: v, selected: f.sort === v }, label)));
   const pick = h('select', { class: 'input', id: 'blog_client', 'aria-label': 'Client', onchange: (e) => go(e.target.value ? `/blogs/${e.target.value}` : '/blogs') },
     h('option', { value: '' }, 'All clients'), clients.map((c) => h('option', { value: c.client_id, selected: c.client_id === clientId }, `${c.name} (${c.client_id})`)));
+  const view = segmented('View', 'blogview', [['list', 'List'], ['cards', 'Cards']], state.blogView, (v) => {
+    state.blogView = v;
+    try { window.localStorage.setItem(VIEW_KEY, v); } catch { /* lasts until reload */ }
+    refresh();
+  });
 
   function clearFilters() {
     Object.assign(f, { q: '', stage: 'all' });
@@ -1681,18 +1735,28 @@ async function renderBlogs(clientId, inPlace = false) {
     }
     help.textContent = (STAGES.find((s) => s.key === f.stage) || STAGES[0]).help;
     const shown = sortBlogs(found.filter((b) => inStage(b, f.stage)), f.sort);
-    const rows = [];
-    for (const [c, list, total] of firstRows(groupByClient(shown, clients), limit)) {
-      if (!clientId) rows.push(groupRow(c, list.length, total));
-      rows.push(...list.map(row));
+    const groups = firstRows(groupByClient(shown, clients), limit);
+    const empty = !shown.length ? (all.length
+      ? emptyState('search', 'No blog matches these filters.', null, button('Clear filters', { onclick: clearFilters }))
+      : emptyState('blogs', 'No blogs yet.', clientId ? 'They appear here after this client\'s first planning run.'
+        : 'They appear here after the first planning run. Add a client and the agent plans its topics.')) : null;
+    if (state.blogView === 'cards') {
+      results.replaceChildren(empty ? h('div', { class: 'card' }, empty) : h('div', { class: 'stack gap-6' }, groups.map(([c, list, total]) =>
+        h('section', { class: 'blog-group', 'aria-label': c.name, 'data-group': c.client_id },
+          clientId ? null : h('h2', { class: 'blog-group-title cluster' }, groupLabel(c, list.length, total)),
+          h('ul', { class: 'blog-cards' }, list.map(blogCard))))));
+    } else {
+      const rows = [];
+      for (const [c, list, total] of groups) {
+        if (!clientId) rows.push(h('tr', { class: 'table-group', 'data-group': c.client_id }, h('th', { colspan: COLS, scope: 'colgroup' },
+          h('div', { class: 'cluster' }, groupLabel(c, list.length, total)))));
+        rows.push(...list.map(row));
+      }
+      if (empty) rows.push(h('tr', { class: 'table-empty' }, h('td', { colspan: COLS }, empty)));
+      results.replaceChildren(h('div', { class: 'card table-wrap' }, h('table', { class: 'table is-top', 'aria-label': client ? client.name : 'Blogs' },
+        h('thead', {}, h('tr', {}, ['Topic / Blog ID', 'Status', 'Last change', 'Links', 'Actions'].map((t) => h('th', { scope: 'col' }, t)))),
+        h('tbody', {}, rows))));
     }
-    if (!shown.length) {
-      rows.push(h('tr', { class: 'table-empty' }, h('td', { colspan: COLS }, all.length
-        ? emptyState('search', 'No blog matches these filters.', null, button('Clear filters', { onclick: clearFilters }))
-        : emptyState('blogs', 'No blogs yet.', clientId ? 'They appear here after this client\'s first planning run.'
-          : 'They appear here after the first planning run. Add a client and the agent plans its topics.'))));
-    }
-    tbody.replaceChildren(...rows);
     const drawn = Math.min(limit, shown.length);
     count.textContent = `Showing ${drawn} of ${shown.length} blog${shown.length === 1 ? '' : 's'}`
       + (shown.length === all.length ? '' : ` · ${all.length} in all`);
@@ -1705,10 +1769,11 @@ async function renderBlogs(clientId, inPlace = false) {
   return render(shell('blogs', title, [
     pageHeader(client ? `Blogs: ${client.name}` : 'Blogs', {
       subtitle: client
-        ? 'Every blog planned or written for this client. Pick a stage to see what needs you.'
-        : 'Every blog the agent has planned or written, grouped by client. Pick a stage to see what needs you.',
+        ? 'Every blog planned or written for this client. Pick a stage to see what needs you, or open a blog for its picture, SEO and article.'
+        : 'Every blog the agent has planned or written, grouped by client. Pick a stage to see what needs you, or open a blog for its picture, SEO and article.',
       after: client && client.status === 'paused' ? statusPill('paused') : null,
       actions: [
+        client && sheetViewUrl(client.library_view_url) ? sheetButton('Open in Google Sheets', client.library_view_url, 'btn-sm') : null,
         client ? linkButton('Client page', `#/clients/${client.client_id}`, { icon: 'clients', kind: 'btn-sm' }) : null,
         button('Refresh', { kind: 'btn-sm', id: 'blogs-refresh', onclick: () => reload('blogs-refresh') }),
       ],
@@ -1724,10 +1789,145 @@ async function renderBlogs(clientId, inPlace = false) {
       h('div', { class: 'search' }, icon('search'), search,
         h('button', { type: 'button', class: 'btn btn-ghost btn-icon btn-sm', 'aria-label': 'Clear search', 'data-tip': 'Clear search',
           onclick: () => { f.q = ''; search.value = ''; refresh(); search.focus(); } }, icon('close'))),
-      pick, sort),
-    h('div', { class: 'card table-wrap' }, h('table', { class: 'table is-top', 'aria-label': title },
-      h('thead', {}, h('tr', {}, ['Topic / Blog ID', 'Status', 'Last change', 'Links', 'Actions'].map((t) => h('th', { scope: 'col' }, t)))),
-      tbody), h('div', { class: 'card-footer cluster' }, count, more)),
+      pick, sort, view),
+    results,
+    h('div', { class: 'cluster blogs-footer' }, count, more),
+  ], page));
+}
+
+// One blog: its picture, Google Sheets row, Google search preview with SEO checks, the article, links and history.
+async function renderBlog(blogId, inPlace = false) {
+  const here = stillHere();
+  const clientId = blogId.replace(/^(CL-\d{4,})-.*$/, '$1');
+  const page = { crumbs: [['Blogs', '/blogs'], [clientId, `/blogs/${clientId}`]] };
+  if (!inPlace) renderLoading('blogs', 'Blog', 'Loading the blog…', page);
+  const [blogRes, clientRes, flowRes, deliveryRes, historyRes] = await Promise.all([
+    sb.from('blogs').select(BLOG_PAGE_COLUMNS).eq('blog_id', blogId).maybeSingle(),
+    sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
+    sb.from('blog_status_transitions').select('from_status,to_status,by_team,permission'),
+    sb.from('wordpress_deliveries').select('blog_id,state,wp_status,wp_link,wp_date,last_error,attempts').eq('blog_id', blogId).maybeSingle(),
+    sb.from('blog_status_history').select('from_status,to_status,changed_at,changed_by,note').eq('blog_id', blogId)
+      .order('changed_at', { ascending: false }).limit(50),
+  ]);
+  if (!here()) return undefined;
+  if (blogRes.error) return renderProblem('blogs', 'Blog', friendly(blogRes.error), page);
+  const b = blogRes.data;
+  if (!b) return renderProblem('blogs', 'Blog not found', `${blogId} was not found. It may have been removed.`, page, false);
+  const c = clientRes.data || { client_id: clientId, name: clientId };
+  page.crumbs[1] = [c.name, `/blogs/${clientId}`];
+  const title = b.title || '(untitled)';
+  const delivery = deliveryRes.data;
+  const article = parseArticle(b.content_html);
+  const written = Boolean(b.content_html);
+  const moves = flowRes.error ? [] : teamMoves(b.status, flowRes.data || [], state.perms);
+  const side = { compact: true };
+  const missing = (text) => h('span', { class: 'text-muted' }, text);
+
+  const change = moves.length ? button('Change status', { icon: 'status', kind: 'is-info', id: 'blog-change', 'aria-haspopup': 'dialog' }) : null;
+  if (change) {
+    change.addEventListener('click', () => statusDialog(b, moves, async () => {
+      await renderBlog(blogId, true);
+      document.getElementById('blog-change')?.focus({ preventScroll: true });
+    }));
+  }
+
+  // Google Sheets: this blog's row, and every blog of this client through its filter view.
+  const rowUrl = libraryLink(b.library_row_url);
+  const viewUrl = sheetViewUrl(c.library_view_url);
+  const sheetCard = card('h-sheet', 'Google Sheets', { ...side, desc: 'The Blog_Library tab holds every blog with its article, SEO fields and links, ready to copy.' },
+    rowUrl || viewUrl ? h('div', { class: 'sheet-links' },
+      rowUrl ? sheetButton('Open this blog\'s row', rowUrl, 'btn-primary') : null,
+      viewUrl ? sheetButton(`All ${c.name} blogs`, viewUrl) : null) : null,
+    !rowUrl || !viewUrl ? h('p', { class: 'cell-note' }, !rowUrl && !viewUrl
+      ? 'The links appear after the next library sync. Every run does one; to do it now: python src/runner.py --sync-library'
+      : !rowUrl ? 'This blog\'s row link appears after the next library sync.' : 'The client\'s own sheet view appears after the next library sync.') : null);
+
+  const links = [
+    safeUrl(b.published_url) ? linkButton('Live page', b.published_url, { icon: 'external', kind: 'btn-sm', ...newTab }) : null,
+    safeUrl(b.draft_url) ? linkButton('WordPress draft', b.draft_url, { icon: 'external', kind: 'btn-sm', ...newTab }) : null,
+    delivery && /^https:\/\//.test(delivery.wp_link || '') ? linkButton('On the client\'s site', delivery.wp_link, { icon: 'external', kind: 'btn-sm', ...newTab }) : null,
+    safeUrl(c.website_url) ? linkButton('Client website', c.website_url, { icon: 'link', kind: 'btn-sm btn-ghost', ...newTab }) : null,
+  ].filter(Boolean);
+
+  // Google search preview and the checks a reviewer looks at.
+  const checks = seoChecks(b, article.opening);
+  const passed = checks.filter((x) => x.ok).length;
+  let origin = '';
+  try { origin = new URL(safeUrl(c.website_url) || safeUrl(b.published_url)).host; } catch { origin = ''; }
+  const seoCard = h('section', { class: 'card', 'aria-labelledby': 'h-seo' }, h('div', { class: 'card-body' },
+    h('div', { class: 'card-header' },
+      h('div', {}, h('h2', { class: 'card-title', id: 'h-seo' }, 'Google search preview'),
+        h('p', { class: 'card-desc' }, 'How the result can look in Google, from its SEO title, meta description and URL.')),
+      checks.length ? h('span', { class: `pill ${passed === checks.length ? 'is-success' : 'is-warning'}`, id: 'seo-score' }, `${passed} of ${checks.length} checks pass`) : null),
+    b.seo_title ? [
+      h('div', { class: 'serp' },
+        h('div', { class: 'serp-site' }, h('span', { class: 'serp-icon', 'aria-hidden': 'true' }, initials(c.name) || '·'),
+          h('div', {}, h('div', { class: 'serp-name' }, c.name), h('div', { class: 'serp-url' }, `${origin || 'your-site'}${b.slug ? ` › ${b.slug}` : ''}`))),
+        h('div', { class: 'serp-title' }, b.seo_title),
+        h('p', { class: 'serp-desc' }, b.meta_description || missing('No meta description'))),
+      h('ul', { class: 'check-list', 'aria-label': 'SEO checks' }, checks.map((x) => h('li', { class: x.ok ? 'is-pass' : 'is-warn', 'data-check': x.key },
+        icon(x.ok ? 'check' : 'warning'), h('span', {}, x.label, h('span', { class: 'sr-only' }, x.ok ? ': passes' : ': check this')),
+        h('span', { class: 'check-detail' }, x.detail)))),
+    ] : h('p', { class: 'text-muted' }, 'Shown once the blog is written: the SEO title, meta description and URL come with the article.')));
+
+  // The article, folded when long.
+  const body = h('div', { class: 'article is-folded', id: 'article-body' }, article.nodes);
+  const unfold = button('Show the whole article', { kind: 'btn-sm', id: 'article-toggle', 'aria-controls': 'article-body', 'aria-expanded': 'false' });
+  unfold.addEventListener('click', () => {
+    const open = body.classList.toggle('is-folded') === false;
+    unfold.setAttribute('aria-expanded', String(open));
+    unfold.lastChild.textContent = open ? 'Fold the article' : 'Show the whole article';
+    if (!open && body.scrollIntoView) body.scrollIntoView({ block: 'start' });
+  });
+  const minutes = readingMinutes(b.word_count);
+  const facts = [b.word_count ? `${b.word_count.toLocaleString()} words` : null, minutes ? `${minutes} min read` : null,
+    article.sections.length ? `${article.sections.length} sections` : null].filter(Boolean).join(' · ');
+  const stageHelp = (STAGES.find((s) => s.statuses && s.statuses.includes(b.status)) || {}).help || null;
+  const articleCard = h('section', { class: 'card', 'aria-labelledby': 'h-article' }, h('div', { class: 'card-body' },
+    h('div', {}, h('h2', { class: 'card-title', id: 'h-article' }, 'Article'),
+      h('p', { class: 'card-desc' }, written ? facts || 'As saved for the Blog_Library tab.' : 'Not written yet.')),
+    written ? [body, h('div', {}, unfold)] : emptyState('blogs', 'Not written yet.', stageHelp)));
+
+  const internal = Array.isArray(b.internal_links) ? b.internal_links.filter((l) => l && safeUrl(l.url)) : [];
+  const keywords = b.secondary_keywords || [];
+
+  return render(shell('blogs', title, [
+    pageHeader(title, {
+      after: pill(BLOG_STATUS[b.status] || b.status, b.status),
+      meta: [h('a', { href: `#/blogs/${c.client_id}` }, c.name), h('span', { class: 'mono' }, b.blog_id),
+        c.platform ? h('span', {}, PLATFORM_LABEL[c.platform] || c.platform) : null],
+      actions: [change, button('History', { icon: 'history', kind: 'btn-ghost', id: 'blog-history', 'aria-haspopup': 'dialog', onclick: () => historyDialog(b) })],
+    }),
+    b.status === 'failed' ? alertBox('danger', ['Writing this blog failed: ', b.last_error || 'no error recorded',
+      '. Retry it from its Discord alert or with python src/runner.py --retry ', b.request_id || 'its request ID', '.'], { role: 'alert' }) : null,
+    REVIEW_FLAG[b.review_flag] && b.status !== 'failed' ? alertBox('warning', `${REVIEW_FLAG[b.review_flag]}. Read the article and the checks below before approving.`) : null,
+    flowRes.error ? alertBox('danger', `Could not load the status rules, so the status cannot be changed right now: ${friendly(flowRes.error)}`, { role: 'alert' }) : null,
+    h('div', { class: 'detail' },
+      h('div', { class: 'detail-main' },
+        h('figure', { class: 'card blog-figure' }, blogCover(b, c.name, true),
+          b.featured_image_alt && safeUrl(b.featured_image_url) ? h('figcaption', {}, h('strong', {}, 'Alt text: '), b.featured_image_alt) : null),
+        seoCard,
+        articleCard,
+        card('h-links', 'Internal links in the article', { desc: 'Links to the client\'s own pages and posts, as found in the article.' },
+          internal.length ? h('ol', { class: 'link-table' }, internal.map((l) => h('li', {},
+            h('a', { href: l.url, ...newTab }, l.text || l.url), h('span', { class: 'mono text-muted text-xs break' }, l.url))))
+            : h('p', { class: 'text-muted' }, written ? 'None found in the article.' : 'Added when the blog is written.'))),
+      h('aside', { class: 'detail-side', 'aria-label': 'Blog details' },
+        sheetCard,
+        card('h-status', 'Status', side, blogStatus(b, delivery), links.length ? h('div', { class: 'cluster' }, links) : null),
+        card('h-glance', 'At a glance', side, kv([
+          ['Focus keyword', b.focus_keyword ? h('span', { class: 'chip is-accent' }, b.focus_keyword) : missing('Chosen when written')],
+          keywords.length ? ['Other keywords', h('div', { class: 'chips' }, keywords.map((k) => h('span', { class: 'chip' }, k)))] : null,
+          ['Length', b.word_count ? `${b.word_count.toLocaleString()} words · ${minutes} min read` : missing('Not written yet')],
+          ['URL slug', b.slug ? h('span', { class: 'mono break' }, `/${b.slug}/`) : missing('Not written yet')],
+          ['Planned', fmtDate(b.created_at)],
+          ['Written', b.generated_at ? fmtDate(b.generated_at) : missing(written ? 'Time not recorded' : 'Not yet')],
+          ['Last change', fmtDate(lastChange(b)), b.status_changed_by ? ` · ${changedBy(b.status_changed_by)}` : ''],
+          b.request_id ? ['Request ID', h('span', { class: 'mono' }, b.request_id)] : null,
+          b.wp_post_id ? ['WordPress post', `#${b.wp_post_id}`] : null,
+          b.legacy_sheet_row ? ['Old Sheet1 row', String(b.legacy_sheet_row)] : null,
+        ])),
+        card('h-hist', 'History', side, historyTimeline(historyRes)))),
   ], page));
 }
 
