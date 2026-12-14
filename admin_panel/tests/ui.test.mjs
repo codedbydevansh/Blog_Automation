@@ -113,6 +113,10 @@ db.blogs.push({ blog_id: 'CL-0001-tp_dddddddddd', client_id: 'CL-0001', title: '
   legacy_sheet_row: null, published_url: '', created_at: '2026-12-07T10:00:00Z', status_changed_at: '2026-12-07T10:00:00Z', status_changed_by: 'pipeline' });
 db.blogs.push({ blog_id: 'CL-0001-tp_c000000001', client_id: 'CL-0001', title: 'GST late fee', status: 'created', review_flag: '', last_error: '',
   legacy_sheet_row: null, published_url: '', created_at: '2026-12-13T10:00:00Z', status_changed_at: '2026-12-13T10:00:00Z', status_changed_by: 'pipeline' });
+db.blogs.push({ blog_id: 'CL-0002-tp_eeeeeeeeee', client_id: 'CL-0002', title: 'Workplace policy', focus_keyword: 'posh policy', status: 'published',
+  review_flag: '', last_error: '', legacy_sheet_row: null, published_url: 'https://poshworkplace.com/policy/', published_at: '2026-12-05T10:00:00Z',
+  featured_image_url: 'https://poshworkplace.com/img.webp', seo_title: 'POSH policy', word_count: 1450,
+  created_at: '2026-12-01T10:00:00Z', status_changed_at: '2026-12-05T10:00:00Z', status_changed_by: 'panel:me@team.test' });
 const log = [];
 let session = null;
 let authCb = () => {};
@@ -241,6 +245,50 @@ let failures = 0;
 const check = (name, cond) => { console.log(`${cond ? '  ok  ' : '  FAIL'} ${name}`); if (!cond) failures++; };
 const nav = async (hash) => { location.hash = hash; window.dispatchEvent(new window.HashChangeEvent('hashchange')); await tick(); await tick(); };
 
+// The Blogs page, for every role: all blogs grouped by client, stages, search, details, one client.
+async function blogsScenario() {
+  const rows = () => [...document.querySelectorAll('tr[data-blog]')];
+  check(`${role}: Blogs in the navigation`, [...document.querySelectorAll('nav a')].some((a) => a.textContent === 'Blogs' && a.getAttribute('href') === '#/blogs'));
+  await nav('#/blogs');
+  await tick();
+  check(`${role}: blogs page lists every blog, grouped by client`, rows().length === db.blogs.length
+    && Boolean(document.querySelector('tr[data-group="CL-0001"]')) && Boolean(document.querySelector('tr[data-group="CL-0002"]'))
+    && document.querySelector('nav a[aria-current="page"]').textContent === 'Blogs');
+  const want = db.blogs.filter((b) => b.status === 'failed' || b.status === 'in_review' || (b.review_flag && !['published', 'rejected'].includes(b.status))).length;
+  check(`${role}: stage counts`, $('#stage-all .stage-count').textContent === String(db.blogs.length)
+    && $('#stage-attention .stage-count').textContent === String(want) && $('#stage-published .stage-count').textContent === '1');
+  $('#stage-attention').click();
+  check(`${role}: needs attention filter`, rows().length === want && $('#stage-attention').getAttribute('aria-pressed') === 'true'
+    && /Waiting for a person/.test($('#stage-help').textContent));
+  $('#stage-all').click();
+  const q = $('#blog_q');
+  q.value = 'posh'; q.dispatchEvent(new window.Event('input'));
+  check(`${role}: search by client name`, rows().length === 1 && rows()[0].dataset.blog === 'CL-0002-tp_eeeeeeeeee');
+  q.value = 'nothing like this'; q.dispatchEvent(new window.Event('input'));
+  check(`${role}: no match offers to clear the filters`, /No blog matches/.test(text()));
+  [...document.querySelectorAll('button')].find((b) => b.textContent === 'Clear filters').click();
+  check(`${role}: clear filters`, rows().length === db.blogs.length && q.value === '');
+  const failedRow = document.querySelector('tr[data-blog="CL-0001-tp_aaaaaaaaaa"]');
+  check(`${role}: errors shown as text, unsafe links dropped`, /401 <b>Unauthorized<\/b>/.test(failedRow.textContent)
+    && !failedRow.querySelector('b, i') && !failedRow.querySelector('a[href^="javascript"]'));
+  $('#details-CL-0002-tp_eeeeeeeeee').click();
+  await tick();
+  const dlg = document.querySelector('dialog');
+  check(`${role}: details dialog`, Boolean(dlg) && /Blog details/.test(dlg.textContent) && /posh policy/.test(dlg.textContent)
+    && /1,450 words/.test(dlg.textContent) && Boolean(dlg.querySelector('a[href="https://poshworkplace.com/policy/"]'))
+    && Boolean(dlg.querySelector('img.blog-image[src="https://poshworkplace.com/img.webp"]')));
+  dlg.querySelector('button[aria-label="Close"]').click();
+  await tick();
+  check(`${role}: status changes only with the permission`, Boolean($('#change-CL-0001-tp_0123456789')) === PERMS[role].includes('blogs.review'));
+  await nav('#/blogs/CL-0002');
+  check(`${role}: one client's blogs, without group rows`, rows().length === 1 && !document.querySelector('tr.table-group')
+    && $('#blog_client').value === 'CL-0002' && /Blogs: POSH Workplace/.test(text()));
+  await nav('#/blogs/CL-0999');
+  check(`${role}: unknown client on the blogs page`, /Client not found/.test(text()));
+  await nav('#/clients/CL-0001');
+  check(`${role}: client page links to its blogs`, $('#open-blogs') && $('#open-blogs').getAttribute('href') === '#/blogs/CL-0001');
+}
+
 // Contributors and viewers (TK-1530): they see everything they may read, and none of the
 // controls they may not use. (The database refuses those calls anyway: database.test.mjs.)
 async function readOnlyScenario() {
@@ -279,6 +327,7 @@ async function readOnlyScenario() {
     check('viewer: alerts shown, but not "Mark read"', /Alerts · 1 unread/.test(text()) && !buttons('Mark read').length
       && !document.querySelector('#alerts_read_all') && /Unread/.test(text()));
   }
+  await blogsScenario();
   await nav('#/calendar');
   await tick();
   check(`${role}: calendar readable, no move, topic, swap, pause or schedule link`, Boolean(document.querySelector('tr[data-slot="11"]'))
@@ -323,6 +372,19 @@ if (role === 'none') {
   [...document.querySelectorAll('tbody button')].find((b) => b.textContent === 'Reactivate').click();
   await tick();
   check('reactivate from the list', db.clients[1].status === 'active');
+
+  // ---- blogs page ----
+  await blogsScenario();
+  await nav('#/blogs');
+  $('#change-CL-0001-tp_0123456789').click();
+  await tick();
+  $('#mv_status').value = 'approved'; $('#mv_status').dispatchEvent(new window.Event('change'));
+  $('.status-form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick(); await tick();
+  check('approve from the blogs page', log.some((l) => l.rpc === 'move_blog_status' && l.args.p_blog_id === 'CL-0001-tp_0123456789' && l.args.p_status === 'approved')
+    && /Approved/.test(document.querySelector('tr[data-blog="CL-0001-tp_0123456789"]').textContent) && location.hash === '#/blogs');
+  db.blogs[0].status = 'in_review'; db.blogs[0].review_flag = 'needs_review';   // put back for the client page checks below
+  await nav('#/clients');
 
   // ---- content calendar (TK-1528) ----
   check('calendar in the navigation', Boolean([...document.querySelectorAll('nav a')].find((a) => a.textContent === 'Content calendar')));
@@ -475,7 +537,7 @@ if (role === 'none') {
   $('#mv_url').value = 'not a url';
   $('.status-form').dispatchEvent(new window.Event('submit', { cancelable: true }));
   await tick();
-  check('a bad live URL is refused before saving', /Enter the live URL/.test(text()) && !log.some((l) => l.rpc === 'move_blog_status'));
+  check('a bad live URL is refused before saving', /Enter the live URL/.test(text()) && !log.some((l) => l.rpc === 'move_blog_status' && l.args.p_status === 'published'));
   $('#mv_url').value = 'https://refused.test/x';
   $('.status-form').dispatchEvent(new window.Event('submit', { cancelable: true }));
   await tick(); await tick();

@@ -11,6 +11,7 @@ import { normalizeLogoUrl, normalizeSiteUrl, splitList } from './urls.js';
 import { DEFAULT_ZONE, calendarWindow, editable, groupByDay, localParts, slotLabel, zonedToUtc } from './calendar.js';
 import { ALERT_KIND, COUNT_COLUMNS, frequency, libraryLink, sortAlerts, total, track } from './overview.js';
 import { ATTEMPT_LABEL, AUDIT_LABEL, ROLES, ROLE_HELP, ROLE_LABEL, can as hasPerm, teamMoves } from './roles.js';
+import { SORTS, STAGES, firstRows, groupByClient, inStage, lastChange, matches, safeUrl, sortBlogs, stageCounts } from './blogs.js';
 
 const cfg = window.ADMIN_CONFIG || {};
 const PLATFORMS = [
@@ -64,6 +65,7 @@ const state = {
   email: '',
   filters: { q: '', status: 'all', platform: '' },
   calendarWeeks: 4,
+  blogFilters: { q: '', stage: 'all', sort: 'changed' },
   overviewPeriod: 'week',
 };
 let sb = null;
@@ -366,6 +368,8 @@ async function route() {
   if ((m = path.match(/^\/clients\/(CL-\d{4,})$/))) return renderClientDetail(m[1]);
   if (path === '/calendar') return renderCalendar('');
   if ((m = path.match(/^\/calendar\/(CL-\d{4,})$/))) return renderCalendar(m[1]);
+  if (path === '/blogs') return can('blogs.read') ? renderBlogs('') : go('/clients');
+  if ((m = path.match(/^\/blogs\/(CL-\d{4,})$/))) return can('blogs.read') ? renderBlogs(m[1]) : go('/clients');
   if (path === '/team') return can('users.manage') ? renderTeam() : go('/clients');
   return go('/clients');
 }
@@ -492,8 +496,7 @@ function buildFrame(key) {
       item('/overview', 'Overview', 'overview'),
       item('/clients', 'Clients', 'clients'),
       item('/calendar', 'Content calendar', 'calendar'),
-      h('li', {}, h('span', { class: 'nav-item is-disabled', role: 'link', 'aria-disabled': 'true', tabindex: '0', 'data-tip': 'Blogs (coming next)' },
-        icon('blogs'), h('span', { class: 'sidebar-text' }, 'Blogs'), h('span', { class: 'badge sidebar-text' }, 'coming next'))),
+      can('blogs.read') ? item('/blogs', 'Blogs', 'blogs') : null,
       can('users.manage') ? item('/team', 'Team members', 'team') : null),
     h('div', { class: 'user-card' }, me(),
       h('div', { class: 'sidebar-text' }, h('span', { class: 'user-email', title: state.email }, state.email), who()),
@@ -1184,18 +1187,12 @@ async function renderClientDetail(clientId, inPlace = false) {
       (document.getElementById(`change-${b.blog_id}`) || document.getElementById(`history-${b.blog_id}`))?.focus({ preventScroll: true });
     };
     if (changeBtn) changeBtn.addEventListener('click', () => statusDialog(b, moves, changed));
-    const flag = b.status === 'failed' ? h('div', { class: 'cell-note is-danger' }, b.last_error || 'No error recorded')
-      : REVIEW_FLAG[b.review_flag] ? h('div', { class: 'cell-note is-warning' }, REVIEW_FLAG[b.review_flag]) : null;
-    const when = b.status === 'scheduled' && b.scheduled_for ? `Goes live ${fmtDate(b.scheduled_for)}`
-      : b.status === 'published' && b.published_at ? `Published ${fmtDate(b.published_at)}` : '';
-    const sent = deliveryLine(deliveries[b.blog_id]);
     const title = b.title || '(untitled)';
     return h('tr', {},
       h('th', { scope: 'row' }, h('div', { class: 'cell-title' },
         b.published_url ? h('a', { href: b.published_url, target: '_blank', rel: 'noopener noreferrer' }, title) : h('span', {}, title),
         h('span', { class: 'mono text-muted' }, b.blog_id))),
-      h('td', { 'data-label': 'Status' }, h('div', {}, pill(BLOG_STATUS[b.status] || b.status, b.status), flag,
-        when ? h('div', { class: 'cell-note' }, when) : null, sent)),
+      h('td', { 'data-label': 'Status' }, blogStatus(b, deliveries[b.blog_id])),
       h('td', { class: 'text-muted text-sm', 'data-label': 'Last change' }, h('div', {}, fmtDate(b.status_changed_at || b.created_at),
         b.status_changed_by ? h('div', { class: 'cell-note' }, b.status_changed_by) : null)),
       h('td', { class: 'text-sm', 'data-label': 'Links' }, blogLinks(b)),
@@ -1231,9 +1228,11 @@ async function renderClientDetail(clientId, inPlace = false) {
               Boolean(c.logo_path || c.logo_url), 'None — found on the website automatically')))),
         h('section', { class: 'card', 'aria-labelledby': 'h-blogs' },
           h('div', { class: 'card-body' },
-            h('div', {}, h('h2', { class: 'card-title', id: 'h-blogs' }, 'Blogs for this client'),
-              h('p', { class: 'card-desc' }, 'Blog ID = client ID + plan ID, so no two clients can share a record. Links open the blog\'s '
-                + 'row in the Blog_Library tab and its live page.')),
+            h('div', { class: 'card-header' },
+              h('div', {}, h('h2', { class: 'card-title', id: 'h-blogs' }, 'Blogs for this client'),
+                h('p', { class: 'card-desc' }, 'Blog ID = client ID + plan ID, so no two clients can share a record. Links open the blog\'s '
+                  + 'row in the Blog_Library tab and its live page.')),
+              linkButton('Open in Blogs', `#/blogs/${c.client_id}`, { icon: 'blogs', kind: 'btn-sm', id: 'open-blogs' })),
             h('div', { class: 'stack gap-2' },
               h('span', { class: 'field-label' }, 'Run topic planning for this client (drop --dry-run to queue)'),
               h('div', { class: 'code-block' }, h('code', {}, cmd), copy)),
@@ -1535,6 +1534,201 @@ async function historyDialog(b) {
         h('div', { class: 'cluster' }, r.from_status && r.from_status !== r.to_status ? [status(r.from_status), ' → '] : null, status(r.to_status)),
         h('div', { class: 'cell-note' }, `${fmtDate(r.changed_at)} · ${r.changed_by || 'unknown'}`),
         r.note ? h('p', { class: 'timeline-note' }, r.note) : null))));
+}
+
+// ---------------------------------------------------------------------------
+// Blogs: every blog of every client, grouped by client, or one client's at /blogs/CL-….
+// The rules (stages, search, sort, grouping) are in blogs.js. Status changes go through
+// move_blog_status, exactly as on a client's page.
+// ---------------------------------------------------------------------------
+const BLOG_LIMIT = 1000;   // newest first; the page says so when there may be more
+const BLOG_PAGE = 100;     // rows drawn at first, then this many more at a time
+const BLOG_COLUMNS = 'blog_id,client_id,title,focus_keyword,secondary_keywords,status,review_flag,last_error,request_id,'
+  + 'legacy_sheet_row,published_url,library_row_url,draft_url,featured_image_url,slug,seo_title,meta_description,word_count,'
+  + 'generated_at,created_at,status_changed_at,status_changed_by,scheduled_for,published_at';
+const changedBy = (who) => String(who || '').replace(/^panel:/, '').replace(/^wordpress:/, 'WordPress: ');
+
+// Status pill, then what the team needs to know about it: the error, the review flag, when it goes or went live,
+// and where its WordPress post is.
+function blogStatus(b, delivery) {
+  const flag = b.status === 'failed' ? note('is-danger', b.last_error || 'No error recorded')
+    : REVIEW_FLAG[b.review_flag] ? note('is-warning', REVIEW_FLAG[b.review_flag]) : null;
+  const when = b.status === 'scheduled' && b.scheduled_for ? `Goes live ${fmtDate(b.scheduled_for)}`
+    : b.status === 'published' && b.published_at ? `Published ${fmtDate(b.published_at)}` : '';
+  return h('div', {}, pill(BLOG_STATUS[b.status] || b.status, b.status), flag, when ? note('', when) : null, deliveryLine(delivery));
+}
+
+// Everything recorded about one blog, without its article text.
+function blogDetails(b, clientName, delivery) {
+  const missing = (text = 'Not yet') => h('span', { class: 'text-muted' }, text);
+  const val = (v) => (v === null || v === undefined || v === '' ? missing() : v);
+  const link = (href, label) => (href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label) : null);
+  const links = [link(libraryLink(b.library_row_url), 'Blog_Library row'), link(safeUrl(b.draft_url), 'WordPress draft'),
+    link(safeUrl(b.published_url), 'Live page')].filter(Boolean);
+  const image = /^https:\/\//i.test(b.featured_image_url || '') ? safeUrl(b.featured_image_url) : '';
+  const keywords = b.secondary_keywords || [];
+  const content = h('div', { class: 'dialog-scroll', tabindex: '0', role: 'group', 'aria-label': 'Blog details' }, h('div', { class: 'stack gap-4' },
+    image ? h('img', { class: 'blog-image', src: image, alt: `Featured image of ${b.title || b.blog_id}`, referrerpolicy: 'no-referrer', loading: 'lazy' }) : null,
+    kv([
+      ['Client', h('a', { href: `#/clients/${b.client_id}` }, clientName), ' ', h('span', { class: 'mono text-muted' }, b.client_id)],
+      ['Status', blogStatus(b, delivery)],
+      ['Focus keyword', val(b.focus_keyword)],
+      keywords.length ? ['Other keywords', h('div', { class: 'chips' }, keywords.map((k) => h('span', { class: 'chip' }, k)))] : null,
+      ['SEO title', val(b.seo_title)],
+      ['Meta description', val(b.meta_description)],
+      ['Slug', b.slug ? h('span', { class: 'mono break' }, b.slug) : missing()],
+      ['Length', b.word_count ? `${Number(b.word_count).toLocaleString()} words` : missing()],
+      ['Planned', fmtDate(b.created_at)],
+      ['Written', b.generated_at ? fmtDate(b.generated_at) : missing()],
+      ['Last change', fmtDate(lastChange(b)), b.status_changed_by ? ` · ${changedBy(b.status_changed_by)}` : ''],
+      ['Links', links.length ? h('div', { class: 'link-list' }, links) : missing('After the next library sync')],
+      b.request_id ? ['Request ID', h('span', { class: 'mono' }, b.request_id)] : null,
+      b.legacy_sheet_row ? ['Old Sheet1 row', String(b.legacy_sheet_row)] : null,
+    ]),
+    b.status === 'created' ? h('p', { class: 'text-muted text-sm' }, 'Only the topic is known so far: the SEO fields, length and links are filled in once it is written.') : null));
+  subjectDialog(blogSubject(b), 'bd-title', 'Blog details', content, 'is-wide');
+}
+
+async function renderBlogs(clientId, inPlace = false) {
+  const here = stillHere();
+  const page = clientId ? { crumbs: [['Blogs', '/blogs']] } : {};
+  if (!inPlace) renderLoading('blogs', clientId || 'Blogs', 'Loading blogs…', page);
+  const one = (q) => (clientId ? q.eq('client_id', clientId) : q);
+  const [clientsRes, blogsRes, flowRes, deliveryRes] = await Promise.all([
+    sb.from('clients').select('client_id,name,platform,status').order('client_id'),
+    one(sb.from('blogs').select(BLOG_COLUMNS)).order('created_at', { ascending: false }).limit(BLOG_LIMIT),
+    sb.from('blog_status_transitions').select('from_status,to_status,by_team,permission'),
+    one(sb.from('wordpress_deliveries').select('blog_id,state,wp_status,wp_link,wp_date,last_error,attempts')),
+  ]);
+  if (!here()) return undefined;
+  const fatal = [clientsRes, blogsRes].find((r) => r.error);
+  if (fatal) return renderProblem('blogs', clientId || 'Blogs', friendly(fatal.error), page);
+  const clients = clientsRes.data || [];
+  const client = clientId ? clients.find((c) => c.client_id === clientId) : null;
+  if (clientId && !client) return renderProblem('blogs', 'Client not found', `${clientId} was not found.`, page, false);
+  const names = new Map(clients.map((c) => [c.client_id, c.name]));
+  const all = blogsRes.data || [];
+  const transitions = flowRes.error ? [] : flowRes.data || [];
+  const deliveries = Object.fromEntries((deliveryRes.data || []).map((d) => [d.blog_id, d]));
+  const f = state.blogFilters;
+  const COLS = 5;
+  let limit = BLOG_PAGE;
+
+  // After a status change: redraw where we were, with the focus back on that blog.
+  const reload = async (focusId) => {
+    const y = window.scrollY;
+    await renderBlogs(clientId, true);
+    window.scrollTo(0, y);
+    document.getElementById(focusId)?.focus({ preventScroll: true });
+  };
+
+  const row = (b) => {
+    const id = b.blog_id;
+    const subject = b.title || id;
+    const moves = teamMoves(b.status, transitions, state.perms);
+    const change = moves.length ? h('button', { type: 'button', class: 'btn btn-ghost btn-sm is-info', id: `change-${id}`, 'aria-haspopup': 'dialog',
+      'aria-label': `Change status: ${subject}` }, icon('status'), 'Change status') : null;
+    if (change) change.addEventListener('click', () => statusDialog(b, moves, () => reload(`change-${id}`)));
+    return h('tr', { 'data-blog': id },
+      h('th', { scope: 'row' }, h('div', { class: 'cell-title' }, h('span', {}, b.title || '(untitled)'),
+        h('span', { class: 'mono text-muted' }, id), b.focus_keyword ? note('', `Keyword: ${b.focus_keyword}`) : null)),
+      h('td', { 'data-label': 'Status' }, blogStatus(b, deliveries[id])),
+      h('td', { class: 'text-muted text-sm', 'data-label': 'Last change' }, h('div', {}, fmtDate(lastChange(b)),
+        b.status_changed_by ? note('', changedBy(b.status_changed_by)) : null)),
+      h('td', { class: 'text-sm', 'data-label': 'Links' }, blogLinks(b)),
+      h('td', {}, h('div', { class: 'table-actions' }, change,
+        h('button', { type: 'button', class: 'btn btn-ghost btn-sm', id: `details-${id}`, 'aria-haspopup': 'dialog', 'aria-label': `Details: ${subject}`,
+          onclick: () => blogDetails(b, names.get(b.client_id) || b.client_id, deliveries[id]) }, icon('view'), 'Details'),
+        h('button', { type: 'button', class: 'btn btn-ghost btn-sm', id: `history-${id}`, 'aria-haspopup': 'dialog', 'aria-label': `History: ${subject}`,
+          onclick: () => historyDialog(b) }, icon('history'), 'History'))));
+  };
+  const groupRow = (c, drawn, count) => h('tr', { class: 'table-group', 'data-group': c.client_id }, h('th', { colspan: COLS, scope: 'colgroup' },
+    h('div', { class: 'cluster' }, h('a', { href: `#/blogs/${c.client_id}` }, c.name), h('span', { class: 'mono text-muted' }, c.client_id),
+      c.platform ? platformBadge(c.platform) : null, c.status === 'paused' ? statusPill('paused') : null,
+      h('span', { class: 'text-muted text-xs' }, `${count} blog${count === 1 ? '' : 's'}${drawn < count ? `, ${drawn} shown` : ''}`))));
+
+  const tbody = h('tbody');
+  const count = h('p', { role: 'status' });
+  const help = h('p', { class: 'stage-help', id: 'stage-help' });
+  const more = button('Show more', { kind: 'btn-sm', id: 'blogs-more', onclick: () => { limit += BLOG_PAGE; refresh(); } });
+  const stages = STAGES.map((s) => {
+    const n = h('span', { class: 'stage-count' });
+    const btn = h('button', { type: 'button', id: `stage-${s.key}`, class: s.key === 'attention' ? 'is-attention' : null, 'aria-describedby': 'stage-help',
+      onclick: () => { f.stage = s.key; limit = BLOG_PAGE; refresh(); } }, h('span', {}, s.label), n);
+    return [s, btn, n];
+  });
+  const search = h('input', { class: 'input', type: 'search', id: 'blog_q', 'aria-label': 'Search blogs', value: f.q,
+    placeholder: clientId ? 'Title, keyword or blog ID' : 'Title, keyword, blog ID or client',
+    oninput: (e) => { f.q = e.target.value; limit = BLOG_PAGE; refresh(); } });
+  const sort = h('select', { class: 'input', id: 'blog_sort', 'aria-label': 'Sort', onchange: (e) => { f.sort = e.target.value; refresh(); } },
+    SORTS.map(([v, label]) => h('option', { value: v, selected: f.sort === v }, label)));
+  const pick = h('select', { class: 'input', id: 'blog_client', 'aria-label': 'Client', onchange: (e) => go(e.target.value ? `/blogs/${e.target.value}` : '/blogs') },
+    h('option', { value: '' }, 'All clients'), clients.map((c) => h('option', { value: c.client_id, selected: c.client_id === clientId }, `${c.name} (${c.client_id})`)));
+
+  function clearFilters() {
+    Object.assign(f, { q: '', stage: 'all' });
+    search.value = '';
+    refresh();
+    search.focus();
+  }
+  function refresh() {
+    const found = all.filter((b) => matches(b, f.q, names.get(b.client_id)));
+    const counts = stageCounts(found);
+    for (const [s, btn, n] of stages) {
+      btn.setAttribute('aria-pressed', String(s.key === f.stage));
+      btn.classList.toggle('is-empty', !counts[s.key]);
+      n.textContent = String(counts[s.key]);
+    }
+    help.textContent = (STAGES.find((s) => s.key === f.stage) || STAGES[0]).help;
+    const shown = sortBlogs(found.filter((b) => inStage(b, f.stage)), f.sort);
+    const rows = [];
+    for (const [c, list, total] of firstRows(groupByClient(shown, clients), limit)) {
+      if (!clientId) rows.push(groupRow(c, list.length, total));
+      rows.push(...list.map(row));
+    }
+    if (!shown.length) {
+      rows.push(h('tr', { class: 'table-empty' }, h('td', { colspan: COLS }, all.length
+        ? emptyState('search', 'No blog matches these filters.', null, button('Clear filters', { onclick: clearFilters }))
+        : emptyState('blogs', 'No blogs yet.', clientId ? 'They appear here after this client\'s first planning run.'
+          : 'They appear here after the first planning run. Add a client and the agent plans its topics.'))));
+    }
+    tbody.replaceChildren(...rows);
+    const drawn = Math.min(limit, shown.length);
+    count.textContent = `Showing ${drawn} of ${shown.length} blog${shown.length === 1 ? '' : 's'}`
+      + (shown.length === all.length ? '' : ` · ${all.length} in all`);
+    more.classList.toggle('hidden', drawn >= shown.length);
+    more.lastChild.textContent = `Show ${Math.min(BLOG_PAGE, shown.length - drawn)} more`;
+  }
+  refresh();
+
+  const title = client ? client.name : 'Blogs';
+  return render(shell('blogs', title, [
+    pageHeader(client ? `Blogs: ${client.name}` : 'Blogs', {
+      subtitle: client
+        ? 'Every blog planned or written for this client. Pick a stage to see what needs you.'
+        : 'Every blog the agent has planned or written, grouped by client. Pick a stage to see what needs you.',
+      after: client && client.status === 'paused' ? statusPill('paused') : null,
+      actions: [
+        client ? linkButton('Client page', `#/clients/${client.client_id}`, { icon: 'clients', kind: 'btn-sm' }) : null,
+        button('Refresh', { kind: 'btn-sm', id: 'blogs-refresh', onclick: () => reload('blogs-refresh') }),
+      ],
+    }),
+    all.length >= BLOG_LIMIT ? alertBox('info', `Showing the newest ${BLOG_LIMIT} blogs. ${clientId
+      ? 'Older ones are in the Blog_Library tab.' : 'Pick a client to see more of theirs.'}`) : null,
+    flowRes.error ? alertBox('danger', `Could not load the status rules, so statuses cannot be changed right now: ${friendly(flowRes.error)}`, { role: 'alert' }) : null,
+    deliveryRes.error ? alertBox('danger', `Could not load what was sent to WordPress: ${friendly(deliveryRes.error)}`, { role: 'alert' }) : null,
+    h('div', { class: 'stack gap-2' },
+      h('div', { class: 'stage-bar', role: 'group', 'aria-label': 'Stage' }, stages.map(([, btn]) => btn)),
+      help),
+    h('div', { class: 'filter-bar' },
+      h('div', { class: 'search' }, icon('search'), search,
+        h('button', { type: 'button', class: 'btn btn-ghost btn-icon btn-sm', 'aria-label': 'Clear search', 'data-tip': 'Clear search',
+          onclick: () => { f.q = ''; search.value = ''; refresh(); search.focus(); } }, icon('close'))),
+      pick, sort),
+    h('div', { class: 'card table-wrap' }, h('table', { class: 'table is-top', 'aria-label': title },
+      h('thead', {}, h('tr', {}, ['Topic / Blog ID', 'Status', 'Last change', 'Links', 'Actions'].map((t) => h('th', { scope: 'col' }, t)))),
+      tbody), h('div', { class: 'card-footer cluster' }, count, more)),
+  ], page));
 }
 
 // ---------------------------------------------------------------------------

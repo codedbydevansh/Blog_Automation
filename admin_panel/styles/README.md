@@ -233,6 +233,19 @@ Set `aria-invalid="true"` on the input and write into its `field-error`; the lab
 
 The segmented control slides for two to four buttons.
 
+For five or more choices with a count each, use the stage bar. `is-attention` colours a count that needs someone, `is-empty` quietens a zero:
+
+```html
+<div class="stack gap-2">
+  <div class="stage-bar" role="group" aria-label="Stage">
+    <button type="button" aria-pressed="true" aria-describedby="stage-help"><span>All</span><span class="stage-count">46</span></button>
+    <button type="button" class="is-attention" aria-pressed="false" aria-describedby="stage-help"><span>Needs attention</span><span class="stage-count">2</span></button>
+    <button type="button" class="is-empty" aria-pressed="false" aria-describedby="stage-help"><span>Published</span><span class="stage-count">0</span></button>
+  </div>
+  <p class="stage-help" id="stage-help">What the picked stage means.</p>
+</div>
+```
+
 ### Alerts, code, lists, timeline (`alertBox`, `kv`)
 
 ```html

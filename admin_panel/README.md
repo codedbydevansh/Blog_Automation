@@ -5,7 +5,7 @@ One place to manage every client we write blogs for. Add a client's website, set
 ```
 admin_panel/
 ├── index.html, app.js, icons.js              # the panel: static files, no build step
-├── urls.js, calendar.js, overview.js, roles.js  # its rules: URLs, time zones, overview, roles and status moves
+├── urls.js, calendar.js, overview.js, roles.js, blogs.js  # its rules: URLs, time zones, overview, roles and status moves, the Blogs page
 ├── boot.js                                   # applies the saved theme and sidebar before the first paint
 ├── styles/                                   # the design system; styles/README.md documents it and how to add a page
 ├── config.example.js                         # copy to config.js (git-ignored) with your project's URL and anon key
@@ -141,6 +141,7 @@ With both set:
 - **Generation:** rows of a paused client stay untouched in the sheet and run once it is reactivated. If the registry can't be reached, nothing is planned, planned rows wait, and a Discord alert is sent. A planned row whose topic plan can't be loaded (Supabase or the `Topic_Plans` tab did not answer) also waits, so a paused or scheduled client's row is never generated just because its plan was out of reach. The pipeline never falls back to the `Sites` tab, which could research a paused client.
 - **Planned articles** get a `blogs` record (status Created). Each generation moves it through the status flow (Generating, then In Review or Failed) and records the request ID.
 - **Blog status (TK-1525).** A client's page shows each blog's status, its review flag or error, and who changed it last. **Change status** offers the moves allowed from there: approve, reject, schedule (date and time), mark published with the live URL (for blogs posted by hand on Webflow, Shopify or a custom site), or step back. **History** lists every change. The database (`move_blog_status`) checks each move against the person's role (TK-1530: contributors send drafts for review; managers and admins review and publish) and records who made it.
+- **Blogs page.** Every blog of every client in one list, grouped by client (or one client's, from **Open in Blogs** on its page). A row of stages with counts (Needs attention, Queued, Writing, Draft & review, Approved & scheduled, Published, Rejected & failed) says what each one means and filters to it. Search by title, keyword, blog ID or client, and sort by last change, created or title. Each blog shows its status, review flag or error, where its WordPress post is, and its links. **Details** shows the SEO title, meta description, keywords, length and featured image; **Change status** and **History** work as on a client's page. The newest 1000 blogs are loaded (100 drawn at a time), without their article text.
 - **Content calendar (TK-1528).** The next 2-4 weeks of each scheduled client's blogs (date and time in the client's time zone, topic, focus keyword, blog status), for all clients or one. Move a blog, swap two slots' topics, pick another queued topic or backlog idea, or pause and resume the client. The database checks each change (managers and admins only, slots not yet started, one slot per topic); the scheduler follows it on its next run. See the main README's *Content calendar*.
 - **Overview and alerts (TK-1529).** One row per client:
   - frequency and Active/Paused;
