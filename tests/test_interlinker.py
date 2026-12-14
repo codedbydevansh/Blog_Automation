@@ -26,6 +26,29 @@ def _post(pid, title, body, slug=None):
     return {"id": pid, "url": f"{SITE}/{slug or f'post-{pid}'}/", "title": title, "content": body}
 
 
+class FakeWP:
+    """In-memory WordPress: listing, fresh single-post reads and content updates."""
+
+    def __init__(self, monkeypatch, *posts):
+        self.posts = {p["id"]: {**p, "modified": "2026-01-01T00:00:00"} for p in posts}
+        self.updates: dict[int, str] = {}
+        self.version = 0
+        monkeypatch.setattr(wp, "own_published_posts", self.listing)
+        monkeypatch.setattr(wp, "get_own_post", lambda pid: dict(self.posts[pid]) if pid in self.posts else None)
+        monkeypatch.setattr(wp, "update_post_content", self.update)
+
+    def listing(self):
+        return [dict(p) for p in self.posts.values()]
+
+    def update(self, pid, html):
+        self.edit(pid, html)
+        self.updates[pid] = html
+
+    def edit(self, pid, html):
+        self.version += 1
+        self.posts[pid] = {**self.posts[pid], "content": html, "modified": f"2026-01-01T00:00:{self.version:02d}"}
+
+
 NEW = il.make_target(
     10, f"{SITE}/posh-training-employees/", "POSH Training for Employees: What Every Staff Member Must Know",
     focus="posh training", long_tail="online posh training for employees", lsi=["sexual harassment training"],
@@ -121,9 +144,7 @@ def test_link_new_post_updates_wordpress_and_logs(monkeypatch):
     # No request checkpoint here: keywords come from the title, so the source must share 2+ title words.
     src = _post(1, "POSH Training Checklist for Managers", "<p>Pair it with posh training.</p>")
     me = _post(10, NEW.title, "<p>new</p>", slug="posh-training-employees")
-    monkeypatch.setattr(wp, "own_published_posts", lambda: [me, src])
-    updates = {}
-    monkeypatch.setattr(wp, "update_post_content", lambda pid, html: updates.__setitem__(pid, html))
+    updates = FakeWP(monkeypatch, me, src).updates
     links = il.link_new_post(10, NEW.url, NEW.title)
     assert [link["source_id"] for link in links] == [1]
     assert f'<a href="{NEW.url}">posh training</a>' in updates[1]
@@ -134,7 +155,7 @@ def test_link_new_post_updates_wordpress_and_logs(monkeypatch):
 
 def test_failed_update_is_not_logged(monkeypatch):
     src = _post(1, "POSH Act Checklist for Employers", "<p>Pair it with posh training.</p>")
-    monkeypatch.setattr(wp, "own_published_posts", lambda: [src])
+    FakeWP(monkeypatch, src)
 
     def boom(pid, html):
         raise wp.WordPressError("HTTP 403", 403)
@@ -168,7 +189,101 @@ def test_approval_path_uses_keywords_from_the_request_checkpoint(monkeypatch, tm
     store.save(state)
     # Shares only "posh" with the new title, but that is a focus-keyword word: related.
     src = _post(1, "POSH Act Checklist for Employers", "<p>Pair it with posh training.</p>")
-    monkeypatch.setattr(wp, "own_published_posts", lambda: [src])
-    monkeypatch.setattr(wp, "update_post_content", lambda pid, html: None)
+    FakeWP(monkeypatch, src)
     links = il.link_new_post(10, NEW.url, NEW.title, request_id="req_abc123def4")
     assert [(link["source_id"], link["anchor"]) for link in links] == [(1, "posh training")]
+
+
+# -- overlapping runs and edits made after the read (issue #23) -------------------
+OTHER = il.make_target(
+    11, f"{SITE}/posh-committee-guide/", "POSH Committee Guide for Employers",
+    focus="internal committee", long_tail="", lsi=[],
+)
+SHARED = _post(1, "POSH Training and Internal Committee Checklist",
+               "<p>Start with posh training for staff.</p><p>Then set up the posh committee guide for employers.</p>")
+
+
+def test_two_runs_planned_from_the_same_snapshot_keep_both_links(monkeypatch):
+    fake = FakeWP(monkeypatch, SHARED)
+    snapshot = fake.listing()  # both runs read post 1 before either writes
+    monkeypatch.setattr(wp, "own_published_posts", lambda: [dict(p) for p in snapshot])
+    first = il.link_new_post(10, NEW.url, NEW.title, request_id="")
+    second = il.link_new_post(11, OTHER.url, OTHER.title, request_id="")
+    assert [link["source_id"] for link in first] == [1] and [link["source_id"] for link in second] == [1]
+    final = fake.posts[1]["content"]
+    assert il.links_to(final, NEW.url) and il.links_to(final, OTHER.url)
+
+
+def test_edit_made_in_wordpress_after_the_read_is_kept(monkeypatch):
+    fake = FakeWP(monkeypatch, SHARED)
+    stale = fake.listing()
+    fake.edit(1, SHARED["content"] + "<p>A paragraph an editor added.</p>")
+    monkeypatch.setattr(wp, "own_published_posts", lambda: [dict(p) for p in stale])
+    assert il.link_new_post(10, NEW.url, NEW.title)
+    final = fake.posts[1]["content"]
+    assert "A paragraph an editor added." in final and il.links_to(final, NEW.url)
+
+
+def test_link_already_added_since_the_read_is_not_written_or_logged_twice(monkeypatch):
+    fake = FakeWP(monkeypatch, SHARED)
+    stale = fake.listing()
+    assert il.link_new_post(10, NEW.url, NEW.title)  # first run links post 1
+    monkeypatch.setattr(wp, "own_published_posts", lambda: [dict(p) for p in stale])
+    fake.updates.clear()
+    assert il.link_new_post(10, NEW.url, NEW.title) == []
+    assert fake.updates == {}
+    assert len(Path(il.log_path()).read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_overlapping_runs_in_threads_never_interleave(monkeypatch):
+    import threading
+    import time
+
+    fake = FakeWP(monkeypatch, SHARED)
+    active, overlaps = [0], []
+    real_listing, real_update = fake.listing, fake.update
+
+    def listing():
+        active[0] += 1
+        if active[0] > 1:
+            overlaps.append(True)
+        time.sleep(0.05)
+        return real_listing()
+
+    def update(pid, html):
+        time.sleep(0.05)
+        real_update(pid, html)
+
+    monkeypatch.setattr(wp, "own_published_posts", listing)
+    monkeypatch.setattr(wp, "update_post_content", update)
+    real_link = il._link_new_post
+
+    def counted(*args):
+        try:
+            return real_link(*args)
+        finally:
+            active[0] -= 1
+
+    monkeypatch.setattr(il, "_link_new_post", counted)
+    runs = [threading.Thread(target=il.link_new_post, args=(10, NEW.url, NEW.title)),
+            threading.Thread(target=il.link_new_post, args=(11, OTHER.url, OTHER.title))]
+    for t in runs:
+        t.start()
+    for t in runs:
+        t.join()
+    assert not overlaps
+    final = fake.posts[1]["content"]
+    assert il.links_to(final, NEW.url) and il.links_to(final, OTHER.url)
+
+
+def test_lock_held_elsewhere_skips_without_raising(monkeypatch):
+    FakeWP(monkeypatch, SHARED)
+    monkeypatch.setattr(il, "LOCK_WAIT_SECONDS", 0.2)
+    with il._run_lock():
+        result = []
+        import threading
+
+        t = threading.Thread(target=lambda: result.append(il.link_new_post(10, NEW.url, NEW.title)))
+        t.start()
+        t.join()
+    assert result == [[]]

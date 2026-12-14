@@ -1155,12 +1155,12 @@ def parse_args() -> argparse.Namespace:
 
 
 def _cli_interlink(dry_run: bool) -> int:
-    from interlinker import interlink_all
+    from interlinker import InterlinkBusy, interlink_all
     from wp_publisher import WordPressError
 
     try:
         links = interlink_all(dry_run=dry_run)
-    except WordPressError as exc:
+    except (WordPressError, InterlinkBusy) as exc:
         print(f"error: {exc}")
         return 1
     for link in links:

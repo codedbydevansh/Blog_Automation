@@ -302,7 +302,7 @@ def related_posts(query: str, limit: int = 8, focus: str = "") -> list[dict]:
 # Published posts the agent may edit (automatic interlinking, src/interlinker.py)
 # ---------------------------------------------------------------------------
 def _post_record(item: dict) -> dict | None:
-    """{"id", "url", "title", "content", "author"} from a REST item (context=edit), or None."""
+    """{"id", "url", "title", "content", "author", "status", "modified"} from a REST item (context=edit), or None."""
     try:
         post_id = int(item["id"])
     except (KeyError, TypeError, ValueError):
@@ -321,6 +321,7 @@ def _post_record(item: dict) -> dict | None:
         "content": raw,
         "author": item.get("author"),
         "status": item.get("status", ""),
+        "modified": str(item.get("modified_gmt") or ""),
     }
 
 
@@ -339,7 +340,7 @@ def own_published_posts(limit: int = 300) -> list[dict]:
     while len(out) < limit:
         params: dict[str, str | int] = {
             "status": "publish", "author": own_id, "context": "edit", "per_page": 100, "page": page,
-            "orderby": "date", "order": "desc", "_fields": "id,link,title,content,author,status",
+            "orderby": "date", "order": "desc", "_fields": "id,link,title,content,author,status,modified_gmt",
         }
         try:
             resp = requests.get(endpoint, auth=auth, headers=headers, params=params, timeout=45)
@@ -373,7 +374,7 @@ def get_own_post(post_id: int) -> dict | None:
     try:
         resp = requests.get(
             f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}", auth=auth, headers=headers,
-            params={"context": "edit", "_fields": "id,link,title,content,author,status"}, timeout=30,
+            params={"context": "edit", "_fields": "id,link,title,content,author,status,modified_gmt"}, timeout=30,
         )
     except requests.RequestException as exc:
         raise WordPressError(f"WordPress fetch of post {post_id} failed: {exc}") from exc

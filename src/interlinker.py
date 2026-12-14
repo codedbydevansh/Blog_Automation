@@ -30,6 +30,13 @@ Safety: only posts written by the agent's own WordPress user are edited, only
 by wrapping existing words in a link. WordPress keeps the previous version of
 every edited post as a revision, and every link added is recorded in
 INTERLINK_LOG_PATH (default logs/interlinks.jsonl).
+
+Concurrency: one interlinking run at a time, across threads (approvals run in
+worker threads) and processes (the bot and a CLI backfill), via a lock file
+next to the log. Each source post is also re-read just before it is written
+and the planned links are re-applied to that fresh copy, so a link added by
+another run or an edit made in WordPress since the plan is kept, not
+overwritten from a stale snapshot.
 """
 
 from __future__ import annotations
@@ -38,6 +45,10 @@ import json
 import logging
 import os
 import re
+import sys
+import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html import escape, unescape
@@ -357,34 +368,153 @@ def plan_links(
                 "target_title": target.title,
                 "target_url": target.url,
                 "anchor": anchor,
+                "phrases": list(target.phrases),
+                "source_modified": src.get("modified", ""),
             })
     for e in edits:
         e["html"] = content[e["source_id"]]
     return edits
 
 
-def apply_links(edits: list[dict]) -> list[dict]:
-    """Write planned edits to WordPress, one update per source post. Returns the links written."""
-    from wp_publisher import WordPressError, update_post_content
+# Planning details kept on an edit for apply_links, never logged or returned.
+_PRIVATE_KEYS = ("html", "phrases", "source_modified")
 
-    final: dict[int, str] = {}
+
+def _public(edit: dict) -> dict:
+    return {k: v for k, v in edit.items() if k not in _PRIVATE_KEYS}
+
+
+def _reapply(html: str, edit: dict) -> "tuple[str, str] | None":
+    """Add one planned link to a fresh copy of its source post: (new html, anchor) or None."""
+    url = edit["target_url"]
+    if links_to(html, url):
+        return None  # another run (or a person) already linked it
+    if internal_link_count(html, seo.host_of(url)) >= max_internal_links():
+        return None
+    # Same anchor as planned when its words are still there, else any other natural phrase.
+    return insert_link(html, url, [edit["anchor"]]) or insert_link(
+        html, url, list(edit.get("phrases") or []), used_anchors(url)
+    )
+
+
+def apply_links(edits: list[dict]) -> list[dict]:
+    """Write planned edits to WordPress, one update per source post. Returns the links written.
+
+    Each source post is fetched fresh right before its write and the planned
+    links are re-applied to that copy, so nothing written since the plan was
+    made (another run's link, a person's edit) is overwritten.
+    """
+    from wp_publisher import WordPressError, get_own_post, update_post_content
+
+    by_source: dict[int, list[dict]] = {}
     for e in edits:
-        final[e["source_id"]] = e["html"]  # later edits of the same source include earlier links
-    failed: set[int] = set()
-    for sid, html in final.items():
+        by_source.setdefault(e["source_id"], []).append(e)
+    done = []
+    for sid, planned in by_source.items():
+        try:
+            fresh = get_own_post(sid)
+        except WordPressError as exc:
+            logger.warning("Could not re-read post %s before adding internal links: %s", sid, exc)
+            continue
+        if not fresh:
+            logger.info("Post %s is no longer an own published post; internal links skipped", sid)
+            continue
+        if planned[0].get("source_modified") and fresh.get("modified") != planned[0]["source_modified"]:
+            logger.info("Post %s changed since it was read; links re-applied to the latest version", sid)
+        html = fresh["content"]
+        written = []
+        for e in planned:
+            result = _reapply(html, e)
+            if not result:
+                logger.info("Link to %s no longer needed or fits in post %s; skipped", e["target_url"], sid)
+                continue
+            html, anchor = result
+            written.append({**_public(e), "anchor": anchor})
+        if not written:
+            continue
         try:
             update_post_content(sid, html)
         except WordPressError as exc:
             logger.warning("Could not add internal links to post %s: %s", sid, exc)
-            failed.add(sid)
-    done = []
-    for e in edits:
-        if e["source_id"] in failed:
             continue
-        rec = {k: v for k, v in e.items() if k != "html"}
-        _record(rec)
-        done.append(rec)
+        for rec in written:
+            _record(rec)
+            done.append(rec)
     return done
+
+
+# A run takes this lock for its whole read-plan-write cycle. The thread lock
+# covers approvals running in worker threads; the file lock covers another
+# process (the approval bot and a CLI backfill at the same time).
+_RUN_LOCK = threading.Lock()
+LOCK_WAIT_SECONDS = 600.0
+_WIN_LOCK_OFFSET = 1 << 20
+
+
+class InterlinkBusy(RuntimeError):
+    """Another interlinking run held the lock for longer than LOCK_WAIT_SECONDS."""
+
+
+def _try_file_lock(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _file_unlock(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _run_lock(wait: float | None = None):
+    """Hold the interlinking lock (thread + lock file); raise InterlinkBusy after `wait` seconds."""
+    wait = LOCK_WAIT_SECONDS if wait is None else wait
+    deadline = time.monotonic() + wait
+    if not _RUN_LOCK.acquire(timeout=wait):
+        raise InterlinkBusy(f"another interlinking run is still going after {wait:.0f}s")
+    fd = None
+    try:
+        path = log_path().with_suffix(".lock")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError:
+            logger.warning("Could not open the interlink lock file %s; locking this process only", path)
+        while fd is not None:
+            try:
+                _try_file_lock(fd)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    fd = None
+                    raise InterlinkBusy(f"another process is interlinking (lock {path} held for {wait:.0f}s)")
+                time.sleep(0.5)
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    _file_unlock(fd)
+                except OSError:
+                    pass
+                os.close(fd)
+    finally:
+        _RUN_LOCK.release()
 
 
 def link_new_post(post_id: int, url: str, title: str = "", request_id: str = "", dry_run: bool = False) -> list[dict]:
@@ -395,6 +525,15 @@ def link_new_post(post_id: int, url: str, title: str = "", request_id: str = "",
     """
     if not enabled():
         return []
+    try:
+        with _run_lock():
+            return _link_new_post(post_id, url, title, request_id, dry_run)
+    except InterlinkBusy as exc:
+        logger.warning("Interlinking skipped for %s: %s", url, exc)
+        return []
+
+
+def _link_new_post(post_id: int, url: str, title: str, request_id: str, dry_run: bool) -> list[dict]:
     from wp_publisher import WordPressError, own_published_posts
 
     try:
@@ -415,7 +554,7 @@ def link_new_post(post_id: int, url: str, title: str = "", request_id: str = "",
         target = make_target(post_id, url, title)
     edits = plan_links(posts, [target], seo.host_of(url) or seo.site_host())
     if dry_run:
-        return [{k: v for k, v in e.items() if k != "html"} for e in edits]
+        return [_public(e) for e in edits]
     return apply_links(edits)
 
 
@@ -429,9 +568,10 @@ def interlink_all(dry_run: bool = False) -> list[dict]:
     """
     from wp_publisher import own_published_posts
 
-    posts = own_published_posts()
-    targets = [target_from_post(p) for p in posts]
-    edits = plan_links(posts, targets, seo.site_host(), new_per_source=max_new_per_post())
-    if dry_run:
-        return [{k: v for k, v in e.items() if k != "html"} for e in edits]
-    return apply_links(edits)
+    with _run_lock():
+        posts = own_published_posts()
+        targets = [target_from_post(p) for p in posts]
+        edits = plan_links(posts, targets, seo.site_host(), new_per_source=max_new_per_post())
+        if dry_run:
+            return [_public(e) for e in edits]
+        return apply_links(edits)
