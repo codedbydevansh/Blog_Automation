@@ -182,6 +182,9 @@ if (role === 'none') {
   [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'History').click();
   await tick();
   check('status history listed, notes as text', /Draft → In Review/.test(text()) && /<script>x<\/script>/.test(text()) && !document.querySelector('#app script'));
+  check('the history opens in a dialog naming the blog', /GST guide/.test($('dialog').textContent) && Boolean($('dialog .history')));
+  $('dialog button[aria-label="Close"]').click();
+  check('the history dialog closes', !$('dialog'));
   [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'Change status').click();
   await tick();
   check('the status form opens in a dialog naming the blog and its status', /GST guide/.test($('dialog').textContent) && /In Review/.test($('dialog .pill').textContent) && Boolean($('dialog .status-form')));
@@ -288,7 +291,21 @@ if (role === 'none') {
   check('a client on another platform stays copy-paste', /automatic publishing is for WordPress clients only/.test(text())
     && /Copy-paste from the Blog Library tab/.test(text()) && !document.querySelector('#wp_pw'));
 
+  await nav('#/dashboard');
+  check('dashboard placeholder leads to the clients', /Coming soon/.test(text()) && Boolean(document.querySelector('.empty-state a[href="#/clients"]'))
+    && document.querySelector('[aria-current="page"].nav-item').textContent === 'Dashboard');
+  const toggle = $('.sidebar-toggle');
+  toggle.click();
+  check('the sidebar collapses and is remembered', document.documentElement.dataset.sidebar === 'collapsed'
+    && window.localStorage.getItem('blog-admin-sidebar') === 'collapsed' && toggle.getAttribute('aria-expanded') === 'false');
+  toggle.click();
+  check('and expands again', !document.documentElement.dataset.sidebar && window.localStorage.getItem('blog-admin-sidebar') === null);
+
   await nav('#/clients/new');
+  check('the summary starts empty', /New client/.test($('.summary').textContent) && /0 of 9 details/.test($('.summary').textContent));
+  $('#niche').value = 'Fact checking'; $('#niche').dispatchEvent(new window.Event('input', { bubbles: true }));
+  check('the summary follows the form', /Fact checking/.test($('.summary').textContent) && /1 of 9 details/.test($('.summary').textContent));
+  $('#niche').value = '';
   check('add form', /Add client/.test(text()) && $('#website_url'));
   $('#name').value = '  LetMeCheck ';
   $('#website_url').value = 'WWW.LetMeCheck.AI/';

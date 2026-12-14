@@ -20,6 +20,8 @@
   .btn.is-loading { opacity: 1; cursor: progress; }
   .spinner { width: 1em; height: 1em; border: 2px solid color-mix(in oklab, currentColor 30%, transparent); border-top-color: currentColor; border-radius: 50%; animation: spin .7s linear infinite; }
   @keyframes spin { to { rotate: 1turn; } }
+  /* Colour-coded actions: add a tone (.is-info, .is-success, .is-warning, .is-danger) to say what the button leads to. */
+  .btn:is(.is-info, .is-success, .is-warning, .is-danger) { --btn-text: var(--tone-fg); --btn-hover: var(--tone-bg); }
   /* Sun and moon share a place; the one that would switch the theme is the one you see. */
   .theme-icons { display: grid; }
   .theme-icons > * { grid-area: 1 / 1; transition: rotate var(--dur-3) var(--ease-spring), scale var(--dur-3) var(--ease-spring), opacity var(--dur-2); }
@@ -44,11 +46,10 @@
   .table :is(th, td):first-child { padding-left: var(--sp-6); }
   .table :is(th, td):last-child { padding-right: var(--sp-5); }
   .table thead th { position: sticky; top: var(--bar-h); z-index: var(--z-sticky); padding-block: 10px; background: var(--surface-2); border-bottom: 1px solid var(--border); font-size: var(--fs-xs); font-weight: 650; color: var(--text-muted); vertical-align: bottom; }
-  .table tbody tr:not(:first-child, .table-extra) > * { border-top: 1px solid var(--border); }
+  .table tbody tr:not(:first-child) > * { border-top: 1px solid var(--border); }
   .table tbody tr > * { transition: background-color var(--dur-1); }
-  .table tbody tr:not(.table-extra, .table-empty):hover > * { background: color-mix(in oklab, var(--surface-2) 70%, transparent); }
+  .table tbody tr:not(.table-empty):hover > * { background: color-mix(in oklab, var(--surface-2) 70%, transparent); }
   .table.is-top tbody :is(th, td) { vertical-align: top; }
-  .table-extra > td { background: var(--surface-2); }
   .table .table-actions { display: flex; gap: 2px; margin: -5px 0 -5px -10px; }
   .table.is-top .table-actions { flex-direction: column; align-items: flex-start; }
   .cell-title { display: grid; gap: 2px; justify-items: start; }
@@ -62,9 +63,8 @@
     .table, .table :is(tbody, tr, th, td) { display: block; }
     .table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
     .table tbody tr { padding: var(--sp-4) var(--sp-5); }
-    .table tbody tr:not(:first-child, .table-extra) { border-top: 1px solid var(--border); }
-    .table tbody tr:not(.hidden) > :is(th, td) { padding: var(--sp-1) 0; border: 0; background: none; }
-    .table tbody tr.table-extra { background: var(--surface-2); }
+    .table tbody tr:not(:first-child) { border-top: 1px solid var(--border); }
+    .table tbody tr > :is(th, td) { padding: var(--sp-1) 0; border: 0; background: none; }
     .table td[data-label] { display: grid; grid-template-columns: 116px minmax(0, 1fr); gap: var(--sp-3); align-items: baseline; }
     .table td[data-label]::before { content: attr(data-label); font-size: var(--fs-xs); font-weight: 600; color: var(--text-muted); }
     .table .table-actions, .table.is-top .table-actions { flex-flow: row wrap; margin-block: var(--sp-1) 0; }
@@ -93,7 +93,6 @@
 
   /* ---- forms ---- */
   .form-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-5); }
-  .form-stack.is-sections { gap: var(--sp-6); }
   .field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; align-content: start; min-width: 0; }
   .field > label, .field > legend, .field-label { font-size: var(--fs-sm); font-weight: 650; }
   .field > legend { margin-bottom: 6px; }
@@ -126,9 +125,7 @@
   .choice input:checked { border-color: var(--blue-deep); background: var(--blue-deep); }
   .choice input:checked::before { scale: 1; }
   .choice small { font-size: var(--fs-xs); font-weight: 500; color: var(--text-muted); }
-  .form-footer { position: sticky; bottom: 0; z-index: var(--z-sticky); display: flex; justify-content: flex-end; gap: var(--sp-2); margin: 0 calc(var(--sp-6) * -1); padding: var(--sp-3) var(--sp-6); border-top: 1px solid var(--border); background: var(--bar); backdrop-filter: blur(14px) saturate(1.4); }
   @media (pointer: coarse) { .input, .chip-input > input { font-size: 16px; } }   /* stops iOS zooming into the field */
-  @media (width < 600px) { .form-footer { margin: 0 calc(var(--sp-4) * -1); padding: var(--sp-3) var(--sp-4); } .form-footer > * { flex: 1; } }
 
   .filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
   .filter-bar > .search, .filter-bar > .is-wide { flex: 1 1 280px; }
@@ -152,6 +149,24 @@
   .seg button { position: relative; min-height: calc(var(--control) - 8px); padding: 0 var(--sp-4); border: 0; border-radius: 7px; background: none; color: var(--text-muted); font-size: var(--fs-sm); font-weight: 650; cursor: pointer; transition: color var(--dur-1); }
   .seg button:is(:hover, [aria-pressed="true"]) { color: var(--text); }
 
+  /* ---- form summary: what has been filled in so far ---- */
+  .summary-card { padding-top: var(--sp-5); border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); }
+  .summary-card > .card-title { padding: 0 var(--sp-5); }
+  .summary-body { display: grid; align-content: start; gap: var(--sp-3); padding: var(--sp-3) var(--sp-5); overflow-y: auto; }
+  .summary-body:focus-visible { outline-offset: -3px; animation: none; }
+  .summary-client { display: flex; align-items: center; gap: var(--sp-3); }
+  .summary-client > :last-child { min-width: 0; }
+  .summary-list { display: grid; }
+  .summary-list > div { padding: 7px 0; border-top: 1px solid var(--border); }
+  .summary-list dt { display: flex; align-items: center; gap: 6px; font-size: var(--fs-xs); font-weight: 600; color: var(--text-muted); }
+  .summary-list dt .icon { width: 13px; height: 13px; stroke-width: 3; color: var(--success-dot); }
+  .summary-list dd { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: var(--fs-sm); font-weight: 500; color: var(--text-muted); overflow-wrap: anywhere; }
+  .summary-list .is-set dd { font-weight: 600; color: var(--text); }
+  .meter { appearance: none; display: block; width: 100%; height: 6px; border: 0; border-radius: var(--r-full); overflow: hidden; background: var(--surface-3); }
+  .meter::-webkit-progress-bar { background: var(--surface-3); }
+  .meter::-webkit-progress-value { border-radius: var(--r-full); background: var(--gradient); transition: width var(--dur-3) var(--ease-out); }
+  .meter::-moz-progress-bar { border-radius: var(--r-full); background: var(--gradient); }
+
   /* ---- content blocks ---- */
   .code-block { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); padding: 6px 6px 6px var(--sp-4); border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
   .code-block code { min-width: 0; font: 500 var(--fs-xs)/1.6 var(--mono); overflow-wrap: anywhere; }
@@ -171,8 +186,9 @@
   .avatar img { width: 100%; height: 100%; object-fit: contain; }
   .timeline { display: grid; gap: var(--sp-3); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   .timeline > li { position: relative; padding-left: var(--sp-5); }
-  .timeline > li::before { content: ""; position: absolute; left: 2px; top: .5em; width: 7px; height: 7px; border-radius: 50%; background: var(--border-field); }
-  .timeline > li:not(:last-child)::after { content: ""; position: absolute; left: 5px; top: calc(.5em + 11px); bottom: calc(var(--sp-3) * -1 + -1px); width: 1px; background: var(--border-strong); }
+  .timeline > li::before { content: ""; position: absolute; left: 2px; top: 8px; width: 7px; height: 7px; border-radius: 50%; background: var(--border-field); }
+  .timeline > li:not(:last-child)::after { content: ""; position: absolute; left: 5px; top: 20px; bottom: calc(var(--sp-3) * -1 + -1px); width: 1px; background: var(--border-strong); }
+  .timeline-note { margin-top: 6px; padding: var(--sp-2) var(--sp-3); border-radius: var(--r-sm); background: var(--surface-2); }
   .empty-state { position: relative; isolation: isolate; display: grid; justify-items: center; gap: var(--sp-3); padding: var(--sp-16) var(--sp-6); text-align: center; color: var(--text-muted); }
   .empty-state::before { content: ""; position: absolute; inset: 0; z-index: -1; background: radial-gradient(closest-side, color-mix(in oklab, var(--accent-from) 20%, transparent), transparent) 42% 0 / 420px 260px no-repeat, radial-gradient(closest-side, color-mix(in oklab, var(--accent-to) 20%, transparent), transparent) 58% 0 / 420px 260px no-repeat; }
   .empty-state-icon { display: grid; place-items: center; width: 56px; height: 56px; border: 1px solid var(--pill-border); border-radius: var(--r-lg); background: var(--surface); color: var(--link); box-shadow: var(--shadow-2); }
@@ -206,6 +222,8 @@
   .dialog-subject { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); margin-bottom: var(--sp-5); padding: var(--sp-3) var(--sp-4); border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
   .dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-2); margin-top: var(--sp-6); }
   .form-stack > .dialog-actions { margin-top: var(--sp-1); }
+  .dialog.is-wide { width: min(600px, calc(100vw - 2 * var(--sp-4))); }
+  .dialog-scroll { max-height: 56dvh; margin: 0 calc(var(--sp-2) * -1); padding: var(--sp-1) var(--sp-2); overflow-y: auto; border-radius: var(--r-md); }
   .menu { min-width: 220px; padding: var(--sp-2); border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--surface); color: var(--text); box-shadow: var(--shadow-3); }
   .menu-head { display: grid; justify-items: start; gap: var(--sp-1); margin-bottom: var(--sp-2); padding: var(--sp-2) 10px var(--sp-3); border-bottom: 1px solid var(--border); font-size: var(--fs-sm); font-weight: 600; overflow-wrap: anywhere; }
   .menu > .btn { width: 100%; justify-content: flex-start; }
@@ -220,6 +238,30 @@
   .toast > .icon { margin-top: 1px; color: var(--tone-dot); }
   .toast > span { flex: 1; min-width: 0; }
   .toast > .btn { margin: -5px -4px -5px 0; }
+
+  /* ---- coming and going ----
+     @starting-style is where an element starts from when it appears; allow-discrete keeps it on
+     screen until its exit has played. Every duration is a token, so reduced motion makes it instant. */
+  .dialog, .menu, .tooltip { opacity: 0; translate: 0 var(--shift); transition: opacity var(--dur-2), translate var(--dur-3) var(--ease-out), scale var(--dur-3) var(--ease-out), display var(--dur-3) allow-discrete, overlay var(--dur-3) allow-discrete; }
+  .dialog { scale: .97; }
+  .tooltip { translate: 0 0; transition-duration: var(--dur-1); }
+  .dialog[open], .menu:popover-open, .tooltip:popover-open { opacity: 1; translate: 0 0; scale: 1; }
+  @starting-style {
+    .dialog[open] { opacity: 0; translate: 0 var(--shift); scale: .97; }
+    .menu:popover-open { opacity: 0; translate: 0 var(--shift); }
+    .tooltip:popover-open { opacity: 0; }
+  }
+  .dialog::backdrop { opacity: 0; transition: opacity var(--dur-2), display var(--dur-2) allow-discrete, overlay var(--dur-2) allow-discrete; }
+  .dialog[open]::backdrop { opacity: 1; @starting-style { opacity: 0; } }
+  .toast, .chip-input .chip { @starting-style { opacity: 0; translate: 0 var(--shift); scale: .96; } }
+  .toast { transition: opacity var(--dur-2), translate var(--dur-3) var(--ease-out), scale var(--dur-3) var(--ease-out); }
+  .toast.is-leaving { opacity: 0; translate: var(--shift) 0; }
+  /* A page's parts, the first time it is drawn. render() removes .is-entering afterwards, so filtering a table does not replay it. */
+  .is-entering :is(.page-header, .filter-bar, .card) { transition: opacity var(--dur-2), translate var(--dur-3) var(--ease-out); @starting-style { opacity: 0; translate: 0 var(--shift); } }
+  .is-entering .table tbody tr { transition: opacity var(--dur-2), translate var(--dur-3) var(--ease-out); transition-delay: calc(var(--n, 10) * var(--stagger)); @starting-style { opacity: 0; translate: 0 var(--shift); } }
+  .table tr:nth-child(1) { --n: 1; } .table tr:nth-child(2) { --n: 2; } .table tr:nth-child(3) { --n: 3; }
+  .table tr:nth-child(4) { --n: 4; } .table tr:nth-child(5) { --n: 5; } .table tr:nth-child(6) { --n: 6; }
+  .table tr:nth-child(7) { --n: 7; } .table tr:nth-child(8) { --n: 8; } .table tr:nth-child(9) { --n: 9; }
 
   /* Tones, for .pill, .alert and .toast. Last, so they win over each one's neutral default. */
   .is-success { --tone-bg: var(--success-bg); --tone-fg: var(--success-fg); --tone-border: var(--success-border); --tone-dot: var(--success-dot); }

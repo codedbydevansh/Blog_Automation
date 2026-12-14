@@ -167,6 +167,11 @@ function render(view, focusOn) {
     if (node !== app.firstElementChild) app.replaceChildren(node);
     if (moved) window.scrollTo(0, 0);
     if (app.querySelector('main[aria-busy="true"]')) return;
+    if (isShell && shown.arriving && !slide) {
+      const main = app.querySelector('main');
+      main.classList.add('is-entering');
+      setTimeout(() => main.classList.remove('is-entering'), 900);
+    }
     const h1 = app.querySelector('h1');
     document.title = `${h1.textContent} · Blog Agent Admin`;
     h1.tabIndex = -1;
@@ -483,6 +488,8 @@ function buildFrame(key) {
   const userMenu = h('div', { class: 'menu user-menu', id: 'user-menu', popover: 'auto' }, h('div', { class: 'menu-head' }, state.email, who()),
     button('Sign out', { icon: 'signout', kind: 'btn-ghost btn-sm', onclick: signOut }));
 
+  sidebar.append(userMenu);
+
   const crumbs = h('ol');
   const page = h('div');
   const body = h('div', { class: 'app-body' },
@@ -494,7 +501,7 @@ function buildFrame(key) {
   // While the drawer is open the page behind it is inert, which keeps the focus inside.
   sidebar.addEventListener('beforetoggle', (e) => { body.inert = e.newState === 'open'; });
   sidebar.addEventListener('toggle', (e) => { if (e.newState === 'open') (sidebar.querySelector('[aria-current]') || sidebar.querySelector('a')).focus(); });
-  return { key, el: h('div', { class: 'app' }, sidebar, body, userMenu), sidebar, toggle, crumbs, body };
+  return { key, el: h('div', { class: 'app' }, sidebar, body), sidebar, toggle, crumbs, body };
 }
 
 function drawToggle() {
@@ -522,7 +529,7 @@ window.addEventListener('scroll', () => root.toggleAttribute('data-scrolled', wi
 if (window.matchMedia) window.matchMedia('(min-width: 900px)').addEventListener('change', () => frame && frame.sidebar.hidePopover());
 
 // What render() draws. crumbs: [label, path] pairs above the current page; `title` is the page itself.
-const shell = (active, title, content, { narrow = false, crumbs = [], loading = false } = {}) => () => {
+const shell = (active, title, content, { crumbs = [], loading = false } = {}) => () => {
   const key = `${state.role} ${state.email}`;
   if (!frame || frame.key !== key) { frame = buildFrame(key); drawToggle(); }
   frame.sidebar.querySelectorAll('a.nav-item').forEach((a) => {
@@ -530,7 +537,7 @@ const shell = (active, title, content, { narrow = false, crumbs = [], loading = 
   });
   frame.crumbs.replaceChildren(...crumbs.map(([label, path]) => h('li', {}, h('a', { href: `#${path}` }, label), icon('chevron'))),
     h('li', { 'aria-current': 'page' }, h('span', {}, title)));
-  frame.body.lastElementChild.replaceWith(h('main', { class: `page${narrow ? ' is-narrow' : ''}`, 'aria-busy': loading ? 'true' : null }, content));
+  frame.body.lastElementChild.replaceWith(h('main', { class: 'page', 'aria-busy': loading ? 'true' : null }, content));
   return frame.el;
 };
 
@@ -605,7 +612,7 @@ async function renderClientList() {
       && (!q || [c.name, c.website_url, c.niche, c.client_id].some((v) => (v || '').toLowerCase().includes(q))));
     tbody.replaceChildren(...shown.map((c) => {
       const verb = c.status === 'active' ? 'Pause' : 'Reactivate';
-      const toggle = h('button', { type: 'button', id: `toggle-${c.client_id}`, 'aria-label': `${verb} ${c.name}`, class: 'btn btn-ghost btn-sm' },
+      const toggle = h('button', { type: 'button', id: `toggle-${c.client_id}`, 'aria-label': `${verb} ${c.name}`, class: `btn btn-ghost btn-sm ${c.status === 'active' ? 'is-warning' : 'is-success'}` },
         icon(c.status === 'active' ? 'pause' : 'play'), verb);
       toggle.addEventListener('click', async () => {
         const next = c.status === 'active' ? 'paused' : 'active';
@@ -623,7 +630,7 @@ async function renderClientList() {
         h('td', { 'data-label': 'Niche' }, c.niche || h('span', { class: 'text-muted' }, 'Auto-detected')),
         h('td', { 'data-label': 'Status' }, statusPill(c.status)),
         h('td', {}, h('div', { class: 'table-actions' },
-          linkButton('Edit', `#/clients/${c.client_id}/edit`, { icon: 'edit', kind: 'btn-ghost btn-sm', 'aria-label': `Edit ${c.name}` }), toggle)));
+          linkButton('Edit', `#/clients/${c.client_id}/edit`, { icon: 'edit', kind: 'btn-ghost btn-sm is-info', 'aria-label': `Edit ${c.name}` }), toggle)));
     }));
     if (!shown.length) {
       tbody.append(h('tr', { class: 'table-empty' }, h('td', { colspan: 6 }, clients.length
@@ -668,7 +675,7 @@ function logoImg(src, alt) {
 async function renderClientForm(clientId) {
   const here = stillHere();
   const editing = Boolean(clientId);
-  const page = { narrow: true, crumbs: [['Clients', '/clients']] };
+  const page = { crumbs: [['Clients', '/clients']] };
   if (editing) page.crumbs.push([clientId, `/clients/${clientId}`]);
   let c = {
     name: '', website_url: '', platform: 'wordpress', status: 'active', niche: '', tone_of_voice: '',
@@ -714,6 +721,7 @@ async function renderClientForm(clientId) {
       pillars = pillars.filter((x) => x !== p);
       chip.classList.add('is-leaving');
       whenStill(chip, () => chip.remove());
+      drawSummary();
       pillarInput.focus();
     } }, icon('close')));
     return chip;
@@ -725,6 +733,7 @@ async function renderClientForm(clientId) {
       if (!pillars.some((x) => x.toLowerCase() === p.toLowerCase())) { pillars.push(p); pillarChips.append(pillarChip(p)); }
     }
     pillarInput.value = '';
+    drawSummary();
   };
   pillarInput.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ',') { e.preventDefault(); addPillars(); } });
   pillarInput.addEventListener('blur', addPillars);
@@ -739,7 +748,13 @@ async function renderClientForm(clientId) {
   let pendingFile = null;
   let removeLogo = false;
   const logoBox = h('div', { class: 'avatar is-drop' }, 'Logo');
-  const showLogo = (src) => logoBox.replaceChildren(src ? logoImg(src, 'Client logo') : 'Logo');
+  const tile = h('div', { class: 'avatar is-tile' });   // the same logo in the summary
+  let logoShown = '';
+  const showLogo = (src) => {
+    logoShown = src || '';
+    logoBox.replaceChildren(src ? logoImg(src, 'Client logo') : 'Logo');
+    drawSummary();
+  };
   const fileInput = h('input', { type: 'file', accept: Object.keys(LOGO_TYPES).join(','), class: 'sr-only', id: 'logo-file' });
   const logoUrl = h('input', { type: 'url', id: 'logo_url', value: c.logo_url, placeholder: 'https://example.com/logo.png' });
   const removeBtn = button('Remove uploaded logo', { icon: 'trash', kind: 'btn-danger-ghost' });
@@ -795,7 +810,7 @@ async function renderClientForm(clientId) {
   schedOn.addEventListener('change', showSched);
   showSched();
 
-  const formError = h('div', { role: 'alert' });
+  const formError = h('div', { class: 'form-error', role: 'alert' });
   function setErr(id, text) {
     const el = document.getElementById(`${id}-err`);
     if (el) el.textContent = text;
@@ -809,8 +824,20 @@ async function renderClientForm(clientId) {
     return Number.isInteger(n) && n >= 0 && n <= max ? { value: n } : { error: `A whole number from 0 to ${max}.` };
   };
 
+  const readSchedule = () => ({
+    enabled: schedOn.checked,
+    period: form.querySelector('input[name=sched_period]:checked')?.value || 'week',
+    blogs_per_period: Number(schedCount.value),
+    days: [...form.querySelectorAll('input[name=sched_day]:checked')].map((b) => Number(b.value)),
+    time_of_day: schedTime.value || '10:00',
+    timezone: schedTz.value.trim() || 'Asia/Kolkata',
+    start_date: schedStart.value || null,
+  });
+
   const save = button(editing ? 'Save changes' : 'Save client', { type: 'submit', kind: 'btn-primary' });
-  const form = h('form', { class: 'form-stack is-sections', novalidate: true, onsubmit: (e) => { e.preventDefault(); submit(); } },
+  const title = editing ? 'Edit client' : 'Add client';
+  const sections = h('div', { class: 'detail-main' },
+    pageHeader(title, { subtitle: editing ? `${clientId} · the ID never changes.` : 'The client gets its ID when you save.' }),
     card('h-basics', 'Basics', {},
       grid2(
         field('name', 'Client name', name),
@@ -837,9 +864,48 @@ async function renderClientForm(clientId) {
     card('h-plan', 'Planning queue (optional)', { desc: 'Leave blank to use the defaults. With a schedule, topics are planned ahead for the next three weeks of slots.' },
       grid2(
         field('min_queue', 'Keep this many planned topics waiting', minQueue),
-        field('max_per_day', 'Plan at most this many topics a day', maxPerDay))),
-    formError,
-    h('div', { class: 'form-footer' }, linkButton('Cancel', editing ? `#/clients/${clientId}` : '#/clients'), save));
+        field('max_per_day', 'Plan at most this many topics a day', maxPerDay))));
+
+  // What has been filled in so far, beside the form with Save and Cancel. Redrawn from the fields on every change.
+  const summary = h('div', { class: 'summary-body', tabindex: '0', role: 'group', 'aria-label': 'What you have added' });
+  const form = h('form', { class: 'detail is-form', novalidate: true, onsubmit: (e) => { e.preventDefault(); submit(); } },
+    sections,
+    h('aside', { class: 'summary', 'aria-labelledby': 'h-summary' },
+      h('div', { class: 'summary-card' }, h('h2', { class: 'card-title', id: 'h-summary' }, editing ? 'Client summary' : 'What you have added'), summary),
+      h('div', { class: 'form-actions' }, formError, linkButton('Cancel', editing ? `#/clients/${clientId}` : '#/clients'), save)));
+  function drawSummary() {
+    const picked = (key) => form.querySelector(`input[name=${key}]:checked`)?.value;
+    const text = (input) => input.value.trim();
+    const words = splitList(keywords.value);
+    const schedule = readSchedule();
+    const logo = pendingFile ? `New upload: ${pendingFile.name}` : c.logo_path && !removeLogo ? 'Uploaded' : text(logoUrl) ? 'From the logo URL' : '';
+    const queue = [text(minQueue) && `${text(minQueue)} waiting`, text(maxPerDay) && `${text(maxPerDay)} a day at most`].filter(Boolean).join(' · ');
+    // [label, value, what a blank one means]
+    const details = [
+      ['Niche / industry', text(niche), 'Auto-detected'], ['Tone of voice', text(tone), 'Auto-detected'], ['Target audience', text(audience), 'Auto-detected'],
+      [`Keywords${words.length ? ` (${words.length})` : ''}`, words.join(', '), 'None set'],
+      [`Content pillars${pillars.length ? ` (${pillars.length})` : ''}`, pillars.join(', '), 'Auto-detected'],
+      ['Logo', logo, 'Found on the website'], ['Notes', text(notes), 'None'],
+      ['Publishing schedule', schedule.enabled ? describeSchedule(schedule) : '', 'Not scheduled'], ['Planning queue', queue, 'Defaults'],
+    ];
+    const done = details.filter(([, value]) => value).length;
+    const row = ([label, value, blank]) => h('div', { class: value ? 'is-set' : null }, h('dt', {}, value ? icon('check') : null, label), h('dd', {}, value || blank));
+    tile.replaceChildren(logoShown ? logoImg(logoShown, '') : initials(name.value) || '?');
+    summary.replaceChildren(
+      h('div', { class: 'summary-client' }, tile, h('div', { class: 'cell-title' }, h('span', {}, text(name) || 'New client'),
+        h('span', { class: 'text-muted text-sm break' }, normalizeSiteUrl(url.value).url || 'No website yet'))),
+      h('div', { class: 'cluster' }, statusPill(picked('status')), platformBadge(picked('platform'))),
+      h('div', { class: 'stack gap-1' }, h('progress', { class: 'meter', max: String(details.length), value: String(done), 'aria-label': 'Details filled in' }),
+        h('span', { class: 'text-muted text-xs' }, `${done} of ${details.length} details filled in`)),
+      h('dl', { class: 'summary-list' }, details.map(row)));
+  }
+  form.addEventListener('input', (e) => {
+    // Cleared while typing, not on leaving the field: a message that goes as you click elsewhere moves the page under the pointer.
+    if (e.target.getAttribute('aria-invalid') === 'true') setErr(e.target.id, '');
+    drawSummary();
+  });
+  form.addEventListener('change', drawSummary);
+  drawSummary();
 
   async function submit() {
     formError.replaceChildren();
@@ -855,15 +921,7 @@ async function renderClientForm(clientId) {
     if (logo.error) { setErr('logo_url', logo.error); bad = bad || logoUrl; }
     if (mq.error) { setErr('min_queue', mq.error); bad = bad || minQueue; }
     if (mpd.error) { setErr('max_per_day', mpd.error); bad = bad || maxPerDay; }
-    const schedule = {
-      enabled: schedOn.checked,
-      period: form.querySelector('input[name=sched_period]:checked')?.value || 'week',
-      blogs_per_period: Number(schedCount.value),
-      days: [...form.querySelectorAll('input[name=sched_day]:checked')].map((b) => Number(b.value)),
-      time_of_day: schedTime.value || '10:00',
-      timezone: schedTz.value.trim() || 'Asia/Kolkata',
-      start_date: schedStart.value || null,
-    };
+    const schedule = readSchedule();
     if (schedule.enabled) {
       const problem = scheduleProblem({ period: schedule.period, count: schedule.blogs_per_period, days: schedule.days, tz: schedule.timezone });
       if (problem) {
@@ -921,11 +979,7 @@ async function renderClientForm(clientId) {
     });
   }
 
-  const title = editing ? 'Edit client' : 'Add client';
-  return render(shell('clients', title, [
-    pageHeader(title, { subtitle: editing ? `${clientId} · the ID never changes.` : 'The client gets its ID when you save.' }),
-    form,
-  ], page), name);
+  return render(shell('clients', title, form, page), name);
 }
 
 // ---------------------------------------------------------------------------
@@ -968,7 +1022,7 @@ async function renderClientDetail(clientId, inPlace = false) {
   const logoBox = h('div', { class: 'avatar is-tile' }, initials(c.name));
   logoSrc(c).then((src) => { if (src) logoBox.replaceChildren(logoImg(src, `${c.name} logo`)); });
 
-  const toggle = button(c.status === 'active' ? 'Pause client' : 'Reactivate client', { icon: c.status === 'active' ? 'pause' : 'play', id: 'toggle-client' });
+  const toggle = button(c.status === 'active' ? 'Pause client' : 'Reactivate client', { icon: c.status === 'active' ? 'pause' : 'play', kind: c.status === 'active' ? 'is-warning' : 'is-success', id: 'toggle-client' });
   toggle.addEventListener('click', async () => {
     if (await setStatus(c, c.status === 'active' ? 'paused' : 'active')) renderClientDetail(clientId, true);
   });
@@ -995,21 +1049,12 @@ async function renderClientDetail(clientId, inPlace = false) {
 
   const transitions = flow.data || [];
   const COLS = 5;
-  const blogRows = (blogs.data || []).flatMap((b) => {
+  const blogRows = (blogs.data || []).map((b) => {
     const moves = teamMoves(b.status, transitions);
-    const extra = h('tr', { class: 'table-extra hidden', id: `extra-${b.blog_id}` }, h('td', { colspan: COLS }));
-    const panel = extra.firstChild;
     const subject = b.title || b.blog_id;
-    const historyBtn = h('button', { type: 'button', class: 'btn btn-ghost btn-sm', id: `history-${b.blog_id}`, 'aria-expanded': 'false', 'aria-controls': extra.id,
-      'aria-label': `History: ${subject}` }, icon('history'), 'History');
-    historyBtn.addEventListener('click', async () => {
-      const open = historyBtn.getAttribute('aria-expanded') !== 'true';
-      historyBtn.setAttribute('aria-expanded', String(open));
-      if (!open) return extra.classList.add('hidden');
-      panel.replaceChildren(await statusHistory(b.blog_id));
-      extra.classList.toggle('hidden', historyBtn.getAttribute('aria-expanded') !== 'true');   // closed again while loading
-    });
-    const changeBtn = moves.length ? h('button', { type: 'button', class: 'btn btn-ghost btn-sm', id: `change-${b.blog_id}`, 'aria-haspopup': 'dialog',
+    const historyBtn = h('button', { type: 'button', class: 'btn btn-ghost btn-sm', id: `history-${b.blog_id}`, 'aria-haspopup': 'dialog',
+      'aria-label': `History: ${subject}`, onclick: () => historyDialog(b) }, icon('history'), 'History');
+    const changeBtn = moves.length ? h('button', { type: 'button', class: 'btn btn-ghost btn-sm is-info', id: `change-${b.blog_id}`, 'aria-haspopup': 'dialog',
       'aria-label': `Change status: ${subject}` }, icon('status'), 'Change status') : null;
     // After a change the page is redrawn where it was, with the focus back on this blog.
     const changed = async () => {
@@ -1025,7 +1070,7 @@ async function renderClientDetail(clientId, inPlace = false) {
       : b.status === 'published' && b.published_at ? `Published ${fmtDate(b.published_at)}` : '';
     const sent = deliveryLine(deliveries[b.blog_id]);
     const title = b.title || '(untitled)';
-    return [h('tr', {},
+    return h('tr', {},
       h('th', { scope: 'row' }, h('div', { class: 'cell-title' },
         b.published_url ? h('a', { href: b.published_url, target: '_blank', rel: 'noopener noreferrer' }, title) : h('span', {}, title),
         h('span', { class: 'mono text-muted' }, b.blog_id))),
@@ -1034,7 +1079,7 @@ async function renderClientDetail(clientId, inPlace = false) {
       h('td', { class: 'text-muted text-sm', 'data-label': 'Last change' }, h('div', {}, fmtDate(b.status_changed_at || b.created_at),
         b.status_changed_by ? h('div', { class: 'cell-note' }, b.status_changed_by) : null)),
       h('td', { class: 'text-muted text-sm', 'data-label': 'Legacy Sheet1 row' }, b.legacy_sheet_row ?? '—'),
-      h('td', {}, h('div', { class: 'table-actions' }, changeBtn, historyBtn))), extra];
+      h('td', {}, h('div', { class: 'table-actions' }, changeBtn, historyBtn)));
   });
   const failed = (what, res) => (res.error ? alertBox('danger', `${what}: ${friendly(res.error)}`, { role: 'alert' }) : null);
   const slotRow = (sl) => h('li', {}, h('div', { class: 'cluster' }, fmtDate(sl.slot_at), pill(SLOT_LABEL[sl.status] || sl.status, sl.status)),
@@ -1223,9 +1268,24 @@ function wordpressCard(c, wpRes, refresh) {
   return section;
 }
 
+// A dialog about one blog: its name, ID and status, then `content`. Resolves nothing; returns how to close it.
+function blogDialog(b, id, title, content, kind = '') {
+  const dlg = h('dialog', { class: `dialog ${kind}`.trim(), 'aria-labelledby': id });
+  const close = () => closeDialog(dlg);
+  dlg.append(
+    h('div', { class: 'dialog-header' }, h('h2', { id }, title),
+      h('button', { type: 'button', class: 'btn btn-ghost btn-icon btn-sm', 'aria-label': 'Close', onclick: close }, icon('close'))),
+    h('div', { class: 'dialog-subject' }, h('div', { class: 'cell-title' }, h('span', {}, b.title || '(untitled)'), h('span', { class: 'mono text-muted' }, b.blog_id)),
+      pill(BLOG_STATUS[b.status] || b.status, b.status)),
+    content);
+  dlg.addEventListener('close', close);   // Esc
+  app.append(dlg);   // inside #app, so leaving the page closes it
+  if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', '');   // jsdom (tests) has no showModal
+  return close;
+}
+
 // Change a blog's status (TK-1525). The database checks the move and records who made it.
 function statusDialog(b, moves, done) {
-  const close = () => closeDialog(dlg);
   const select = h('select', { id: 'mv_status' }, moves.map((m) =>
     h('option', { value: m }, m === b.status ? SAME_LABEL[m] : `${MOVE_LABEL[m] || BLOG_STATUS[m]} → ${BLOG_STATUS[m]}`)));
   const url = h('input', { id: 'mv_url', 'aria-describedby': 'mv-msg', type: 'url', placeholder: 'https://client-site.com/blog/post', value: b.published_url || '' });
@@ -1243,7 +1303,7 @@ function statusDialog(b, moves, done) {
   const save = button('Save', { type: 'submit', kind: 'btn-primary' });
   const form = h('form', { class: 'form-stack status-form', 'aria-label': `Change the status of ${b.blog_id}` },
     field('mv_status', 'New status', select), urlField, whenField, field('mv_note', 'Note', note),
-    msg, h('div', { class: 'dialog-actions' }, button('Cancel', { onclick: close }), save));
+    msg, h('div', { class: 'dialog-actions' }, button('Cancel', { onclick: () => close() }), save));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const to = select.value;
@@ -1265,28 +1325,25 @@ function statusDialog(b, moves, done) {
       toast(`${b.blog_id}: ${BLOG_STATUS[to]}.`);
     });
   });
-  const dlg = h('dialog', { class: 'dialog', 'aria-labelledby': 'mv-title' },
-    h('div', { class: 'dialog-header' }, h('h2', { id: 'mv-title' }, 'Change status'),
-      h('button', { type: 'button', class: 'btn btn-ghost btn-icon btn-sm', 'aria-label': 'Close', onclick: close }, icon('close'))),
-    h('div', { class: 'dialog-subject' }, h('div', { class: 'cell-title' }, h('span', {}, b.title || '(untitled)'), h('span', { class: 'mono text-muted' }, b.blog_id)),
-      pill(BLOG_STATUS[b.status] || b.status, b.status)),
-    form);
-  dlg.addEventListener('close', close);   // Esc
-  app.append(dlg);   // inside #app, so leaving the page closes it
-  if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', '');   // jsdom (tests) has no showModal
+  const close = blogDialog(b, 'mv-title', 'Change status', form);
   select.focus();
 }
 
-async function statusHistory(blogId) {
+// Every status a blog has had, newest first.
+async function historyDialog(b) {
+  const list = h('div', { class: 'dialog-scroll', tabindex: '0', role: 'group', 'aria-label': 'Status changes', 'aria-busy': 'true' },
+    h('p', { class: 'sr-only', role: 'status' }, 'Loading…'), h('div', { class: 'stack', 'aria-hidden': 'true' }, bone('is-medium'), bone('is-short'), bone('is-medium')));
+  blogDialog(b, 'hist-title', 'History', list, 'is-wide');
   const { data, error } = await sb.from('blog_status_history').select('from_status,to_status,changed_at,changed_by,note')
-    .eq('blog_id', blogId).order('changed_at', { ascending: false }).limit(50);
-  if (error) return alertBox('danger', friendly(error));
-  if (!data || !data.length) return h('p', { class: 'text-muted' }, 'No status changes recorded yet.');
-  return h('ol', { class: 'timeline history', reversed: true }, data.map((r) => h('li', {},
-    `${fmtDate(r.changed_at)} · `,
-    r.from_status && r.from_status !== r.to_status ? `${BLOG_STATUS[r.from_status] || r.from_status} → ` : '',
-    h('strong', {}, BLOG_STATUS[r.to_status] || r.to_status), ` · ${r.changed_by || 'unknown'}`,
-    r.note ? h('span', { class: 'text-muted' }, ` · ${r.note}`) : null)));
+    .eq('blog_id', b.blog_id).order('changed_at', { ascending: false }).limit(50);
+  const status = (key) => pill(BLOG_STATUS[key] || key, key);
+  list.removeAttribute('aria-busy');
+  list.replaceChildren(error ? alertBox('danger', friendly(error))
+    : !data || !data.length ? emptyState('history', 'No status changes recorded yet.')
+      : h('ol', { class: 'timeline history', reversed: true }, data.map((r) => h('li', {},
+        h('div', { class: 'cluster' }, r.from_status && r.from_status !== r.to_status ? [status(r.from_status), ' → '] : null, status(r.to_status)),
+        h('div', { class: 'cell-note' }, `${fmtDate(r.changed_at)} · ${r.changed_by || 'unknown'}`),
+        r.note ? h('p', { class: 'timeline-note' }, r.note) : null))));
 }
 
 // ---------------------------------------------------------------------------
