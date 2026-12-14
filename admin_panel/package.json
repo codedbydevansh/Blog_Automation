@@ -4,13 +4,14 @@
   "description": "Static admin panel for the client registry; these packages are for its tests only.",
   "type": "module",
   "scripts": {
-    "test": "npm run test:urls && npm run test:calendar && npm run test:overview && npm run test:db && npm run test:wp && npm run test:ui",
+    "test": "npm run test:urls && npm run test:calendar && npm run test:overview && npm run test:roles && npm run test:db && npm run test:wp && npm run test:ui",
     "test:urls": "node --test tests/urls.test.mjs",
     "test:calendar": "node --test tests/calendar.test.mjs",
     "test:overview": "node --test tests/overview.test.mjs",
+    "test:roles": "node --test tests/roles.test.mjs",
     "test:db": "node tests/database.test.mjs",
     "test:wp": "node --test tests/wp-check.test.mjs",
-    "test:ui": "node tests/ui.test.mjs admin && node tests/ui.test.mjs member && node tests/ui.test.mjs none",
+    "test:ui": "node tests/ui.test.mjs admin && node tests/ui.test.mjs manager && node tests/ui.test.mjs contributor && node tests/ui.test.mjs viewer && node tests/ui.test.mjs deactivated && node tests/ui.test.mjs none",
     "serve": "python -m http.server 8788 --bind 127.0.0.1"
   },
   "devDependencies": {

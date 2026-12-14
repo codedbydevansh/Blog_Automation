@@ -207,3 +207,13 @@ legend { font-size: 13px; font-weight: 500; padding: 0 0 8px; }
 .pill.al-missed_slot, .pill.al-generation_failed, .pill.al-publish_failed, .pill.al-behind { background: var(--danger-bg); color: var(--danger); font-weight: 600; }
 .pill.al-review_waiting, .pill.al-low_queue { background: var(--warn-bg); color: var(--warn); font-weight: 600; }
 .blog-links { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+
+/* ---- roles and the access log (TK-1530) ---- */
+.roles { display: grid; grid-template-columns: max-content 1fr; gap: 8px 16px; margin: 0; }
+.roles dt { font-weight: 600; }
+.roles dd { margin: 0; color: var(--muted); }
+.t tr.inactive th, .t tr.inactive td { color: var(--muted); }
+button:disabled, select:disabled { cursor: not-allowed; opacity: .55; }
+.pill.audit-access_denied, .pill.audit-removed, .pill.audit-deactivated { background: var(--danger-bg); color: var(--danger); font-weight: 600; }
+.pill.audit-role_changed { background: var(--warn-bg); color: var(--warn); font-weight: 600; }
+.pill.audit-member_added, .pill.audit-reactivated { background: var(--ok-bg); color: var(--ok); font-weight: 600; }

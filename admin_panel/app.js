@@ -9,6 +9,7 @@
 import { normalizeLogoUrl, normalizeSiteUrl, splitList } from './urls.js';
 import { DEFAULT_ZONE, calendarWindow, editable, groupByDay, localParts, slotLabel, zonedToUtc } from './calendar.js';
 import { ALERT_KIND, COUNT_COLUMNS, frequency, libraryLink, sortAlerts, total, track } from './overview.js';
+import { ATTEMPT_LABEL, AUDIT_LABEL, ROLES, ROLE_HELP, ROLE_LABEL, can as hasPerm, teamMoves } from './roles.js';
 
 const cfg = window.ADMIN_CONFIG || {};
 const PLATFORMS = [
@@ -30,16 +31,6 @@ const BLOG_STATUS = { created: 'Created', generating: 'Generating', draft: 'Draf
 const REVIEW_FLAG = { needs_review: 'Needs review (quality gate)', expired: 'Approval expired' };
 const MOVE_LABEL = { approved: 'Approve', rejected: 'Reject', scheduled: 'Schedule', published: 'Mark published', in_review: 'Back to review' };
 const SAME_LABEL = { published: 'Correct the live URL', scheduled: 'Change the scheduled time' };
-
-// The moves the team can make from `status`: one step of the flow, plus "mark published" straight
-// from review (a blog posted by hand; recorded as approved, then published) and corrections.
-function teamMoves(status, transitions) {
-  const team = transitions.filter((t) => t.by_team);
-  const next = team.filter((t) => t.from_status === status).map((t) => t.to_status);
-  if (next.includes('approved') && team.some((t) => t.from_status === 'approved' && t.to_status === 'published')) next.push('published');
-  if (status in SAME_LABEL) next.unshift(status);
-  return [...new Set(next)];
-}
 
 const validZone = (tz) => { try { new Intl.DateTimeFormat('en', { timeZone: tz }); return true; } catch { return false; } };
 function describeSchedule(s) {
@@ -63,7 +54,9 @@ const landing = new URLSearchParams(location.hash.replace(/^#/, ''));
 const state = {
   needPassword: ['invite', 'recovery'].includes(landing.get('type')),
   linkError: landing.get('error_description') || '',
-  role: undefined,     // 'admin' | 'member' | null (not on the team)
+  role: undefined,     // 'admin' | 'manager' | 'contributor' | 'viewer' | null (not on the team or deactivated)
+  perms: new Set(),    // the signed-in user's permission keys (my_access); the database checks them again
+  deactivated: false,
   email: '',
   filters: { q: '', status: 'all', platform: '' },
   calendarWeeks: 4,
@@ -71,6 +64,8 @@ const state = {
 };
 let sb = null;
 const app = document.getElementById('app');
+// Can the signed-in user do this? Only decides what to show: every write is checked again in Supabase.
+const can = (key) => hasPerm(state.perms, key);
 
 // ---------------------------------------------------------------------------
 // Tiny DOM helpers
@@ -144,7 +139,7 @@ async function boot() {
   });
   sb.auth.onAuthStateChange((event) => {
     if (event === 'PASSWORD_RECOVERY') state.needPassword = true;
-    if (event === 'SIGNED_OUT') { state.role = undefined; state.email = ''; }
+    if (event === 'SIGNED_OUT') { state.role = undefined; state.perms = new Set(); state.email = ''; }
     if (event === 'SIGNED_IN' || event === 'SIGNED_OUT' || event === 'PASSWORD_RECOVERY') setTimeout(route, 0);
   });
   window.addEventListener('hashchange', route);
@@ -162,24 +157,25 @@ async function route() {
   if (!session) return renderLogin();
   state.email = session.user.email || '';
   if (state.needPassword) return renderSetPassword();
-  if (state.role === undefined) {
-    const { data: role, error } = await sb.rpc('my_team_role');
-    if (error) return renderFatal(friendly(error));
-    state.role = role || null;
-  }
+  // Asked on every page: a role change or deactivation shows on the next click, not the next sign-in.
+  const { data: access, error } = await sb.rpc('my_access');
+  if (error) return renderFatal(friendly(error));
+  state.role = (access && access.role) || null;
+  state.perms = new Set((access && access.permissions) || []);
+  state.deactivated = Boolean(access && access.deactivated);
   if (!state.role) return renderNotOnTeam();
   if (!location.hash.startsWith('#/')) history.replaceState(null, '', `${location.pathname}${location.search}#/clients`);
 
   const path = currentPath();
   let m;
   if (path === '/clients') return renderClientList();
-  if (path === '/clients/new') return renderClientForm(null);
-  if ((m = path.match(/^\/clients\/(CL-\d{4,})\/edit$/))) return renderClientForm(m[1]);
+  if (path === '/clients/new') return can('clients.write') ? renderClientForm(null) : go('/clients');
+  if ((m = path.match(/^\/clients\/(CL-\d{4,})\/edit$/))) return can('clients.write') ? renderClientForm(m[1]) : go(`/clients/${m[1]}`);
   if ((m = path.match(/^\/clients\/(CL-\d{4,})$/))) return renderClientDetail(m[1]);
   if (path === '/overview') return renderOverview();
   if (path === '/calendar') return renderCalendar('');
   if ((m = path.match(/^\/calendar\/(CL-\d{4,})$/))) return renderCalendar(m[1]);
-  if (path === '/team') return state.role === 'admin' ? renderTeam() : go('/clients');
+  if (path === '/team') return can('users.manage') ? renderTeam() : go('/clients');
   return go('/clients');
 }
 
@@ -277,8 +273,10 @@ function renderSetPassword() {
 
 function renderNotOnTeam() {
   render(authCard('No access', [
-    h('p', {}, `${state.email} is signed in but is not on the team list, so no data is shown.`),
-    h('p', {}, 'Ask an admin to add you under Team members.'),
+    h('p', {}, state.deactivated
+      ? `${state.email} is signed in, but its access to the panel was switched off by an admin, so no data is shown.`
+      : `${state.email} is signed in but is not on the team list, so no data is shown.`),
+    h('p', {}, state.deactivated ? 'Ask an admin to reactivate you under Team members.' : 'Ask an admin to add you under Team members.'),
     h('button', { type: 'button', class: 'btn', onclick: () => sb.auth.signOut() }, 'Sign out'),
   ]));
 }
@@ -300,10 +298,10 @@ function shell(active, content, { narrow = false } = {}) {
       link('/clients', 'Clients', 'clients'),
       link('/calendar', 'Content calendar', 'calendar'),
       h('span', { class: 'nav-off' }, 'Blogs ', h('small', {}, '· coming next')),
-      state.role === 'admin' ? link('/team', 'Team members', 'team') : null,
+      can('users.manage') ? link('/team', 'Team members', 'team') : null,
       h('div', { class: 'nav-foot' },
         h('span', {}, 'Signed in as'), h('strong', {}, state.email),
-        h('span', {}, 'Role: ', h('strong', {}, state.role)),
+        h('span', {}, 'Role: ', h('strong', { 'data-role': state.role }, ROLE_LABEL[state.role] || state.role)),
         h('button', { type: 'button', onclick: () => sb.auth.signOut() }, 'Sign out'))),
     h('main', { class: `main${narrow ? ' narrow' : ''}` }, content));
 }
@@ -367,7 +365,9 @@ async function renderClientList() {
         h('td', {}, platformPill(c.platform)),
         h('td', {}, c.niche || h('span', { class: 'muted' }, 'Auto-detected')),
         h('td', {}, statusPill(c.status)),
-        h('td', {}, h('div', { class: 'actions' }, h('a', { href: `#/clients/${c.client_id}/edit`, style: 'font-size:13px' }, 'Edit'), toggle)));
+        h('td', {}, can('clients.write')
+          ? h('div', { class: 'actions' }, h('a', { href: `#/clients/${c.client_id}/edit`, style: 'font-size:13px' }, 'Edit'), toggle)
+          : h('a', { href: `#/clients/${c.client_id}`, style: 'font-size:13px' }, 'View')));
     }));
     if (!shown.length) {
       tbody.append(h('tr', {}, h('td', { colspan: 6, class: 'empty' },
@@ -380,7 +380,7 @@ async function renderClientList() {
     h('div', { class: 'page-head' },
       h('div', {}, h('h1', {}, 'Clients'),
         h('p', {}, 'Central registry. Research, topic planning and generation read their settings from here. Paused clients are skipped.')),
-      h('a', { class: 'btn btn-primary', href: '#/clients/new' }, '+ Add client')),
+      can('clients.write') ? h('a', { class: 'btn btn-primary', href: '#/clients/new' }, '+ Add client') : null),
     h('div', { class: 'filters' },
       h('label', { class: 'filter grow', for: 'q' }, 'Search', search),
       h('div', { class: 'filter', role: 'group', 'aria-label': 'Status' }, 'Status', h('div', { class: 'seg' }, statusButtons)),
@@ -693,17 +693,22 @@ async function renderClientDetail(clientId) {
     sb.from('client_schedules').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('schedule_slots').select('slot_at,status,blog_id,note').eq('client_id', clientId)
       .order('slot_at', { ascending: false }).limit(20),
-    sb.from('blog_status_transitions').select('from_status,to_status,by_team'),
+    sb.from('blog_status_transitions').select('from_status,to_status,by_team,permission'),
     sb.from('client_link_pools').select('website_host,targets,sources,notes,refreshed_at,attempted_at,last_error')
       .eq('client_id', clientId).maybeSingle(),
-    sb.from('client_wordpress').select('site_url,username,set_at,set_by,tested_at,test_ok,test_message')
-      .eq('client_id', clientId).maybeSingle(),
+    can('credentials.manage')
+      ? sb.from('client_wordpress').select('site_url,username,set_at,set_by,tested_at,test_ok,test_message')
+        .eq('client_id', clientId).maybeSingle()
+      : sb.rpc('client_has_wordpress_login', { p_client_id: clientId }),
     sb.from('wordpress_deliveries').select('blog_id,state,wp_status,wp_link,wp_date,last_error,attempts')
       .eq('client_id', clientId),
-    sb.from('notifications').select(ALERT_COLUMNS).eq('client_id', clientId).is('resolved_at', null)
-      .order('created_at', { ascending: false }).limit(50),
+    can('alerts.view')
+      ? sb.from('notifications').select(ALERT_COLUMNS).eq('client_id', clientId).is('resolved_at', null)
+        .order('created_at', { ascending: false }).limit(50)
+      : Promise.resolve({ data: [], error: null }),
   ]);
-  const wpLogin = wpRes.data;
+  // Admins read the login itself; everyone else only whether one is saved.
+  const wpLogin = can('credentials.manage') ? wpRes.data : (wpRes.data === true ? { site_url: '' } : null);
   const deliveries = Object.fromEntries((deliveryRes.data || []).map((d) => [d.blog_id, d]));
   const pool = poolRes.data;
   const poolTargets = (pool && pool.targets) || [];
@@ -720,11 +725,13 @@ async function renderClientDetail(clientId) {
   const logoBox = h('div', { class: 'logo-box sm' }, 'Logo');
   logoSrc(c).then((src) => { if (src) logoBox.replaceChildren(logoImg(src, `${c.name} logo`)); });
 
-  const toggle = h('button', { type: 'button', class: `btn ${c.status === 'active' ? 'btn-warn' : 'btn-ok'}` },
-    c.status === 'active' ? 'Pause client' : 'Reactivate client');
-  toggle.addEventListener('click', async () => {
-    if (await setStatus(c, c.status === 'active' ? 'paused' : 'active')) renderClientDetail(clientId);
-  });
+  const toggle = can('clients.write') ? h('button', { type: 'button', class: `btn ${c.status === 'active' ? 'btn-warn' : 'btn-ok'}` },
+    c.status === 'active' ? 'Pause client' : 'Reactivate client') : null;
+  if (toggle) {
+    toggle.addEventListener('click', async () => {
+      if (await setStatus(c, c.status === 'active' ? 'paused' : 'active')) renderClientDetail(clientId);
+    });
+  }
   const del = state.role === 'admin' ? h('button', { type: 'button', class: 'btn btn-danger' }, 'Delete') : null;
   if (del) {
     del.addEventListener('click', async () => {
@@ -746,7 +753,7 @@ async function renderClientDetail(clientId) {
   const transitions = flow.data || [];
   const COLS = 6;
   const blogRows = (blogs.data || []).flatMap((b) => {
-    const moves = teamMoves(b.status, transitions);
+    const moves = teamMoves(b.status, transitions, state.perms);
     const extra = h('tr', { class: 'hidden' }, h('td', { colspan: COLS }));
     const panel = extra.firstChild;
     const open = (node) => { panel.replaceChildren(node); extra.classList.remove('hidden'); };
@@ -778,7 +785,8 @@ async function renderClientDetail(clientId) {
         h('div', { class: 'meta' }, h('span', { class: 'mono' }, c.client_id),
           h('a', { href: c.website_url, target: '_blank', rel: 'noopener noreferrer' }, c.website_url),
           h('span', {}, PLATFORM_LABEL[c.platform] || c.platform)))),
-      h('div', { class: 'btn-row' }, toggle, h('a', { class: 'btn btn-primary', href: `#/clients/${c.client_id}/edit` }, 'Edit settings'), del)),
+      h('div', { class: 'btn-row' }, toggle,
+        can('clients.write') ? h('a', { class: 'btn btn-primary', href: `#/clients/${c.client_id}/edit` }, 'Edit settings') : null, del)),
     c.status === 'paused' ? h('div', { class: 'notice warn' },
       'Paused: research, topic planning and generation skip this client. Its queued rows wait until it is reactivated.') : null,
     (alertRes.data || []).length ? alertsCard(alertRes.data, { clientId, reload: () => renderClientDetail(clientId) }) : null,
@@ -800,12 +808,12 @@ async function renderClientDetail(clientId) {
           h('div', {}, h('div', { class: 'k' }, 'Research site'), h('div', { style: 'overflow-wrap:anywhere' }, c.website_url)),
           h('div', {}, h('div', { class: 'k' }, 'Platform'), h('div', {}, PLATFORM_LABEL[c.platform] || c.platform)),
           h('div', {}, h('div', { class: 'k' }, 'Approved blogs go to'), h('div', {},
-            c.platform === 'wordpress' && wpLogin ? `The client's WordPress site (${hostOf(wpLogin.site_url)})`
+            c.platform === 'wordpress' && wpLogin ? (wpLogin.site_url ? `The client's WordPress site (${hostOf(wpLogin.site_url)})` : 'The client\'s WordPress site')
               : c.platform === 'wordpress' ? 'The test site, until a WordPress login is saved below'
                 : 'Copy-paste from the Blog Library tab')),
           h('div', {}, h('div', { class: 'k' }, 'Planning queue'), h('div', {},
             `${c.min_queue ?? 'default'} waiting · ${c.max_per_day ?? 'default'} a day at most`))),
-        wordpressCard(c, wpRes, () => renderClientDetail(clientId)),
+        can('credentials.manage') ? wordpressCard(c, wpRes, () => renderClientDetail(clientId)) : null,
         h('section', { class: 'card pad-s', 'aria-labelledby': 'h-sch' },
           h('h2', { id: 'h-sch', style: 'font-size:15px' }, 'Publishing schedule'),
           schedRes.error ? h('div', { class: 'notice error' }, friendly(schedRes.error)) : [
@@ -877,7 +885,7 @@ const ALERT_COLUMNS = 'id,client_id,blog_id,kind,title,message,created_at,sent_a
 function alertsCard(list, { clientId = '', names = new Map(), reload }) {
   const alerts = sortAlerts(list);
   const unread = alerts.filter((a) => !a.read_at).length;
-  const markAll = unread ? h('button', { type: 'button', class: 'btn btn-s', id: 'alerts_read_all' }, 'Mark all read') : null;
+  const markAll = unread && can('clients.write') ? h('button', { type: 'button', class: 'btn btn-s', id: 'alerts_read_all' }, 'Mark all read') : null;
   if (markAll) {
     markAll.addEventListener('click', () => busy(markAll, async () => {
       const { error } = await sb.rpc('mark_notifications_read', clientId ? { p_client_id: clientId } : {});
@@ -887,7 +895,7 @@ function alertsCard(list, { clientId = '', names = new Map(), reload }) {
     }));
   }
   const item = (a) => {
-    const read = a.read_at ? null : h('button', { type: 'button', class: 'link-btn' }, 'Mark read');
+    const read = a.read_at || !can('clients.write') ? null : h('button', { type: 'button', class: 'link-btn' }, 'Mark read');
     if (read) {
       read.addEventListener('click', () => busy(read, async () => {
         const { error } = await sb.rpc('mark_notifications_read', { p_ids: [a.id] });
@@ -905,7 +913,7 @@ function alertsCard(list, { clientId = '', names = new Map(), reload }) {
       h('div', { class: 'muted', style: 'font-size:12px;display:flex;gap:12px;flex-wrap:wrap;align-items:center' },
         `Raised ${fmtDate(a.created_at)}`,
         a.times_sent ? `Posted to Discord ${a.times_sent === 1 ? 'once' : `${a.times_sent} times`}` : 'Not posted to Discord yet',
-        a.read_at ? `Read by ${(a.read_by || '').replace(/^panel:/, '')}` : read));
+        a.read_at ? `Read by ${(a.read_by || '').replace(/^panel:/, '')}` : (read || 'Unread')));
   };
   return h('section', { class: 'card', 'aria-labelledby': 'h-alerts' },
     h('div', { class: 'card-head' },
@@ -922,7 +930,9 @@ async function renderOverview() {
   const period = state.overviewPeriod;
   const [ovRes, alertRes] = await Promise.all([
     sb.rpc('client_overview', { p_period: period }),
-    sb.from('notifications').select(ALERT_COLUMNS).is('resolved_at', null).order('created_at', { ascending: false }).limit(100),
+    can('alerts.view')
+      ? sb.from('notifications').select(ALERT_COLUMNS).is('resolved_at', null).order('created_at', { ascending: false }).limit(100)
+      : Promise.resolve({ data: null, error: null }),
   ]);
   const failed = [ovRes, alertRes].find((r) => r.error);
   if (failed) return render(shell('overview', h('div', { class: 'notice error' }, friendly(failed.error))));
@@ -962,7 +972,7 @@ async function renderOverview() {
       h('div', { class: 'filter', role: 'group', 'aria-label': 'Period' }, 'Counts for', h('div', { class: 'seg' }, periodButtons)),
       h('div', { class: 'filter' }, `${rows.length} client${rows.length === 1 ? '' : 's'}`,
         behind ? h('strong', { class: 'behind-count' }, ` · ${behind} behind`) : null)),
-    alertsCard(alertRes.data || [], { names, reload }),
+    can('alerts.view') ? alertsCard(alertRes.data || [], { names, reload }) : null,
     h('section', { class: 'card', 'aria-labelledby': 'h-ov' },
       h('div', { class: 'card-head' }, h('h2', { id: 'h-ov' }, period === 'week' ? 'This week' : 'This month')),
       h('div', { class: 'table-wrap' }, h('table', { class: 't ov', style: 'min-width:1280px' },
@@ -1100,7 +1110,8 @@ function wordpressCard(c, wpRes, refresh) {
 // Change a blog's status (TK-1525). The database checks the move and records who made it.
 function statusForm(b, moves, done) {
   const select = h('select', { id: 'mv_status' }, moves.map((m) =>
-    h('option', { value: m }, m === b.status ? SAME_LABEL[m] : `${MOVE_LABEL[m] || BLOG_STATUS[m]} → ${BLOG_STATUS[m]}`)));
+    h('option', { value: m }, m === b.status ? SAME_LABEL[m]
+      : `${m === 'in_review' && b.status === 'draft' ? 'Send for review' : MOVE_LABEL[m] || BLOG_STATUS[m]} → ${BLOG_STATUS[m]}`)));
   const url = h('input', { id: 'mv_url', type: 'url', placeholder: 'https://client-site.com/blog/post', value: b.published_url || '' });
   const when = h('input', { id: 'mv_when', type: 'datetime-local' });
   const note = h('input', { id: 'mv_note', type: 'text', maxlength: 1000, placeholder: 'Optional, e.g. posted on Webflow' });
@@ -1213,9 +1224,9 @@ async function renderCalendar(clientId) {
   function clientCard(c) {
     const sch = schedules.get(c.client_id);
     const on = Boolean(sch && sch.enabled);
-    const toggle = h('button', { type: 'button', class: `btn ${c.status === 'active' ? 'btn-warn' : 'btn-ok'} btn-s` },
-      c.status === 'active' ? 'Pause client' : 'Resume client');
-    toggle.addEventListener('click', async () => { if (await setStatus(c, c.status === 'active' ? 'paused' : 'active')) reload(); });
+    const toggle = can('clients.write') ? h('button', { type: 'button', class: `btn ${c.status === 'active' ? 'btn-warn' : 'btn-ok'} btn-s` },
+      c.status === 'active' ? 'Pause client' : 'Resume client') : null;
+    if (toggle) toggle.addEventListener('click', async () => { if (await setStatus(c, c.status === 'active' ? 'paused' : 'active')) reload(); });
     const planned = slots.filter((s) => s.client_id === c.client_id && s.status === 'planned').length;
     return h('section', { class: 'card pad-s cal-client', 'aria-label': c.name },
       h('div', { class: 'cal-client-head' }, h('a', { class: 'name', href: `#/clients/${c.client_id}` }, c.name),
@@ -1224,7 +1235,8 @@ async function renderCalendar(clientId) {
       c.status === 'paused' ? h('div', { class: 'bs-flag' }, 'Paused: nothing new is planned or generated. Slots that pass while it is paused are missed.')
         : on ? small('muted', planned ? `${planned} planned in the next ${weeks} weeks` : 'Its slots appear after the next scheduler run.') : null,
       h('div', { class: 'btn-row' }, toggle,
-        h('a', { class: 'btn btn-s', href: `#/clients/${c.client_id}/edit` }, on ? 'Schedule settings' : 'Set a schedule')));
+        can('clients.write') && can('schedule.write')
+          ? h('a', { class: 'btn btn-s', href: `#/clients/${c.client_id}/edit` }, on ? 'Schedule settings' : 'Set a schedule') : null));
   }
 
   const COLS = clientId ? 4 : 5;
@@ -1239,7 +1251,7 @@ async function renderCalendar(clientId) {
     const others = slots.filter((o) => o.client_id === s.client_id && o.slot_id !== s.slot_id && editable(o, now));
     const choices = [...topics.values()].filter((x) => x.client_id === s.client_id && ['queued', 'backlog'].includes(x.status)
       && !taken.has(x.plan_id));
-    const actions = editable(s, now) ? [
+    const actions = editable(s, now) && can('schedule.write') ? [
       smallBtn('Move', () => open(moveForm(s, tz, reload))),
       smallBtn('Change topic', () => open(topicForm(s, choices, reload))),
       others.length ? smallBtn('Swap', () => open(swapForm(s, others, tz, (o) => (topics.get(o.plan_id) || {}).title, reload))) : null,
@@ -1349,65 +1361,150 @@ function swapForm(s, others, tz, titleOf, done) {
 }
 
 // ---------------------------------------------------------------------------
-// Team members (admins)
+// Team members and the access log (users.manage: admins). Every change goes through an
+// admin-only function in Supabase, which also writes rbac_audit_log.
 // ---------------------------------------------------------------------------
+const roleOptions = (selected) => ROLES.map((r) => h('option', { value: r, selected: r === selected }, ROLE_LABEL[r]));
+
 async function renderTeam() {
   render(shell('team', h('p', { class: 'muted' }, 'Loading…')));
-  const { data, error } = await sb.from('team_members').select('user_id,email,role,created_at').order('created_at');
-  if (error) return render(shell('team', h('div', { class: 'notice error' }, friendly(error))));
-  const { data: me } = await sb.auth.getUser();
-  const myId = me && me.user ? me.user.id : '';
+  const [listRes, logRes, meRes] = await Promise.all([
+    sb.rpc('team_member_list'),
+    sb.from('rbac_audit_log').select('id,at,actor_email,action,target_email,old_role,new_role,permission,attempted,target_ref')
+      .order('at', { ascending: false }).order('id', { ascending: false }).limit(50),
+    sb.auth.getUser(),
+  ]);
+  if (listRes.error) return render(shell('team', h('div', { class: 'notice error' }, friendly(listRes.error))));
+  const myId = meRes.data && meRes.data.user ? meRes.data.user.id : '';
+  const members = listRes.data || [];
+  const activeAdmins = members.filter((m) => m.role === 'admin' && m.active).length;
+  const afterChange = (m) => { if (m.user_id === myId) route(); else renderTeam(); };
 
   const email = h('input', { type: 'email', id: 'new-email', placeholder: 'teammate@company.com', required: true });
-  const role = h('select', { id: 'new-role' }, h('option', { value: 'member' }, 'Member'), h('option', { value: 'admin' }, 'Admin'));
+  const role = h('select', { id: 'new-role' }, roleOptions('viewer'));
+  const roleHelp = h('span', { class: 'hint', id: 'new-role-help' }, ROLE_HELP.viewer);
+  role.addEventListener('change', () => { roleHelp.textContent = ROLE_HELP[role.value]; });
   const add = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Add to team');
+  const invite = h('button', { type: 'button', class: 'btn', id: 'invite' }, 'Invite by email and add');
   const msg = h('div', { role: 'status' });
+  const fail = (text) => msg.replaceChildren(h('div', { class: 'notice error' }, text));
+  const target = () => {
+    const v = email.value.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) { fail('Enter their email.'); return ''; }
+    return v;
+  };
   const form = h('form', { novalidate: true, class: 'filters', onsubmit: (e) => {
     e.preventDefault();
-    if (!email.value.trim()) return msg.replaceChildren(h('div', { class: 'notice error' }, 'Enter their email.'));
+    const who = target();
+    if (!who) return;
     busy(add, async () => {
-      const { error: e2 } = await sb.rpc('add_team_member', { p_email: email.value.trim(), p_role: role.value });
-      if (e2) return msg.replaceChildren(h('div', { class: 'notice error' }, friendly(e2)));
-      toast(`${email.value.trim()} added.`);
+      const { error: e2 } = await sb.rpc('add_team_member', { p_email: who, p_role: role.value });
+      if (e2) return fail(friendly(e2));
+      toast(`${who} added as ${ROLE_LABEL[role.value]}.`);
       renderTeam();
     });
   } },
-  h('label', { class: 'filter grow', for: 'new-email' }, 'Email of an invited account', email),
-  h('label', { class: 'filter', for: 'new-role' }, 'Role', role), add);
-
-  const rows = (data || []).map((m) => {
-    const sel = h('select', { 'aria-label': `Role of ${m.email}`, style: 'height:36px;border:1px solid var(--field);border-radius:8px;padding:0 8px;font:inherit' },
-      h('option', { value: 'member', selected: m.role === 'member' }, 'Member'), h('option', { value: 'admin', selected: m.role === 'admin' }, 'Admin'));
-    sel.addEventListener('change', async () => {
-      const { error: e } = await sb.rpc('set_team_member_role', { p_user_id: m.user_id, p_role: sel.value });
-      if (e) { toast(friendly(e), 'error'); sel.value = m.role; return; }
-      toast(`${m.email} is now ${sel.value === 'admin' ? 'an admin' : 'a member'}.`);
-      if (m.user_id === myId) { state.role = undefined; route(); }
+  h('label', { class: 'filter grow', for: 'new-email' }, 'Email', email),
+  h('label', { class: 'filter', for: 'new-role' }, 'Role', role), add, invite);
+  invite.addEventListener('click', () => {
+    const who = target();
+    if (!who) return;
+    busy(invite, async () => {
+      const redirectTo = `${location.origin}${location.pathname}`;
+      const { data, error: e2 } = await sb.functions.invoke('team-invite', { body: { email: who, role: role.value, redirect_to: redirectTo } });
+      if (e2 || !data || !data.ok) {
+        return fail((data && data.message) || `Could not send the invite (${(e2 && e2.message) || 'no answer'}). Is the team-invite function `
+          + 'deployed? Or invite them in Supabase (Authentication → Users → Invite user), then use "Add to team".');
+      }
+      toast(data.message);
+      renderTeam();
     });
-    const remove = h('button', { type: 'button', class: 'link-btn warn' }, 'Remove');
+  });
+
+  const rows = members.map((m) => {
+    const self = m.user_id === myId;
+    const lastAdmin = m.role === 'admin' && m.active && activeAdmins <= 1;
+    const sel = h('select', { 'aria-label': `Role of ${m.email}`, 'data-member': m.email, disabled: lastAdmin,
+      title: lastAdmin ? 'The team needs at least one active admin: make someone else an admin first.' : null,
+      style: 'height:36px;border:1px solid var(--field);border-radius:8px;padding:0 8px;font:inherit' }, roleOptions(m.role));
+    sel.addEventListener('change', async () => {
+      const next = sel.value;
+      if (self && next !== 'admin' && !window.confirm(`Change your own role to ${ROLE_LABEL[next]}?\n\nYou lose admin access straight away.`)) { sel.value = m.role; return; }
+      const { error: e } = await sb.rpc('set_team_member_role', { p_user_id: m.user_id, p_role: next });
+      if (e) { toast(friendly(e), 'error'); sel.value = m.role; return; }
+      toast(`${m.email} is now ${ROLE_LABEL[next]}.`);
+      afterChange(m);
+    });
+    const toggle = h('button', { type: 'button', class: `link-btn${m.active ? ' warn' : ''}`, disabled: lastAdmin,
+      'data-toggle': m.email }, m.active ? 'Deactivate' : 'Reactivate');
+    toggle.addEventListener('click', async () => {
+      if (m.active && !window.confirm(`Deactivate ${m.email}?${self ? '\n\nThis is you: you lose access straight away.' : ''}\n\n`
+        + 'They lose access at once, on every device. Their account and history stay; reactivate them any time.')) return;
+      const { error: e } = await sb.rpc('set_team_member_active', { p_user_id: m.user_id, p_active: !m.active });
+      if (e) return toast(friendly(e), 'error');
+      toast(`${m.email} ${m.active ? 'deactivated' : 'reactivated'}.`);
+      afterChange(m);
+    });
+    const remove = h('button', { type: 'button', class: 'link-btn warn', disabled: lastAdmin }, 'Remove');
     remove.addEventListener('click', async () => {
-      const self = m.user_id === myId;
       if (!window.confirm(`Remove ${m.email} from the team?${self ? '\n\nThis is you: you lose access straight away.' : ''}\n\nTheir Supabase account stays; delete it in the Supabase dashboard if they are leaving.`)) return;
       const { error: e } = await sb.rpc('remove_team_member', { p_user_id: m.user_id });
       if (e) return toast(friendly(e), 'error');
       toast(`${m.email} removed.`);
-      if (self) { state.role = undefined; route(); } else renderTeam();
+      afterChange(m);
     });
-    return h('tr', {}, h('th', { scope: 'row' }, m.email, m.user_id === myId ? h('span', { class: 'muted' }, ' (you)') : null),
-      h('td', {}, sel), h('td', { class: 'muted' }, fmtDate(m.created_at)), h('td', {}, remove));
+    return h('tr', { class: m.active ? '' : 'inactive', 'data-row': m.email },
+      h('th', { scope: 'row' }, m.email, self ? h('span', { class: 'muted' }, ' (you)') : null,
+        m.added_by_email ? h('div', { class: 'muted', style: 'font-size:12px;font-weight:400' }, `Added by ${m.added_by_email}`) : null),
+      h('td', {}, sel),
+      h('td', {}, m.active ? h('span', { class: 'pill active' }, 'Active')
+        : [h('span', { class: 'pill paused' }, 'Deactivated'), m.deactivated_at ? h('div', { class: 'muted', style: 'font-size:12px' }, fmtDate(m.deactivated_at)) : null]),
+      h('td', { class: 'muted' }, m.last_sign_in_at ? fmtDate(m.last_sign_in_at) : 'Never'),
+      h('td', { class: 'muted' }, fmtDate(m.created_at)),
+      h('td', {}, h('div', { class: 'actions' }, toggle, remove)));
   });
+
+  const describe = (r) => {
+    const who = r.target_email || '';
+    if (r.action === 'access_denied') {
+      return `Tried to ${ATTEMPT_LABEL[r.attempted] || r.attempted || 'do something'}${r.target_ref ? ` (${r.target_ref})` : ''} without ${r.permission}`;
+    }
+    if (r.action === 'role_changed') return `${who}: ${ROLE_LABEL[r.old_role] || r.old_role} → ${ROLE_LABEL[r.new_role] || r.new_role}`;
+    if (r.action === 'member_added') return `${who} as ${ROLE_LABEL[r.new_role] || r.new_role}`;
+    return who;
+  };
+  const logRows = (logRes.data || []).map((r) => h('tr', { 'data-audit': r.action },
+    h('td', { class: 'muted', style: 'white-space:nowrap' }, fmtDate(r.at)),
+    h('td', {}, h('span', { class: `pill audit-${r.action}` }, AUDIT_LABEL[r.action] || r.action)),
+    h('td', { style: 'overflow-wrap:anywhere' }, describe(r)),
+    h('td', { class: 'muted', style: 'overflow-wrap:anywhere' }, r.actor_email || 'Supabase dashboard or pipeline')));
 
   render(shell('team', [
     h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Team members'),
-      h('p', {}, 'Only people on this list can see or change anything. Admins manage clients and the team; members view and edit clients.'))),
+      h('p', {}, 'Only active people on this list can see or change anything, and only what their role allows. '
+        + 'Supabase checks every request, so a change here applies at once.'))),
+    h('section', { class: 'card pad', 'aria-labelledby': 'h-roles' },
+      h('h2', { id: 'h-roles' }, 'Roles'),
+      h('dl', { class: 'roles' }, ROLES.map((r) => [h('dt', {}, ROLE_LABEL[r]), h('dd', {}, ROLE_HELP[r])]))),
     h('section', { class: 'card pad', 'aria-labelledby': 'h-add' },
       h('div', {}, h('h2', { id: 'h-add' }, 'Add a teammate'),
-        h('p', { class: 'sub' }, 'First invite them in the Supabase dashboard (Authentication → Users → Invite user). Once the invite is sent, add their email here.')),
-      form, msg),
-    h('div', { class: 'card table-wrap' }, h('table', { class: 't', style: 'min-width:640px' },
+        h('p', { class: 'sub' }, 'Invite by email sends them a link to set a password and adds them with the role you pick. '
+          + 'Someone who already has an account (or was invited in Supabase: Authentication → Users → Invite user) can be added straight away. '
+          + 'There is no public sign-up.')),
+      form, roleHelp, msg),
+    h('div', { class: 'card table-wrap' }, h('table', { class: 't', style: 'min-width:860px' },
       h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Email'), h('th', { scope: 'col' }, 'Role'),
+        h('th', { scope: 'col' }, 'Status'), h('th', { scope: 'col' }, 'Last sign-in'),
         h('th', { scope: 'col' }, 'Added'), h('th', { scope: 'col' }, 'Actions'))),
       h('tbody', {}, rows))),
+    h('section', { class: 'card', 'aria-labelledby': 'h-audit' },
+      h('div', { class: 'card-head' }, h('div', {}, h('h2', { id: 'h-audit' }, 'Access log'),
+        h('p', { class: 'sub' }, 'Changes to the team and refused attempts, newest first (last 50).'))),
+      logRes.error ? h('div', { class: 'notice error' }, friendly(logRes.error))
+        : h('div', { class: 'table-wrap' }, h('table', { class: 't', style: 'min-width:760px' },
+          h('thead', {}, h('tr', {}, h('th', { scope: 'col', style: 'width:18%' }, 'When'), h('th', { scope: 'col', style: 'width:14%' }, 'What'),
+            h('th', { scope: 'col' }, 'Details'), h('th', { scope: 'col', style: 'width:24%' }, 'By'))),
+          h('tbody', {}, logRows.length ? logRows : h('tr', {}, h('td', { colspan: 4, class: 'empty' }, 'Nothing logged yet.')))))),
   ]));
 }
 

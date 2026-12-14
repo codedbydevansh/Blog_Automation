@@ -1,7 +1,8 @@
 // Supabase Edge Function: "Test connection" for a client's WordPress login (TK-1527).
 //
-// Called by the admin panel with the signed-in user's token. Only a team member may run
-// it. It reads the login (password included) with the service role, checks the site's
+// Called by the admin panel with the signed-in user's token. Only a user with the
+// credentials.manage permission (admins, TK-1530) may run it; a refused call is written to
+// rbac_audit_log. It reads the login (password included) with the service role, checks the site's
 // REST API, the login and its permissions (check.js), records the result for the panel
 // (client_wordpress.tested_at / test_ok / test_message) and returns { ok, message }.
 // The password never leaves this function: not in the answer, not in a log line.
@@ -27,14 +28,21 @@ Deno.serve(async (req: Request) => {
     global: { headers: { Authorization: req.headers.get('Authorization') ?? '' } },
     auth: { persistSession: false },
   });
-  const { data: member, error: memberError } = await asUser.rpc('is_team_member');
-  if (memberError || member !== true) return answer({ ok: false, message: 'Only team members can test a WordPress login' }, 403);
-
+  const admin = createClient(url, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } });
   let clientId = '';
   try { clientId = String((await req.json()).client_id ?? ''); } catch { /* empty body */ }
+
+  const { data: allowed, error: permError } = await asUser.rpc('my_permission', { p_key: 'credentials.manage' });
+  if (permError || allowed !== true) {
+    const { data: who } = await asUser.auth.getUser();
+    if (who && who.user) {
+      await admin.from('rbac_audit_log').insert({ actor_id: who.user.id, actor_email: (who.user.email ?? '').slice(0, 320),
+        action: 'access_denied', permission: 'credentials.manage', attempted: 'wp-connection-test', target_ref: clientId.slice(0, 300) });
+    }
+    return answer({ ok: false, message: 'Only admins can test a WordPress login' }, 403);
+  }
   if (!/^CL-[0-9]{4,}$/.test(clientId)) return answer({ ok: false, message: 'client_id is missing or malformed' }, 400);
 
-  const admin = createClient(url, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } });
   const { data: rows, error } = await admin.rpc('client_wordpress_login', { p_client_id: clientId });
   if (error) return answer({ ok: false, message: 'Could not read the saved login' }, 500);
   const login = Array.isArray(rows) ? rows[0] : null;
