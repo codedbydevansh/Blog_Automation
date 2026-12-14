@@ -3,6 +3,7 @@
 // the filters, add/edit/pause, form validation and that data is rendered as text.
 // It tests the panel's behaviour, not access control: that is the database's job
 // (tests/database.test.mjs).
+import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 
 const role = process.argv[2] || 'admin';
@@ -133,7 +134,9 @@ function builder(table) {
   };
   return api;
 }
+const failing = new Set();   // tables that answer with an error
 function run(q) {
+  if (failing.has(q.table)) return { data: null, error: { message: 'Failed to fetch' } };
   log.push({ table: q.table, op: q.op, filters: q.filters, payload: q.payload });
   let rows = db[q.table].filter((r) => q.filters.every((f) => (typeof f === 'function' ? f(r) : r[f[0]] === f[1])));
   if (q.op === 'insert') {
@@ -244,7 +247,7 @@ async function readOnlyScenario() {
   const buttons = (label) => [...document.querySelectorAll('button')].filter((b) => b.textContent === label);
   const links = (label) => [...document.querySelectorAll('a')].filter((a) => a.textContent === label);
   check(`${role}: client list readable`, /Bakshi & Associates/.test(text()) && /POSH Workplace/.test(text()));
-  check(`${role}: no add, edit, pause or reactivate`, !links('+ Add client').length && !links('Edit').length
+  check(`${role}: no add, edit, pause or reactivate`, !links('Add client').length && !links('Edit').length
     && !buttons('Pause').length && !buttons('Reactivate').length && links('View').length === 2);
   check(`${role}: no team link`, !links('Team members').length);
   check(`${role}: role shown`, document.querySelector('[data-role]').dataset.role === role);
@@ -253,7 +256,7 @@ async function readOnlyScenario() {
   await nav('#/clients/CL-0001/edit');
   check(`${role}: the edit form is not reachable`, location.hash === '#/clients/CL-0001');
   await nav('#/clients/CL-0001');
-  check(`${role}: client page readable, no edit, pause or delete`, /Content profile used by the pipeline/.test(text())
+  check(`${role}: client page readable, no edit, pause or delete`, /Content profile/.test(text())
     && !links('Edit settings').length && !buttons('Pause client').length && !buttons('Delete').length);
   check(`${role}: no WordPress login card, login never read`, !/WordPress publishing/.test(text())
     && !log.some((l) => l.table === 'client_wordpress') && /Approved blogs go to/.test(text()));
@@ -317,7 +320,7 @@ if (role === 'none') {
   const plat = $('#platform'); plat.value = 'wordpress'; plat.dispatchEvent(new window.Event('change'));
   check('platform filter', document.querySelectorAll('tbody tr').length === 1 && /Bakshi/.test($('tbody').textContent));
   plat.value = ''; plat.dispatchEvent(new window.Event('change'));
-  [...document.querySelectorAll('tbody .link-btn')].find((b) => b.textContent === 'Reactivate').click();
+  [...document.querySelectorAll('tbody button')].find((b) => b.textContent === 'Reactivate').click();
   await tick();
   check('reactivate from the list', db.clients[1].status === 'active');
 
@@ -391,7 +394,7 @@ if (role === 'none') {
   await tick(); await tick(); await tick();
   check('one client at a time', location.hash === '#/calendar/CL-0001' && slotRow(11)
     && ![...document.querySelectorAll('thead th')].some((t) => t.textContent === 'Client')
-    && document.querySelectorAll('.cal-client').length === 1);
+    && document.querySelectorAll('[data-cal-client]').length === 1);
   [...document.querySelectorAll('button')].find((b) => b.textContent === 'Pause client').click();
   await tick(); await tick(); await tick();
   check('pause from the calendar', db.clients[0].status === 'paused' && /Paused: nothing new is planned or generated/.test(text()));
@@ -411,17 +414,18 @@ if (role === 'none') {
   check('counts per status', count('CL-0001', 'planned') === '2' && count('CL-0001', 'in_review') === '3' && count('CL-0001', 'failed') === '1'
     && count('CL-0002', 'published') === '1');
   check('behind with its reason; paused shown as paused', /Behind/.test(ovRow('CL-0001').textContent)
-    && /1 slot\(s\) missed this week/.test(ovRow('CL-0001').textContent) && /Paused/.test(ovRow('CL-0002').querySelector('.pill[class*=track]').textContent));
+    && /1 slot\(s\) missed this week/.test(ovRow('CL-0001').textContent) && /Paused/.test(ovRow('CL-0002')
+      .querySelector('[data-track] .pill').textContent));
   check('last generated, next planned and queued topics', /GST <i>guide<\/i>/.test(ovRow('CL-0001').textContent)
     && !ovRow('CL-0001').querySelector('i') && /GST late fee/.test(ovRow('CL-0001').textContent)
     && /1 slot this week without a topic/.test(ovRow('CL-0001').textContent) && /None yet/.test(ovRow('CL-0002').textContent));
   check('totals line', /All clients/.test($('tfoot').textContent));
   const alertItems = () => [...document.querySelectorAll('[data-alert]')].map((li) => Number(li.dataset.alert));
   check('open alerts only, unread first, as text', JSON.stringify(alertItems()) === '[1,2]' && /1 unread/.test(text())
-    && /<b>TDS guide<\/b>/.test(text()) && !document.querySelector('.alert-msg b') && /Posted to Discord 2 times/.test(text())
+    && /<b>TDS guide<\/b>/.test(text()) && !document.querySelector('[data-alert] b') && /Posted to Discord 2 times/.test(text())
     && /Read by me@team.test/.test(text()));
   check('an alert links to its client', Boolean(document.querySelector('[data-alert="1"] a[href="#/clients/CL-0001"]')));
-  [...document.querySelectorAll('[data-alert="1"] .link-btn')].find((b) => b.textContent === 'Mark read').click();
+  [...document.querySelectorAll('[data-alert="1"] button')].find((b) => b.textContent === 'Mark read').click();
   await tick(); await tick();
   check('mark one read', log.some((l) => l.rpc === 'mark_notifications_read' && JSON.stringify(l.args.p_ids) === '[1]')
     && db.notifications[0].read_at && !document.querySelector('#alerts_read_all'));
@@ -441,10 +445,10 @@ if (role === 'none') {
     && Boolean(document.querySelector('a[href="https://bakshiandassociates.com/itr-guide/"]'))
     && !document.querySelector('a[href^="javascript:"]') && /Old Sheet1 row 32/.test(text()));
   check('calendar linked from the client page', Boolean(document.querySelector('a[href="#/calendar/CL-0001"]')));
-  check('detail page', /Content profile used by the pipeline/.test(text()) && /CL-0001-tp_0123456789/.test(text()) && /--client CL-0001/.test(text()));
+  check('detail page', /Content profile/.test(text()) && /CL-0001-tp_0123456789/.test(text()) && /--client CL-0001/.test(text()));
   check('registry vs auto-detected badges', /Registry/.test(text()) && /Auto-detected/.test(text()));
   check('notes rendered as text, not HTML', !document.querySelector('#app img[src="x"]') && /<img src=x onerror/.test(text()));
-  check('uploaded logo shown via signed URL', Boolean(document.querySelector('.logo-box img[src^="https://proj.supabase.co/sign/"]')));
+  check('uploaded logo shown via signed URL', Boolean(document.querySelector('.avatar img[src^="https://proj.supabase.co/sign/"]')));
   check('legacy sheet row shown for reference', /32/.test($('tbody').textContent));
   check('schedule and recent slots on the detail page', /2 a week on Tue, Thu at 10:00 Asia\/Kolkata/.test(text())
     && /Next slot/.test(text()) && /Missed/.test(text()) && /not filled within/.test(text()));
@@ -456,8 +460,13 @@ if (role === 'none') {
   [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'History').click();
   await tick();
   check('status history listed, notes as text', /Draft → In Review/.test(text()) && /<script>x<\/script>/.test(text()) && !document.querySelector('#app script'));
+  check('the history opens in a dialog naming the blog', /GST guide/.test($('dialog').textContent) && Boolean($('dialog .history')));
+  $('dialog button[aria-label="Close"]').click();
+  check('the history dialog closes', !$('dialog'));
   [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'Change status').click();
   await tick();
+  check('the status form opens in a dialog naming the blog and its status', /GST guide/.test($('dialog').textContent) && /In Review/.test($('dialog .pill').textContent) && Boolean($('dialog .status-form')));
+  check('errors and hints are tied to their inputs', $('#mv_url').getAttribute('aria-describedby').split(' ').every((id) => document.getElementById(id)));
   const opts = [...$('#mv_status').options].map((o) => o.value);
   check('from review: approve, reject or mark published', JSON.stringify(opts) === '["approved","rejected","published"]');
   check('live URL only asked for when publishing', $('#mv_url').closest('.hidden') !== null);
@@ -477,11 +486,14 @@ if (role === 'none') {
   const call = log.filter((l) => l.rpc === 'move_blog_status').at(-1);
   check('mark published sends the live URL and note', call.args.p_status === 'published'
     && call.args.p_live_url === 'https://bakshiandassociates.com/blog/gst' && call.args.p_note === 'posted on Webflow');
+  check('saving closes the dialog, focus back on that blog', !$('dialog') && document.activeElement.id === 'change-CL-0001-tp_0123456789');
   check('published blog shows its status and live link', /Published/.test(rowOf('CL-0001-tp_0123456789').textContent)
     && Boolean(document.querySelector('a[href="https://bakshiandassociates.com/blog/gst"]')));
   [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'Change status').click();
   await tick();
   check('published: only the live URL can be corrected', JSON.stringify([...$('#mv_status').options].map((o) => o.value)) === '["published"]');
+  [...$('dialog').querySelectorAll('button')].find((b) => b.textContent === 'Cancel').click();
+  check('cancel closes the dialog', !$('dialog'));
   check('link pool shown on the client page', /Internal-link pool/.test(text()) && /1 page and 2 posts on bakshiandassociates.com/.test(text())
     && /From sitemap/.test(text()));
   // WordPress publishing (TK-1527): logins are admins' (credentials.manage, TK-1530)
@@ -555,11 +567,43 @@ if (role === 'none') {
   await tick(); await tick();
   check('pause from detail', db.clients[0].status === 'paused' && /Paused: research/.test(text()));
 
+  const btn = (label) => [...document.querySelectorAll('button')].find((b) => b.textContent === label);
+  failing.add('blog_status_transitions').add('wordpress_deliveries').add('schedule_slots');
+  await nav('#/clients/CL-0001');
+  check('parts that did not load are named, the rest is shown', /statuses cannot be changed right now/.test(text()) && /Could not load what was sent to WordPress/.test(text())
+    && /Could not load recent slots/.test(text()) && /GST guide/.test(text()));
+  failing.clear();
+  failing.add('clients');
+  await nav('#/clients');
+  check('a list that did not load offers another try', Boolean(btn('Try again')));
+  failing.clear();
+  btn('Try again').click();
+  await tick(); await tick();
+  check('trying again shows the list', /Bakshi & Associates/.test(text()));
+  const pause = () => [...document.querySelectorAll('tbody button')].find((b) => b.textContent === 'Pause');
+  const toggled = pause().id;
+  pause().click();
+  await tick();
+  check('pausing from the list keeps the focus on that client', document.activeElement.id === toggled && document.activeElement.textContent === 'Reactivate');
+  document.activeElement.click();
+  await tick();
+
   await nav('#/clients/CL-0002');
   check('a client on another platform stays copy-paste', (role !== 'admin' || /automatic publishing is for WordPress clients only/.test(text()))
     && /Copy-paste from the Blog Library tab/.test(text()) && !document.querySelector('#wp_pw'));
 
+  const toggle = $('.sidebar-toggle');
+  toggle.click();
+  check('the sidebar collapses and is remembered', document.documentElement.dataset.sidebar === 'collapsed'
+    && window.localStorage.getItem('blog-admin-sidebar') === 'collapsed' && toggle.getAttribute('aria-expanded') === 'false');
+  toggle.click();
+  check('and expands again', !document.documentElement.dataset.sidebar && window.localStorage.getItem('blog-admin-sidebar') === null);
+
   await nav('#/clients/new');
+  check('the summary starts empty', /New client/.test($('.summary').textContent) && /0 of 9 details/.test($('.summary').textContent));
+  $('#niche').value = 'Fact checking'; $('#niche').dispatchEvent(new window.Event('input', { bubbles: true }));
+  check('the summary follows the form', /Fact checking/.test($('.summary').textContent) && /1 of 9 details/.test($('.summary').textContent));
+  $('#niche').value = '';
   check('add form', /Add client/.test(text()) && $('#website_url'));
   $('#name').value = '  LetMeCheck ';
   $('#website_url').value = 'WWW.LetMeCheck.AI/';
@@ -657,6 +701,12 @@ if (role === 'none') {
       && l.body.role === 'viewer' && /^https:\/\/admin.example\//.test(l.body.redirect_to)));
     await tick();
     const sel = tr('writer@team.test').querySelector('select');
+    const roleCalls = () => log.filter((l) => l.rpc === 'set_team_member_role').length;
+    window.confirm = () => false;
+    sel.value = 'manager'; sel.dispatchEvent(new window.Event('change'));
+    await tick(); await tick();
+    check('a role change that is not confirmed is put back', sel.value === 'contributor' && roleCalls() === 0);
+    window.confirm = () => true;
     sel.value = 'manager'; sel.dispatchEvent(new window.Event('change'));
     await tick(); await tick(); await tick();
     check('change a role', log.some((l) => l.rpc === 'set_team_member_role' && l.args.p_user_id === 'u2' && l.args.p_role === 'manager'));
@@ -668,6 +718,9 @@ if (role === 'none') {
     check('non-admins are sent back from the team page', location.hash === '#/clients');
   }
 }
+check('no inline styles (the Content-Security-Policy blocks them)', !/\bstyle:/.test(readFileSync(new URL('../app.js', import.meta.url), 'utf8'))
+  && !document.querySelector('[style]'));
+check('no ticket numbers or setting names in what people read', !/'[^'\n]*(TK-\d|TOPIC_PLANNER|SSRF|Row Level)[^'\n]*'/.test(readFileSync(new URL('../app.js', import.meta.url), 'utf8')));
 check('no runtime errors', errors.length === 0);
 if (errors.length) console.log(errors.join('\n'));
 console.log(failures ? `${failures} FAILED` : 'all UI checks passed');

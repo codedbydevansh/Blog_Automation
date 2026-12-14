@@ -1,0 +1,137 @@
+/* App shell (sidebar, top bar, content), page header and page grids. */
+@layer layout {
+  .app { display: grid; grid-template-columns: auto minmax(0, 1fr); min-height: 100dvh; }
+  .app-body { min-width: 0; }
+
+  /* ---- sidebar ----
+     One element for both sizes: a sticky column, and below 900px a drawer. It is a popover, which
+     gives the drawer its top layer, backdrop, Esc, outside click and focus return. */
+  .sidebar { position: sticky; inset: 0 auto auto 0; z-index: var(--z-sidebar); width: var(--sidebar-w); height: 100dvh; max-height: none; margin: 0; padding: var(--sp-3); border: 0; border-right: 1px solid var(--border); display: flex; flex-direction: column; gap: var(--sp-2); overflow: hidden; background: var(--bg-sidebar); color: var(--text); transition: width var(--dur-3) var(--ease-out); }
+  .sidebar-head { position: relative; flex: none; height: 48px; transition: height var(--dur-3) var(--ease-out); }
+  .sidebar-toggle { position: absolute; top: 6px; right: 0; transition: top var(--dur-3) var(--ease-out), right var(--dur-3) var(--ease-out); }
+  /* Text that leaves when the rail closes. It only fades, so screen readers keep it. */
+  .sidebar-text { white-space: nowrap; transition: opacity var(--dur-2) var(--ease-out), translate var(--dur-3) var(--ease-out); }
+
+  .brand { display: flex; align-items: center; gap: var(--sp-3); height: 48px; padding-left: 5px; color: var(--text); text-decoration: none; }
+  .brand-mark { width: 38px; height: 30px; flex: none; }
+  .brand-mark .dot-main { fill: url(#brand-gradient); }
+  .brand-mark .from { stop-color: var(--accent-from); }
+  .brand-mark .to { stop-color: var(--blue); }
+  .brand-mark .dots { fill: var(--violet); }
+  .brand-name { display: grid; line-height: 1.1; }
+  .brand-name > span { font-size: var(--fs-md); font-weight: 800; letter-spacing: .05em; }
+  .brand-name small { font-size: var(--fs-xs); font-weight: 550; letter-spacing: .04em; color: var(--link); }
+
+  .nav-list { --item: 40px; position: relative; display: grid; gap: 2px; margin-top: var(--sp-2); }
+  .nav-item { position: relative; display: flex; align-items: center; gap: var(--sp-3); height: var(--item); padding: 0 14px; border-radius: var(--r-md); color: var(--text-muted); font-weight: 600; text-decoration: none; transition: color var(--dur-1), background-color var(--dur-1); }
+  .nav-item:not(.is-disabled):hover { color: var(--text); background: var(--pill-bg); }
+  .nav-item[aria-current="page"] { color: var(--text); }
+  .nav-item[aria-current="page"] .icon { color: var(--link); }
+  .nav-item.is-disabled { cursor: default; }
+  .nav-item .badge { margin-left: auto; }
+  /* The active pill is one element that slides to whichever item is current. */
+  .nav-list::before, .nav-list::after { content: ""; position: absolute; top: 0; left: 0; height: var(--item); opacity: 0; translate: 0 calc(var(--at, 0) * (var(--item) + 2px)); transition: translate var(--dur-3) var(--ease-spring), opacity var(--dur-1); pointer-events: none; }
+  .nav-list::before { width: 100%; border-radius: var(--r-md); background: var(--selected-bg); }
+  .nav-list::after { width: 3px; height: 18px; margin-top: 11px; border-radius: var(--r-full); background: linear-gradient(in srgb, var(--accent-from), var(--accent-to)); }
+  .nav-list:has([aria-current])::before, .nav-list:has([aria-current])::after { opacity: 1; }
+  .nav-list:has(li:nth-child(2) [aria-current]) { --at: 1; }
+  .nav-list:has(li:nth-child(3) [aria-current]) { --at: 2; }
+  .nav-list:has(li:nth-child(4) [aria-current]) { --at: 3; }
+  .nav-list:has(li:nth-child(5) [aria-current]) { --at: 4; }
+  .nav-list:has(li:nth-child(6) [aria-current]) { --at: 5; }
+
+  .user-card { position: relative; margin-top: auto; display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) 6px var(--sp-1); border-top: 1px solid var(--border); }
+  .user-card > div { flex: 1; min-width: 0; display: grid; gap: 2px; justify-items: start; }
+  .user-email { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: var(--fs-sm); font-weight: 600; }
+  .user-menu-button { position: absolute; left: 3px; bottom: 1px; width: 42px; height: 42px; padding: 0; border: 0; border-radius: var(--r-full); background: none; cursor: pointer; display: none; }
+  .user-menu { position: fixed; inset: auto auto var(--sp-3) calc(var(--sidebar-rail) + var(--sp-2)); margin: 0; }
+
+  @media (width >= 900px) {
+    :root[data-sidebar="collapsed"] {
+      & .sidebar-text { opacity: 0; translate: -6px 0; pointer-events: none; }
+      & .sidebar-head { height: 92px; }
+      & .sidebar-toggle { top: 52px; right: 4px; }
+      & .user-menu-button { display: block; }
+    }
+    .drawer-close { display: none; }
+  }
+  @media (width < 900px) {
+    .app { grid-template-columns: minmax(0, 1fr); }
+    .sidebar { position: fixed; width: min(var(--sidebar-open), 84vw); box-shadow: var(--shadow-3); translate: -100% 0; transition: translate var(--dur-3) var(--ease-out), display var(--dur-3) allow-discrete, overlay var(--dur-3) allow-discrete; }
+    .sidebar:not(:popover-open) { display: none; }
+    .sidebar:popover-open { translate: 0 0; @starting-style { translate: -100% 0; } }
+    .sidebar::backdrop { background: transparent; transition: background-color var(--dur-3), backdrop-filter var(--dur-3), display var(--dur-3) allow-discrete, overlay var(--dur-3) allow-discrete; }
+    .sidebar:popover-open::backdrop { background: var(--backdrop); backdrop-filter: blur(6px); @starting-style { background: transparent; backdrop-filter: blur(0); } }
+    .sidebar-toggle:not(.drawer-close) { display: none; }
+  }
+
+  /* ---- top bar ---- */
+  .topbar { position: sticky; top: 0; z-index: var(--z-bar); height: var(--bar-h); display: flex; align-items: center; gap: var(--sp-2); padding: 0 var(--sp-6); background: var(--bar); backdrop-filter: blur(14px) saturate(1.4); border-bottom: 1px solid transparent; transition: border-color var(--dur-2); }
+  :root[data-scrolled] .topbar { border-bottom-color: var(--border); }
+  .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: var(--sp-1); }
+  @media (width >= 900px) { .topbar-menu { display: none; } }
+
+  /* ---- page ---- */
+  .page { container: page / inline-size; max-width: calc(var(--content) + 2 * var(--sp-6)); margin: 0 auto; padding: var(--sp-5) var(--sp-6) var(--sp-16); }
+  .page > * + * { margin-top: var(--sp-6); }
+  .page-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--sp-4) var(--sp-6); }
+  .page-heading { flex: 1 1 340px; min-width: 0; display: flex; align-items: flex-start; gap: var(--sp-4); }
+  .page-heading > :last-child { min-width: 0; }
+  .page-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-3); }
+  .page-subtitle { margin-top: var(--sp-1); max-width: 68ch; color: var(--text-muted); }
+  .page-meta { margin-top: var(--sp-2); display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-4); font-size: var(--fs-sm); color: var(--text-muted); overflow-wrap: anywhere; }
+  .page-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+
+  .grid-2 { container-type: inline-size; }
+  .grid-2 > * { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-5) var(--sp-6); align-items: start; }
+  @container (width >= 560px) { .grid-2 > * { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+  /* Main column plus a side column. The side is usually taller than the window, so it sticks by its
+     end: it scrolls with the page until its last card is in view, then stays. */
+  .detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-6); }
+  .detail-main, .detail-side { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--sp-6); min-width: 0; }
+  .detail-main.card { align-self: start; }
+  .detail-side { gap: var(--sp-4); }
+  @container page (560px <= width < 1000px) { .detail-side { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @container page (width >= 1000px) {
+    .detail { grid-template-columns: minmax(0, 1fr) 320px; }
+    .detail-side { align-self: end; position: sticky; bottom: var(--sp-6); min-height: min(100%, calc(100dvh - var(--bar-h) - 2 * var(--sp-6))); }
+  }
+
+  /* A form with its summary. Wide: the summary, with Save and Cancel, stays at the top right.
+     Narrow: it follows the form, and Save and Cancel become a bar along the bottom of the window. */
+  .summary { display: contents; }
+  .form-actions { position: sticky; bottom: 0; z-index: var(--z-sticky); display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-2); margin: 0 calc(var(--sp-6) * -1); padding: var(--sp-3) var(--sp-6); border-top: 1px solid var(--border); background: var(--bar); backdrop-filter: blur(14px) saturate(1.4); }
+  .form-error { flex: 1 0 100%; }
+  .form-error:empty { display: none; }
+  @container page (width >= 900px) {
+    .detail.is-form { grid-template-columns: minmax(0, 1fr) 348px; align-items: start; }
+    .summary { position: sticky; top: calc(var(--bar-h) + var(--sp-5)); max-height: calc(100dvh - var(--bar-h) - var(--sp-5) - var(--sp-16)); display: flex; flex-direction: column; overflow: clip; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--shadow-2); }
+    .summary-card { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; border: 0; border-radius: 0; box-shadow: none; }
+    .form-actions { position: static; flex: none; margin: 0; padding: var(--sp-4) var(--sp-5); background: none; backdrop-filter: none; }
+    .form-actions > .btn { flex: 1; }
+  }
+
+  .auth { min-height: 100dvh; display: grid; place-items: center; padding: var(--sp-8) var(--sp-4); }
+  .auth-card { width: 100%; max-width: 420px; padding: var(--sp-8); display: grid; gap: var(--sp-4); }
+
+  @media (width < 600px) {
+    .topbar { padding: 0 var(--sp-3); }
+    .page { padding: var(--sp-4) var(--sp-4) var(--sp-12); }
+    .auth-card { padding: var(--sp-6) var(--sp-5); }
+    .form-actions { margin: 0 calc(var(--sp-4) * -1); padding: var(--sp-3) var(--sp-4); }
+    .form-actions > .btn { flex: 1; }
+  }
+
+  /* ---- changing page ----
+     Only the page fades and slides. The rest of the window is shown live, so the sidebar's marker
+     can run its own transition. Browsers without view transitions just switch. */
+  .page { view-transition-name: page; }
+  .topbar { view-transition-name: topbar; }
+  ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none; }
+  ::view-transition-old(root), ::view-transition-old(topbar) { display: none; }
+  ::view-transition-old(page) { animation: page-out var(--dur-1) ease-in both; }
+  ::view-transition-new(page) { animation: page-in var(--dur-3) var(--ease-out) both; }
+  @keyframes page-out { to { opacity: 0; } }
+  @keyframes page-in { from { opacity: 0; translate: 0 var(--shift); } }
+}

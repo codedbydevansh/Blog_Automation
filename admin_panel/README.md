@@ -4,8 +4,10 @@ One place to manage every client we write blogs for. Add a client's website, set
 
 ```
 admin_panel/
-├── index.html, app.js, urls.js, styles.css   # the panel: static files, no build step
-├── calendar.js, overview.js, roles.js        # helpers: calendar time zones, overview, roles and status moves
+├── index.html, app.js, icons.js              # the panel: static files, no build step
+├── urls.js, calendar.js, overview.js, roles.js  # its rules: URLs, time zones, overview, roles and status moves
+├── boot.js                                   # applies the saved theme and sidebar before the first paint
+├── styles/                                   # the design system; styles/README.md documents it and how to add a page
 ├── config.example.js                         # copy to config.js (git-ignored) with your project's URL and anon key
 ├── supabase/migrations/                      # tables, Row Level Security, logo bucket: run once
 ├── supabase/functions/                       # Edge Functions: wp-connection-test, team-invite

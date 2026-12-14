@@ -8,8 +8,14 @@
 <!-- Scripts only from this folder and the pinned supabase-js file; data only to Supabase. -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' https: blob: data:; connect-src https://*.supabase.co wss://*.supabase.co http://localhost:54321 http://127.0.0.1:54321; base-uri 'none'; form-action 'none'">
 <title>Blog Agent Admin</title>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
-<link rel="stylesheet" href="styles.css">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<script src="boot.js"></script>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Urbanist:wght@400..800&display=swap">
+<link rel="stylesheet" href="styles/tokens.css">
+<link rel="stylesheet" href="styles/base.css">
+<link rel="stylesheet" href="styles/components.css">
+<link rel="stylesheet" href="styles/layout.css">
+<link rel="stylesheet" href="styles/utilities.css">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js"
         integrity="sha384-52qrr4g2otI6DO3GY9aVkrMvpcIQmZsUFXzMF3SqV/x7cWDxfdXmNBaNj1lio1MV"
         crossorigin="anonymous" referrerpolicy="no-referrer"></script>
@@ -17,7 +23,7 @@
 <script type="module" src="app.js"></script>
 </head>
 <body>
-<div id="app" aria-live="polite"><p class="boot">Loading…</p></div>
+<div id="app"><p class="boot">Loading…</p></div>
 <noscript><p class="boot">The admin panel needs JavaScript.</p></noscript>
 </body>
 </html>
