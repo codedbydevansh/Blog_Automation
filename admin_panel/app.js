@@ -88,14 +88,67 @@ function h(tag, props, ...children) {
   }
   return el;
 }
-const render = (node) => { app.replaceChildren(node); window.scrollTo(0, 0); };
+// Stroke icons on a 16px grid, drawn here so nothing is fetched. Always decorative: the control has the name.
+const ICONS = {
+  clients: 'M2.5 14V3.5a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1V14M9.5 6.5h3a1 1 0 0 1 1 1V14M1.5 14h13M5 5.5h2M5 8.5h2M5 11.5h2',
+  blogs: 'M9.5 1.5h-5a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1v-9zM9.5 1.5v3h3M6 8h4M6 11h4',
+  team: 'M6 7.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5M1.5 13.5c0-2.5 2-4 4.5-4s4.5 1.5 4.5 4M10.5 2.8a2.5 2.5 0 0 1 0 4.4M12 9.8c1.6.5 2.5 1.8 2.5 3.7',
+  signout: 'M6 2.5H3.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1H6M10.5 11l3-3-3-3M13.5 8H6',
+  menu: 'M2.5 4.5h11M2.5 8h11M2.5 11.5h11',
+  sun: 'M8 10.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5M8 1.5v1M8 13.5v1M1.5 8h1M13.5 8h1M3.4 3.4l.7.7M11.9 11.9l.7.7M3.4 12.6l.7-.7M11.9 4.1l.7-.7',
+  moon: 'M13.5 9.3A5.8 5.8 0 0 1 6.7 2.5a5.8 5.8 0 1 0 6.8 6.8z',
+  chevron: 'M6 4l4 4-4 4',
+  plus: 'M8 3v10M3 8h10',
+  close: 'M4 4l8 8M12 4l-8 8',
+};
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', ICONS[name]);
+  for (const [k, v] of [['class', 'icon'], ['viewBox', '0 0 16 16'], ['aria-hidden', 'true']]) svg.setAttribute(k, v);
+  svg.append(path);
+  return svg;
+}
+
+// Theme: the system setting until someone picks the other one. Picking the system's own again goes back to following it.
+const THEME_KEY = 'blog-admin-theme';
+const systemTheme = () => (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+const root = document.documentElement;
+try { const t = window.localStorage.getItem(THEME_KEY); if (t === 'light' || t === 'dark') root.dataset.theme = t; } catch { /* storage blocked: follow the system */ }
+function themeButton() {
+  const btn = h('button', { type: 'button', class: 'btn btn-quiet btn-icon theme' });
+  const other = () => ((root.dataset.theme || systemTheme()) === 'dark' ? 'light' : 'dark');
+  const draw = () => { btn.replaceChildren(icon(other() === 'dark' ? 'moon' : 'sun')); btn.setAttribute('aria-label', `Switch to ${other()} theme`); };
+  btn.addEventListener('click', () => {
+    const next = other();
+    if (next === systemTheme()) delete root.dataset.theme; else root.dataset.theme = next;
+    try { if (root.dataset.theme) window.localStorage.setItem(THEME_KEY, next); else window.localStorage.removeItem(THEME_KEY); } catch { /* lasts until reload */ }
+    draw();
+  });
+  draw();
+  return btn;
+}
+
+// Every screen goes through here. A finished screen names the tab and, unless something in it already
+// has the focus, puts the focus on its heading so keyboard and screen-reader users land on the new page.
+const render = (node) => {
+  app.replaceChildren(node);
+  window.scrollTo(0, 0);
+  const h1 = app.querySelector('h1');
+  if (!h1 || app.querySelector('[aria-busy="true"]')) return;
+  document.title = `${h1.textContent} · Blog Agent Admin`;
+  if (document.activeElement === document.body) { h1.tabIndex = -1; h1.focus({ preventScroll: true }); }
+};
 const go = (path) => { if (location.hash !== `#${path}`) location.hash = path; else route(); };
 const fmtDate = (iso) => (iso ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '');
 
+const toasts = h('div', { class: 'toasts', role: 'status' });   // in the page from the start, so additions are announced
+document.body.append(toasts);
 function toast(message, kind = 'ok') {
   document.querySelectorAll('.toast').forEach((t) => t.remove());
-  const t = h('div', { class: `notice ${kind} toast`, role: kind === 'error' ? 'alert' : 'status' }, message);
-  document.body.append(t);
+  const t = h('div', { class: `notice ${kind} toast`, role: kind === 'error' ? 'alert' : null }, message,
+    h('button', { type: 'button', 'aria-label': 'Dismiss', onclick: () => t.remove() }, icon('close')));
+  toasts.append(t);
   setTimeout(() => t.remove(), kind === 'error' ? 9000 : 4000);
 }
 
@@ -123,6 +176,20 @@ async function busy(button, fn) {
   button.disabled = true;
   button.textContent = 'Working…';
   try { return await fn(); } finally { button.disabled = false; button.textContent = label; }
+}
+
+// Ask before something that matters. The first paragraph of `message` is the question, the rest explains it.
+function ask(message, action, danger = false) {
+  const dlg = h('dialog', { class: 'ask', 'aria-labelledby': 'ask-title', 'aria-describedby': 'ask-text' });
+  if (!dlg.showModal) return Promise.resolve(window.confirm(message));   // jsdom (tests) and very old browsers
+  const [title, ...rest] = message.split('\n\n');
+  const no = h('button', { type: 'button', class: 'btn', onclick: () => dlg.close() }, 'Cancel');
+  const yes = h('button', { type: 'button', class: `btn ${danger ? 'btn-danger' : 'btn-primary'}`, onclick: () => dlg.close('yes') }, action);
+  dlg.append(h('h2', { id: 'ask-title' }, title), h('div', { id: 'ask-text' }, rest.map((t) => h('p', {}, t))), h('div', { class: 'btn-row' }, no, yes));
+  document.body.append(dlg);
+  dlg.showModal();
+  (danger ? no : yes).focus();
+  return new Promise((done) => dlg.addEventListener('close', () => { dlg.remove(); done(dlg.returnValue === 'yes'); }));
 }
 
 // ---------------------------------------------------------------------------
@@ -284,20 +351,41 @@ function renderFatal(message) {
 // ---------------------------------------------------------------------------
 // App shell
 // ---------------------------------------------------------------------------
-function shell(active, content, { narrow = false } = {}) {
-  const link = (path, label, key) => h('a', { href: `#${path}`, 'aria-current': active === key ? 'page' : null }, label);
+// crumbs: [label, path] pairs above the current page; `title` is the current page itself.
+function shell(active, title, content, { narrow = false, crumbs = [], loading = false } = {}) {
+  const main = h('main', { class: `main${narrow ? ' narrow' : ''}`, tabindex: '-1', 'aria-busy': loading ? 'true' : null }, content);
+  const link = (path, label, key) => h('a', { href: `#${path}`, 'aria-current': active === key ? 'page' : null, onclick: () => nav.hidePopover?.() }, icon(key), label);
+  const nav = h('nav', { class: 'nav', id: 'nav', popover: 'auto', 'aria-label': 'Main' },
+    h('div', { class: 'brand' }, h('div', { class: 'brand-mark', 'aria-hidden': 'true' }, 'B'), 'Blog Agent Admin'),
+    link('/clients', 'Clients', 'clients'),
+    h('span', { class: 'nav-off' }, icon('blogs'), h('span', {}, 'Blogs ', h('small', {}, '· coming next'))),
+    state.role === 'admin' ? link('/team', 'Team members', 'team') : null,
+    h('div', { class: 'nav-foot' },
+      h('span', {}, 'Signed in as'), h('strong', {}, state.email),
+      h('span', {}, 'Role: ', h('strong', {}, state.role)),
+      h('button', { type: 'button', class: 'btn btn-quiet', onclick: () => sb.auth.signOut() }, icon('signout'), 'Sign out')));
   return h('div', { class: 'shell' },
-    h('nav', { class: 'nav', 'aria-label': 'Main' },
-      h('div', { class: 'brand' }, h('div', { class: 'brand-mark', 'aria-hidden': 'true' }, 'B'), 'Blog Agent Admin'),
-      link('/clients', 'Clients', 'clients'),
-      h('span', { class: 'nav-off' }, 'Blogs ', h('small', {}, '· coming next')),
-      state.role === 'admin' ? link('/team', 'Team members', 'team') : null,
-      h('div', { class: 'nav-foot' },
-        h('span', {}, 'Signed in as'), h('strong', {}, state.email),
-        h('span', {}, 'Role: ', h('strong', {}, state.role)),
-        h('button', { type: 'button', onclick: () => sb.auth.signOut() }, 'Sign out'))),
-    h('main', { class: `main${narrow ? ' narrow' : ''}` }, content));
+    // A button, not a #main link: the hash is the router's.
+    h('button', { type: 'button', class: 'skip', onclick: () => main.focus() }, 'Skip to content'),
+    nav,
+    h('div', { class: 'page' },
+      h('header', { class: 'topbar' },
+        h('button', { type: 'button', class: 'btn btn-quiet btn-icon menu', popovertarget: 'nav', 'aria-label': 'Menu' }, icon('menu')),
+        h('nav', { class: 'crumbs', 'aria-label': 'Breadcrumb' }, h('ol', {},
+          crumbs.map(([label, path]) => h('li', {}, h('a', { href: `#${path}` }, label), icon('chevron'))),
+          h('li', { 'aria-current': 'page' }, h('span', {}, title)))),
+        themeButton()),
+      main));
 }
+
+// A page whose data is on its way, and one whose data did not come.
+const renderLoading = (active, title, text, opts) => render(shell(active, title, [h('h1', {}, title),
+  h('p', { class: 'sr-only', role: 'status' }, text),
+  h('div', { class: 'card skeleton', 'aria-hidden': 'true' }, Array.from({ length: 9 }, () => h('span')))], { ...opts, loading: true }));
+const renderProblem = (active, title, message, opts, retry = true) => render(shell(active, title, [h('h1', {}, title),
+  h('div', { class: 'notice error', role: 'alert' }, message),
+  h('div', { class: 'btn-row' }, retry ? h('button', { type: 'button', class: 'btn', onclick: route }, 'Try again')
+    : h('a', { class: 'btn', href: '#/clients' }, 'Back to clients'))], opts));
 
 const statusPill = (status) => h('span', { class: `pill ${status}` }, status === 'active' ? 'Active' : 'Paused');
 const platformPill = (p) => h('span', { class: 'pill' }, PLATFORM_LABEL[p] || p);
@@ -307,7 +395,7 @@ async function setStatus(client, status) {
   const note = status === 'paused'
     ? 'Research, topic planning and generation skip it until it is reactivated. Its queued rows wait.'
     : 'It is researched and generated again from the next run.';
-  if (!window.confirm(`${verb} ${client.name} (${client.client_id})?\n\n${note}`)) return false;
+  if (!await ask(`${verb} ${client.name} (${client.client_id})?\n\n${note}`, verb)) return false;
   const { error } = await sb.from('clients').update({ status }).eq('client_id', client.client_id);
   if (error) { toast(friendly(error), 'error'); return false; }
   toast(`${client.name} is ${status === 'paused' ? 'paused' : 'active again'}.`);
@@ -318,10 +406,10 @@ async function setStatus(client, status) {
 // Client list
 // ---------------------------------------------------------------------------
 async function renderClientList() {
-  render(shell('clients', h('p', { class: 'muted' }, 'Loading clients…')));
+  renderLoading('clients', 'Clients', 'Loading clients…');
   const { data, error } = await sb.from('clients')
     .select('client_id,name,website_url,platform,niche,status').order('client_id');
-  if (error) return render(shell('clients', h('div', { class: 'notice error' }, friendly(error))));
+  if (error) return renderProblem('clients', 'Clients', friendly(error));
   const clients = data || [];
   const f = state.filters;
 
@@ -367,7 +455,7 @@ async function renderClientList() {
     count.textContent = `Showing ${shown.length} of ${clients.length} client${clients.length === 1 ? '' : 's'}`;
   }
 
-  render(shell('clients', [
+  render(shell('clients', 'Clients', [
     h('div', { class: 'page-head' },
       h('div', {}, h('h1', {}, 'Clients'),
         h('p', {}, 'Central registry. Research, topic planning and generation read their settings from here. Paused clients are skipped.')),
@@ -404,21 +492,25 @@ function logoImg(src, alt) {
 
 async function renderClientForm(clientId) {
   const editing = Boolean(clientId);
+  const page = { narrow: true, crumbs: [['Clients', '/clients']] };
+  if (editing) page.crumbs.push([clientId, `/clients/${clientId}`]);
   let c = {
     name: '', website_url: '', platform: 'wordpress', status: 'active', niche: '', tone_of_voice: '',
     target_audience: '', keywords: [], content_pillars: [], logo_url: '', logo_path: '', notes: '',
     min_queue: null, max_per_day: null,
   };
   if (editing) {
-    render(shell('clients', h('p', { class: 'muted' }, 'Loading…'), { narrow: true }));
+    renderLoading('clients', 'Edit client', 'Loading…', page);
     const { data, error } = await sb.from('clients').select('*').eq('client_id', clientId).maybeSingle();
-    if (error || !data) return render(shell('clients', h('div', { class: 'notice error' }, error ? friendly(error) : `${clientId} was not found.`)));
+    if (error) return renderProblem('clients', 'Edit client', friendly(error), page);
+    if (!data) return renderProblem('clients', 'Client not found', `${clientId} was not found.`, { crumbs: page.crumbs.slice(0, 1) }, false);
     c = data;
+    page.crumbs[1][0] = c.name;
   }
   let sched = null;
   if (editing) {
     const { data: row, error: sErr } = await sb.from('client_schedules').select('*').eq('client_id', clientId).maybeSingle();
-    if (sErr) return render(shell('clients', h('div', { class: 'notice error' }, friendly(sErr))));
+    if (sErr) return renderProblem('clients', 'Edit client', friendly(sErr), page);
     sched = row;
   }
 
@@ -660,14 +752,12 @@ async function renderClientForm(clientId) {
     });
   }
 
-  render(shell('clients', [
-    h('div', {},
-      h('a', { class: 'back', href: editing ? `#/clients/${clientId}` : '#/clients' }, editing ? `← ${c.name}` : '← Clients'),
-      h('div', { class: 'page-head' }, h('div', {},
-        h('h1', {}, editing ? 'Edit client' : 'Add client'),
-        h('p', {}, editing ? `${clientId} · the ID never changes.` : 'A stable client ID is assigned on save. No code or .env changes needed.')))),
+  const title = editing ? 'Edit client' : 'Add client';
+  render(shell('clients', title, [
+    h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, title),
+      h('p', {}, editing ? `${clientId} · the ID never changes.` : 'A stable client ID is assigned on save. No code or .env changes needed.'))),
     form,
-  ], { narrow: true }));
+  ], page));
   name.focus();
 }
 
@@ -675,7 +765,8 @@ async function renderClientForm(clientId) {
 // Client detail
 // ---------------------------------------------------------------------------
 async function renderClientDetail(clientId) {
-  render(shell('clients', h('p', { class: 'muted' }, 'Loading…')));
+  const page = { crumbs: [['Clients', '/clients']] };
+  renderLoading('clients', clientId, 'Loading…', page);
   const [{ data: c, error }, blogs, schedRes, slots, flow, poolRes, wpRes, deliveryRes] = await Promise.all([
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,created_at,status_changed_at,'
@@ -698,7 +789,8 @@ async function renderClientDetail(clientId) {
   const poolTargets = (pool && pool.targets) || [];
   const poolPages = poolTargets.filter((t) => t.kind === 'page').length;
   const sch = schedRes.data;
-  if (error || !c) return render(shell('clients', h('div', { class: 'notice error' }, error ? friendly(error) : `${clientId} was not found.`)));
+  if (error) return renderProblem('clients', clientId, friendly(error), page);
+  if (!c) return renderProblem('clients', 'Client not found', `${clientId} was not found.`, page, false);
 
   const badge = (fromRegistry) => h('span', { class: `badge ${fromRegistry ? 'registry' : 'auto'}` }, fromRegistry ? 'Registry' : 'Auto-detected');
   const view = (label, value, fromRegistry, blankText = 'Blank — uses site research (TK-1502)') => h('div', { class: 'field-view' },
@@ -717,7 +809,7 @@ async function renderClientDetail(clientId) {
   const del = state.role === 'admin' ? h('button', { type: 'button', class: 'btn btn-danger' }, 'Delete') : null;
   if (del) {
     del.addEventListener('click', async () => {
-      if (!window.confirm(`Delete ${c.name} (${c.client_id}) for good?\n\nOnly clients with no blogs can be deleted; otherwise pause it.`)) return;
+      if (!await ask(`Delete ${c.name} (${c.client_id}) for good?\n\nOnly clients with no blogs can be deleted; otherwise pause it.`, 'Delete', true)) return;
       const { error: e } = await sb.from('clients').delete().eq('client_id', c.client_id);
       if (e) return toast(friendly(e), 'error');
       if (c.logo_path) await sb.storage.from(LOGO_BUCKET).remove([c.logo_path]);
@@ -759,8 +851,7 @@ async function renderClientDetail(clientId) {
       h('td', {}, h('div', { class: 'actions' }, changeBtn, historyBtn))), extra];
   });
 
-  render(shell('clients', [
-    h('a', { class: 'back', href: '#/clients' }, '← Clients'),
+  render(shell('clients', c.name, [
     h('div', { class: 'detail-head' },
       h('div', { class: 'who' }, logoBox, h('div', { class: 'who-text' },
         h('div', { class: 'who-name' }, h('h1', {}, c.name), statusPill(c.status)),
@@ -839,7 +930,7 @@ async function renderClientDetail(clientId) {
             h('th', { scope: 'col' }, 'Legacy Sheet1 row'), h('th', { scope: 'col' }, 'Actions'))),
           h('tbody', {}, blogRows.length ? blogRows
             : h('tr', {}, h('td', { colspan: COLS, class: 'empty' }, 'No blogs yet. They appear here after the first planning run.')))))),
-  ]));
+  ], page));
 }
 
 // ---------------------------------------------------------------------------
@@ -911,7 +1002,7 @@ function wordpressCard(c, wpRes, refresh) {
 
   const removeBtn = h('button', { type: 'button', class: 'btn btn-danger' }, 'Remove login');
   removeBtn.addEventListener('click', async () => {
-    if (!window.confirm(`Remove the WordPress login of ${c.name}?\n\nApproved blogs not sent yet will not be sent. Posts already on the site stay there.`)) return;
+    if (!await ask(`Remove the WordPress login of ${c.name}?\n\nApproved blogs not sent yet will not be sent. Posts already on the site stay there.`, 'Remove login', true)) return;
     await busy(removeBtn, async () => {
       const { error } = await sb.rpc('remove_client_wordpress', { p_client_id: c.client_id });
       if (error) return toast(friendly(error), 'error');
@@ -1019,9 +1110,9 @@ async function statusHistory(blogId) {
 // Team members (admins)
 // ---------------------------------------------------------------------------
 async function renderTeam() {
-  render(shell('team', h('p', { class: 'muted' }, 'Loading…')));
+  renderLoading('team', 'Team members', 'Loading…');
   const { data, error } = await sb.from('team_members').select('user_id,email,role,created_at').order('created_at');
-  if (error) return render(shell('team', h('div', { class: 'notice error' }, friendly(error))));
+  if (error) return renderProblem('team', 'Team members', friendly(error));
   const { data: me } = await sb.auth.getUser();
   const myId = me && me.user ? me.user.id : '';
 
@@ -1054,7 +1145,7 @@ async function renderTeam() {
     const remove = h('button', { type: 'button', class: 'link-btn warn' }, 'Remove');
     remove.addEventListener('click', async () => {
       const self = m.user_id === myId;
-      if (!window.confirm(`Remove ${m.email} from the team?${self ? '\n\nThis is you: you lose access straight away.' : ''}\n\nTheir Supabase account stays; delete it in the Supabase dashboard if they are leaving.`)) return;
+      if (!await ask(`Remove ${m.email} from the team?${self ? '\n\nThis is you: you lose access straight away.' : ''}\n\nTheir Supabase account stays; delete it in the Supabase dashboard if they are leaving.`, 'Remove', true)) return;
       const { error: e } = await sb.rpc('remove_team_member', { p_user_id: m.user_id });
       if (e) return toast(friendly(e), 'error');
       toast(`${m.email} removed.`);
@@ -1064,7 +1155,7 @@ async function renderTeam() {
       h('td', {}, sel), h('td', { class: 'muted' }, fmtDate(m.created_at)), h('td', {}, remove));
   });
 
-  render(shell('team', [
+  render(shell('team', 'Team members', [
     h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Team members'),
       h('p', {}, 'Only people on this list can see or change anything. Admins manage clients and the team; members view and edit clients.'))),
     h('section', { class: 'card pad', 'aria-labelledby': 'h-add' },
