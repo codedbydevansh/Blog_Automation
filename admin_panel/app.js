@@ -362,7 +362,7 @@ function renderFatal(message) {
 // ---------------------------------------------------------------------------
 // crumbs: [label, path] pairs above the current page; `title` is the current page itself.
 function shell(active, title, content, { narrow = false, crumbs = [], loading = false } = {}) {
-  const main = h('main', { class: `main${narrow ? ' narrow' : ''}`, tabindex: '-1', 'aria-busy': loading ? 'true' : null }, content);
+  const main = h('main', { class: `main${narrow ? ' narrow' : ''}`, 'aria-busy': loading ? 'true' : null }, content);
   const link = (path, label, key) => h('a', { href: `#${path}`, 'aria-current': active === key ? 'page' : null, onclick: () => nav.hidePopover?.() }, icon(key), label);
   const nav = h('nav', { class: 'nav', id: 'nav', popover: 'auto', 'aria-label': 'Main' },
     h('div', { class: 'brand' }, h('div', { class: 'brand-mark', 'aria-hidden': 'true' }, 'B'), 'Blog Agent Admin'),
@@ -374,8 +374,6 @@ function shell(active, title, content, { narrow = false, crumbs = [], loading = 
       h('span', {}, 'Role: ', h('strong', {}, state.role)),
       h('button', { type: 'button', class: 'btn btn-quiet', onclick: () => sb.auth.signOut() }, icon('signout'), 'Sign out')));
   return h('div', { class: 'shell' },
-    // A button, not a #main link: the hash is the router's.
-    h('button', { type: 'button', class: 'skip', onclick: () => main.focus() }, 'Skip to content'),
     nav,
     h('div', { class: 'page' },
       h('header', { class: 'topbar' },
@@ -805,7 +803,7 @@ async function renderClientDetail(clientId) {
   if (error) return renderProblem('clients', clientId, friendly(error), page);
   if (!c) return renderProblem('clients', 'Client not found', `${clientId} was not found.`, page, false);
 
-  const badge = (fromRegistry) => h('span', { class: `badge ${fromRegistry ? 'registry' : 'auto'}` }, fromRegistry ? 'Registry' : 'Auto-detected');
+  const badge = (fromRegistry) => h('span', { class: `pill${fromRegistry ? ' registry' : ''}` }, fromRegistry ? 'Registry' : 'Auto-detected');
   const view = (label, value, fromRegistry, blankText = 'Blank — uses site research (TK-1502)') => h('div', { class: 'field-view' },
     h('div', { class: 'label' }, label, badge(fromRegistry)),
     fromRegistry ? value : h('div', { class: 'muted' }, blankText));
@@ -814,7 +812,7 @@ async function renderClientDetail(clientId) {
   const logoBox = h('div', { class: 'logo-box sm' }, 'Logo');
   logoSrc(c).then((src) => { if (src) logoBox.replaceChildren(logoImg(src, `${c.name} logo`)); });
 
-  const toggle = h('button', { type: 'button', class: `btn ${c.status === 'active' ? 'btn-warn' : 'btn-ok'}` },
+  const toggle = h('button', { type: 'button', class: 'btn' },
     c.status === 'active' ? 'Pause client' : 'Reactivate client');
   toggle.addEventListener('click', async () => {
     if (await setStatus(c, c.status === 'active' ? 'paused' : 'active')) renderClientDetail(clientId);
@@ -832,37 +830,58 @@ async function renderClientDetail(clientId) {
   }
 
   const cmd = `python src/runner.py --plan-topics --client ${c.client_id} --dry-run`;
-  const copy = h('button', { type: 'button', class: 'btn btn-s' }, 'Copy');
+  const copy = h('button', { type: 'button', class: 'btn' }, 'Copy');
   copy.addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(cmd); toast('Command copied.'); } catch { toast('Select the command and copy it.', 'error'); }
   });
 
   const transitions = flow.data || [];
-  const COLS = 6;
+  const COLS = 5;
+  let closeForm = () => {};   // one status form at a time: its input ids are unique on the page
   const blogRows = (blogs.data || []).flatMap((b) => {
     const moves = teamMoves(b.status, transitions);
-    const extra = h('tr', { class: 'hidden' }, h('td', { colspan: COLS }));
+    const extra = h('tr', { class: 'extra hidden', id: `extra-${b.blog_id}` }, h('td', { colspan: COLS }));
     const panel = extra.firstChild;
-    const open = (node) => { panel.replaceChildren(node); extra.classList.remove('hidden'); };
-    const changeBtn = moves.length ? h('button', { type: 'button', class: 'link-btn' }, 'Change status') : null;
-    if (changeBtn) changeBtn.addEventListener('click', () => open(statusForm(b, moves, () => renderClientDetail(clientId))));
-    const historyBtn = h('button', { type: 'button', class: 'link-btn' }, 'History');
-    historyBtn.addEventListener('click', async () => open(await statusHistory(b.blog_id)));
+    // "Change status" and "History" share the row below: each opens its own panel, or closes it if it is the open one.
+    const toggles = [];
+    const close = () => { extra.classList.add('hidden'); panel.replaceChildren(); toggles.forEach((t) => t.setAttribute('aria-expanded', 'false')); };
+    const panelToggle = (label, load) => {
+      const btn = h('button', { type: 'button', class: 'link-btn', 'aria-expanded': 'false', 'aria-controls': extra.id, 'aria-label': `${label}: ${b.title || b.blog_id}` }, label);
+      btn.addEventListener('click', async () => {
+        if (btn.getAttribute('aria-expanded') === 'true') return close();
+        close();
+        if (label === 'Change status') { closeForm(); closeForm = close; }
+        btn.setAttribute('aria-expanded', 'true');
+        const node = await load(() => { close(); btn.focus(); });
+        if (btn.getAttribute('aria-expanded') !== 'true') return;   // closed or switched while loading
+        panel.replaceChildren(node);
+        extra.classList.remove('hidden');
+        node.querySelector('select')?.focus();
+      });
+      toggles.push(btn);
+      return btn;
+    };
+    const changeBtn = moves.length ? panelToggle('Change status', (cancel) => statusForm(b, moves, () => renderClientDetail(clientId), cancel)) : null;
+    const historyBtn = panelToggle('History', () => statusHistory(b.blog_id));
     const flag = b.status === 'failed' ? h('div', { class: 'bs-flag error' }, b.last_error || 'No error recorded')
       : REVIEW_FLAG[b.review_flag] ? h('div', { class: 'bs-flag' }, REVIEW_FLAG[b.review_flag]) : null;
     const when = b.status === 'scheduled' && b.scheduled_for ? `Goes live ${fmtDate(b.scheduled_for)}`
       : b.status === 'published' && b.published_at ? `Published ${fmtDate(b.published_at)}` : '';
     const sent = deliveryLine(deliveries[b.blog_id]);
+    const title = b.title || '(untitled)';
     return [h('tr', {},
-      h('th', { scope: 'row', class: 'mono wrap' }, b.blog_id),
-      h('td', {}, b.published_url ? h('a', { href: b.published_url, target: '_blank', rel: 'noopener noreferrer' }, b.title || '(untitled)') : (b.title || '(untitled)')),
-      h('td', {}, h('span', { class: `pill bs-${b.status}` }, BLOG_STATUS[b.status] || b.status), flag,
-        when ? h('div', { class: 'muted small' }, when) : null, sent),
-      h('td', { class: 'muted' }, fmtDate(b.status_changed_at || b.created_at),
-        b.status_changed_by ? h('div', { class: 'wrap' }, b.status_changed_by) : null),
-      h('td', { class: 'muted' }, b.legacy_sheet_row ?? '—'),
+      h('th', { scope: 'row' }, h('div', { class: 'cell-main' },
+        b.published_url ? h('a', { class: 'name', href: b.published_url, target: '_blank', rel: 'noopener noreferrer' }, title) : h('span', { class: 'name' }, title),
+        h('span', { class: 'id' }, b.blog_id))),
+      h('td', { 'data-label': 'Status' }, h('div', {}, h('span', { class: `pill bs-${b.status}` }, BLOG_STATUS[b.status] || b.status), flag,
+        when ? h('div', { class: 'muted small' }, when) : null, sent)),
+      h('td', { class: 'muted', 'data-label': 'Last change' }, h('div', {}, fmtDate(b.status_changed_at || b.created_at),
+        b.status_changed_by ? h('div', { class: 'small wrap' }, b.status_changed_by) : null)),
+      h('td', { class: 'muted', 'data-label': 'Legacy Sheet1 row' }, b.legacy_sheet_row ?? '—'),
       h('td', {}, h('div', { class: 'actions' }, changeBtn, historyBtn))), extra];
   });
+  const blogCount = (blogs.data || []).length;
+  const failed = (what, res) => (res.error ? h('div', { class: 'notice error inset', role: 'alert' }, `${what}: ${friendly(res.error)}`) : null);
 
   render(shell('clients', c.name, [
     h('div', { class: 'detail-head' },
@@ -870,12 +889,14 @@ async function renderClientDetail(clientId) {
         h('div', { class: 'who-name' }, h('h1', {}, c.name), statusPill(c.status)),
         h('div', { class: 'meta' }, h('span', { class: 'mono' }, c.client_id),
           h('a', { href: c.website_url, target: '_blank', rel: 'noopener noreferrer' }, c.website_url),
-          h('span', {}, PLATFORM_LABEL[c.platform] || c.platform)))),
+          h('span', {}, PLATFORM_LABEL[c.platform] || c.platform),
+          blogCount ? h('button', { type: 'button', class: 'link-btn jump', onclick: () => {
+            const target = document.getElementById('h-blogs'); target.tabIndex = -1; target.focus(); target.scrollIntoView(); } }, `Go to blogs (${blogCount})`) : null))),
       h('div', { class: 'btn-row' }, toggle, h('a', { class: 'btn btn-primary', href: `#/clients/${c.client_id}/edit` }, 'Edit settings'), del)),
     c.status === 'paused' ? h('div', { class: 'notice warn' },
       'Paused: research, topic planning and generation skip this client. Its queued rows wait until it is reactivated.') : null,
     h('div', { class: 'cols' },
-      h('section', { class: 'card pad col-main', 'aria-labelledby': 'h-used' },
+      h('section', { class: 'card pad', 'aria-labelledby': 'h-used' },
         h('div', {}, h('h2', { id: 'h-used' }, 'Content profile used by the pipeline'),
           h('p', { class: 'sub' }, 'Each field shows where the pipeline gets it: set here, or detected by site research.')),
         h('div', { class: 'grid-2' },
@@ -905,6 +926,7 @@ async function renderClientDetail(clientId) {
             sch && sch.enabled ? h('div', {}, h('div', { class: 'k' }, 'Next slot'),
               h('div', {}, sch.next_slot_at ? fmtDate(sch.next_slot_at) : 'Shown after the next scheduler run')) : null,
             sch && sch.enabled && c.status === 'paused' ? h('div', { class: 'muted' }, 'Paused: no slots are filled until it is reactivated.') : null,
+            slots.error ? h('div', { class: 'notice error', role: 'alert' }, `Could not load recent slots: ${friendly(slots.error)}`) : null,
             (slots.data || []).length ? h('div', {}, h('div', { class: 'k' }, 'Recent slots'),
               h('ul', { class: 'slot-list' }, slots.data.map((sl) => h('li', {},
                 `${fmtDate(sl.slot_at)} · ${SLOT_LABEL[sl.status] || sl.status}`, sl.blog_id ? h('span', { class: 'muted mono' }, ` · ${sl.blog_id}`) : null,
@@ -927,7 +949,7 @@ async function renderClientDetail(clientId) {
             : h('div', { class: 'muted' }, 'Not planned yet.')),
         h('section', { class: 'card pad-s', 'aria-labelledby': 'h-notes' },
           h('h2', { id: 'h-notes' }, 'Notes'),
-          h('p', { class: `prewrap${c.notes ? '' : ' muted'}` }, c.notes || 'No notes.')))),
+          h('p', { class: `prewrap${c.notes ? '' : ' muted'}` }, c.notes || 'No notes.'))),
     h('section', { class: 'card', 'aria-labelledby': 'h-blogs' },
       h('div', { class: 'card-head' },
         h('div', {}, h('h2', { id: 'h-blogs' }, 'Blogs for this client'),
@@ -935,14 +957,15 @@ async function renderClientDetail(clientId) {
         h('div', { class: 'run-cmd' },
           h('span', { class: 'k' }, 'Run topic planning for this client (drop --dry-run to queue)'),
           h('div', { class: 'cmd' }, h('span', {}, cmd), copy))),
+      failed('Could not load the status rules, so statuses cannot be changed right now', flow),
+      failed('Could not load what was sent to WordPress', deliveryRes),
       blogs.error ? h('div', { class: 'notice error inset' }, friendly(blogs.error))
         : h('div', { class: 'table-wrap' }, h('table', { class: 't t-blogs' },
           h('thead', {}, h('tr', {},
-            h('th', { scope: 'col' }, 'Blog ID'), h('th', { scope: 'col' }, 'Topic'),
-            h('th', { scope: 'col' }, 'Status'), h('th', { scope: 'col' }, 'Last change'),
+            h('th', { scope: 'col' }, 'Topic / Blog ID'), h('th', { scope: 'col' }, 'Status'), h('th', { scope: 'col' }, 'Last change'),
             h('th', { scope: 'col' }, 'Legacy Sheet1 row'), h('th', { scope: 'col' }, 'Actions'))),
           h('tbody', {}, blogRows.length ? blogRows
-            : h('tr', {}, h('td', { colspan: COLS, class: 'empty' }, 'No blogs yet. They appear here after the first planning run.')))))),
+            : h('tr', {}, h('td', { colspan: COLS, class: 'empty' }, 'No blogs yet. They appear here after the first planning run.'))))))),
   ], page));
 }
 
@@ -968,19 +991,18 @@ function deliveryLine(d) {
 }
 
 function wordpressForm(c, login, done) {
-  const url = h('input', { id: 'wp_url', type: 'url', required: true, value: login ? login.site_url : c.website_url, autocomplete: 'off' });
-  const user = h('input', { id: 'wp_user', type: 'text', required: true, maxlength: 200, value: login ? login.username : '', autocomplete: 'off' });
-  const pw = h('input', { id: 'wp_pw', type: 'password', autocomplete: 'new-password', spellcheck: 'false',
+  const url = h('input', { id: 'wp_url', 'aria-describedby': 'wp-msg', type: 'url', required: true, value: login ? login.site_url : c.website_url, autocomplete: 'off' });
+  const user = h('input', { id: 'wp_user', 'aria-describedby': 'wp-msg', type: 'text', required: true, maxlength: 200, value: login ? login.username : '', autocomplete: 'off' });
+  const pw = h('input', { id: 'wp_pw', 'aria-describedby': 'wp-msg', type: 'password', autocomplete: 'new-password', spellcheck: 'false',
     placeholder: login ? 'Leave blank to keep the saved password' : 'xxxx xxxx xxxx xxxx xxxx xxxx' });
-  const msg = h('div', { role: 'status' });
+  const msg = h('div', { role: 'status', id: 'wp-msg' });
   const save = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save login');
   const cancel = h('button', { type: 'button', class: 'btn' }, 'Cancel');
   cancel.addEventListener('click', done);
   const form = h('form', { class: 'wp-form', 'aria-label': 'WordPress login' },
-    h('label', {}, 'WordPress site URL (https://)', url),
-    h('label', {}, 'WordPress user name', user),
-    h('label', {}, 'Application password', pw),
-    h('p', { class: 'hint' },
+    field('wp_url', 'WordPress site URL (https://)', url),
+    field('wp_user', 'WordPress user name', user),
+    field('wp_pw', 'Application password', pw,
       'In WordPress: Users → Profile → Application Passwords. Use an Author or Editor account. '
       + 'The password is stored encrypted and cannot be read back here.'),
     h('div', { class: 'btn-row' }, save, cancel), msg);
@@ -1011,6 +1033,7 @@ function wordpressCard(c, wpRes, refresh) {
   const card = h('section', { class: 'card pad-s', 'aria-labelledby': 'h-wp' },
     h('h2', { id: 'h-wp' }, 'WordPress publishing'), body);
   const show = (node) => body.replaceChildren(node);
+  const edit = (current) => { show(wordpressForm(c, current, refresh)); document.getElementById('wp_url').focus(); };
   if (wpRes.error) { show(h('div', { class: 'notice error' }, friendly(wpRes.error))); return card; }
 
   const removeBtn = h('button', { type: 'button', class: 'btn btn-danger' }, 'Remove login');
@@ -1032,7 +1055,7 @@ function wordpressCard(c, wpRes, refresh) {
   }
   if (!login) {
     const setup = h('button', { type: 'button', class: 'btn btn-primary' }, 'Set up WordPress publishing');
-    setup.addEventListener('click', () => show(wordpressForm(c, null, refresh)));
+    setup.addEventListener('click', () => edit(null));
     show(h('div', { class: 'stack' }, h('p', { class: 'muted' },
       'Not set up: approved blogs are published on the test site. With a login, they go to the client\'s own site as drafts (or scheduled posts), never published without approval.'), setup));
     return card;
@@ -1041,7 +1064,7 @@ function wordpressCard(c, wpRes, refresh) {
     ? h('div', { class: login.test_ok ? 'notice ok' : 'notice error' },
       `${login.test_ok ? 'Connection works' : 'Connection failed'}: ${login.test_message} (${fmtDate(login.tested_at)})`)
     : h('div', { class: 'muted' }, 'Not tested yet.');
-  const testBtn = h('button', { type: 'button', class: 'btn btn-primary' }, 'Test connection');
+  const testBtn = h('button', { type: 'button', class: 'btn' }, 'Test connection');
   testBtn.addEventListener('click', () => busy(testBtn, async () => {
     const { data, error } = await sb.functions.invoke('wp-connection-test', { body: { client_id: c.client_id } });
     if (error || !data) {
@@ -1053,7 +1076,7 @@ function wordpressCard(c, wpRes, refresh) {
     refresh();
   }));
   const change = h('button', { type: 'button', class: 'btn' }, 'Change login');
-  change.addEventListener('click', () => show(wordpressForm(c, login, refresh)));
+  change.addEventListener('click', () => edit(login));
   show(h('div', { class: 'stack' },
     h('div', {}, h('div', { class: 'k' }, 'Site'), h('div', { class: 'wrap' }, login.site_url)),
     h('div', {}, h('div', { class: 'k' }, 'User'), h('div', {}, login.username)),
@@ -1065,15 +1088,15 @@ function wordpressCard(c, wpRes, refresh) {
 }
 
 // Change a blog's status (TK-1525). The database checks the move and records who made it.
-function statusForm(b, moves, done) {
+function statusForm(b, moves, done, cancel) {
   const select = h('select', { id: 'mv_status' }, moves.map((m) =>
     h('option', { value: m }, m === b.status ? SAME_LABEL[m] : `${MOVE_LABEL[m] || BLOG_STATUS[m]} → ${BLOG_STATUS[m]}`)));
-  const url = h('input', { id: 'mv_url', type: 'url', placeholder: 'https://client-site.com/blog/post', value: b.published_url || '' });
-  const when = h('input', { id: 'mv_when', type: 'datetime-local' });
+  const url = h('input', { id: 'mv_url', 'aria-describedby': 'mv-msg', type: 'url', placeholder: 'https://client-site.com/blog/post', value: b.published_url || '' });
+  const when = h('input', { id: 'mv_when', 'aria-describedby': 'mv-msg', type: 'datetime-local' });
   const note = h('input', { id: 'mv_note', type: 'text', maxlength: 1000, placeholder: 'Optional, e.g. posted on Webflow' });
-  const urlField = h('label', {}, 'Live URL', url);
-  const whenField = h('label', {}, 'Goes live (your local time)', when);
-  const msg = h('div', { role: 'status' });
+  const urlField = field('mv_url', 'Live URL', url);
+  const whenField = field('mv_when', 'Goes live (your local time)', when);
+  const msg = h('div', { role: 'status', id: 'mv-msg' });
   const sync = () => {
     urlField.classList.toggle('hidden', select.value !== 'published');
     whenField.classList.toggle('hidden', select.value !== 'scheduled');
@@ -1082,7 +1105,8 @@ function statusForm(b, moves, done) {
   sync();
   const save = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save');
   const form = h('form', { class: 'status-form', 'aria-label': `Change the status of ${b.blog_id}` },
-    h('label', {}, 'New status', select), urlField, whenField, h('label', {}, 'Note', note), h('div', {}, save), msg);
+    field('mv_status', 'New status', select), urlField, whenField, field('mv_note', 'Note', note),
+    h('div', { class: 'btn-row' }, save, h('button', { type: 'button', class: 'btn', onclick: cancel }, 'Cancel')), msg);
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const to = select.value;

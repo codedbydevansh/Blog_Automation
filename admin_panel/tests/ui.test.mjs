@@ -66,7 +66,9 @@ function builder(table) {
   };
   return api;
 }
+const failing = new Set();   // tables that answer with an error
 function run(q) {
+  if (failing.has(q.table)) return { data: null, error: { message: 'Failed to fetch' } };
   log.push({ table: q.table, op: q.op, filters: q.filters, payload: q.payload });
   let rows = db[q.table].filter((r) => q.filters.every(([c, v]) => r[c] === v));
   if (q.op === 'insert') {
@@ -182,6 +184,8 @@ if (role === 'none') {
   check('status history listed, notes as text', /Draft → In Review/.test(text()) && /<script>x<\/script>/.test(text()) && !document.querySelector('#app script'));
   [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'Change status').click();
   await tick();
+  check('opening the status form closes the history of that blog', !document.querySelector('.history') && Boolean($('.status-form')));
+  check('errors and hints are tied to their inputs', $('#mv_url').getAttribute('aria-describedby').split(' ').every((id) => document.getElementById(id)));
   const opts = [...$('#mv_status').options].map((o) => o.value);
   check('from review: approve, reject or mark published', JSON.stringify(opts) === '["approved","rejected","published"]');
   check('live URL only asked for when publishing', $('#mv_url').closest('.hidden') !== null);
@@ -256,6 +260,26 @@ if (role === 'none') {
   [...document.querySelectorAll('button')].find((b) => b.textContent === 'Pause client').click();
   await tick(); await tick();
   check('pause from detail', db.clients[0].status === 'paused' && /Paused: research/.test(text()));
+
+  failing.add('blog_status_transitions').add('wordpress_deliveries').add('schedule_slots');
+  await nav('#/clients/CL-0001');
+  check('parts that did not load are named, the rest is shown', /statuses cannot be changed right now/.test(text()) && /Could not load what was sent to WordPress/.test(text())
+    && /Could not load recent slots/.test(text()) && /GST guide/.test(text()));
+  failing.clear();
+  failing.add('clients');
+  await nav('#/clients');
+  check('a list that did not load offers another try', Boolean(btn('Try again')));
+  failing.clear();
+  btn('Try again').click();
+  await tick(); await tick();
+  check('trying again shows the list', /Bakshi & Associates/.test(text()));
+  const pause = () => [...document.querySelectorAll('tbody .link-btn')].find((b) => b.textContent === 'Pause');
+  const toggled = pause().id;
+  pause().click();
+  await tick();
+  check('pausing from the list keeps the focus on that client', document.activeElement.id === toggled && document.activeElement.textContent === 'Reactivate');
+  document.activeElement.click();
+  await tick();
 
   await nav('#/clients/CL-0002');
   check('a client on another platform stays copy-paste', /automatic publishing is for WordPress clients only/.test(text())
