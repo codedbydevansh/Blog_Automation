@@ -269,9 +269,13 @@ def test_a_completed_blog_marks_its_topic_used():
     db = MemoryDB()
     result = _plan(store(db), FakeLLM([[A]]), 1)
     plan = result.plans[0]
-    runner._record_blog_status(db, plan, SimpleNamespace(status=Status.WP_DRAFT_CREATED.value, request_id="req_1"))
+    store_ = SimpleNamespace(load=lambda request_id: None)
+    req = SimpleNamespace(row=2, website="")
+    runner._record_blog(db, plan, None, req, SimpleNamespace(status=Status.WP_DRAFT_CREATED.value, request_id="req_1"),
+                        store_, None)
     assert db.topics[plan.plan_id]["status"] == "queued"
-    runner._record_blog_status(db, plan, SimpleNamespace(status=Status.COMPLETED.value, request_id="req_1"))
+    runner._record_blog(db, plan, None, req, SimpleNamespace(status=Status.COMPLETED.value, request_id="req_1"),
+                        store_, None)
     assert db.topics[plan.plan_id]["status"] == "used"
 
 

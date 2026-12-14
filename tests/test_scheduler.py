@@ -1,6 +1,6 @@
 """TK-1523: per-client publishing schedules."""
 import sys
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -366,7 +366,7 @@ def test_batch_generates_only_the_slots_topic(monkeypatch):
         def __init__(self, **k):
             pass
 
-        def process(self, req, trigger, index):
+        def process(self, req, trigger, index, note=""):
             processed.append(req.plan_id or req.title)
             return SimpleNamespace(status="COMPLETED", request_id="req_000000000001")
 

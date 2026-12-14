@@ -19,7 +19,10 @@ stage that already succeeded:
 * the Audit_Log record uses an approval ID derived from the request ID and
   is only appended when absent;
 * the approval card is only posted when the channel does not already hold it;
-* social posts are written to fixed cells of the request's own row.
+* social posts (only with GENERATE_SOCIAL_POSTS on) are written to fixed
+  cells of the request's own row;
+* the final article HTML is kept in the request's state, for the blog
+  library (Supabase `blogs` + the Blog_Library tab, TK-1524).
 
 process() never raises: one failing request cannot stop the batch.
 """
@@ -199,7 +202,8 @@ class RequestProcessor:
         self.cfg = config
 
     # ------------------------------------------------------------------
-    def process(self, req: RequestInput, trigger: Trigger, index: DuplicateIndex) -> ExecutionRecord:
+    def process(self, req: RequestInput, trigger: Trigger, index: DuplicateIndex, note: str = "") -> ExecutionRecord:
+        """note: added to the row's Error / Note cell when the request completes."""
         started = time.monotonic()
         request_id = req.request_id or new_request_id()
         rec = ExecutionRecord(
@@ -328,6 +332,7 @@ class RequestProcessor:
                 usage = self.s.usage_snapshot()
                 gen.package = gen.package.model_copy(update={"estimated_ai_cost": _cost_label(usage)})
                 state["content"] = {
+                    "generated_at": _now_iso(),
                     "package": gen.package.model_dump(mode="json"),
                     "report": gen.report.model_dump(mode="json"),
                     "usage": {
@@ -339,15 +344,16 @@ class RequestProcessor:
                 self.store.save(state)
             pkg, report = gen.package, gen.report
             # Fixed cells of this row: rewriting them on a retry never duplicates posts.
-            self._sheet(req.row, {
+            content_fields = {
                 "status": Status.CONTENT_GENERATED.value,
                 "blog_title": pkg.blog_title,
-                "linkedin": pkg.linkedin_post,
-                "x": pkg.x_post,
-                "instagram": pkg.instagram_caption,
                 "quality": report.summary_line(),
                 "updated_at": _now_iso(),
-            })
+            }
+            if pkg.linkedin_post or pkg.x_post or pkg.instagram_caption:
+                # Captions exist only when GENERATE_SOCIAL_POSTS is on (TK-1524).
+                content_fields.update({"linkedin": pkg.linkedin_post, "x": pkg.x_post, "instagram": pkg.instagram_caption})
+            self._sheet(req.row, content_fields)
 
             # -- featured image --------------------------------------------------
             image_path, media_id = self._featured_image(req, rec, state, pkg, enter)
@@ -355,6 +361,9 @@ class RequestProcessor:
 
             # -- in-article graphics ------------------------------------------------
             article_html = self._visuals(rec, state, pkg, enter)
+            if state.get("article_html") != article_html:
+                state["article_html"] = article_html   # what the blog library copies (TK-1524)
+                self.store.save(state)
 
             # -- WordPress draft ------------------------------------------------
             enter("wordpress_draft")
@@ -457,9 +466,11 @@ class RequestProcessor:
 
             # -- complete -------------------------------------------------------
             enter("complete")
+            done_note = " ".join(filter(None, [
+                "" if report.passed else ("Quality: " + " ".join(report.failure_reasons))[:300], note]))
             done_fields = {
                 "status": Status.COMPLETED.value,
-                "error": "" if report.passed else ("Quality: " + " ".join(report.failure_reasons))[:300],
+                "error": done_note[:500],
                 "updated_at": _now_iso(),
             }
             if first_completion:

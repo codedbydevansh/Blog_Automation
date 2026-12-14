@@ -42,7 +42,7 @@ Plans now link to Sheet1 by ID: the **Blog ID** column (V) and the **Topic Plan 
 ### 1. Create the database
 
 1. Create a project at [supabase.com](https://supabase.com) (or use an existing one).
-2. **SQL Editor → New query**, paste each file in [`supabase/migrations/`](supabase/migrations/) in name order (client registry, function grants, publishing schedules, topic planner state, registry hardening), then **Run**. With the Supabase CLI, `supabase db push` does the same.
+2. **SQL Editor → New query**, paste each file in [`supabase/migrations/`](supabase/migrations/) in name order (client registry, function grants, publishing schedules, topic planner state, blog library, registry hardening), then **Run**. With the Supabase CLI, `supabase db push` does the same.
 
 ### 2. Lock down sign-in
 

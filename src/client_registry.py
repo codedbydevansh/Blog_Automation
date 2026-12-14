@@ -17,6 +17,8 @@ IDs
   client_id  CL-0001 ... assigned by the database, never changed or reused.
   blog_id    <client_id>-<plan_id>, e.g. CL-0001-tp_3f9a1c2b7d. The plan ID is random and the
              client ID is unique, so two clients can never resolve to the same blog record.
+             A row typed into the sheet (no plan) whose Website is a client's site gets
+             <client_id>-<request_id>, e.g. CL-0001-req_8Kd2mQ4xYz (TK-1524).
 """
 from __future__ import annotations
 
@@ -36,6 +38,7 @@ logger = logging.getLogger("client-registry")
 
 CLIENT_ID_RE = re.compile(r"^CL-\d{4,}$")
 PLAN_ID_RE = re.compile(r"^tp_[0-9a-f]{10}$")
+REQUEST_ID_RE = re.compile(r"^req_[A-Za-z0-9]{6,40}$")
 LOGO_BUCKET = "client-logos"
 _LOGO_PATH_RE = re.compile(r"^CL-\d+/[A-Za-z0-9._-]+$")
 _MAX_LOGO_BYTES = 5 * 1024 * 1024
@@ -63,8 +66,19 @@ def configured() -> bool:
 
 
 def blog_id_for(client_id: str, plan_id: str) -> str:
-    """The stable blog ID: client ID + plan ID. Without a client (no registry) it is the plan ID."""
+    """The stable blog ID: client ID + plan ID (or request ID for a typed-in row).
+
+    Without a client (no registry) it is the plan ID."""
     return f"{client_id}-{plan_id}" if client_id else plan_id
+
+
+# Library fields (TK-1524) the pipeline may set on a blog: name -> max length (text) or type.
+_BLOG_TEXT = {"title": 300, "focus_keyword": 200, "status": 40, "request_id": 40, "published_url": 1000,
+              "slug": 200, "seo_title": 300, "meta_description": 500, "content_html": 1_000_000,
+              "featured_image_url": 2000, "draft_url": 1000, "generated_at": 40}
+LIBRARY_COLUMNS = ("blog_id,client_id,plan_id,request_id,title,status,slug,seo_title,meta_description,"
+                   "focus_keyword,secondary_keywords,content_html,word_count,featured_image_url,internal_links,"
+                   "wp_post_id,draft_url,published_url,generated_at,created_at,updated_at,revision")
 
 
 def _host(url: str) -> str:
@@ -262,25 +276,49 @@ class ClientRegistry:
 
     # -- blogs ------------------------------------------------------------------
     def upsert_blogs(self, records: Iterable[dict]) -> int:
-        """Insert or update blog records by blog_id. Each needs client_id and plan_id."""
-        rows = []
+        """Insert or update blog records by blog_id. Only the fields given are written.
+
+        Each needs client_id and either plan_id (planned article) or request_id alone
+        (a typed-in row: blog_id is client_id + request_id). Library fields (TK-1524):
+        slug, seo_title, meta_description, secondary_keywords, content_html, word_count,
+        featured_image_url, internal_links, wp_post_id, draft_url, generated_at.
+        """
+        groups: dict[tuple[str, ...], list[dict]] = {}
         for r in records:
-            client_id, plan_id = str(r.get("client_id") or ""), str(r.get("plan_id") or "")
-            _check_client_id(client_id)
-            if not PLAN_ID_RE.match(plan_id):
-                raise RegistryError(f"not a plan id: {plan_id!r}")
-            row = {"blog_id": blog_id_for(client_id, plan_id), "client_id": client_id, "plan_id": plan_id}
-            for key, limit in (("title", 300), ("focus_keyword", 200), ("status", 40), ("request_id", 40), ("published_url", 1000)):
-                if r.get(key) is not None:
-                    row[key] = str(r[key])[:limit]
-            if isinstance(r.get("legacy_sheet_row"), int):
-                row["legacy_sheet_row"] = r["legacy_sheet_row"]
-            rows.append(row)
-        if not rows:
-            return 0
-        self._request("POST", "/rest/v1/blogs", params={"on_conflict": "blog_id"}, json=rows,
-                      headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
-        return len(rows)
+            row = _blog_row(r)
+            groups.setdefault(tuple(sorted(row)), []).append(row)
+        # PostgREST wants the same keys in every object of one request (a missing key would
+        # be written as its default, wiping a field this record does not mean to touch).
+        for rows in groups.values():
+            self._request("POST", "/rest/v1/blogs", params={"on_conflict": "blog_id"}, json=rows,
+                          headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
+        return sum(len(rows) for rows in groups.values())
+
+    def library_blogs(self, *, only_dirty: bool = True, limit: int = 200) -> list[dict]:
+        """Generated blogs for the Blog_Library tab, with the client's name. Oldest change first.
+
+        only_dirty: just the blogs whose sheet row is behind (sheet_dirty); False = all of them.
+        Blogs without content yet (queued topics) are never returned.
+        """
+        params = {"select": f"{LIBRARY_COLUMNS},clients(name)", "content_html": "neq.",
+                  "order": "created_at.asc", "limit": str(max(1, min(1000, limit)))}
+        if only_dirty:
+            params["sheet_dirty"] = "is.true"
+        rows = _json_list(self._request("GET", "/rest/v1/blogs", params=params), "/blogs")
+        out = []
+        for r in rows:
+            if isinstance(r, dict):
+                client = r.pop("clients", None)
+                r["client_name"] = str((client or {}).get("name") or "") if isinstance(client, dict) else ""
+                out.append(r)
+        return out
+
+    def mark_blog_mirrored(self, blog_id: str, revision: int) -> bool:
+        """Clear sheet_dirty, unless the blog changed again since `revision` was read. True = cleared."""
+        resp = self._request("PATCH", "/rest/v1/blogs",
+                             params={"blog_id": f"eq.{blog_id}", "revision": f"eq.{int(revision)}"},
+                             json={"sheet_dirty": False}, headers={"Prefer": "return=representation"})
+        return bool(_json_list(resp, "/blogs"))
 
     # -- publishing schedules (TK-1523, see scheduler.py) ------------------------------
     def list_schedules(self) -> list[dict] | None:
@@ -496,6 +534,36 @@ def _is_repeat(resp: requests.Response, what: str) -> bool:
     if code == "23505":
         return True
     raise RegistryError(f"Supabase {what} failed (409): {_error_detail(resp)}")
+
+
+def _blog_row(r: dict) -> dict:
+    """A validated `blogs` row with only the fields the caller set."""
+    client_id, plan_id = str(r.get("client_id") or ""), str(r.get("plan_id") or "")
+    request_id = str(r.get("request_id") or "")
+    _check_client_id(client_id)
+    if plan_id:
+        if not PLAN_ID_RE.match(plan_id):
+            raise RegistryError(f"not a plan id: {plan_id!r}")
+        row: dict[str, Any] = {"blog_id": blog_id_for(client_id, plan_id), "client_id": client_id, "plan_id": plan_id}
+    elif REQUEST_ID_RE.match(request_id):
+        row = {"blog_id": blog_id_for(client_id, request_id), "client_id": client_id}
+    else:
+        raise RegistryError(f"a blog needs a plan id or a request id (got {plan_id!r}, {request_id!r})")
+    for key, limit in _BLOG_TEXT.items():
+        if r.get(key) is not None:
+            row[key] = str(r[key])[:limit]
+    if row.get("featured_image_url") and not re.match(r"^https?://\S+$", row["featured_image_url"]):
+        row["featured_image_url"] = ""
+    if r.get("secondary_keywords") is not None:
+        row["secondary_keywords"] = [str(k)[:200] for k in r["secondary_keywords"] if str(k).strip()][:30]
+    if r.get("internal_links") is not None:
+        row["internal_links"] = [{"text": str(link.get("text") or "")[:300], "url": str(link.get("url") or "")[:1000]}
+                                 for link in r["internal_links"] if isinstance(link, dict) and link.get("url")][:50]
+    for key in ("word_count", "wp_post_id", "legacy_sheet_row"):
+        value = r.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= (1 if key == "wp_post_id" else 0):
+            row[key] = value
+    return row
 
 
 def _check_host(host: str) -> None:

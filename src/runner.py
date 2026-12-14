@@ -31,6 +31,7 @@ _load_env_override(_ENV_PATH)
 
 import logging.handlers
 
+import blog_library
 import branding
 import client_registry
 from client_registry import ClientRegistry, RegistryError
@@ -337,10 +338,11 @@ def run_batch(
             except Exception as exc:
                 logger.warning("Could not write header names: %s", exc)
 
+            store = store or RequestStore()
             processor = RequestProcessor(
                 services=services,
                 sheet=sheet,
-                store=store or RequestStore(),
+                store=store,
                 exec_log=exec_log or ExecutionLogger(sheet_sink=_sheet_log_sink()),
                 notifier=notifier,
                 config=config or PipelineConfig.from_env(),
@@ -391,9 +393,9 @@ def run_batch(
                     continue
                 try:
                     with branding.for_site(brand_site_for(req, sites, plan), logo=_client_logo(registry, client)):
-                        record = processor.process(req, trigger, index)
+                        record = processor.process(req, trigger, index, note=_library_note(registry, client, req, plan))
                         records.append(record)
-                    _record_blog_status(registry, plan, record)
+                    _record_blog(registry, plan, client, req, record, store, sheet)
                     if sched is not None and client is not None and plan is not None:
                         sched.finish(client.client_id, plan.plan_id, record.status, record.request_id,
                                      getattr(plan, "blog_id", ""))
@@ -411,6 +413,8 @@ def run_batch(
                 trace_path = sched.write_trace()
                 if trace_path:
                     logger.info("Scheduler decision log: %s", trace_path)
+            if real_sheet and registry is not None and blog_library.enabled():
+                _sync_library(registry)
             notifier.flush_suppressed()
             _log_summary(records)
     except LockHeldError as lock_exc:
@@ -842,18 +846,80 @@ def _record_blogs(registry: ClientRegistry | None, plans: list) -> None:
         logger.warning("Could not record %d blog(s) in the client registry: %s", len(records), exc)
 
 
-def _record_blog_status(registry: ClientRegistry | None, plan, record) -> None:
-    """Mirror a row's lifecycle status onto its blogs record (best effort)."""
-    if registry is None or plan is None or not getattr(plan, "client_id", "") or record is None:
+def _library_note(registry: ClientRegistry | None, client, req, plan) -> str:
+    """Error / Note text for a row whose blog cannot go into the blog library ('' = it can)."""
+    if registry is None or client is not None or not blog_library.enabled():
+        return ""
+    host = site_host(getattr(req, "website", "") or (getattr(plan, "website", "") if plan is not None else "")) or "(blank)"
+    return (f"Not in the blog library: no client in the admin panel has the website {host}. "
+            "Add the client there to file this site's future blogs.")
+
+
+def _record_blog(registry: ClientRegistry | None, plan, client, req, record, store, sheet) -> None:
+    """Write the row's blog to Supabase `blogs` by blog ID (best effort): status always,
+    plus title, meta, content, image and links once content exists (TK-1524).
+
+    A planned topic's blog is client + plan ID. A typed-in row of a client's site becomes
+    a blog only once it has content (client + request ID), and its Blog ID cell is filled.
+    """
+    if registry is None or record is None:
         return
+    client_id = str(getattr(plan, "client_id", "") or "") if plan is not None else ""
+    client_id = client_id or (client.client_id if client is not None else "")
+    if not client_id:
+        return
+    plan_id = str(getattr(plan, "plan_id", "") or "") if plan is not None else ""
+    request_id = str(getattr(record, "request_id", "") or "")
     try:
-        registry.upsert_blogs([{"client_id": plan.client_id, "plan_id": plan.plan_id,
-                                "status": getattr(record, "status", ""), "request_id": getattr(record, "request_id", "")}])
-        if getattr(record, "status", "") == Status.COMPLETED.value:
+        state = store.load(request_id) if request_id else None
+    except Exception as exc:  # noqa: BLE001 - a missing state file leaves the library fields as they are
+        logger.warning("Could not read the saved state of %s: %s", request_id, exc)
+        state = None
+    blog = blog_library.blog_record(
+        state, client_id=client_id, plan_id=plan_id, request_id=request_id, status=getattr(record, "status", ""),
+        publish_host=site_host(publish_site_url()), client_host=client.host if client is not None else "",
+    )
+    if not plan_id and "content_html" not in blog:
+        return   # a typed-in row with no article yet (e.g. it failed validation): nothing to file
+    blog_id = client_registry.blog_id_for(client_id, plan_id or request_id)
+    try:
+        registry.upsert_blogs([blog])
+        if plan_id and getattr(record, "status", "") == Status.COMPLETED.value:
             # The topic became a blog: still counts as taken, now as used rather than queued.
-            registry.update_topic_plan(plan.plan_id, {"status": "used"}, only_status="queued")
+            registry.update_topic_plan(plan_id, {"status": "used"}, only_status="queued")
     except RegistryError as exc:
-        logger.warning("Could not update blog %s in the client registry: %s", plan.blog_id or plan.plan_id, exc)
+        logger.warning("Could not update blog %s in the client registry: %s", blog_id, exc)
+        return
+    if not plan_id:
+        try:
+            sheet.update(getattr(req, "row", 0), {"blog_id": blog_id})
+        except Exception as exc:  # noqa: BLE001 - the library record is what counts
+            logger.warning("Could not write Blog ID %s to row %s: %s", blog_id, getattr(req, "row", "?"), exc)
+
+
+def _sync_library(registry: ClientRegistry, *, full: bool = False) -> blog_library.SyncResult | None:
+    """Mirror changed blogs into the Blog_Library tab (best effort: what is left syncs next run)."""
+    try:
+        result = blog_library.sync(registry, full=full)
+    except Exception as exc:  # noqa: BLE001 - never fails the batch; the blogs stay marked as behind
+        logger.warning("Could not sync the %s tab: %s", blog_library.tab_name(), exc)
+        return None
+    if result.added or result.updated:
+        logger.info("%s tab: %s", blog_library.tab_name(), result)
+    return result
+
+
+def _cli_sync_library(full: bool) -> int:
+    _load_env_override(_ENV_PATH)
+    if not client_registry.configured():
+        print("error: the blog library needs the client registry (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)")
+        return 1
+    result = _sync_library(ClientRegistry(), full=full)
+    if result is None:
+        print("error: sync failed (see the log)")
+        return 1
+    print(f"{blog_library.tab_name()}: {result}")
+    return 0
 
 
 def publish_site_url() -> str:
@@ -1181,6 +1247,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--refresh-profile", action="store_true", help="With --plan-topics: re-crawl key pages and rebuild the site profile")
     parser.add_argument("--then-run", action="store_true", help="With --plan-topics: process the queued rows right away")
+    parser.add_argument("--sync-library", action="store_true",
+                        help="Mirror changed blogs from Supabase into the Blog_Library tab, then exit (add --full for every blog)")
+    parser.add_argument("--full", action="store_true", help="With --sync-library: rewrite every blog's row")
     return parser.parse_args()
 
 
@@ -1245,6 +1314,8 @@ if __name__ == "__main__":
         raise SystemExit(_cli_plan_topics(args.plan_topics, args.count, args.dry_run, args.refresh_profile, args.then_run))
     if args.interlink:
         raise SystemExit(_cli_interlink(args.dry_run))
+    if args.sync_library:
+        raise SystemExit(_cli_sync_library(args.full))
     if args.list_failed:
         failed = list_failed()
         for f in failed:

@@ -359,7 +359,7 @@ def test_batch_generates_active_clients_only_and_records_status(monkeypatch):
         def __init__(self, **k):
             pass
 
-        def process(self, req, trigger, index):
+        def process(self, req, trigger, index, note=""):
             processed.append(req.plan_id)
             return SimpleNamespace(status="PENDING_APPROVAL", request_id="req_000000000001")
 

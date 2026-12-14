@@ -9,6 +9,7 @@ import design as design_mod
 import seo
 import style
 import visuals as vis
+from reliability import env_flag
 from visuals import VisualDraft
 
 
@@ -186,6 +187,15 @@ class ContentPackage(BaseModel):
     plan: dict = Field(default_factory=dict)
     # Per-article look (design.pick_design): graphic colour theme, layouts, table style.
     design: dict = Field(default_factory=dict)
+
+
+def social_posts_enabled() -> bool:
+    """GENERATE_SOCIAL_POSTS (default off, TK-1524): LinkedIn / X / Instagram captions.
+
+    Off: no caption call, the quality gate scores the blog alone, and no caption
+    cells are written. On: everything works as before.
+    """
+    return env_flag("GENERATE_SOCIAL_POSTS", False)
 
 
 def ollama_settings() -> dict:
@@ -775,25 +785,31 @@ def generate_content_package(
     article_text = plain_text(vis.strip_placeholders(blog.blog_html))
     seo_title, meta_description = finalize_seo_fields(blog, audience)
 
-    fields = ask_social_fields(
-        model=model,
-        system=SOCIAL_SYSTEM_PROMPT,
-        user=(
-            f"Title: {blog.blog_title}\nAudience: {audience}\nTone: {tone}\n"
-            f"Summary: {article_text[:1500]}\nGenerate linkedin_post, x_post, and instagram_caption."
-        ),
-        opts={"num_ctx": num_ctx, "num_predict": social_predict, "temperature": temp},
-    )
-    missing = [f for f in SOCIAL_FIELDS if f not in fields]
-    # Template posts fill any gap; the flag makes the quality gate treat them as generic.
-    social_is_fallback = bool(missing)
-    if missing:
-        logger.warning("Using template text for social field(s): %s", ", ".join(missing))
-        fallback = _fallback_social(blog.blog_title, keywords)
-        fields.update({f: getattr(fallback, f) for f in missing})
-    social = SocialPosts(**fields)
-
-    x_post = trim_x_post(social.x_post)
+    social_fields = {f: "" for f in SOCIAL_FIELDS}
+    social_is_fallback = False
+    if social_posts_enabled():
+        fields = ask_social_fields(
+            model=model,
+            system=SOCIAL_SYSTEM_PROMPT,
+            user=(
+                f"Title: {blog.blog_title}\nAudience: {audience}\nTone: {tone}\n"
+                f"Summary: {article_text[:1500]}\nGenerate linkedin_post, x_post, and instagram_caption."
+            ),
+            opts={"num_ctx": num_ctx, "num_predict": social_predict, "temperature": temp},
+        )
+        missing = [f for f in SOCIAL_FIELDS if f not in fields]
+        # Template posts fill any gap; the flag makes the quality gate treat them as generic.
+        social_is_fallback = bool(missing)
+        if missing:
+            logger.warning("Using template text for social field(s): %s", ", ".join(missing))
+            fallback = _fallback_social(blog.blog_title, keywords)
+            fields.update({f: getattr(fallback, f) for f in missing})
+        social = SocialPosts(**fields)
+        social_fields = {
+            "linkedin_post": social.linkedin_post,
+            "x_post": trim_x_post(social.x_post),
+            "instagram_caption": social.instagram_caption,
+        }
 
     design_mod.record(design, [v.get("kind", "") for v in visual_specs])
     return ContentPackage(
@@ -802,9 +818,7 @@ def generate_content_package(
         meta_description=meta_description,
         estimated_ai_cost=estimated_ai_cost,
         blog_html=blog.blog_html,
-        linkedin_post=social.linkedin_post,
-        x_post=x_post,
-        instagram_caption=social.instagram_caption,
+        **social_fields,
         social_is_fallback=social_is_fallback,
         slug=post_slug(blog.blog_title),
         lsi_keywords=clean_lsi(blog.lsi_keywords),

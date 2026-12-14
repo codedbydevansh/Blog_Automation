@@ -19,7 +19,7 @@
 </div>
 ---
  
-A Python automation pipeline that turns blog topics into reviewed WordPress posts. Topics come from Google Sheets: typed by you, or planned automatically by the **site topic planner**, which crawls a client's website and queues new, non-repeating, SEO-planned briefs. A local **Ollama** model, a hosted **OpenRouter** model, or both (Ollama first with automatic OpenRouter fallback) outline and write a ~1,500-word SEO article plus **LinkedIn, X and Instagram** posts. A **humanizer** rewrites machine-sounding sentences, and an **automated quality gate** scores every article and social post out of 100, revises content that falls short a limited number of times, and flags anything that still fails for manual review. The pipeline then generates a **featured image** with the brand's logo and draws **in-article graphics and charts**. It saves the article as a **WordPress draft** in block-editor markup, logs everything to an audit sheet and sends a **Discord approval card**. One click on **Approve & Publish** makes the post live. If someone clicks **Reject**, or nobody responds within 72 hours, the post stays a draft.
+A Python automation pipeline that turns blog topics into reviewed WordPress posts. Topics come from Google Sheets: typed by you, or planned automatically by the **site topic planner**, which crawls a client's website and queues new, non-repeating, SEO-planned briefs. A local **Ollama** model, a hosted **OpenRouter** model, or both (Ollama first with automatic OpenRouter fallback) outline and write a ~1,500-word SEO article (social posts for LinkedIn, X and Instagram are off by default: `GENERATE_SOCIAL_POSTS`). A **humanizer** rewrites machine-sounding sentences, and an **automated quality gate** scores every article out of 100, revises content that falls short a limited number of times, and flags anything that still fails for manual review. The pipeline then generates a **featured image** with the brand's logo and draws **in-article graphics and charts**. It saves the article as a **WordPress draft** in block-editor markup, logs everything to an audit sheet and sends a **Discord approval card**. One click on **Approve & Publish** makes the post live. If someone clicks **Reject**, or nobody responds within 72 hours, the post stays a draft.
 
 Design documents: [content workflow](docs/content-workflow.md) · [SEO standard](docs/seo-standard.md) · [site topic planner](docs/topic-planner.md) · [reliability test report](docs/reliability-test-report.md) · [sample article](docs/samples/review-ai-generated-code-sample.md) · [sample planning decision log](docs/samples/site-run-poshworkplace.com.md) · [authenticated trigger endpoint](docs/trigger-endpoint.md) · [admin panel & client registry](admin_panel/README.md)
  
@@ -55,8 +55,9 @@ Design documents: [content workflow](docs/content-workflow.md) · [SEO standard]
 - 📝 **~1,500-word SEO article** (`BLOG_TARGET_WORDS`) in a blog layout: short intro, Key takeaways, question-led H2s with direct answers, lists, FAQs and next steps. SEO title, meta description and slug follow the [SEO standard](docs/seo-standard.md). Your own data (column U) is built in and every figure kept exactly.
 - ✍️ **Humanizer.** Sentences with machine cadence are rewritten before every quality check; a rewrite is kept only if every number, link and keyword survives.
 - 📈 **In-article visuals.** HTML tables plus graphics drawn with Pillow (flow, timeline, checklist, comparison, cards, rating, bar/donut/stat charts) from exact text in the article, never invented data. Each post's colour theme and layouts differ from the last few posts.
-- 📣 **Social posts for LinkedIn, X and Instagram.** X posts are trimmed to ≤280 chars, and template posts are used if generation fails.
-- 🧪 **Automated quality gate.** Every article is scored on 13 blog criteria and 5 social criteria, plus a PASS/FAIL SEO checklist. Content under 75/100 is revised automatically (default 2 times, hard cap 3) and flagged `NEEDS_REVIEW` if it still fails.
+- 📚 **Blog library.** Every generated blog of a client is stored in Supabase with its full HTML, SEO fields, keywords, featured image and internal links, and mirrored one way into the sheet's `Blog_Library` tab (one row per blog, filter per client) for copy-pasting into any CMS. See [Blog library](#-blog-library).
+- 📣 **Social posts for LinkedIn, X and Instagram, off by default.** Set `GENERATE_SOCIAL_POSTS=true` to switch them back on: X posts are trimmed to ≤280 chars, template posts are used if generation fails, and the quality gate scores them too.
+- 🧪 **Automated quality gate.** Every article is scored on 13 blog criteria (plus 5 social criteria when social posts are on) and a PASS/FAIL SEO checklist. Content under 75/100 is revised automatically (default 2 times, hard cap 3) and flagged `NEEDS_REVIEW` if it still fails.
 - 🔗 **Automatic interlinking.** When a post goes live, up to 3 related older posts get a contextual link to it, on words already in their paragraphs (its keywords or a title phrase), with varied anchors and never in headings or tables. `--interlink` links existing posts to each other.
 - 🗂️ **WordPress drafts** created through the REST API using Application Passwords, converted to block-editor markup with an "In this article" contents list.
 - 🖼️ **Generated featured image** for every draft (OpenRouter, default `bytedance-seed/seedream-5-0-flash`, a realistic editorial photo with the brand's logo in a corner, WebP under 200 KB). It is uploaded to the Media Library with alt text describing the scene it shows, set as the draft's featured image, and shown on the approval card.
@@ -252,9 +253,9 @@ Blank header cells for the agent's columns are named automatically.
 | D | Status (lifecycle, see above) | Agent (you may type `RETRY`) | — |
 | E | Generated Blog Title | Agent | — |
 | F | WordPress URL (preview → live) | Agent | — |
-| G | LinkedIn Post | Agent | — |
-| H | X Post | Agent | — |
-| I | Instagram Caption | Agent | — |
+| G | LinkedIn Post | Agent | Only with `GENERATE_SOCIAL_POSTS=true` |
+| H | X Post | Agent | Only with `GENERATE_SOCIAL_POSTS=true` |
+| I | Instagram Caption | Agent | Only with `GENERATE_SOCIAL_POSTS=true` |
 | J | Error / Note (`[stage] kind: message`) | Agent | — |
 | K | Source Social Post URL | **You** (optional) | `http(s)://` URL or empty |
 | L | Quality Score (e.g. `82/100 PASSED, 1 revision`) | Agent | — |
@@ -267,7 +268,7 @@ Blank header cells for the agent's columns are named automatically.
 | S | Approval Status | Agent / bot | — |
 | T | Topic Plan ID (`tp_…`) | Topic planner | Set on rows the planner queued; links the row to its brief in `Topic_Plans`. Leave blank on rows you type |
 | U | Our Experience / Data | **You** (optional) | ≤ 3,000 characters. Your own results, numbers, tests and opinions on the topic (e.g. `We moved 40 client sites to static hosting; median load time fell from 3.1s to 1.2s`). The article is built around them, uses every figure exactly as given, and the quality gate fails a draft that ignores them. This is what makes a post more than a summary of what already ranks |
-| V | Blog ID (`CL-0001-tp_…`) | Topic planner | Client ID + plan ID: the stable link between the row, its plan and the `blogs` record in the admin panel. Blank on rows you type or when the client registry is not in use (then it is the plan ID) |
+| V | Blog ID (`CL-0001-tp_…`) | Topic planner / agent | Client ID + plan ID: the stable link between the row, its plan, the `blogs` record and its `Blog_Library` row. A row you type gets client ID + Request ID (`CL-0001-req_…`) once its article exists, if its Website is a client's site. Blank when the client registry is not in use (then it is the plan ID) |
 | W | WordPress Post ID | Agent | The draft's post ID, written with the WordPress URL (F) when the draft is created |
 
 **Duplicates:** a row asking for the same title, audience, tone, keywords, website and experience notes as another row (case, punctuation and keyword order ignored), or as an earlier request that already has a WordPress draft, is marked `FAILED` as a duplicate instead of generating a second article.
@@ -463,6 +464,9 @@ How the providers behave:
 | `SCHEDULER_TICK_MINUTES` | `5` | How often `--mode scheduler` runs a batch |
 | `SCHEDULER_GRACE_HOURS` | `6` | A schedule slot found this late is still filled; later, it is recorded as missed (no catch-up burst) |
 | `SCHEDULER_PLAN_DAYS` | `21` | A scheduled client's topic queue is filled up to its slots in this many days |
+| `GENERATE_SOCIAL_POSTS` | `false` | `true` writes LinkedIn, X and Instagram posts (columns G-I) and scores them in the quality gate |
+| `BLOG_LIBRARY_ENABLED` | `true` | Store generated blogs in Supabase `blogs` and mirror them to the `Blog_Library` tab. Needs the client registry (`SUPABASE_URL` + key) |
+| `BLOG_LIBRARY_TAB` | `Blog_Library` | Name of the mirror tab (created on first sync) |
 | `TOPIC_PLAN_DIR` | `logs/topic_plans` | Local registry of site profiles and plans, for sites that are not registry clients (clients use Supabase `site_profiles` / `topic_plans`; see [docs/topic-planner.md](docs/topic-planner.md#where-the-planner-keeps-its-state)) |
 | `GOOGLE_TOPIC_PLAN_WORKSHEET_NAME` | `Topic_Plans` | |
 | `CRAWL_MAX_PAGES` | `12` | Pages fetched per crawl (3-60) |
@@ -592,6 +596,8 @@ To run everything on a server instead (scheduler, trigger endpoint with HTTPS, D
 | `--interlink` | Link the agent's related published posts to each other (backfill), then exit | — |
 | `--refresh-profile` | With `--plan-topics`: re-crawl key pages and rebuild the site profile | — |
 | `--then-run` | With `--plan-topics`: process the queued rows right away | — |
+| `--sync-library` | Mirror changed blogs from Supabase into the `Blog_Library` tab, then exit. Every batch does this at its end too | — |
+| `--full` | With `--sync-library`: rewrite every blog's row (e.g. after someone edited the tab) | — |
 
 **Starting a run from Google Sheets.** `python src/trigger_server.py` exposes `POST /run`, which needs `Authorization: Bearer <key>` on every call. Missing or wrong keys get `401`/`403` and nothing runs. Keys live only in `.env` (`TRIGGER_API_KEYS`) and in the sheet's Apps Script **Script Properties**, never in cells, URLs or logs. Setup for Apps Script (and for n8n, if it is ever used) is in [docs/trigger-endpoint.md](docs/trigger-endpoint.md).
 
@@ -639,6 +645,34 @@ Set a schedule per client in the [admin panel](admin_panel/README.md) (client �
 - **Skips paused clients.** If the schedules cannot be read, every planned row of a registry client waits; nothing is generated off schedule.
 
 Changes in the panel apply from the next run, and slots before a change never count as missed. The panel shows each client's next slot and recent slots. Each run that claims, fills or misses a slot writes a decision log to `logs/site_runs/scheduler/`.
+
+## 📚 Blog library
+
+Every generated blog of a registry client is one record in Supabase `blogs` (the single source of truth), and one row in the sheet's **`Blog_Library`** tab, a one-way mirror for finding a blog and copying it into the client's CMS (WordPress, Webflow, Shopify or custom).
+
+| Col | Field |
+|-----|-------|
+| A | Blog ID: `CL-0001-tp_…` for a planned topic, `CL-0001-req_…` for a row typed into Sheet1 whose Website is the client's site |
+| B-C | Client ID and client name |
+| D | Status (the request's lifecycle status) |
+| E-H | Blog title, slug, meta title, meta description |
+| I-J | Focus keyword, secondary keywords (the row's other keywords, then related keywords) |
+| K | Word count |
+| L | Featured image link (Media Library URL) |
+| M | Internal links used (one URL per line) |
+| N | WordPress draft link |
+| O-P | Created (when the article was generated) and last updated, UTC |
+| Q | **Content (HTML)**: the full article, sanitised as for WordPress, with graphics as `<img>` links. Copy the cell into the CMS's HTML / code view |
+
+- **One row per blog, never duplicated.** Rows are matched by Blog ID, not row number. A re-run or retry updates the blog's record, and the next sync rewrites its row in place.
+- **Filter per client.** The tab has a filter on every column, plus a saved filter view per client (**Data → Filter views → Client: <name>**).
+- **Edits go in the admin panel, not the sheet.** The tab is protected with a warning: anything typed there is overwritten when that blog next changes, or by `--sync-library --full`.
+- **When it syncs.** At the end of every batch, for the blogs that changed (Supabase marks them; a blog that changes again mid-sync is picked up by the next one). `python src/runner.py --sync-library` syncs on demand.
+- **Who is in it.** Blogs of clients in the admin panel. A row for a site that is not a client still gets its WordPress draft, and its Error / Note cell says it is not in the library.
+- **Cell limit.** Sheets cells hold 50,000 characters. Articles are well under that (≈15-20k of HTML); a longer one shows the start with a note, and the full HTML stays in Supabase.
+- **No social captions** are generated (unless `GENERATE_SOCIAL_POSTS=true`) and none are written to the library.
+
+Table changes: [`admin_panel/supabase/migrations/20261214000000_blog_library.sql`](admin_panel/supabase/migrations/20261214000000_blog_library.sql).
 
 ## 🛡️ Reliability & Safety
  

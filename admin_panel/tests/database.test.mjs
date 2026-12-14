@@ -187,6 +187,34 @@ const keys = (await db.query(`select title_key, keyword_key from public.topic_pl
 keys && keys.title_key === 'how to choose a crm' && keys.keyword_key === 'choose a crm' ? ok('titles and keywords are normalised') : bad('keys', JSON.stringify(keys));
 await expectError('touch trigger not callable', 'authenticated', MEMBER, `select public.planner_state_touch()`, /permission denied|trigger functions can only be called as triggers/);
 
+console.log('blog library (TK-1524)');
+await expectAffected('a typed-in row of a client site: client + request ID, no plan', 'service_role', '',
+  `insert into public.blogs (blog_id, client_id, request_id, title, content_html) values ('CL-0001-req_abcdef123456', 'CL-0001', 'req_abcdef123456', 'Typed', '<p>x</p>')`, 1);
+await expectError('without a plan, blog_id must be client + request ID', 'service_role', '',
+  `insert into public.blogs (blog_id, client_id, request_id) values ('CL-0001-req_zzzzzz999999', 'CL-0001', 'req_abcdef999999')`, /check constraint/);
+await expectError('without a plan, a request ID is required', 'service_role', '',
+  `insert into public.blogs (blog_id, client_id) values ('CL-0001-', 'CL-0001')`, /check constraint/);
+await expectError('a featured image link must be a URL', 'service_role', '',
+  `update public.blogs set featured_image_url = 'javascript:alert(1)' where blog_id = 'CL-0001-tp_0123456789'`, /check constraint/);
+await expectError('member cannot edit library content', 'authenticated', MEMBER,
+  `update public.blogs set content_html = '<p>hacked</p>'`, /permission denied/);
+{
+  const rev = async () => (await as('service_role', '', `select revision, sheet_dirty, updated_at from public.blogs where blog_id = 'CL-0001-req_abcdef123456'`)).rows[0];
+  const r0 = await rev();
+  await as('service_role', '', `update public.blogs set sheet_dirty = false where blog_id = 'CL-0001-req_abcdef123456' and revision = ${r0.revision}`);
+  const r1 = await rev();
+  r1.sheet_dirty === false && r1.revision === r0.revision && +r1.updated_at === +r0.updated_at
+    ? ok('marking a blog mirrored changes nothing else') : bad('marking a blog mirrored changes nothing else', JSON.stringify(r1));
+  await as('service_role', '', `update public.blogs set status = 'COMPLETED' where blog_id = 'CL-0001-req_abcdef123456'`);
+  const r2 = await rev();
+  r2.sheet_dirty === true && r2.revision === r0.revision + 1
+    ? ok('a real change bumps the revision and marks the sheet row behind') : bad('a real change bumps the revision', JSON.stringify(r2));
+  await as('service_role', '', `update public.blogs set status = 'COMPLETED' where blog_id = 'CL-0001-req_abcdef123456'`);
+  (await rev()).revision === r2.revision ? ok('writing the same values is not a change') : bad('writing the same values is not a change', 'revision moved');
+  await expectAffected('a stale mirror mark is ignored', 'service_role', '',
+    `update public.blogs set sheet_dirty = false where blog_id = 'CL-0001-req_abcdef123456' and revision = ${r0.revision}`, 0);
+}
+
 console.log('team management');
 await expectError('the last admin cannot be demoted', 'authenticated', ADMIN, `select public.set_team_member_role('${ADMIN}', 'member')`, /at least one admin/);
 await expectError('the last admin cannot be removed', 'authenticated', ADMIN, `select public.remove_team_member('${ADMIN}')`, /at least one admin/);

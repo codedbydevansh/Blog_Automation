@@ -1263,6 +1263,11 @@ _CTA_RE = re.compile(
 _EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF☀-➿⭐✅❌]")
 
 
+def has_social_posts(pkg: ContentPackage) -> bool:
+    """False when captions were switched off (GENERATE_SOCIAL_POSTS): there is nothing to score."""
+    return any(_post_text(pkg, k).strip() for k in PLATFORMS)
+
+
 def _post_text(pkg: ContentPackage, platform: str) -> str:
     return {"linkedin": pkg.linkedin_post, "x": pkg.x_post, "instagram": pkg.instagram_caption}[platform]
 
@@ -1701,10 +1706,11 @@ def evaluate_content(
     ]
     blog = SectionResult(name="Blog", score=_section_score(blog_criteria), criteria=blog_criteria)
 
-    # -- social -------------------------------------------------------------
-    social_j = judge_social(view, pkg, request, settings, judge) if judge else None
+    # -- social (only when the package has captions: GENERATE_SOCIAL_POSTS) --
+    has_social = has_social_posts(pkg)
+    social_j = judge_social(view, pkg, request, settings, judge) if judge and has_social else None
     platforms: dict[str, SectionResult] = {}
-    for key, name in PLATFORMS.items():
+    for key, name in (PLATFORMS.items() if has_social else ()):
         text = _post_text(pkg, key)
         auto_social = {
             "platform_suitability": check_platform_suitability(text, key),
@@ -1728,7 +1734,8 @@ def evaluate_content(
                 score=_clamp(sum(vals) / len(vals)) if vals else None,
             )
         )
-    social = SectionResult(name="Social", score=_section_score(agg_criteria), criteria=agg_criteria)
+    social = (SectionResult(name="Social", score=_section_score(agg_criteria), criteria=agg_criteria)
+              if has_social else SectionResult(name="Social"))
 
     # -- overall & verdict ----------------------------------------------------
     if blog.score is not None and social.score is not None:
@@ -1736,10 +1743,10 @@ def evaluate_content(
     else:
         overall = blog.score if blog.score is not None else (social.score or 0)
 
-    ai_ok = blog_j is not None and social_j is not None
+    ai_ok = blog_j is not None and (social_j is not None or not has_social)
     reasons: list[str] = []
     if not ai_ok:
-        missing = [n for n, j in (("blog", blog_j), ("social", social_j)) if j is None]
+        missing = [n for n, j in (("blog", blog_j), ("social", social_j)) if j is None and (n == "blog" or has_social)]
         reasons.append(
             f"AI judge unavailable for {' and '.join(missing)} content; relevance, tone and accuracy were not assessed."
         )
@@ -1806,7 +1813,8 @@ def report_to_markdown(report: QualityReport, title: str = "", approval_id: str 
     out += [
         f"- **Overall score: {report.overall_score}/100 — {verdict}**",
         f"- Threshold: {report.threshold}/100; minimum per criterion: {report.criterion_floor}",
-        f"- Blog score: {report.blog.score}/100 · Social score: {report.social.score}/100",
+        f"- Blog score: {report.blog.score}/100"
+        + (f" · Social score: {report.social.score}/100" if report.social_platforms else " · Social posts: off"),
         f"- Revisions: {report.revision_count} (final version = attempt {report.selected_attempt})",
         f"- AI judge: {report.judge_model or 'not used'}{'' if report.ai_judge_available else ' (UNAVAILABLE)'}",
         f"- Evaluated: {report.evaluated_at}",
