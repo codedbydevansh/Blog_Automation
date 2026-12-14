@@ -995,6 +995,16 @@ async function renderOverview() {
 // read it back: it shows only that one is set, when, and by whom.
 // ---------------------------------------------------------------------------
 const WP_STATE = { draft: 'draft', pending: 'pending review', private: 'private', future: 'scheduled', publish: 'published', trash: 'in the trash', deleted: 'deleted' };
+// As normalize_wordpress_url() in the database: trimmed, https:// added when no scheme,
+// scheme and host lower-case, no trailing slash.
+function normalizeWpUrl(raw) {
+  let v = String(raw || '').trim();
+  if (!v) return '';
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = 'https://' + v;
+  const m = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)/.exec(v);
+  if (m) v = m[1].toLowerCase() + '://' + m[2].toLowerCase() + m[3];
+  return v.replace(/\/+$/, '');
+}
 const hostOf = (url) => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return url; } };
 
 function deliveryLine(d) {
@@ -1013,8 +1023,18 @@ function deliveryLine(d) {
 function wordpressForm(c, login, done) {
   const url = h('input', { id: 'wp_url', type: 'url', required: true, value: login ? login.site_url : c.website_url, autocomplete: 'off' });
   const user = h('input', { id: 'wp_user', type: 'text', required: true, maxlength: 200, value: login ? login.username : '', autocomplete: 'off' });
-  const pw = h('input', { id: 'wp_pw', type: 'password', autocomplete: 'new-password', spellcheck: 'false',
-    placeholder: login ? 'Leave blank to keep the saved password' : 'xxxx xxxx xxxx xxxx xxxx xxxx' });
+  const pw = h('input', { id: 'wp_pw', type: 'password', autocomplete: 'new-password', spellcheck: 'false' });
+  // The saved password stays with its site and user (#29): changing either needs it again.
+  const sameLogin = () => !!login && normalizeWpUrl(url.value) === login.site_url && user.value.trim() === login.username;
+  const pwHint = () => {
+    const keep = sameLogin();
+    pw.required = !keep;
+    pw.placeholder = keep ? 'Leave blank to keep the saved password'
+      : login ? 'Enter the password again: the site or user changed' : 'xxxx xxxx xxxx xxxx xxxx xxxx';
+  };
+  url.addEventListener('input', pwHint);
+  user.addEventListener('input', pwHint);
+  pwHint();
   const msg = h('div', { role: 'status' });
   const save = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save login');
   const cancel = h('button', { type: 'button', class: 'btn' }, 'Cancel');
@@ -1035,6 +1055,7 @@ function wordpressForm(c, login, done) {
     if (!/^https:\/\//i.test(site)) return fail('The site URL must start with https:// (the password is never sent over plain http).');
     if (!user.value.trim()) return fail('Enter the WordPress user name.');
     if (!login && !secret) return fail('Enter the application password.');
+    if (!secret && !sameLogin()) return fail('Enter the application password again: the saved one is only kept for the same site and user.');
     if (secret && !/^[A-Za-z0-9]{16,128}$/.test(secret)) return fail('That is not an application password: it is 24 letters and digits, shown once when you create it in WordPress.');
     await busy(save, async () => {
       const { error } = await sb.rpc('set_client_wordpress', {

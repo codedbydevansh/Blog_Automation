@@ -481,6 +481,35 @@ console.log('WordPress publishing (TK-1527)');
   await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
   const re = (await as('service_role', '', `select state, attempts, last_error from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0];
   re.state === 'pending' && re.attempts === 0 && re.last_error === '' ? ok('approving it again queues it again, with a clean slate') : bad('requeue', JSON.stringify(re));
+  // #29: the saved password never follows a new site or user, and blogs waiting for the
+  // old site are not sent to a new one.
+  const saved = async () => (await as('service_role', '', `select site_url, username, app_password from public.client_wordpress_login('CL-0001')`)).rows[0];
+  try { await login(MEMBER, 'https://attacker.example', 'agent', ''); bad('new URL keeps password', 'saved'); }
+  catch (e) { /enter the application password again/.test(e.message) ? ok('changing the site URL without the password is refused') : bad('url rebind', e.message); }
+  try { await login(MEMBER, 'https://bakshiandassociates.com/blog', 'agent', ''); bad('new path keeps password', 'saved'); }
+  catch (e) { /enter the application password again/.test(e.message) ? ok('... any change to the URL, even on the same host') : bad('path rebind', e.message); }
+  try { await login(MEMBER, 'https://bakshiandassociates.com', 'someone-else', ''); bad('new user keeps password', 'saved'); }
+  catch (e) { /enter the application password again/.test(e.message) ? ok('changing the user name without the password is refused') : bad('user rebind', e.message); }
+  const still = await saved();
+  still.site_url === 'https://bakshiandassociates.com' && still.username === 'agent' && still.app_password === NEWPW
+    && (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'pending'
+    ? ok('... and the login and the waiting blog are untouched') : bad('untouched', JSON.stringify(still));
+  await login(MEMBER, 'https://bakshiandassociates.com/', 'agent', '');
+  (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'pending'
+    ? ok('the same URL typed differently still keeps the password and the queue') : bad('same url', 'changed');
+  await login(MEMBER, 'https://bakshiandassociates.com/blog', 'agent', PW);
+  (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'pending'
+    ? ok('a new path on the same host, with the password, keeps the queue') : bad('same host', 'cancelled');
+  await login(MEMBER, 'https://new.bakshiandassociates.com', 'agent', PW);
+  const moved = (await as('service_role', '', `select state, last_error from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0];
+  const nowSaved = await saved();
+  moved.state === 'cancelled' && /site changed to new\.bakshiandassociates\.com/.test(moved.last_error)
+    && nowSaved.site_url === 'https://new.bakshiandassociates.com' && nowSaved.app_password === PW
+    ? ok('a new host, with the password, cancels the blogs waiting for the old site') : bad('host change', JSON.stringify([moved, nowSaved]));
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'in_review')`);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
+  (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'pending'
+    ? ok('... and approving one again sends it to the new site') : bad('requeue after move', 'not pending');
   await expectError('a delivery state must be known', 'service_role', '',
     `update public.wordpress_deliveries set state = 'published' where blog_id = '${B}'`, /check constraint/);
 
@@ -741,6 +770,13 @@ console.log('roles and permissions (TK-1530)');
   has === true ? ok('everyone who reads clients can see that a login is set (not the login)') : bad('has login', String(has));
   await expectDenied('a manager cannot set a WordPress login', MANAGER,
     `select public.set_client_wordpress('CL-0001', 'https://bakshiandassociates.com', 'evil', 'abcdEFGH1234ijklMNOP5678')`);
+  await expectDenied('a manager cannot point the saved login at another site', MANAGER,
+    `select public.set_client_wordpress('CL-0001', 'https://attacker.example', 'agent', null)`);
+  await expectDenied('a manager cannot change the saved login\'s user', MANAGER,
+    `select public.set_client_wordpress('CL-0001', 'https://bakshiandassociates.com', 'evil', '')`);
+  const kept29 = (await as('service_role', '', `select site_url, username from public.client_wordpress_login('CL-0001')`)).rows[0];
+  kept29.site_url === 'https://bakshiandassociates.com' && kept29.username === 'agent'
+    ? ok('... and the saved login stays as it was') : bad('manager rebind', JSON.stringify(kept29));
   await expectDenied('a manager cannot remove a WordPress login', MANAGER, `select public.remove_client_wordpress('CL-0001')`);
   await expectAffected('a manager cannot delete a client', 'authenticated', MANAGER, `delete from public.clients where client_id = 'CL-0002'`, 0);
 

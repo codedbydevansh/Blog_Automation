@@ -52,7 +52,7 @@ Deleting a client stays admin-only (an admin check rather than its own key). Ear
 - **Access is enforced in the database** by Postgres Row Level Security, not by hiding buttons. A direct REST call with the anon key gets exactly what the panel would: nothing without a team login. `tests/database.test.mjs` checks this for every role.
 - The browser only ever holds the **anon (publishable) key**, and every panel action runs with the signed-in person's own session. The **service-role key** bypasses RLS, so it lives only in the pipeline's `.env` and in the Edge Functions' environment: never in the panel, the Sheet, logs, decision logs or Discord.
 - **Logos are in a private bucket.** The panel shows them through 10-minute signed URLs, and uploads are limited to PNG, JPEG or WebP under 5 MB.
-- **WordPress logins (TK-1527)** are the only CMS credentials kept, and only for clients on WordPress. The application password is stored in Supabase Vault; admins can set, rotate, test and remove it but never read it back (the panel sees only site, user, when it was set and the last test). Other roles only see whether a login is saved. Only the pipeline's service role can read it. The Notes field must still never hold credentials.
+- **WordPress logins (TK-1527)** are the only CMS credentials kept, and only for clients on WordPress. The application password is stored in Supabase Vault; admins can set, rotate, test and remove it but never read it back, and the saved password never follows a change of site URL or user (it must be entered again; a new host cancels blogs not yet sent) (the panel sees only site, user, when it was set and the last test). Other roles only see whether a login is saved. Only the pipeline's service role can read it. The Notes field must still never hold credentials.
 - **Website URLs** are normalised (https://, lower-case host, no trailing slash) and validated in the browser *and* in the database. IP addresses, `localhost` and `user:password@` addresses are refused. The crawler still applies its own SSRF checks (TK-1508) on every fetch.
 
 ## IDs
@@ -67,7 +67,7 @@ Plans now link to Sheet1 by ID: the **Blog ID** column (V) and the **Topic Plan 
 ### 1. Create the database
 
 1. Create a project at [supabase.com](https://supabase.com) (or use an existing one).
-2. **SQL Editor → New query**, paste each file in [`supabase/migrations/`](supabase/migrations/) in name order (client registry, function grants, publishing schedules, topic planner state, blog library, registry hardening, blog status flow and its flag-history follow-up, client link pools, client WordPress logins, admin-only logo updates, content calendar, overview and alerts, roles and permissions and its team-list fix), then **Run**. With the Supabase CLI, `supabase db push` does the same.
+2. **SQL Editor → New query**, paste each file in [`supabase/migrations/`](supabase/migrations/) in name order (client registry, function grants, publishing schedules, topic planner state, blog library, registry hardening, blog status flow and its flag-history follow-up, client link pools, client WordPress logins, admin-only logo updates, content calendar, overview and alerts, roles and permissions and its team-list fix, WordPress login rebind), then **Run**. With the Supabase CLI, `supabase db push` does the same.
 
 ### 2. Lock down sign-in
 
