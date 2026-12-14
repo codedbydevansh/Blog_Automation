@@ -32,6 +32,7 @@ Design documents: [content workflow](docs/content-workflow.md) · [SEO standard]
 - [Blog Status Flow](#-blog-status-flow)
 - [Internal Links on Any Platform](#-internal-links-on-any-platform)
 - [WordPress Publishing for WordPress Clients](#-wordpress-publishing-for-wordpress-clients)
+- [Overview and Alerts per Client](#-overview-and-alerts-per-client)
 - [Tech Stack](#-tech-stack)
 - [Project Structure](#-project-structure)
 - [Google Sheets Layout](#-google-sheets-layout)
@@ -217,6 +218,7 @@ Blog_Automation/
     ├── request_store.py        # per-request checkpoints (logs/requests/)
     ├── execution_log.py        # execution records (logs/executions.jsonl + sheet)
     ├── notifier.py             # Discord failure / manual-intervention alerts
+    ├── alerts.py               # TK-1529: per-client alerts (deduplicated) to Discord + Supabase notifications
     ├── llm_client.py           # provider routing, streaming, usage + cost tracking
     ├── topic_planner.py        # site profile, topic research, de-duplication, SEO + link plans
     ├── scheduler.py            # publishing schedules: due slots, claims, missed slots
@@ -452,6 +454,12 @@ How the providers behave:
 | `MAX_REQUESTS_PER_RUN` | `25` | Requests executed per batch (`0` = unlimited). Bounds LLM spend if the sheet is flooded; the rest wait for the next run |
 | `MAX_ALERTS_PER_RUN` | `25` | Discord alerts per batch; any beyond it are logged and summarised in one message |
 | `ALERT_ON_RETRY` | `false` | Post a Discord alert when a request fails and will be **retried automatically**. Off by default: those are only logged. Requests that end `FAILED` and need a person always alert |
+| `ALERTS_ENABLED` | `true` | TK-1529: per-client alerts after each batch (see *Overview and alerts per client*); needs the client registry |
+| `ALERT_REVIEW_HOURS` | `48` | A blog waiting in review (for approval) longer than this raises an alert |
+| `ALERT_REPEAT_HOURS` | `24` | An issue that is still open is posted to Discord again after this long |
+| `ALERT_MAX_SENDS` | `3` | Times one issue is posted at most; after that it stays in the admin panel only |
+| `ALERT_QUEUE_DAYS` | `7` | How far ahead the low-topic-queue alert looks at the content calendar |
+| `ALERT_MAX_PER_RUN` | `10` | Per-client alerts posted per batch; the rest are posted by the next run |
 | `REQUIRE_FULL_BRIEF` | `false` | Make Topic, Audience and Tone (columns A–C) mandatory instead of inferring them |
 | `REQUIRE_KEYWORDS` | `false` | Make Keywords (column M) mandatory |
 | `REQUIRE_WEBSITE` | `false` | Make Website (column N) mandatory |
@@ -612,6 +620,7 @@ To run everything on a server instead (scheduler, trigger endpoint with HTTPS, D
 | `--refresh-link-pools` | TK-1526: rebuild the internal-link pool of every active client (or each `--client CL-…`) from its own website, then exit. Pools also rebuild themselves before an article when older than `LINK_POOL_HOURS` | — |
 | `--sync-wordpress` | TK-1527: send approved blogs of WordPress clients to their own sites and sync post status (draft / scheduled / published / deleted) back, then exit. The Discord bot does this every `WP_SYNC_MINUTES` | — |
 | `--test-wordpress` | TK-1527: with `--client CL-…`: check that client's saved WordPress login (HTTPS, sign-in, capabilities) and record the result | — |
+| `--check-alerts` | TK-1529: check every client for alerts now and post the due ones (each batch does this at its end) | — |
 | `--migrate-statuses` | One-off (TK-1525): fill Sheet1's Blog Status column (X) and move each library blog to the status its row implies (published / rejected / expired / needs review), then exit. With `--dry-run` it only prints what it would change | — |
 
 **Starting a run from Google Sheets.** `python src/trigger_server.py` exposes `POST /run`, which needs `Authorization: Bearer <key>` on every call. Missing or wrong keys get `401`/`403` and nothing runs. Keys live only in `.env` (`TRIGGER_API_KEYS`) and in the sheet's Apps Script **Script Properties**, never in cells, URLs or logs. Setup for Apps Script (and for n8n, if it is ever used) is in [docs/trigger-endpoint.md](docs/trigger-endpoint.md).
@@ -767,6 +776,52 @@ A client whose platform is **WordPress** can have its approved blogs sent straig
 Table changes: [`admin_panel/supabase/migrations/20261217000000_client_wordpress.sql`](admin_panel/supabase/migrations/20261217000000_client_wordpress.sql). The panel's test button uses the [`wp-connection-test`](admin_panel/supabase/functions/wp-connection-test/) Edge Function.
 
 ---
+
+## 🔔 Overview and alerts per client
+
+**Overview** in the admin panel (team members only) has one row per client:
+
+- its frequency, how many blogs are done this week or month, and whether the client is Active or Paused;
+- counts for **this week** or **this month** of Planned, Drafted, In review, Approved, Scheduled, Published, Rejected and Failed blogs;
+- **On track** or **Behind** against its schedule, with the reason;
+- its last generated and next planned blog;
+- its queued topics, and its upcoming slots that have no topic.
+
+**How the numbers are worked out.** The counts come from the blog records in Supabase, never from sheet row numbers. Each blog is counted once, under its current status, if that status was set inside the period. These are the Status and Status Changed columns of the `Blog_Library` tab, so the two always agree. Planned means calendar slots in the period that have not started yet. Periods follow the client's time zone, and weeks start on Monday.
+
+**Behind** means one of these, in the schedule's current week or month:
+- a slot was missed or failed;
+- a planned slot is overdue by more than `SCHEDULER_GRACE_HOURS`;
+- the scheduler has not checked the client within that time.
+
+Everything comes from one database function, `client_overview()`. The panel uses it, and so does the alert pass below.
+
+**Client page.** Each blog shows its status, a **Library row** link to its row in the `Blog_Library` tab (recorded by each library sync) and a **Live page** link once it is published. The page also lists the client's open alerts.
+
+**Alerts.** At the end of each batch (or with `python src/runner.py --check-alerts`), every client is checked for:
+
+| Alert | When |
+|---|---|
+| Missed slot | a planned calendar slot was missed (posted once) |
+| Failed | a blog failed, with its error |
+| Publishing failed | an approved blog could not be sent to the client's WordPress site, with the error and the attempts so far |
+| Waiting for approval | a blog has been in review longer than `ALERT_REVIEW_HOURS` |
+| Low topic queue | planned slots in the next `ALERT_QUEUE_DAYS` have no topic |
+| Behind schedule | as on the Overview |
+
+Each alert names the client and the blog and is posted to Discord. Each one is also stored in the Supabase `notifications` table with the client ID, blog ID, type, message, created time and read flag. The Overview and the client page list the open alerts, and the team can mark them read.
+
+**Repeats.** Each issue has one open notification. It is posted once. While the issue lasts it is posted again only after `ALERT_REPEAT_HOURS`, and at most `ALERT_MAX_SENDS` times in all. When the issue goes away the notification is resolved; if the same issue comes back later, it opens again.
+
+Some failures are not posted again by this pass:
+- one the run's own failure alert already posted;
+- one the team chose not to hear about (an automatic retry with `ALERT_ON_RETRY` off).
+
+Either is posted only if it is still failed a repeat interval later.
+
+**No secrets.** Messages hold client names, blog IDs, titles and error text, all passed through the same redaction as the logs. The overview returns no credentials.
+
+Table changes: [`admin_panel/supabase/migrations/20261220000000_overview_alerts.sql`](admin_panel/supabase/migrations/20261220000000_overview_alerts.sql). Without it the pipeline runs as before: the alert pass reports that the migration is missing, and library rows are synced without the link.
 
 ## 🛡️ Reliability & Safety
  

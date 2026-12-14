@@ -180,6 +180,9 @@ class Notifier:
         self.notify_retries = notify_retries
         self.sent = 0
         self.suppressed = 0
+        # Requests whose failure this run already dealt with: posted, or deliberately not
+        # posted (ALERT_ON_RETRY off). The per-client alert pass (alerts.py) does not post them again.
+        self.handled_requests: set[str] = set()
 
     def wants(self, alert: Alert) -> bool:
         """Whether this kind of alert is posted to Discord at all."""
@@ -187,6 +190,8 @@ class Notifier:
 
     def send(self, alert: Alert) -> bool:
         if not self.wants(alert):
+            if alert.request_id:
+                self.handled_requests.add(alert.request_id)
             return False
         if self.sent >= self.max_alerts:
             self.suppressed += 1
@@ -204,6 +209,8 @@ class Notifier:
                 label="Discord alert",
             )
             self.sent += 1
+            if alert.request_id:
+                self.handled_requests.add(alert.request_id)
             return True
         except Exception as exc:
             logger.error(
@@ -238,4 +245,24 @@ class Notifier:
             return True
         except Exception as exc:
             logger.error("Could not send Discord system alert: %s", redact(str(exc))[:300])
+            return False
+
+    def client_alert(self, title: str, message: str, *, client: str = "", blog_id: str = "",
+                     next_step: str = "", color: discord.Color | None = None) -> bool:
+        """One per-client alert (TK-1529, alerts.py): it names the client and the blog. True = posted."""
+        if not self.enabled:
+            return False
+        try:
+            embed = discord.Embed(title=f"⚠️ {_md(title)[:200]}", description=_md(redact(message))[:3500],
+                                  color=color or discord.Color.orange())
+            if client:
+                embed.add_field(name="Client", value=_md(client)[:1024], inline=True)
+            if blog_id:
+                embed.add_field(name="Blog ID", value=f"`{blog_id[:200]}`", inline=True)
+            if next_step:
+                embed.add_field(name="Next Step", value=_md(next_step)[:1024], inline=False)
+            retry_call(lambda: self.transport(embed, None), attempts=self.attempts, base_delay=2.0, label="Discord alert")
+            return True
+        except Exception as exc:
+            logger.error("Could not send Discord client alert %r: %s", title[:80], redact(str(exc))[:300])
             return False

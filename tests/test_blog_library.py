@@ -183,6 +183,22 @@ def test_mirror_mark_is_conditional_on_the_revision_written():
     assert call.params == {"blog_id": "eq.CL-0001-tp_0123456789", "revision": "eq.4"} and call.json == {"sheet_dirty": False}
 
 
+def test_mirror_mark_saves_the_library_row_link_and_works_before_the_migration():
+    url = "https://docs.google.com/spreadsheets/d/abc/edit#gid=7&range=A5"
+    reg = registry({("PATCH", "/rest/v1/blogs"): Resp(200, [{"blog_id": "x"}])})
+    assert reg.mark_blog_mirrored("CL-0001-tp_0123456789", 4, row_url=url) is True
+    assert reg._session.calls[-1].json == {"sheet_dirty": False, "library_row_url": url}
+    # TK-1529 not migrated yet: PostgREST does not know the column; mirror without it.
+    reg = registry({("PATCH", "/rest/v1/blogs"): [
+        Resp(400, {"code": "PGRST204", "message": "Could not find the 'library_row_url' column of 'blogs'"}),
+        Resp(200, [{"blog_id": "x"}])]})
+    assert reg.mark_blog_mirrored("CL-0001-tp_0123456789", 4, row_url=url) is True
+    assert reg._session.calls[-1].json == {"sheet_dirty": False}
+    reg = registry({("PATCH", "/rest/v1/blogs"): Resp(400, {"message": "bad revision"})})
+    with pytest.raises(cr.RegistryError):
+        reg.mark_blog_mirrored("CL-0001-tp_0123456789", 4)
+
+
 # ---------------------------------------------------------------------------
 # Sheet mirror
 # ---------------------------------------------------------------------------
@@ -324,8 +340,9 @@ class FakeRegistry:
         self.asked.append(only_dirty)
         return [dict(b) for b in self.blogs]
 
-    def mark_blog_mirrored(self, blog_id, revision):
+    def mark_blog_mirrored(self, blog_id, revision, row_url=""):
         self.marked.append((blog_id, revision))
+        self.urls = {**getattr(self, "urls", {}), blog_id: row_url}
         return blog_id not in self.changed
 
 
@@ -340,6 +357,18 @@ def test_sync_mirrors_changed_blogs_and_leaves_ones_changed_meanwhile_due():
     # Run again: the same blogs update their rows, no duplicates.
     result = bl.sync(reg, sheet)
     assert (result.added, result.updated) == (0, 2) and len(sheet.worksheet().rows) == 3
+
+
+def test_sync_records_each_blogs_row_link():
+    ws = FakeWorksheet([bl.HEADERS, ["CL-0001-tp_aaaaaaaaaa", "old"]])
+    ws.url = "https://docs.google.com/spreadsheets/d/abc#gid=99"
+    blogs = [_library_blog(blog_id="CL-0001-tp_aaaaaaaaaa"), _library_blog()]
+    reg = FakeRegistry(blogs)
+    bl.sync(reg, FakeLibrarySheet(ws))
+    assert reg.urls == {"CL-0001-tp_aaaaaaaaaa": "https://docs.google.com/spreadsheets/d/abc#gid=99&range=A2",
+                        "CL-0001-tp_0123456789": "https://docs.google.com/spreadsheets/d/abc#gid=99&range=A3"}
+    ws.url = "javascript:alert(1)"                         # never a link that is not Google Sheets
+    assert FakeLibrarySheet(ws).row_url(2) == ""
 
 
 def test_sync_full_reads_every_blog_and_does_nothing_when_none_changed():

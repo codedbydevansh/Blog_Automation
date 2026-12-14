@@ -53,6 +53,7 @@ from reliability import (
     Trigger,
     install_discord_voice_filter,
     install_log_redaction,
+    redact,
     trigger_for_status,
 )
 from request_store import RequestStore
@@ -444,6 +445,8 @@ def run_batch(
                     logger.info("Scheduler decision log: %s", trace_path)
             if real_sheet and registry is not None and blog_library.enabled():
                 _sync_library(registry)
+            if real_sheet and registry is not None:
+                _raise_alerts(registry, notifier)
             notifier.flush_suppressed()
             _log_summary(records)
     except LockHeldError as lock_exc:
@@ -1046,6 +1049,34 @@ def _cli_refresh_link_pools(client_ids: list[str]) -> int:
     return 1 if failed else 0
 
 
+def _raise_alerts(registry, notifier: Notifier) -> None:
+    """TK-1529: per-client alerts (missed slots, failures, long reviews, low queues, behind
+    schedule) to Discord and the admin panel. Never fails the batch."""
+    import alerts
+
+    if not alerts.enabled():
+        return
+    try:
+        result = alerts.run(registry, notifier, handled_requests=set(getattr(notifier, "handled_requests", ()) or ()))
+    except Exception as exc:  # noqa: BLE001 - the next run checks again
+        logger.warning("Client alert check failed: %s", redact(str(exc))[:300])
+        return
+    (logger.warning if result.problems else logger.info)("Client alerts: %s", result)
+
+
+def _cli_check_alerts() -> int:
+    """TK-1529: check every client for alerts now (the batch run does this after each run)."""
+    _load_env_override(_ENV_PATH)
+    import alerts
+
+    if not alerts.enabled():
+        print("Client alerts are off (ALERTS_ENABLED) or the client registry is not configured")
+        return 1
+    result = alerts.run(client_registry.ClientRegistry(), Notifier())
+    print(f"Client alerts: {result}")
+    return 1 if result.problems else 0
+
+
 def _cli_sync_wordpress() -> int:
     """TK-1527: send approved blogs of WordPress clients to their sites, retry failed sends,
     and sync each post's status back (the Discord bot also does this on a timer)."""
@@ -1454,6 +1485,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--refresh-link-pools", action="store_true",
                         help="TK-1526: rebuild the internal-link pool of every active client (or each --client), "
                              "from its own website's sitemap or a crawl, then exit")
+    parser.add_argument("--check-alerts", action="store_true",
+                        help="TK-1529: check every client for alerts (missed slots, failures, long reviews, low "
+                             "topic queues, behind schedule), post the due ones to Discord, then exit")
     parser.add_argument("--migrate-statuses", action="store_true",
                         help="TK-1525: fill Sheet1's Blog Status column and move library blogs to the status "
                              "their rows imply (with --dry-run: print only), then exit")
@@ -1531,6 +1565,8 @@ if __name__ == "__main__":
         raise SystemExit(_cli_test_wordpress(list(_cli_clients)))
     if args.migrate_statuses:
         raise SystemExit(_cli_migrate_statuses(args.dry_run))
+    if args.check_alerts:
+        raise SystemExit(_cli_check_alerts())
     if args.list_failed:
         failed = list_failed()
         for f in failed:

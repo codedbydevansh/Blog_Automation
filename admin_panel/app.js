@@ -8,6 +8,7 @@
 
 import { normalizeLogoUrl, normalizeSiteUrl, splitList } from './urls.js';
 import { DEFAULT_ZONE, calendarWindow, editable, groupByDay, localParts, slotLabel, zonedToUtc } from './calendar.js';
+import { ALERT_KIND, COUNT_COLUMNS, frequency, libraryLink, sortAlerts, total, track } from './overview.js';
 
 const cfg = window.ADMIN_CONFIG || {};
 const PLATFORMS = [
@@ -66,6 +67,7 @@ const state = {
   email: '',
   filters: { q: '', status: 'all', platform: '' },
   calendarWeeks: 4,
+  overviewPeriod: 'week',
 };
 let sb = null;
 const app = document.getElementById('app');
@@ -174,6 +176,7 @@ async function route() {
   if (path === '/clients/new') return renderClientForm(null);
   if ((m = path.match(/^\/clients\/(CL-\d{4,})\/edit$/))) return renderClientForm(m[1]);
   if ((m = path.match(/^\/clients\/(CL-\d{4,})$/))) return renderClientDetail(m[1]);
+  if (path === '/overview') return renderOverview();
   if (path === '/calendar') return renderCalendar('');
   if ((m = path.match(/^\/calendar\/(CL-\d{4,})$/))) return renderCalendar(m[1]);
   if (path === '/team') return state.role === 'admin' ? renderTeam() : go('/clients');
@@ -293,6 +296,7 @@ function shell(active, content, { narrow = false } = {}) {
   return h('div', { class: 'shell' },
     h('nav', { class: 'nav', 'aria-label': 'Main' },
       h('div', { class: 'brand' }, h('div', { class: 'brand-mark', 'aria-hidden': 'true' }, 'B'), 'Blog Agent Admin'),
+      link('/overview', 'Overview', 'overview'),
       link('/clients', 'Clients', 'clients'),
       link('/calendar', 'Content calendar', 'calendar'),
       h('span', { class: 'nav-off' }, 'Blogs ', h('small', {}, '· coming next')),
@@ -681,9 +685,9 @@ async function renderClientForm(clientId) {
 // ---------------------------------------------------------------------------
 async function renderClientDetail(clientId) {
   render(shell('clients', h('p', { class: 'muted' }, 'Loading…')));
-  const [{ data: c, error }, blogs, schedRes, slots, flow, poolRes, wpRes, deliveryRes] = await Promise.all([
+  const [{ data: c, error }, blogs, schedRes, slots, flow, poolRes, wpRes, deliveryRes, alertRes] = await Promise.all([
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
-    sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,created_at,status_changed_at,'
+    sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,library_row_url,created_at,status_changed_at,'
       + 'status_changed_by,scheduled_for,published_at,review_flag,last_error')
       .eq('client_id', clientId).order('created_at', { ascending: false }).limit(200),
     sb.from('client_schedules').select('*').eq('client_id', clientId).maybeSingle(),
@@ -696,6 +700,8 @@ async function renderClientDetail(clientId) {
       .eq('client_id', clientId).maybeSingle(),
     sb.from('wordpress_deliveries').select('blog_id,state,wp_status,wp_link,wp_date,last_error,attempts')
       .eq('client_id', clientId),
+    sb.from('notifications').select(ALERT_COLUMNS).eq('client_id', clientId).is('resolved_at', null)
+      .order('created_at', { ascending: false }).limit(50),
   ]);
   const wpLogin = wpRes.data;
   const deliveries = Object.fromEntries((deliveryRes.data || []).map((d) => [d.blog_id, d]));
@@ -760,7 +766,7 @@ async function renderClientDetail(clientId) {
         when ? h('div', { class: 'muted', style: 'font-size:12px;margin-top:4px' }, when) : null, sent),
       h('td', { class: 'muted', style: 'font-size:13px' }, fmtDate(b.status_changed_at || b.created_at),
         b.status_changed_by ? h('div', { style: 'overflow-wrap:anywhere' }, b.status_changed_by) : null),
-      h('td', { class: 'muted' }, b.legacy_sheet_row ?? '—'),
+      h('td', {}, blogLinks(b)),
       h('td', {}, h('div', { style: 'display:flex;gap:12px;flex-wrap:wrap' }, changeBtn, historyBtn))), extra];
   });
 
@@ -775,6 +781,7 @@ async function renderClientDetail(clientId) {
       h('div', { class: 'btn-row' }, toggle, h('a', { class: 'btn btn-primary', href: `#/clients/${c.client_id}/edit` }, 'Edit settings'), del)),
     c.status === 'paused' ? h('div', { class: 'notice warn' },
       'Paused: research, topic planning and generation skip this client. Its queued rows wait until it is reactivated.') : null,
+    (alertRes.data || []).length ? alertsCard(alertRes.data, { clientId, reload: () => renderClientDetail(clientId) }) : null,
     h('div', { class: 'cols' },
       h('section', { class: 'card pad col-main', 'aria-labelledby': 'h-used' },
         h('div', {}, h('h2', { id: 'h-used' }, 'Content profile used by the pipeline'),
@@ -833,7 +840,8 @@ async function renderClientDetail(clientId) {
     h('section', { class: 'card', 'aria-labelledby': 'h-blogs' },
       h('div', { class: 'card-head' },
         h('div', {}, h('h2', { id: 'h-blogs' }, 'Blogs for this client'),
-          h('p', { class: 'sub' }, 'Blog ID = client ID + plan ID, so no two clients can share a record. Old sheet rows kept for reference only.')),
+          h('p', { class: 'sub' }, 'Blog ID = client ID + plan ID, so no two clients can share a record. Links open the blog\'s '
+            + 'row in the Blog_Library tab and its live page.')),
         h('div', { style: 'display:flex;flex-direction:column;gap:6px;max-width:100%' },
           h('span', { class: 'k' }, 'Run topic planning for this client (drop --dry-run to queue)'),
           h('div', { class: 'cmd' }, h('span', {}, cmd), copy))),
@@ -842,9 +850,132 @@ async function renderClientDetail(clientId) {
           h('thead', {}, h('tr', {},
             h('th', { scope: 'col', style: 'width:22%' }, 'Blog ID'), h('th', { scope: 'col', style: 'width:28%' }, 'Topic'),
             h('th', { scope: 'col', style: 'width:15%' }, 'Status'), h('th', { scope: 'col', style: 'width:15%' }, 'Last change'),
-            h('th', { scope: 'col', style: 'width:8%' }, 'Legacy Sheet1 row'), h('th', { scope: 'col', style: 'width:12%' }, 'Actions'))),
+            h('th', { scope: 'col', style: 'width:8%' }, 'Links'), h('th', { scope: 'col', style: 'width:12%' }, 'Actions'))),
           h('tbody', {}, blogRows.length ? blogRows
             : h('tr', {}, h('td', { colspan: COLS, class: 'empty' }, 'No blogs yet. They appear here after the first planning run.')))))),
+  ]));
+}
+
+function blogLinks(b) {
+  const lib = libraryLink(b.library_row_url);
+  const live = /^https?:\/\/\S+$/.test(b.published_url || '') ? b.published_url : '';
+  const links = [
+    lib ? h('a', { href: lib, target: '_blank', rel: 'noopener noreferrer' }, 'Library row') : null,
+    live ? h('a', { href: live, target: '_blank', rel: 'noopener noreferrer' }, 'Live page') : null,
+  ].filter(Boolean);
+  return h('div', { class: 'blog-links' }, links.length ? links : h('span', { class: 'muted' }, 'After the next library sync'),
+    b.legacy_sheet_row ? h('div', { class: 'muted', style: 'font-size:12px' }, `Old Sheet1 row ${b.legacy_sheet_row}`) : null);
+}
+
+// ---------------------------------------------------------------------------
+// Overview and alerts (TK-1529). The counts and on track / behind come from client_overview()
+// in Supabase, the same numbers the pipeline's alert pass (src/alerts.py) checks. Alerts are the
+// notifications that pass writes; the team can only mark them read (mark_notifications_read).
+// ---------------------------------------------------------------------------
+const ALERT_COLUMNS = 'id,client_id,blog_id,kind,title,message,created_at,sent_at,times_sent,read_at,read_by';
+
+function alertsCard(list, { clientId = '', names = new Map(), reload }) {
+  const alerts = sortAlerts(list);
+  const unread = alerts.filter((a) => !a.read_at).length;
+  const markAll = unread ? h('button', { type: 'button', class: 'btn btn-s', id: 'alerts_read_all' }, 'Mark all read') : null;
+  if (markAll) {
+    markAll.addEventListener('click', () => busy(markAll, async () => {
+      const { error } = await sb.rpc('mark_notifications_read', clientId ? { p_client_id: clientId } : {});
+      if (error) return toast(friendly(error), 'error');
+      toast('Alerts marked read.');
+      reload();
+    }));
+  }
+  const item = (a) => {
+    const read = a.read_at ? null : h('button', { type: 'button', class: 'link-btn' }, 'Mark read');
+    if (read) {
+      read.addEventListener('click', () => busy(read, async () => {
+        const { error } = await sb.rpc('mark_notifications_read', { p_ids: [a.id] });
+        if (error) return toast(friendly(error), 'error');
+        reload();
+      }));
+    }
+    const who = a.client_id && !clientId
+      ? h('a', { href: `#/clients/${a.client_id}` }, names.get(a.client_id) || a.client_id) : null;
+    return h('li', { class: `alert-item${a.read_at ? ' read' : ''}`, 'data-alert': a.id },
+      h('div', { class: 'alert-top' },
+        h('span', { class: `pill al-${a.kind}` }, ALERT_KIND[a.kind] || a.kind), who,
+        a.blog_id ? h('span', { class: 'mono muted', style: 'font-size:12px;overflow-wrap:anywhere' }, a.blog_id) : null),
+      h('div', { class: 'alert-msg' }, a.message),
+      h('div', { class: 'muted', style: 'font-size:12px;display:flex;gap:12px;flex-wrap:wrap;align-items:center' },
+        `Raised ${fmtDate(a.created_at)}`,
+        a.times_sent ? `Posted to Discord ${a.times_sent === 1 ? 'once' : `${a.times_sent} times`}` : 'Not posted to Discord yet',
+        a.read_at ? `Read by ${(a.read_by || '').replace(/^panel:/, '')}` : read));
+  };
+  return h('section', { class: 'card', 'aria-labelledby': 'h-alerts' },
+    h('div', { class: 'card-head' },
+      h('div', {}, h('h2', { id: 'h-alerts' }, unread ? `Alerts · ${unread} unread` : 'Alerts'),
+        h('p', { class: 'sub' }, 'Open issues the pipeline found and posted to Discord. Each is posted once, and again only '
+          + 'after a while if it lasts; it disappears here when the issue is fixed.')),
+      markAll),
+    alerts.length ? h('ul', { class: 'alert-list' }, alerts.map(item))
+      : h('p', { class: 'empty', style: 'margin:0' }, 'No open alerts.'));
+}
+
+async function renderOverview() {
+  render(shell('overview', h('p', { class: 'muted' }, 'Loading the overview…')));
+  const period = state.overviewPeriod;
+  const [ovRes, alertRes] = await Promise.all([
+    sb.rpc('client_overview', { p_period: period }),
+    sb.from('notifications').select(ALERT_COLUMNS).is('resolved_at', null).order('created_at', { ascending: false }).limit(100),
+  ]);
+  const failed = [ovRes, alertRes].find((r) => r.error);
+  if (failed) return render(shell('overview', h('div', { class: 'notice error' }, friendly(failed.error))));
+  const rows = ovRes.data || [];
+  const names = new Map(rows.map((r) => [r.client_id, r.name]));
+  const reload = () => renderOverview();
+  const periodButtons = [['week', 'This week'], ['month', 'This month']].map(([p, label]) => h('button', {
+    type: 'button', 'aria-pressed': String(p === period), onclick: () => { state.overviewPeriod = p; reload(); } }, label));
+  const behind = rows.filter((r) => r.on_track === 'behind').length;
+  const small = (cls, ...kids) => h('div', { class: cls, style: 'font-size:12px' }, ...kids);
+
+  const row = (r) => {
+    const t = track(r);
+    return h('tr', { 'data-client': r.client_id },
+      h('th', { scope: 'row' }, h('a', { href: `#/clients/${r.client_id}`, style: 'font-weight:600' }, r.name),
+        small('muted mono', r.client_id), statusPill(r.client_status === 'active' ? 'active' : 'paused')),
+      h('td', {}, frequency(r), r.schedule_enabled ? small('muted', r.timezone) : null),
+      COUNT_COLUMNS.map(([key]) => h('td', { class: `num${Number(r[key]) ? '' : ' zero'}`, 'data-count': key }, String(r[key] ?? 0))),
+      h('td', {}, h('span', { class: `pill track-${t.cls}` }, t.label), r.behind_reason ? small('bs-flag', r.behind_reason) : null,
+        r.unread_alerts ? small('muted', `${r.unread_alerts} unread alert${r.unread_alerts === 1 ? '' : 's'}`) : null),
+      h('td', {}, r.last_generated_at ? [h('div', {}, fmtDate(r.last_generated_at)),
+        small('muted', r.last_generated_title || r.last_generated_blog_id)] : h('span', { class: 'muted' }, 'None yet')),
+      h('td', {}, r.next_planned_at ? [h('div', {}, fmtDate(r.next_planned_at)),
+        small('muted', r.next_planned_title || 'No topic yet')]
+        : h('span', { class: 'muted' }, r.schedule_enabled ? 'None planned' : '—')),
+      h('td', { class: 'num' }, String(r.queued_topics ?? 0),
+        r.slots_soon_without_topic ? small('bs-flag', `${r.slots_soon_without_topic} slot${r.slots_soon_without_topic === 1 ? '' : 's'} this week without a topic`) : null));
+  };
+
+  render(shell('overview', [
+    h('div', { class: 'page-head' },
+      h('div', {}, h('h1', {}, 'Overview'),
+        h('p', {}, 'How each client is doing. Counts are blogs whose status was set in the period, from the blog records '
+          + '(the same as the Status and Status Changed columns of the Blog_Library tab); Planned is calendar slots still to '
+          + 'come. On track compares the client\'s schedule this week or month with its missed, failed and overdue slots.'))),
+    h('div', { class: 'filters' },
+      h('div', { class: 'filter', role: 'group', 'aria-label': 'Period' }, 'Counts for', h('div', { class: 'seg' }, periodButtons)),
+      h('div', { class: 'filter' }, `${rows.length} client${rows.length === 1 ? '' : 's'}`,
+        behind ? h('strong', { class: 'behind-count' }, ` · ${behind} behind`) : null)),
+    alertsCard(alertRes.data || [], { names, reload }),
+    h('section', { class: 'card', 'aria-labelledby': 'h-ov' },
+      h('div', { class: 'card-head' }, h('h2', { id: 'h-ov' }, period === 'week' ? 'This week' : 'This month')),
+      h('div', { class: 'table-wrap' }, h('table', { class: 't ov', style: 'min-width:1280px' },
+        h('thead', {}, h('tr', {},
+          h('th', { scope: 'col', style: 'width:13%' }, 'Client'), h('th', { scope: 'col', style: 'width:11%' }, 'Frequency'),
+          COUNT_COLUMNS.map(([, label]) => h('th', { scope: 'col', class: 'num' }, label)),
+          h('th', { scope: 'col', style: 'width:13%' }, 'On track'), h('th', { scope: 'col', style: 'width:11%' }, 'Last generated'),
+          h('th', { scope: 'col', style: 'width:11%' }, 'Next planned'), h('th', { scope: 'col', class: 'num' }, 'Queued topics'))),
+        h('tbody', {}, rows.length ? rows.map(row)
+          : h('tr', {}, h('td', { colspan: 14, class: 'empty' }, 'No clients yet.'))),
+        rows.length > 1 ? h('tfoot', {}, h('tr', {}, h('th', { scope: 'row' }, 'All clients'), h('td', {}),
+          COUNT_COLUMNS.map(([key]) => h('td', { class: 'num' }, String(total(rows, key)))),
+          h('td', { colspan: 3 }), h('td', { class: 'num' }, String(total(rows, 'queued_topics'))))) : null))),
   ]));
 }
 

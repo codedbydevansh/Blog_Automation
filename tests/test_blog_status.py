@@ -330,7 +330,7 @@ def test_sync_rewrites_every_blog_after_a_layout_change():
             Reg.asked = (only_dirty, limit)
             return [{"blog_id": "CL-0001-tp_0123456789", "client_id": "CL-0001", "status": "created", "revision": 1}]
 
-        def mark_blog_mirrored(self, blog_id, revision):
+        def mark_blog_mirrored(self, blog_id, revision, row_url=""):
             return True
 
     sheet = Sheet()
