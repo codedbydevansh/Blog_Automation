@@ -138,7 +138,12 @@ function builder(table) {
   const q = { table, op: 'select', filters: [], payload: null, single: false };
   const api = {
     select() { return api; }, order() { return api; }, limit() { return api; },
-    eq(col, val) { q.filters.push([col, val]); return api; },
+    eq(col, val) {
+      // website_host is generated in the database from website_url.
+      q.filters.push(col === 'website_host' ? (r) => new URL(r.website_url).hostname.replace(/^www\./, '') === val : [col, val]);
+      return api;
+    },
+    neq(col, val) { q.filters.push((r) => r[col] !== val); return api; },
     in(col, vals) { q.filters.push((r) => vals.includes(r[col])); return api; },
     gte(col, val) { q.filters.push((r) => r[col] !== undefined && r[col] >= val); return api; },
     lt(col, val) { q.filters.push((r) => r[col] !== undefined && r[col] < val); return api; },
@@ -749,8 +754,9 @@ if (role === 'none') {
   await nav('#/clients/new');
   $('#name').value = 'Dup'; $('#website_url').value = 'https://bakshiandassociates.com';
   $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
-  await tick(); await tick();
-  check('duplicate website explained', /already exists/.test(text()));
+  await tick(); await tick(); await tick();
+  check('duplicate website names the client that has it', /Bakshi.*\(CL-0001\) already uses this website/.test(text())
+    && document.querySelector('.alert a[href="#/clients/CL-0001"]'));
   $('#website_url').value = 'http://10.0.0.5';
   $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
   await tick();

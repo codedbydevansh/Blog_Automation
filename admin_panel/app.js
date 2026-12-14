@@ -1089,6 +1089,16 @@ async function renderClientForm(clientId) {
         : sb.from('clients').insert(payload).select('client_id,logo_path').single();
       const { data: saved, error } = await query;
       if (error) {
+        // A duplicate website: name the client that already has it, with a link to it.
+        const dup = error.code === '23505'
+          ? (await sb.from('clients').select('client_id,name').eq('website_host', hostOf(site.url)).neq('client_id', clientId || '').maybeSingle()).data
+          : null;
+        if (dup) {
+          const text = `${dup.name} (${dup.client_id}) already uses this website.`;
+          formError.replaceChildren(alertBox('danger', [text, ' ', h('a', { href: `#/clients/${dup.client_id}` }, `Open ${dup.name}`)], { role: 'alert' }));
+          setErr('website_url', text);
+          return;
+        }
         formError.replaceChildren(alertBox('danger', friendly(error)));
         if (error.code === '23505' || /website_url/.test(error.message || '')) setErr('website_url', friendly(error));
         return;
