@@ -211,7 +211,7 @@ input[type="file"]:focus-visible + .btn { outline: 2px solid var(--link); outlin
 .t-blogs .actions { margin-top: -4px; }
 .t-blogs td.muted { font-size: var(--t-s); }
 .t .name { font-weight: 500; color: var(--ink); text-decoration: none; }
-.t a.name:hover { color: var(--link); text-decoration: underline; }
+.t a.name:hover { color: var(--link); }
 .t .id { font-size: var(--t-xs); color: var(--muted); font-family: var(--mono); overflow-wrap: anywhere; }
 .cell-main { display: flex; flex-direction: column; gap: 2px; }
 .t .small { margin-top: var(--s-1); }
