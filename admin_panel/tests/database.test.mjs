@@ -205,5 +205,49 @@ await expectRows('anon cannot list logos', 'anon', '', `select * from storage.ob
 const bucket = (await db.query(`select public from storage.buckets where id = 'client-logos'`)).rows[0];
 bucket && bucket.public === false ? ok('logo bucket is private') : bad('bucket', JSON.stringify(bucket));
 
+console.log('registry hardening (issue #27)');
+// After "team management" MEMBER is the only admin; OUTSIDER joins as a plain member.
+await as('authenticated', MEMBER, `select public.add_team_member('outsider@gmail.test', 'member')`);
+{
+  const c = (await as('authenticated', OUTSIDER, `insert into public.clients (name, website_url, created_by, updated_by, created_at, last_planned_at, last_result)
+    values ('Forged', 'https://forged-author.example', '${MEMBER}', '${MEMBER}', '2000-01-01', now(), 'fake: 99 topics planned')
+    returning client_id, created_by, updated_by, created_at, last_planned_at, last_result`)).rows[0];
+  c.created_by === OUTSIDER && c.updated_by === OUTSIDER ? ok('insert: created_by / updated_by are the signed-in user') : bad('client authorship', JSON.stringify(c));
+  new Date(c.created_at).getFullYear() > 2000 ? ok('insert: created_at cannot be backdated') : bad('created_at', c.created_at);
+  c.last_planned_at === null && c.last_result === '' ? ok('insert: member cannot set pipeline results') : bad('pipeline fields on insert', JSON.stringify(c));
+  await as('authenticated', OUTSIDER, `update public.clients set last_result = 'fake', last_planned_at = now() where client_id = '${c.client_id}'`);
+  const u = (await as('authenticated', OUTSIDER, `select last_planned_at, last_result from public.clients where client_id = '${c.client_id}'`)).rows[0];
+  u.last_planned_at === null && u.last_result === '' ? ok('update: member cannot set pipeline results') : bad('pipeline fields on update', JSON.stringify(u));
+  await as('service_role', '', `update public.clients set last_result = 'Planned 3 topics', last_planned_at = now() where client_id = '${c.client_id}'`);
+  const p = (await as('service_role', '', `select last_planned_at, last_result from public.clients where client_id = '${c.client_id}'`)).rows[0];
+  p.last_planned_at !== null && p.last_result === 'Planned 3 topics' ? ok('the pipeline still writes its results') : bad('pipeline write', JSON.stringify(p));
+  await as('authenticated', OUTSIDER, `update public.clients set notes = 'edited' where client_id = '${c.client_id}'`);
+  const kept = (await as('service_role', '', `select last_result from public.clients where client_id = '${c.client_id}'`)).rows[0];
+  kept.last_result === 'Planned 3 topics' ? ok('a member edit keeps the pipeline results') : bad('kept', JSON.stringify(kept));
+  const s = (await as('authenticated', OUTSIDER, `insert into public.client_schedules (client_id, created_by, updated_by)
+    values ('${c.client_id}', '${MEMBER}', '${MEMBER}') returning created_by, updated_by`)).rows[0];
+  s.created_by === OUTSIDER && s.updated_by === OUTSIDER ? ok('schedule insert: authorship is the signed-in user') : bad('schedule authorship', JSON.stringify(s));
+}
+{
+  await as('service_role', '', `insert into storage.objects (bucket_id, name) values ('client-logos', 'CL-0001/live.png'), ('client-logos', 'CL-0001/old-1.png'), ('client-logos', 'CL-0001/old-2.png')`);
+  await as('service_role', '', `update public.clients set logo_path = 'CL-0001/live.png' where client_id = 'CL-0001'`);
+  await expectAffected('member cannot delete a client\'s current logo', 'authenticated', OUTSIDER,
+    `delete from storage.objects where bucket_id = 'client-logos' and name = 'CL-0001/live.png'`, 0);
+  await expectAffected('member can delete a logo no client uses (after replacing it)', 'authenticated', OUTSIDER,
+    `delete from storage.objects where bucket_id = 'client-logos' and name = 'CL-0001/old-1.png'`, 1);
+  await expectAffected('member deleting a whole folder removes only unused files', 'authenticated', OUTSIDER,
+    `delete from storage.objects where bucket_id = 'client-logos' and name in ('CL-0001/live.png', 'CL-0001/old-2.png')`, 1);
+  await expectAffected('admin can delete a current logo', 'authenticated', MEMBER,
+    `delete from storage.objects where bucket_id = 'client-logos' and name = 'CL-0001/live.png'`, 1);
+  await expectAffected('a signed-in non-member deletes nothing', 'authenticated', '00000000-0000-0000-0000-0000000000ff',
+    `delete from storage.objects where bucket_id = 'client-logos'`, 0);
+}
+{
+  const src = (await db.query(`select prosrc from pg_proc where proname = 'keep_one_admin'`)).rows[0].prosrc;
+  /pg_advisory_xact_lock/.test(src) ? ok('admin changes take the advisory lock before the check') : bad('keep_one_admin', 'no lock');
+  await expectError('the last admin still cannot step down', 'authenticated', MEMBER, `select public.set_team_member_role('${MEMBER}', 'member')`, /at least one admin/);
+  await expectError('trigger functions stay uncallable', 'authenticated', OUTSIDER, `select public.keep_one_admin()`, /permission denied|trigger functions can only be called as triggers/);
+}
+
 console.log(failures ? `\n${failures} FAILED` : '\nall checks passed');
 process.exit(failures ? 1 : 0);
