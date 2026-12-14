@@ -243,7 +243,8 @@ const ALERT_ICON = { info: 'info', success: 'test', warning: 'warning', danger: 
 const alertBox = (tone, content, props) => h('div', { class: `alert is-${tone}`, ...props }, icon(ALERT_ICON[tone]), h('div', {}, content));
 const pill = (label, status) => h('span', { class: `pill ${STATUS_TONE[status] || ''}`.trim() }, label);
 // Where a client setting comes from: set in the panel, found by site research, or not researched yet.
-const SOURCES = { set: ['registry', 'Registry', ' is-set'], found: ['auto', 'Site research', ' is-found'], auto: ['auto', 'Auto-detected', ''] };
+const SOURCES = { set: ['registry', 'Registry', ' is-set'], found: ['auto', 'Site research', ' is-found'], auto: ['auto', 'Auto-detected', ''],
+  perblog: ['auto', 'Chosen per blog', ''] };
 const source = (kind) => { const [name, label, cls] = SOURCES[kind]; return h('span', { class: `source${cls}` }, icon(name), label); };
 const grid2 = (...children) => h('div', { class: 'grid-2' }, h('div', {}, children));
 const initials = (name) => (String(name || '').match(/[\p{L}\p{N}]+/gu) || []).slice(0, 2).map((w) => w[0].toUpperCase()).join('');
@@ -1168,20 +1169,22 @@ async function renderClientDetail(clientId, inPlace = false) {
   const found = site.profile && typeof site.profile === 'object' ? site.profile : null;
   const siteLogo = httpsUrl(site.logo_url);
   const researched = found ? `Site research ran on ${fmtDate(site.profile_updated_at)}` : 'Site research has not run for this client yet';
-  const pending = 'Not researched yet — filled in on the next run';
+  const notYet = 'Not researched yet — filled in on the next run';
+  // Research that ran and came back empty is not "not researched yet": the next run reuses it.
+  const pending = found ? 'Site research found none — set it in Edit settings' : notYet;
   const chipList = (items) => h('div', { class: 'chips' }, items.map((t) => h('span', { class: 'chip' }, t)));
   const has = (v) => (Array.isArray(v) ? v.length > 0 : Boolean(v));
   // One setting: the panel's value, else what research found, else why it is blank.
-  const view = (label, mine, detected, show, blank = pending) => {
-    const kind = has(mine) ? 'set' : has(detected) ? 'found' : 'auto';
+  const view = (label, mine, detected, show, blank = pending, blankKind = 'auto') => {
+    const kind = has(mine) ? 'set' : has(detected) ? 'found' : blankKind;
     return h('div', {}, h('dt', {}, label, source(kind)),
-      h('dd', { class: kind === 'auto' ? 'text-muted' : null }, kind === 'set' ? show(mine) : kind === 'found' ? show(detected) : blank));
+      h('dd', { class: kind === 'auto' || kind === 'perblog' ? 'text-muted' : null }, kind === 'set' ? show(mine) : kind === 'found' ? show(detected) : blank));
   };
   const plain = (v) => v;
   const block = (v) => h('div', { class: 'prewrap' }, v);
   const logoNote = c.logo_path ? 'Uploaded · used on featured images' : c.logo_url ? 'Logo URL · used on featured images'
     : siteLogo ? h('a', { href: siteLogo, target: '_blank', rel: 'noopener noreferrer' }, 'Found on the website · used on featured images') : '';
-  const logoBlank = site.logo_checked_at ? 'None found on the website — upload one in Edit settings' : pending;
+  const logoBlank = site.logo_checked_at ? 'None found on the website — upload one in Edit settings' : notYet;
 
   // The logo in the header: the client's own, else the website's, else the initials.
   const logoBox = h('div', { class: 'avatar is-tile', id: 'client-logo' }, initials(c.name));
@@ -1276,7 +1279,7 @@ async function renderClientDetail(clientId, inPlace = false) {
             view('Tone of voice', c.tone_of_voice, researchText(found, 'brand_tone'), plain),
             view('Target audience', c.target_audience, researchText(found, 'target_audience'), block),
             found && researchList(found, 'offerings').length ? view('Products & services', [], researchList(found, 'offerings'), chipList) : null,
-            view('Keywords', c.keywords || [], [], chipList, 'None set — the model chooses keywords for each blog'),
+            view('Keywords', c.keywords || [], [], chipList, 'None set — the model chooses keywords for each blog', 'perblog'),
             view('Content pillars', c.content_pillars || [], researchList(found, 'content_pillars'), chipList),
             found && researchText(found, 'geography') ? view('Main market', '', researchText(found, 'geography'), plain) : null,
             view('Logo', c.logo_path || c.logo_url ? logoNote : '', siteLogo ? logoNote : '', plain, logoBlank)))),
