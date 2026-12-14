@@ -100,6 +100,16 @@ const ICONS = {
   chevron: 'M6 4l4 4-4 4',
   plus: 'M8 3v10M3 8h10',
   close: 'M4 4l8 8M12 4l-8 8',
+  edit: 'M2.5 13.5l.7-3 7.6-7.6a1 1 0 0 1 1.4 0l.9.9a1 1 0 0 1 0 1.4l-7.6 7.6zM9.5 4.2l2.3 2.3',
+  pause: 'M5.5 3.5v9M10.5 3.5v9',
+  play: 'M5 3.2v9.6L12.5 8z',
+  status: 'M2.5 5.5h10M10 3l2.5 2.5L10 8M13.5 10.5h-10M6 8l-2.5 2.5L6 13',
+  history: 'M2.5 8a5.5 5.5 0 1 0 1.8-4.1L2.5 5.5M2.5 2.5v3h3M8 5v3l2 1.5',
+  trash: 'M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9M6.7 7v4M9.3 7v4',
+  copy: 'M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3',
+  check: 'M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12M5.5 8.2l1.8 1.8 3.4-3.8',
+  key: 'M5.5 13a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5M7.3 8.7L13 3M10.5 5.5l2 2',
+  upload: 'M8 10.5v-8M5 5l3-3 3 3M2.5 10.5v2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2',
 };
 function icon(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -172,10 +182,10 @@ function friendly(error) {
 }
 
 async function busy(button, fn) {
-  const label = button.textContent;
+  const label = [...button.childNodes];   // icon and text
   button.disabled = true;
   button.textContent = 'Working…';
-  try { return await fn(); } finally { button.disabled = false; button.textContent = label; }
+  try { return await fn(); } finally { button.disabled = false; button.replaceChildren(...label); }
 }
 
 // Label, control, hint and error, tied together for screen readers.
@@ -443,7 +453,8 @@ async function renderClientList() {
       && (!q || [c.name, c.website_url, c.niche, c.client_id].some((v) => (v || '').toLowerCase().includes(q))));
     tbody.replaceChildren(...shown.map((c) => {
       const verb = c.status === 'active' ? 'Pause' : 'Reactivate';
-      const toggle = h('button', { type: 'button', id: `toggle-${c.client_id}`, 'aria-label': `${verb} ${c.name}`, class: `link-btn ${c.status === 'active' ? 'warn' : 'ok'}` }, verb);
+      const toggle = h('button', { type: 'button', id: `toggle-${c.client_id}`, 'aria-label': `${verb} ${c.name}`, class: `link-btn ${c.status === 'active' ? 'warn' : 'ok'}` },
+        icon(c.status === 'active' ? 'pause' : 'play'), verb);
       toggle.addEventListener('click', async () => {
         const next = c.status === 'active' ? 'paused' : 'active';
         if (await setStatus(c, next)) {
@@ -459,7 +470,7 @@ async function renderClientList() {
         h('td', { 'data-label': 'Platform' }, platformPill(c.platform)),
         h('td', { 'data-label': 'Niche' }, c.niche || h('span', { class: 'muted' }, 'Auto-detected')),
         h('td', { 'data-label': 'Status' }, statusPill(c.status)),
-        h('td', {}, h('div', { class: 'actions' }, h('a', { class: 'link-btn', href: `#/clients/${c.client_id}/edit`, 'aria-label': `Edit ${c.name}` }, 'Edit'), toggle)));
+        h('td', {}, h('div', { class: 'actions' }, h('a', { class: 'link-btn', href: `#/clients/${c.client_id}/edit`, 'aria-label': `Edit ${c.name}` }, icon('edit'), 'Edit'), toggle)));
     }));
     if (!shown.length) {
       tbody.append(h('tr', {}, h('td', { colspan: 6, class: 'empty' },
@@ -573,7 +584,7 @@ async function renderClientForm(clientId) {
   const showLogo = (src) => logoBox.replaceChildren(src ? logoImg(src, 'Client logo') : 'Logo');
   const fileInput = h('input', { type: 'file', accept: Object.keys(LOGO_TYPES).join(','), class: 'sr-only', id: 'logo-file' });
   const logoUrl = h('input', { type: 'url', id: 'logo_url', value: c.logo_url, placeholder: 'https://example.com/logo.png' });
-  const removeBtn = h('button', { type: 'button', class: 'link-btn warn' }, 'Remove uploaded logo');
+  const removeBtn = h('button', { type: 'button', class: 'link-btn warn' }, icon('trash'), 'Remove uploaded logo');
   removeBtn.classList.toggle('hidden', !c.logo_path);
   fileInput.addEventListener('change', () => {
     const file = fileInput.files[0];
@@ -664,7 +675,7 @@ async function renderClientForm(clientId) {
       h('div', { class: 'logo-row' }, logoBox,
         h('div', { class: 'logo-side' },
           h('div', { class: 'btn-row' },
-            fileInput, h('label', { class: 'btn', for: 'logo-file' }, 'Upload logo'), removeBtn),
+            fileInput, h('label', { class: 'btn', for: 'logo-file' }, icon('upload'), 'Upload logo'), removeBtn),
           field('logo_url', '…or logo URL', logoUrl, 'Used on featured images. An uploaded logo is used before the URL. PNG, JPEG or WebP.'))),
       field('notes', 'Notes', notes)),
     h('section', { class: 'card pad', 'aria-labelledby': 'h-sched' },
@@ -774,9 +785,9 @@ async function renderClientForm(clientId) {
 // ---------------------------------------------------------------------------
 // Client detail
 // ---------------------------------------------------------------------------
-async function renderClientDetail(clientId) {
+async function renderClientDetail(clientId, inPlace = false) {
   const page = { crumbs: [['Clients', '/clients']] };
-  renderLoading('clients', clientId, 'Loading…', page);
+  if (!inPlace) renderLoading('clients', clientId, 'Loading…', page);
   const [{ data: c, error }, blogs, schedRes, slots, flow, poolRes, wpRes, deliveryRes] = await Promise.all([
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,created_at,status_changed_at,'
@@ -812,11 +823,11 @@ async function renderClientDetail(clientId) {
   logoSrc(c).then((src) => { if (src) logoBox.replaceChildren(logoImg(src, `${c.name} logo`)); });
 
   const toggle = h('button', { type: 'button', class: 'btn' },
-    c.status === 'active' ? 'Pause client' : 'Reactivate client');
+    icon(c.status === 'active' ? 'pause' : 'play'), c.status === 'active' ? 'Pause client' : 'Reactivate client');
   toggle.addEventListener('click', async () => {
     if (await setStatus(c, c.status === 'active' ? 'paused' : 'active')) renderClientDetail(clientId);
   });
-  const del = state.role === 'admin' ? h('button', { type: 'button', class: 'btn btn-danger' }, 'Delete') : null;
+  const del = state.role === 'admin' ? h('button', { type: 'button', class: 'btn btn-danger' }, icon('trash'), 'Delete') : null;
   if (del) {
     del.addEventListener('click', async () => {
       if (!await ask(`Delete ${c.name} (${c.client_id}) for good?\n\nOnly clients with no blogs can be deleted; otherwise pause it.`, 'Delete', true)) return;
@@ -829,39 +840,37 @@ async function renderClientDetail(clientId) {
   }
 
   const cmd = `python src/runner.py --plan-topics --client ${c.client_id} --dry-run`;
-  const copy = h('button', { type: 'button', class: 'btn' }, 'Copy');
+  const copy = h('button', { type: 'button', class: 'btn' }, icon('copy'), 'Copy');
   copy.addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(cmd); toast('Command copied.'); } catch { toast('Select the command and copy it.', 'error'); }
   });
 
   const transitions = flow.data || [];
   const COLS = 5;
-  let closeForm = () => {};   // one status form at a time: its input ids are unique on the page
   const blogRows = (blogs.data || []).flatMap((b) => {
     const moves = teamMoves(b.status, transitions);
     const extra = h('tr', { class: 'extra hidden', id: `extra-${b.blog_id}` }, h('td', { colspan: COLS }));
     const panel = extra.firstChild;
-    // "Change status" and "History" share the row below: each opens its own panel, or closes it if it is the open one.
-    const toggles = [];
-    const close = () => { extra.classList.add('hidden'); panel.replaceChildren(); toggles.forEach((t) => t.setAttribute('aria-expanded', 'false')); };
-    const panelToggle = (label, load) => {
-      const btn = h('button', { type: 'button', class: 'link-btn', 'aria-expanded': 'false', 'aria-controls': extra.id, 'aria-label': `${label}: ${b.title || b.blog_id}` }, label);
-      btn.addEventListener('click', async () => {
-        if (btn.getAttribute('aria-expanded') === 'true') return close();
-        close();
-        if (label === 'Change status') { closeForm(); closeForm = close; }
-        btn.setAttribute('aria-expanded', 'true');
-        const node = await load(() => { close(); btn.focus(); });
-        if (btn.getAttribute('aria-expanded') !== 'true') return;   // closed or switched while loading
-        panel.replaceChildren(node);
-        extra.classList.remove('hidden');
-        node.querySelector('select')?.focus();
-      });
-      toggles.push(btn);
-      return btn;
+    const subject = b.title || b.blog_id;
+    const historyBtn = h('button', { type: 'button', class: 'link-btn', id: `history-${b.blog_id}`, 'aria-expanded': 'false', 'aria-controls': extra.id,
+      'aria-label': `History: ${subject}` }, icon('history'), 'History');
+    historyBtn.addEventListener('click', async () => {
+      const open = historyBtn.getAttribute('aria-expanded') !== 'true';
+      historyBtn.setAttribute('aria-expanded', String(open));
+      if (!open) return extra.classList.add('hidden');
+      panel.replaceChildren(await statusHistory(b.blog_id));
+      extra.classList.toggle('hidden', historyBtn.getAttribute('aria-expanded') !== 'true');   // closed again while loading
+    });
+    const changeBtn = moves.length ? h('button', { type: 'button', class: 'link-btn', id: `change-${b.blog_id}`, 'aria-haspopup': 'dialog',
+      'aria-label': `Change status: ${subject}` }, icon('status'), 'Change status') : null;
+    // After a change the page is redrawn where it was, with the focus back on this blog.
+    const changed = async () => {
+      const y = window.scrollY;
+      await renderClientDetail(clientId, true);
+      window.scrollTo(0, y);
+      (document.getElementById(`change-${b.blog_id}`) || document.getElementById(`history-${b.blog_id}`))?.focus({ preventScroll: true });
     };
-    const changeBtn = moves.length ? panelToggle('Change status', (cancel) => statusForm(b, moves, () => renderClientDetail(clientId), cancel)) : null;
-    const historyBtn = panelToggle('History', () => statusHistory(b.blog_id));
+    if (changeBtn) changeBtn.addEventListener('click', () => statusDialog(b, moves, changed));
     const flag = b.status === 'failed' ? h('div', { class: 'bs-flag error' }, b.last_error || 'No error recorded')
       : REVIEW_FLAG[b.review_flag] ? h('div', { class: 'bs-flag' }, REVIEW_FLAG[b.review_flag]) : null;
     const when = b.status === 'scheduled' && b.scheduled_for ? `Goes live ${fmtDate(b.scheduled_for)}`
@@ -891,7 +900,7 @@ async function renderClientDetail(clientId) {
           h('span', {}, PLATFORM_LABEL[c.platform] || c.platform),
           blogCount ? h('button', { type: 'button', class: 'link-btn jump', onclick: () => {
             const target = document.getElementById('h-blogs'); target.tabIndex = -1; target.focus(); target.scrollIntoView(); } }, `Go to blogs (${blogCount})`) : null))),
-      h('div', { class: 'btn-row' }, toggle, h('a', { class: 'btn btn-primary', href: `#/clients/${c.client_id}/edit` }, 'Edit settings'), del)),
+      h('div', { class: 'btn-row' }, toggle, h('a', { class: 'btn btn-primary', href: `#/clients/${c.client_id}/edit` }, icon('edit'), 'Edit settings'), del)),
     c.status === 'paused' ? h('div', { class: 'notice warn' },
       'Paused: research, topic planning and generation skip this client. Its queued rows wait until it is reactivated.') : null,
     h('div', { class: 'cols' },
@@ -1035,7 +1044,7 @@ function wordpressCard(c, wpRes, refresh) {
   const edit = (current) => { show(wordpressForm(c, current, refresh)); document.getElementById('wp_url').focus(); };
   if (wpRes.error) { show(h('div', { class: 'notice error' }, friendly(wpRes.error))); return card; }
 
-  const removeBtn = h('button', { type: 'button', class: 'btn btn-danger' }, 'Remove login');
+  const removeBtn = h('button', { type: 'button', class: 'btn btn-danger' }, icon('trash'), 'Remove login');
   removeBtn.addEventListener('click', async () => {
     if (!await ask(`Remove the WordPress login of ${c.name}?\n\nApproved blogs not sent yet will not be sent. Posts already on the site stay there.`, 'Remove login', true)) return;
     await busy(removeBtn, async () => {
@@ -1053,7 +1062,7 @@ function wordpressCard(c, wpRes, refresh) {
     return card;
   }
   if (!login) {
-    const setup = h('button', { type: 'button', class: 'btn btn-primary' }, 'Set up WordPress publishing');
+    const setup = h('button', { type: 'button', class: 'btn btn-primary' }, icon('key'), 'Set up WordPress publishing');
     setup.addEventListener('click', () => edit(null));
     show(h('div', { class: 'stack' }, h('p', { class: 'muted' },
       'Not set up: approved blogs are published on the test site. With a login, they go to the client\'s own site as drafts (or scheduled posts), never published without approval.'), setup));
@@ -1063,7 +1072,7 @@ function wordpressCard(c, wpRes, refresh) {
     ? h('div', { class: login.test_ok ? 'notice ok' : 'notice error' },
       `${login.test_ok ? 'Connection works' : 'Connection failed'}: ${login.test_message} (${fmtDate(login.tested_at)})`)
     : h('div', { class: 'muted' }, 'Not tested yet.');
-  const testBtn = h('button', { type: 'button', class: 'btn' }, 'Test connection');
+  const testBtn = h('button', { type: 'button', class: 'btn' }, icon('check'), 'Test connection');
   testBtn.addEventListener('click', () => busy(testBtn, async () => {
     const { data, error } = await sb.functions.invoke('wp-connection-test', { body: { client_id: c.client_id } });
     if (error || !data) {
@@ -1074,7 +1083,7 @@ function wordpressCard(c, wpRes, refresh) {
     toast(data.message, data.ok ? 'ok' : 'error');
     refresh();
   }));
-  const change = h('button', { type: 'button', class: 'btn' }, 'Change login');
+  const change = h('button', { type: 'button', class: 'btn' }, icon('key'), 'Change login');
   change.addEventListener('click', () => edit(login));
   show(h('div', { class: 'stack' },
     h('div', {}, h('div', { class: 'k' }, 'Site'), h('div', { class: 'wrap' }, login.site_url)),
@@ -1087,7 +1096,8 @@ function wordpressCard(c, wpRes, refresh) {
 }
 
 // Change a blog's status (TK-1525). The database checks the move and records who made it.
-function statusForm(b, moves, done, cancel) {
+function statusDialog(b, moves, done) {
+  const close = () => { dlg.close?.(); dlg.remove(); };
   const select = h('select', { id: 'mv_status' }, moves.map((m) =>
     h('option', { value: m }, m === b.status ? SAME_LABEL[m] : `${MOVE_LABEL[m] || BLOG_STATUS[m]} → ${BLOG_STATUS[m]}`)));
   const url = h('input', { id: 'mv_url', 'aria-describedby': 'mv-msg', type: 'url', placeholder: 'https://client-site.com/blog/post', value: b.published_url || '' });
@@ -1105,7 +1115,7 @@ function statusForm(b, moves, done, cancel) {
   const save = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save');
   const form = h('form', { class: 'status-form', 'aria-label': `Change the status of ${b.blog_id}` },
     field('mv_status', 'New status', select), urlField, whenField, field('mv_note', 'Note', note),
-    h('div', { class: 'btn-row' }, save, h('button', { type: 'button', class: 'btn', onclick: cancel }, 'Cancel')), msg);
+    msg, h('div', { class: 'btn-row' }, h('button', { type: 'button', class: 'btn', onclick: close }, 'Cancel'), save));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const to = select.value;
@@ -1123,11 +1133,20 @@ function statusForm(b, moves, done, cancel) {
     await busy(save, async () => {
       const { error } = await sb.rpc('move_blog_status', args);
       if (error) { msg.replaceChildren(h('div', { class: 'notice error' }, friendly(error))); return; }
+      await done();   // redraws the page, which takes this dialog with it
       toast(`${b.blog_id}: ${BLOG_STATUS[to]}.`);
-      done();
     });
   });
-  return form;
+  const dlg = h('dialog', { class: 'ask', 'aria-labelledby': 'mv-title' },
+    h('div', { class: 'ask-head' }, h('h2', { id: 'mv-title' }, 'Change status'),
+      h('button', { type: 'button', class: 'btn btn-quiet btn-icon', 'aria-label': 'Close', onclick: close }, icon('close'))),
+    h('div', { class: 'ask-subject' }, h('div', { class: 'cell-main' }, h('strong', {}, b.title || '(untitled)'), h('span', { class: 'muted small mono' }, b.blog_id)),
+      h('span', { class: `pill bs-${b.status}` }, BLOG_STATUS[b.status] || b.status)),
+    form);
+  dlg.addEventListener('close', () => dlg.remove());   // Esc
+  app.append(dlg);   // inside #app, so leaving the page closes it
+  if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', '');   // jsdom (tests) has no showModal
+  select.focus();
 }
 
 async function statusHistory(blogId) {
@@ -1154,7 +1173,7 @@ async function renderTeam() {
 
   const email = h('input', { type: 'email', id: 'new-email', placeholder: 'teammate@company.com', required: true, 'aria-describedby': 'team-msg' });
   const role = h('select', { id: 'new-role' }, h('option', { value: 'member' }, 'Member'), h('option', { value: 'admin' }, 'Admin'));
-  const add = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Add to team');
+  const add = h('button', { type: 'submit', class: 'btn btn-primary' }, icon('plus'), 'Add to team');
   const msg = h('div', { role: 'status', id: 'team-msg' });
   const form = h('form', { novalidate: true, class: 'filters', onsubmit: (e) => {
     e.preventDefault();
@@ -1184,7 +1203,7 @@ async function renderTeam() {
       toast(`${m.email} is now ${sel.value === 'admin' ? 'an admin' : 'a member'}.`);
       if (m.user_id === myId) { state.role = undefined; route(); }
     });
-    const remove = h('button', { type: 'button', class: 'link-btn danger', 'aria-label': `Remove ${m.email}` }, 'Remove');
+    const remove = h('button', { type: 'button', class: 'link-btn danger', 'aria-label': `Remove ${m.email}` }, icon('trash'), 'Remove');
     remove.addEventListener('click', async () => {
       const self = m.user_id === myId;
       if (!await ask(`Remove ${m.email} from the team?${self ? '\n\nThis is you: you lose access straight away.' : ''}\n\nTheir Supabase account stays; delete it in the Supabase dashboard if they are leaving.`, 'Remove', true)) return;

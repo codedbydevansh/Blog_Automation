@@ -184,7 +184,7 @@ if (role === 'none') {
   check('status history listed, notes as text', /Draft → In Review/.test(text()) && /<script>x<\/script>/.test(text()) && !document.querySelector('#app script'));
   [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'Change status').click();
   await tick();
-  check('opening the status form closes the history of that blog', !document.querySelector('.history') && Boolean($('.status-form')));
+  check('the status form opens in a dialog naming the blog and its status', /GST guide/.test($('dialog').textContent) && /In Review/.test($('dialog .pill').textContent) && Boolean($('dialog .status-form')));
   check('errors and hints are tied to their inputs', $('#mv_url').getAttribute('aria-describedby').split(' ').every((id) => document.getElementById(id)));
   const opts = [...$('#mv_status').options].map((o) => o.value);
   check('from review: approve, reject or mark published', JSON.stringify(opts) === '["approved","rejected","published"]');
@@ -205,11 +205,14 @@ if (role === 'none') {
   const call = log.filter((l) => l.rpc === 'move_blog_status').at(-1);
   check('mark published sends the live URL and note', call.args.p_status === 'published'
     && call.args.p_live_url === 'https://bakshiandassociates.com/blog/gst' && call.args.p_note === 'posted on Webflow');
+  check('saving closes the dialog, focus back on that blog', !$('dialog') && document.activeElement.id === 'change-CL-0001-tp_0123456789');
   check('published blog shows its status and live link', /Published/.test(rowOf('CL-0001-tp_0123456789').textContent)
     && Boolean(document.querySelector('a[href="https://bakshiandassociates.com/blog/gst"]')));
   [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'Change status').click();
   await tick();
   check('published: only the live URL can be corrected', JSON.stringify([...$('#mv_status').options].map((o) => o.value)) === '["published"]');
+  [...$('dialog').querySelectorAll('button')].find((b) => b.textContent === 'Cancel').click();
+  check('cancel closes the dialog', !$('dialog'));
   check('link pool shown on the client page', /Internal-link pool/.test(text()) && /1 page and 2 posts on bakshiandassociates.com/.test(text())
     && /From sitemap/.test(text()));
   // WordPress publishing (TK-1527)
