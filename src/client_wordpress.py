@@ -83,6 +83,12 @@ def _host(url: str) -> str:
     return (urlsplit(url).hostname or "").lower().removeprefix("www.")
 
 
+def _same_site(row: dict, site: wp.WPSite) -> bool:
+    """Was this delivery's post sent to the site the login now points at? (No site recorded: yes.)"""
+    sent_to = str(row.get("site_url") or "")
+    return not sent_to or _host(sent_to) == site.host
+
+
 def _when(value: Any) -> datetime | None:
     if not value:
         return None
@@ -283,8 +289,10 @@ def deliver(blog_id: str, registry=None, *, now: datetime | None = None, fetch=N
     if not wp._REQUEST_ID_RE.match(request_id):
         return cancel("the blog has no request ID to mark its post with")
     status, when, note = _wanted(blog, now)
-    # The post sent before, unless it was deleted (then a new one is made).
-    previous = int(row["post_id"]) if row.get("post_id") and row.get("wp_status") not in ("trash", "deleted") else None
+    # The post sent before, unless it was deleted (then a new one is made) or it is on the
+    # client's old site: a post ID means nothing on another host (#29).
+    previous = int(row["post_id"]) if (row.get("post_id") and row.get("wp_status") not in ("trash", "deleted")
+                                       and _same_site(row, site)) else None
     try:
         with wp.using_site(site):
             html, featured = _prepare(blog, site, fetch)
@@ -411,6 +419,8 @@ def sync(registry=None, *, now: datetime | None = None) -> list[str]:
         if not blog:
             continue
         site = _site(login)
+        if not _same_site(row, site):
+            continue   # sent to the client's old site: its post ID means nothing on the new one (#29)
         by = f"wordpress:{site.host}"[:200]
         try:
             with wp.using_site(site):

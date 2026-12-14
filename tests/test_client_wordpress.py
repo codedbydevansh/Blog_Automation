@@ -333,6 +333,25 @@ def _sent(site) -> tuple[FakeRegistry, dict]:
     return reg, next(iter(site.posts.values()))
 
 
+def test_a_post_sent_to_the_old_site_is_not_updated_by_id_on_the_new_one(site):
+    """#29: a post ID from the client's old host means nothing on the new one."""
+    reg = FakeRegistry()
+    reg.delivery.update(state="pending", post_id=999, wp_status="draft", site_url="https://old-site.example")
+    res = cw.deliver(reg.blog["blog_id"], reg, now=NOW, fetch=fetch)
+    assert res.state == "sent" and len(site.posts) == 1 and 999 not in site.posts
+    assert not any(c[0] in ("POST", "PUT", "PATCH") and "/posts/999" in str(c[1]) for c in site.calls)
+    assert reg.delivery["site_url"] == CLIENT_SITE and reg.delivery["post_id"] != 999
+
+
+def test_a_post_on_the_old_site_is_not_synced_against_the_new_one(site):
+    """#29: after the login moves to another host, posts sent to the old one are left alone."""
+    reg, _ = _sent(site)
+    reg.delivery["site_url"] = "https://old-site.example"
+    site.calls.clear()
+    assert cw.sync(reg, now=NOW) == []
+    assert site.calls == [] and reg.moves == []
+
+
 def test_published_in_wordpress_marks_the_blog_published_with_its_live_url(site):
     reg, post = _sent(site)
     post.update(status="publish")

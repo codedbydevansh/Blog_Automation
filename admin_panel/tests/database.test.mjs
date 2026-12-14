@@ -17,7 +17,7 @@ const bad = (name, why) => { failures++; console.log('  FAIL ' + name + ': ' + w
 await db.exec(`
 create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls;
 create schema auth;
-create table auth.users (id uuid primary key default gen_random_uuid(), email text unique);
+create table auth.users (id uuid primary key default gen_random_uuid(), email varchar(255) unique, last_sign_in_at timestamptz);   -- as on Supabase: email is varchar
 create function auth.uid() returns uuid language sql stable as
   $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
 grant usage on schema auth to anon, authenticated, service_role;
@@ -72,14 +72,23 @@ async function expectRows(name, role, sub, sql, n) {
   try { const r = await as(role, sub, sql); (r.rows.length === n || r.affectedRows === n) && (r.rows.length === n) ? ok(name) : bad(name, `rows=${r.rows.length} affected=${r.affectedRows}`); }
   catch (e) { bad(name, e.message); }
 }
+// A panel function refused for the caller's role: it answers a 42501 body (HTTP 403 through
+// PostgREST) instead of raising, so the access_denied row in rbac_audit_log is kept.
+async function expectDenied(name, sub, sql) {
+  try {
+    const r = await as('authenticated', sub, sql);
+    const v = r.rows[0] && Object.values(r.rows[0])[0];
+    v && v.code === '42501' ? ok(name) : bad(name, JSON.stringify(v));
+  } catch (e) { bad(name, e.message); }
+}
 async function expectAffected(name, role, sub, sql, n) {
   try { const r = await as(role, sub, sql); r.affectedRows === n ? ok(name) : bad(name, `affected=${r.affectedRows}`); }
   catch (e) { bad(name, e.message); }
 }
 
 console.log('admin adds the member');
-await expectRows('admin add_team_member', 'authenticated', ADMIN, `select * from public.add_team_member('Member@Team.test', 'member')`, 1);
-await expectError('member cannot add team members', 'authenticated', MEMBER, `select public.add_team_member('outsider@gmail.test', 'admin')`, /Only admins/);
+await expectRows('admin add_team_member', 'authenticated', ADMIN, `select * from public.add_team_member('Member@Team.test', 'manager')`, 1);
+await expectDenied('member cannot add team members', MEMBER, `select public.add_team_member('outsider@gmail.test', 'admin')`);
 await expectError('unknown email is refused', 'authenticated', ADMIN, `select public.add_team_member('nobody@x.test')`, /No account/);
 await expectError('member cannot insert team_members directly', 'authenticated', MEMBER, `insert into public.team_members (user_id, email, role) values ('${MEMBER}', 'm', 'admin')`, /permission denied|row-level security/);
 await expectError('outsider cannot make itself admin', 'authenticated', OUTSIDER, `insert into public.team_members (user_id, email, role) values ('${OUTSIDER}', 'o', 'admin')`, /permission denied|row-level security/);
@@ -227,12 +236,12 @@ await expectError('member cannot edit library content', 'authenticated', MEMBER,
 }
 
 console.log('team management');
-await expectError('the last admin cannot be demoted', 'authenticated', ADMIN, `select public.set_team_member_role('${ADMIN}', 'member')`, /at least one admin/);
-await expectError('the last admin cannot be removed', 'authenticated', ADMIN, `select public.remove_team_member('${ADMIN}')`, /at least one admin/);
-await expectError('member cannot change roles', 'authenticated', MEMBER, `select public.set_team_member_role('${MEMBER}', 'admin')`, /Only admins/);
+await expectError('the last admin cannot be demoted', 'authenticated', ADMIN, `select public.set_team_member_role('${ADMIN}', 'manager')`, /at least one active admin/);
+await expectError('the last admin cannot be removed', 'authenticated', ADMIN, `select public.remove_team_member('${ADMIN}')`, /at least one active admin/);
+await expectDenied('member cannot change roles', MEMBER, `select public.set_team_member_role('${MEMBER}', 'admin')`);
 await as('authenticated', ADMIN, `select public.set_team_member_role('${MEMBER}', 'admin')`);
-await as('authenticated', ADMIN, `select public.set_team_member_role('${ADMIN}', 'member')`);
-await expectRows('with two admins, one can step down', 'authenticated', ADMIN, `select 1 from (select public.my_team_role() r) s where r = 'member'`, 1);
+await as('authenticated', ADMIN, `select public.set_team_member_role('${ADMIN}', 'manager')`);
+await expectRows('with two admins, one can step down', 'authenticated', ADMIN, `select 1 from (select public.my_team_role() r) s where r = 'manager'`, 1);
 await expectRows('new admin removes the old one', 'authenticated', MEMBER, `select public.remove_team_member('${ADMIN}')`, 1);
 await expectRows('... and then sees nothing', 'authenticated', ADMIN, `select * from public.clients`, 0);
 
@@ -246,7 +255,7 @@ bucket && bucket.public === false ? ok('logo bucket is private') : bad('bucket',
 
 console.log('registry hardening (issue #27)');
 // After "team management" MEMBER is the only admin; OUTSIDER joins as a plain member.
-await as('authenticated', MEMBER, `select public.add_team_member('outsider@gmail.test', 'member')`);
+await as('authenticated', MEMBER, `select public.add_team_member('outsider@gmail.test', 'manager')`);
 {
   const c = (await as('authenticated', OUTSIDER, `insert into public.clients (name, website_url, created_by, updated_by, created_at, last_planned_at, last_result)
     values ('Forged', 'https://forged-author.example', '${MEMBER}', '${MEMBER}', '2000-01-01', now(), 'fake: 99 topics planned')
@@ -295,7 +304,7 @@ await as('authenticated', MEMBER, `select public.add_team_member('outsider@gmail
 {
   const src = (await db.query(`select prosrc from pg_proc where proname = 'keep_one_admin'`)).rows[0].prosrc;
   /pg_advisory_xact_lock/.test(src) ? ok('admin changes take the advisory lock before the check') : bad('keep_one_admin', 'no lock');
-  await expectError('the last admin still cannot step down', 'authenticated', MEMBER, `select public.set_team_member_role('${MEMBER}', 'member')`, /at least one admin/);
+  await expectError('the last admin still cannot step down', 'authenticated', MEMBER, `select public.set_team_member_role('${MEMBER}', 'manager')`, /at least one active admin/);
   await expectError('trigger functions stay uncallable', 'authenticated', OUTSIDER, `select public.keep_one_admin()`, /permission denied|trigger functions can only be called as triggers/);
 }
 
@@ -315,7 +324,7 @@ console.log('blog status flow (TK-1525)');
     `update public.blogs set status = 'published', published_url = 'https://x.test/a' where blog_id = '${B}'`, /move_blog_status/);
   await expectError('an unknown status is refused', 'service_role', '', `select public.move_blog_status('${B}', 'live')`, /not a blog status/);
   await expectError('anon cannot move a blog', 'anon', '', `select public.move_blog_status('${B}', 'approved')`, /permission denied/);
-  await expectError('a signed-in non-member cannot move a blog', 'authenticated', NOBODY, `select public.move_blog_status('${B}', 'approved')`, /only team members/);
+  await expectDenied('a signed-in non-member cannot move a blog', NOBODY, `select public.move_blog_status('${B}', 'approved')`);
   await expectError('the team cannot start generation', 'authenticated', MEMBER, `select public.move_blog_status('${B}', 'generating')`, /cannot go from created to generating/);
 
   JSON.stringify(await steps('service_role', '', 'generating', `, p_by => 'pipeline'`)) === '["generating"]' ? ok('pipeline: created -> generating') : bad('created -> generating', '');
@@ -383,7 +392,7 @@ console.log('blog status flow (TK-1525)');
   rev.sheet_dirty ? ok('a status change marks the sheet row behind') : bad('sheet_dirty', '');
 
   const flow = (await as('authenticated', MEMBER, `select count(*)::int as n, count(*) filter (where by_team)::int as t from public.blog_status_transitions`)).rows[0];
-  flow.n === 17 && flow.t === 7 ? ok('the team reads the transition table') : bad('transitions', JSON.stringify(flow));
+  flow.n === 17 && flow.t === 8 ? ok('the team reads the transition table') : bad('transitions', JSON.stringify(flow));
   await expectError('the team cannot change the transition table', 'authenticated', MEMBER,
     `insert into public.blog_status_transitions values ('rejected', 'published', true)`, /permission denied/);
 }
@@ -410,8 +419,8 @@ console.log('WordPress publishing (TK-1527)');
     as('authenticated', who, `select public.set_client_wordpress('CL-0001', $1, $2, $3) as r`, [url, user, pw]);
   await expectError('anon cannot set a WordPress login', 'anon', '',
     `select public.set_client_wordpress('CL-0001', 'https://bakshiandassociates.com', 'agent', '${PW}')`, /permission denied/);
-  await expectError('a signed-in non-member cannot set a login', 'authenticated', NOBODY,
-    `select public.set_client_wordpress('CL-0001', 'https://bakshiandassociates.com', 'agent', '${PW}')`, /only team members/);
+  await expectDenied('a signed-in non-member cannot set a login', NOBODY,
+    `select public.set_client_wordpress('CL-0001', 'https://bakshiandassociates.com', 'agent', '${PW}')`);
   try { await login(MEMBER, 'http://bakshiandassociates.com'); bad('http:// is refused', 'saved'); }
   catch (e) { /https:\/\//.test(e.message) ? ok('an http:// WordPress URL is refused') : bad('http refused', e.message); }
   try { await login(MEMBER, 'https://127.0.0.1'); bad('IP is refused', 'saved'); }
@@ -472,6 +481,35 @@ console.log('WordPress publishing (TK-1527)');
   await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
   const re = (await as('service_role', '', `select state, attempts, last_error from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0];
   re.state === 'pending' && re.attempts === 0 && re.last_error === '' ? ok('approving it again queues it again, with a clean slate') : bad('requeue', JSON.stringify(re));
+  // #29: the saved password never follows a new site or user, and blogs waiting for the
+  // old site are not sent to a new one.
+  const saved = async () => (await as('service_role', '', `select site_url, username, app_password from public.client_wordpress_login('CL-0001')`)).rows[0];
+  try { await login(MEMBER, 'https://attacker.example', 'agent', ''); bad('new URL keeps password', 'saved'); }
+  catch (e) { /enter the application password again/.test(e.message) ? ok('changing the site URL without the password is refused') : bad('url rebind', e.message); }
+  try { await login(MEMBER, 'https://bakshiandassociates.com/blog', 'agent', ''); bad('new path keeps password', 'saved'); }
+  catch (e) { /enter the application password again/.test(e.message) ? ok('... any change to the URL, even on the same host') : bad('path rebind', e.message); }
+  try { await login(MEMBER, 'https://bakshiandassociates.com', 'someone-else', ''); bad('new user keeps password', 'saved'); }
+  catch (e) { /enter the application password again/.test(e.message) ? ok('changing the user name without the password is refused') : bad('user rebind', e.message); }
+  const still = await saved();
+  still.site_url === 'https://bakshiandassociates.com' && still.username === 'agent' && still.app_password === NEWPW
+    && (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'pending'
+    ? ok('... and the login and the waiting blog are untouched') : bad('untouched', JSON.stringify(still));
+  await login(MEMBER, 'https://bakshiandassociates.com/', 'agent', '');
+  (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'pending'
+    ? ok('the same URL typed differently still keeps the password and the queue') : bad('same url', 'changed');
+  await login(MEMBER, 'https://bakshiandassociates.com/blog', 'agent', PW);
+  (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'pending'
+    ? ok('a new path on the same host, with the password, keeps the queue') : bad('same host', 'cancelled');
+  await login(MEMBER, 'https://new.bakshiandassociates.com', 'agent', PW);
+  const moved = (await as('service_role', '', `select state, last_error from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0];
+  const nowSaved = await saved();
+  moved.state === 'cancelled' && /site changed to new\.bakshiandassociates\.com/.test(moved.last_error)
+    && nowSaved.site_url === 'https://new.bakshiandassociates.com' && nowSaved.app_password === PW
+    ? ok('a new host, with the password, cancels the blogs waiting for the old site') : bad('host change', JSON.stringify([moved, nowSaved]));
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'in_review')`);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
+  (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'pending'
+    ? ok('... and approving one again sends it to the new site') : bad('requeue after move', 'not pending');
   await expectError('a delivery state must be known', 'service_role', '',
     `update public.wordpress_deliveries set state = 'published' where blog_id = '${B}'`, /check constraint/);
 
@@ -483,7 +521,7 @@ console.log('WordPress publishing (TK-1527)');
   await expectRows('a client on another platform is never queued', 'service_role', '',
     `select * from public.wordpress_deliveries where blog_id = '${SB}'`, 0);
 
-  await expectError('a non-member cannot remove a login', 'authenticated', NOBODY, `select public.remove_client_wordpress('CL-0001')`, /only team members/);
+  await expectDenied('a non-member cannot remove a login', NOBODY, `select public.remove_client_wordpress('CL-0001')`);
   await as('authenticated', MEMBER, `select public.remove_client_wordpress('CL-0001')`);
   const gone = (await db.query(`select (select count(*)::int from vault.secrets) as secrets, (select count(*)::int from public.client_wordpress) as logins,
     (select state from public.wordpress_deliveries where blog_id = '${B}') as state`)).rows[0];
@@ -517,9 +555,9 @@ console.log('content calendar (TK-1528)');
   await expectError('anon cannot move a slot', 'anon', '', `select public.calendar_move_slot(${s1.slot_id}, now() + interval '3 days')`, /permission denied/);
   // OUTSIDER joined the team above: a signed-in user who is not on the team.
   const STRANGER = '00000000-0000-0000-0000-0000000000ee';
-  await expectError('a non-member cannot move a slot', 'authenticated', STRANGER, `select public.calendar_move_slot(${s1.slot_id}, now() + interval '3 days')`, /only team members/);
-  await expectError('a non-member cannot swap topics', 'authenticated', STRANGER, `select public.calendar_swap_topics(${s1.slot_id}, ${s2.slot_id})`, /only team members/);
-  await expectError('a non-member cannot set a topic', 'authenticated', STRANGER, `select public.calendar_set_topic(${s1.slot_id}, 'tp_ca00000003')`, /only team members/);
+  await expectDenied('a non-member cannot move a slot', STRANGER, `select public.calendar_move_slot(${s1.slot_id}, now() + interval '3 days')`);
+  await expectDenied('a non-member cannot swap topics', STRANGER, `select public.calendar_swap_topics(${s1.slot_id}, ${s2.slot_id})`);
+  await expectDenied('a non-member cannot set a topic', STRANGER, `select public.calendar_set_topic(${s1.slot_id}, 'tp_ca00000003')`);
   await expectRows('a non-member reads no slots', 'authenticated', STRANGER, `select * from public.schedule_slots`, 0);
   await expectError('a member cannot write slots directly', 'authenticated', MEMBER, `update public.schedule_slots set planned_at = now() + interval '9 days'`, /permission denied/);
   await expectError('helpers are not callable', 'authenticated', MEMBER, `select public.calendar_open_slot(${s1.slot_id})`, /permission denied/);
@@ -638,13 +676,13 @@ console.log('overview and alerts (TK-1529)');
   await expectRows('a non-member reads no notifications', 'authenticated', STRANGER, `select * from public.notifications`, 0);
   await expectRows('a member reads notifications', 'authenticated', MEMBER, `select * from public.notifications where client_id = '${OV}'`, 3);
   await expectError('a member cannot write notifications', 'authenticated', MEMBER, `update public.notifications set read_at = now()`, /permission denied/);
-  await expectError('a non-member cannot mark read', 'authenticated', STRANGER, `select public.mark_notifications_read()`, /only team members/);
+  await expectDenied('a non-member cannot mark read', STRANGER, `select public.mark_notifications_read()`);
   (await row()).find((x) => x.client_id === OV).unread_alerts === 2 ? ok('the overview counts unread open alerts') : bad('unread', 'count');
   const first = (await db.query(`select id from public.notifications where dedupe_key = 'review_waiting:${review}'`)).rows[0].id;
-  const marked = (await as('authenticated', MEMBER, `select public.mark_notifications_read(array[${first}]::bigint[]) as n`)).rows[0].n;
+  const marked = (await as('authenticated', MEMBER, `select public.mark_notifications_read(array[${first}]::bigint[]) as n`)).rows[0].n.marked;
   const after = (await db.query(`select read_at is not null as read, read_by from public.notifications where id = ${first}`)).rows[0];
   marked === 1 && after.read && after.read_by === 'panel:member@team.test' ? ok('a member marks one notification read') : bad('mark one', JSON.stringify(after));
-  const rest = (await as('authenticated', MEMBER, `select public.mark_notifications_read(null, '${OV}') as n`)).rows[0].n;
+  const rest = (await as('authenticated', MEMBER, `select public.mark_notifications_read(null, '${OV}') as n`)).rows[0].n.marked;
   rest === 2 ? ok('mark all read for a client') : bad('mark all', String(rest));
 
   // The sheet row link is bookkeeping: it does not mark the blog changed again.
@@ -654,6 +692,185 @@ console.log('overview and alerts (TK-1529)');
   const lib = (await db.query(`select revision, sheet_dirty, library_row_url from public.blogs where blog_id = '${review}'`)).rows[0];
   lib.revision === before && !lib.sheet_dirty && lib.library_row_url.endsWith('A5') ? ok('a library row link does not re-sync the blog') : bad('library link', JSON.stringify(lib));
   await expectError('a library row link must be a Google Sheets URL', 'service_role', '', `update public.blogs set library_row_url = 'javascript:alert(1)' where blog_id = '${review}'`, /check constraint/);
+}
+
+console.log('roles and permissions (TK-1530)');
+{
+  // Here MEMBER is the only admin and OUTSIDER a manager (see "team management").
+  const CONTRIB = '00000000-0000-0000-0000-0000000000c1';
+  const VIEWER = '00000000-0000-0000-0000-0000000000c2';
+  const MANAGER = OUTSIDER;
+  await db.exec(`insert into auth.users (id, email, last_sign_in_at) values
+    ('${CONTRIB}', 'writer@team.test', now() - interval '2 hours'), ('${VIEWER}', 'viewer@team.test', null)`);
+  const KEYS = ['users.manage', 'credentials.manage', 'clients.read', 'clients.write', 'schedule.write',
+    'blogs.read', 'blogs.edit', 'blogs.review', 'blogs.publish', 'alerts.view'];
+  const MATRIX = {
+    admin: KEYS,
+    manager: ['clients.read', 'clients.write', 'schedule.write', 'blogs.read', 'blogs.edit', 'blogs.review', 'blogs.publish', 'alerts.view'],
+    contributor: ['clients.read', 'blogs.read', 'blogs.edit'],
+    viewer: ['clients.read', 'blogs.read', 'alerts.view'],
+  };
+  {
+    const r = (await db.query(`select r, k, public.has_permission(r, k) as yes
+      from unnest(array['admin', 'manager', 'contributor', 'viewer', 'member', 'owner']) r, unnest(public.permission_keys()) k`)).rows;
+    const wrong = r.filter((x) => x.yes !== (MATRIX[x.r] || []).includes(x.k));
+    wrong.length === 0 && r.length === 60 ? ok('has_permission matches the role table (unknown roles get nothing)') : bad('matrix', JSON.stringify(wrong.slice(0, 3)));
+    const unknown = (await db.query(`select public.has_permission('admin', 'everything') as yes`)).rows[0].yes;
+    unknown === false ? ok('an unknown permission key is refused, even for admins') : bad('unknown key', String(unknown));
+  }
+  await expectError('a role outside the list cannot be stored', 'service_role', '',
+    `insert into public.team_members (user_id, email, role) values ('${VIEWER}', 'v', 'member')`, /check constraint/);
+
+  console.log('  adding people with roles');
+  await as('authenticated', MEMBER, `select public.add_team_member('writer@team.test', 'contributor')`);
+  await as('authenticated', MEMBER, `select public.add_team_member('Viewer@Team.test', 'viewer')`);
+  await expectError('an unknown role is refused', 'authenticated', MEMBER, `select public.add_team_member('viewer@team.test', 'owner')`, /Unknown role/);
+  await expectDenied('a manager cannot add team members', MANAGER, `select public.add_team_member('viewer@team.test', 'admin')`);
+  await expectDenied('a manager cannot change roles', MANAGER, `select public.set_team_member_role('${MANAGER}', 'admin')`);
+  await expectDenied('a contributor cannot deactivate anyone', CONTRIB, `select public.set_team_member_active('${VIEWER}', false)`);
+  await expectDenied('a viewer cannot remove anyone', VIEWER, `select public.remove_team_member('${CONTRIB}')`);
+  const access = (who) => as('authenticated', who, `select public.my_access() as a`).then((r) => r.rows[0].a);
+  for (const [who, role] of [[MEMBER, 'admin'], [MANAGER, 'manager'], [CONTRIB, 'contributor'], [VIEWER, 'viewer']]) {
+    const a = await access(who);
+    a.role === role && JSON.stringify(a.permissions) === JSON.stringify([...MATRIX[role]].sort()) && a.deactivated === false
+      ? ok(`my_access: ${role} gets its permissions`) : bad(`my_access ${role}`, JSON.stringify(a));
+  }
+  const stranger = await access('00000000-0000-0000-0000-0000000000ee');
+  stranger.role === null && stranger.permissions.length === 0 ? ok('my_access: not on the team = no permissions') : bad('stranger access', JSON.stringify(stranger));
+
+  console.log('  team list (users.manage)');
+  {
+    const list = (await as('authenticated', MEMBER, `select * from public.team_member_list()`)).rows;
+    const w = list.find((m) => m.email === 'writer@team.test');
+    list.length === 4 && w && w.role === 'contributor' && w.active && w.last_sign_in_at && w.added_by_email === 'member@team.test'
+      ? ok('admins see everyone with role, status, last sign-in and who added them') : bad('team list', JSON.stringify(list));
+    await expectError('a manager cannot list the team', 'authenticated', MANAGER, `select * from public.team_member_list()`, /Only admins/);
+    await expectRows('a contributor reads only their own team row', 'authenticated', CONTRIB, `select * from public.team_members`, 1);
+    await expectRows('an admin reads every team row', 'authenticated', MEMBER, `select * from public.team_members`, 4);
+  }
+
+  console.log('  clients, schedules and logins');
+  await as('authenticated', MEMBER, `select public.set_client_wordpress('CL-0001', 'https://bakshiandassociates.com', 'agent', 'abcdEFGH1234ijklMNOP5678')`);
+  for (const [who, label] of [[CONTRIB, 'contributor'], [VIEWER, 'viewer']]) {
+    const n = (await as('authenticated', who, `select count(*)::int as n from public.clients`)).rows[0].n;
+    n > 0 ? ok(`a ${label} reads clients`) : bad(`${label} reads clients`, String(n));
+    await expectError(`a ${label} cannot add a client`, 'authenticated', who, `insert into public.clients (name, website_url) values ('x', 'https://${label}-adds.example')`, /row-level security/);
+    await expectAffected(`a ${label} cannot edit a client`, 'authenticated', who, `update public.clients set notes = 'x'`, 0);
+    await expectError(`a ${label} cannot add a schedule`, 'authenticated', who,
+      `insert into public.client_schedules (client_id) values ('CL-0002')`, /row-level security/);
+    await expectAffected(`a ${label} cannot change a schedule`, 'authenticated', who, `update public.client_schedules set enabled = false`, 0);
+    await expectError(`a ${label} cannot upload a logo`, 'authenticated', who,
+      `insert into storage.objects (bucket_id, name) values ('client-logos', 'CL-0001/${label}.png')`, /row-level security/);
+  }
+  await expectAffected('a manager edits a client', 'authenticated', MANAGER, `update public.clients set notes = 'by the manager' where client_id = 'CL-0001'`, 1);
+  for (const [who, label, n] of [[MEMBER, 'an admin', 1], [MANAGER, 'a manager', 0], [CONTRIB, 'a contributor', 0], [VIEWER, 'a viewer', 0]]) {
+    await expectRows(`${label} ${n ? 'reads' : 'cannot read'} WordPress logins`, 'authenticated', who, `select client_id, site_url, username from public.client_wordpress`, n);
+  }
+  const has = (await as('authenticated', VIEWER, `select public.client_has_wordpress_login('CL-0001') as y`)).rows[0].y;
+  has === true ? ok('everyone who reads clients can see that a login is set (not the login)') : bad('has login', String(has));
+  await expectDenied('a manager cannot set a WordPress login', MANAGER,
+    `select public.set_client_wordpress('CL-0001', 'https://bakshiandassociates.com', 'evil', 'abcdEFGH1234ijklMNOP5678')`);
+  await expectDenied('a manager cannot point the saved login at another site', MANAGER,
+    `select public.set_client_wordpress('CL-0001', 'https://attacker.example', 'agent', null)`);
+  await expectDenied('a manager cannot change the saved login\'s user', MANAGER,
+    `select public.set_client_wordpress('CL-0001', 'https://bakshiandassociates.com', 'evil', '')`);
+  const kept29 = (await as('service_role', '', `select site_url, username from public.client_wordpress_login('CL-0001')`)).rows[0];
+  kept29.site_url === 'https://bakshiandassociates.com' && kept29.username === 'agent'
+    ? ok('... and the saved login stays as it was') : bad('manager rebind', JSON.stringify(kept29));
+  await expectDenied('a manager cannot remove a WordPress login', MANAGER, `select public.remove_client_wordpress('CL-0001')`);
+  await expectAffected('a manager cannot delete a client', 'authenticated', MANAGER, `delete from public.clients where client_id = 'CL-0002'`, 0);
+
+  console.log('  blog status by role');
+  const RB = 'CL-0001-tp_0b0c0d0e01';
+  await as('service_role', '', `insert into public.blogs (blog_id, client_id, plan_id, title) values ('${RB}', 'CL-0001', 'tp_0b0c0d0e01', 'Role test')`);
+  await as('service_role', '', `select public.move_blog_status('${RB}', 'draft')`);
+  const status = async () => (await db.query(`select status from public.blogs where blog_id = '${RB}'`)).rows[0].status;
+  await expectDenied('a viewer cannot send a draft for review', VIEWER, `select public.move_blog_status('${RB}', 'in_review')`);
+  await as('authenticated', CONTRIB, `select public.move_blog_status('${RB}', 'in_review', 'ready')`);
+  (await status()) === 'in_review' ? ok('a contributor sends a finished draft for review') : bad('submit', await status());
+  await expectDenied('a contributor cannot approve', CONTRIB, `select public.move_blog_status('${RB}', 'approved')`);
+  await expectDenied('a contributor cannot reject', CONTRIB, `select public.move_blog_status('${RB}', 'rejected')`);
+  await expectDenied('a contributor cannot mark published', CONTRIB, `select public.move_blog_status('${RB}', 'published', '', 'https://x.example/p')`);
+  (await status()) === 'in_review' ? ok('... and the blog stays in review') : bad('still in review', await status());
+  await expectError('a move that does not exist is still a plain error', 'authenticated', CONTRIB,
+    `select public.move_blog_status('${RB}', 'generating')`, /cannot go from in_review to generating/);
+  await as('authenticated', MANAGER, `select public.move_blog_status('${RB}', 'approved')`);
+  (await status()) === 'approved' ? ok('a manager approves') : bad('approve', await status());
+  await as('authenticated', MANAGER, `select public.move_blog_status('${RB}', 'published', 'by hand', 'https://bakshiandassociates.com/p')`);
+  await expectDenied('a viewer cannot correct a live URL', VIEWER, `select public.move_blog_status('${RB}', 'published', '', 'https://bakshiandassociates.com/q')`);
+  (await status()) === 'published' ? ok('a manager marks a blog published') : bad('publish', await status());
+
+  console.log('  calendar and alerts by role');
+  for (const [who, label] of [[CONTRIB, 'contributor'], [VIEWER, 'viewer']]) {
+    await expectDenied(`a ${label} cannot move a calendar slot`, who, `select public.calendar_move_slot(1, now() + interval '3 days')`);
+    await expectDenied(`a ${label} cannot mark alerts read`, who, `select public.mark_notifications_read()`);
+  }
+  const nAlerts = (who) => as('authenticated', who, `select count(*)::int as n from public.notifications`).then((r) => r.rows[0].n);
+  const [va, ca, ma] = [await nAlerts(VIEWER), await nAlerts(CONTRIB), await nAlerts(MANAGER)];
+  va > 0 && ca === 0 && ma === va ? ok('viewers and managers read alerts, contributors do not') : bad('alerts by role', `${va}/${ca}/${ma}`);
+
+  console.log('  deactivation takes effect at once');
+  await as('authenticated', MEMBER, `select public.set_team_member_active('${VIEWER}', false)`);
+  const off = await access(VIEWER);
+  off.role === null && off.deactivated === true && off.permissions.length === 0 ? ok('a deactivated member has no role or permissions') : bad('deactivated access', JSON.stringify(off));
+  await expectRows('a deactivated member reads no clients', 'authenticated', VIEWER, `select * from public.clients`, 0);
+  await expectRows('... and no blogs', 'authenticated', VIEWER, `select * from public.blogs`, 0);
+  await expectRows('... and my_team_role is null', 'authenticated', VIEWER, `select 1 from (select public.my_team_role() r) s where r is null`, 1);
+  const tl = (await as('authenticated', MEMBER, `select active, deactivated_at from public.team_member_list() where email = 'viewer@team.test'`)).rows[0];
+  tl.active === false && tl.deactivated_at ? ok('the team list shows who is deactivated and when') : bad('team list deactivated', JSON.stringify(tl));
+  await as('authenticated', MEMBER, `select public.set_team_member_active('${VIEWER}', true)`);
+  await expectRows('reactivated: reads clients again', 'authenticated', VIEWER, `select 1 from public.clients limit 1`, 1);
+
+  console.log('  the last active admin');
+  await expectError('the last admin cannot deactivate themselves', 'authenticated', MEMBER,
+    `select public.set_team_member_active('${MEMBER}', false)`, /at least one active admin/);
+  await as('authenticated', MEMBER, `select public.set_team_member_role('${MANAGER}', 'admin')`);
+  await as('authenticated', MEMBER, `select public.set_team_member_active('${MANAGER}', false)`);
+  await expectError('a deactivated admin does not count as the other admin', 'authenticated', MEMBER,
+    `select public.set_team_member_role('${MEMBER}', 'manager')`, /at least one active admin/);
+  await expectError('... nor can the last active admin be removed', 'authenticated', MEMBER,
+    `select public.remove_team_member('${MEMBER}')`, /at least one active admin/);
+  await as('authenticated', MEMBER, `select public.set_team_member_active('${MANAGER}', true)`);
+  await as('authenticated', MEMBER, `select public.set_team_member_role('${MANAGER}', 'manager')`);
+
+  console.log('  audit log');
+  {
+    const log = (await as('authenticated', MEMBER, `select action, actor_email, target_email, old_role, new_role, permission, attempted, target_ref
+      from public.rbac_audit_log order by id`)).rows;
+    const has = (pred) => log.some(pred);
+    has((r) => r.action === 'member_added' && r.target_email === 'writer@team.test' && r.new_role === 'contributor' && r.actor_email === 'member@team.test')
+      ? ok('adding a member is logged with who did it') : bad('log add', '');
+    has((r) => r.action === 'role_changed' && r.old_role === 'manager' && r.new_role === 'admin')
+      ? ok('a role change is logged with the old and new role') : bad('log role', '');
+    has((r) => r.action === 'deactivated' && r.target_email === 'viewer@team.test') && has((r) => r.action === 'reactivated' && r.target_email === 'viewer@team.test')
+      ? ok('deactivation and reactivation are logged') : bad('log active', '');
+    has((r) => r.action === 'removed' && r.target_email === 'admin@team.test')
+      ? ok('a removal is logged') : bad('log removed', '');
+    has((r) => r.action === 'access_denied' && r.actor_email === 'writer@team.test' && r.permission === 'blogs.review' && r.attempted === 'move_blog_status' && r.target_ref.startsWith(RB))
+      ? ok('a refused approval is logged with the missing permission') : bad('log denied move', '');
+    has((r) => r.action === 'access_denied' && r.actor_email === 'member@team.test' && r.attempted === 'set_client_wordpress') === false
+      && has((r) => r.action === 'access_denied' && r.permission === 'credentials.manage' && r.attempted === 'set_client_wordpress')
+      ? ok('a refused login change is logged; allowed calls are not') : bad('log denied login', '');
+    const before = log.filter((r) => r.action === 'access_denied').length;
+    await as('authenticated', CONTRIB, `select public.move_blog_status('${RB}', 'approved')`).catch(() => {});
+    await as('authenticated', VIEWER, `select public.mark_notifications_read()`);
+    await as('authenticated', VIEWER, `select public.mark_notifications_read()`);
+    const after = (await as('authenticated', MEMBER, `select count(*)::int as n from public.rbac_audit_log where action = 'access_denied'`)).rows[0].n;
+    after === before ? ok('the same refused call within a minute is logged once') : bad('dedupe', `${before} -> ${after}`);
+    const st = (await as('authenticated', VIEWER, `select public.mark_notifications_read() as r, current_setting('response.status', true) as s`)).rows[0];
+    st.s === '403' && st.r.code === '42501' ? ok('a refused call answers HTTP 403 with a 42501 body') : bad('403', JSON.stringify(st));
+    await expectRows('a manager reads no audit log', 'authenticated', MANAGER, `select * from public.rbac_audit_log`, 0);
+    await expectError('anon reads no audit log', 'anon', '', `select * from public.rbac_audit_log`, /permission denied/);
+    await expectError('nobody writes the audit log directly', 'authenticated', MEMBER,
+      `insert into public.rbac_audit_log (action) values ('removed')`, /permission denied/);
+    await expectError('the denial helper is not callable', 'authenticated', MEMBER, `select public.rbac_allowed('users.manage', 'x')`, /permission denied/);
+    await expectError('anon cannot call my_access', 'anon', '', `select public.my_access()`, /permission denied/);
+    await expectError('anon cannot call has_permission', 'anon', '', `select public.has_permission('admin', 'users.manage')`, /permission denied/);
+    const dash = (await db.query(`update public.team_members set role = 'contributor' where user_id = '${VIEWER}' returning role`)).rows[0];
+    const last = (await db.query(`select actor_id, action, new_role from public.rbac_audit_log order by id desc limit 1`)).rows[0];
+    dash.role === 'contributor' && last.action === 'role_changed' && last.actor_id === null && last.new_role === 'contributor'
+      ? ok('a change made outside the panel (SQL editor) is logged too') : bad('log outside', JSON.stringify(last));
+  }
 }
 
 console.log(failures ? `\n${failures} FAILED` : '\nall checks passed');

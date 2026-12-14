@@ -132,7 +132,8 @@
   textarea.input { display: block; min-height: 96px; padding-block: 9px; resize: vertical; field-sizing: content; max-height: 320px; }
   select.input { appearance: none; padding-right: 34px; background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%), linear-gradient(-45deg, transparent 50%, var(--text-muted) 50%); background-position: right 18px center, right 13px center; background-size: 5px 5px; background-repeat: no-repeat; cursor: pointer; }
   select.input option { background: var(--surface); color: var(--text); }
-  .input:hover { border-color: var(--text-muted); }
+  .input:disabled { cursor: not-allowed; opacity: .6; }
+  .input:hover:not(:disabled) { border-color: var(--text-muted); }
   .input:focus-visible, .chip-input:has(:focus-visible) { outline: 2px solid var(--ring); outline-offset: 1px; border-color: transparent; box-shadow: 0 0 0 6px var(--selected-bg); }
   .input[aria-invalid="true"], .chip-input:has([aria-invalid="true"]) { border-color: var(--danger-dot); }
   .chip-input { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: var(--control); padding: 5px 6px; border: 1px solid var(--border-field); border-radius: var(--r-md); background: var(--surface); transition: border-color var(--dur-1), box-shadow var(--dur-2) var(--ease-out); }

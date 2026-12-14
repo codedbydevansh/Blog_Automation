@@ -1,5 +1,5 @@
 // npm run test:ui : drives app.js in jsdom against an in-memory fake of supabase-js,
-// once per role (node tests/ui.test.mjs admin|member|none). Checks every screen,
+// once per role (node tests/ui.test.mjs admin|manager|contributor|viewer|deactivated|none). Checks every screen,
 // the filters, add/edit/pause, form validation and that data is rendered as text.
 // It tests the panel's behaviour, not access control: that is the database's job
 // (tests/database.test.mjs).
@@ -7,6 +7,15 @@ import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 
 const role = process.argv[2] || 'admin';
+// What my_access() answers per role (the database's has_permission(), TK-1530).
+const PERMS = {
+  admin: ['alerts.view', 'blogs.edit', 'blogs.publish', 'blogs.read', 'blogs.review', 'clients.read', 'clients.write', 'credentials.manage', 'schedule.write', 'users.manage'],
+  manager: ['alerts.view', 'blogs.edit', 'blogs.publish', 'blogs.read', 'blogs.review', 'clients.read', 'clients.write', 'schedule.write'],
+  contributor: ['blogs.edit', 'blogs.read', 'clients.read'],
+  viewer: ['alerts.view', 'blogs.read', 'clients.read'],
+};
+const signedInRole = PERMS[role] ? role : null;
+const readOnly = role === 'contributor' || role === 'viewer';
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'https://admin.example/#/clients', pretendToBeVisual: true });
 const { window } = dom;
 for (const k of ['window', 'document', 'location', 'history', 'navigator', 'Node', 'HTMLElement', 'Event', 'KeyboardEvent', 'URLSearchParams']) {
@@ -38,16 +47,26 @@ const db = {
   { blog_id: 'CL-0001-tp_aaaaaaaaaa', client_id: 'CL-0001', state: 'failed', wp_status: '', wp_link: '', wp_date: null,
     last_error: 'WordPress refused <i>login</i> (401)', attempts: 2 }],
   blog_status_transitions: [
-    ['created', 'generating', false], ['generating', 'draft', false], ['draft', 'in_review', false], ['failed', 'generating', false],
-    ['in_review', 'approved', true], ['in_review', 'rejected', true], ['approved', 'scheduled', true], ['approved', 'published', true],
-    ['approved', 'in_review', true], ['scheduled', 'published', true], ['scheduled', 'approved', true],
-  ].map(([from_status, to_status, by_team]) => ({ from_status, to_status, by_team })),
+    ['created', 'generating', false], ['generating', 'draft', false], ['draft', 'in_review', true, 'blogs.edit'], ['failed', 'generating', false],
+    ['in_review', 'approved', true, 'blogs.review'], ['in_review', 'rejected', true, 'blogs.review'], ['approved', 'scheduled', true, 'blogs.publish'],
+    ['approved', 'published', true, 'blogs.publish'], ['approved', 'in_review', true, 'blogs.review'], ['scheduled', 'published', true, 'blogs.publish'],
+    ['scheduled', 'approved', true, 'blogs.publish'],
+  ].map(([from_status, to_status, by_team, permission = null]) => ({ from_status, to_status, by_team, permission })),
   client_link_pools: [{ client_id: 'CL-0001', website_host: 'bakshiandassociates.com', sources: ['sitemap'], notes: [], last_error: '',
     refreshed_at: '2026-12-14T08:00:00Z', targets: [{ url: 'https://bakshiandassociates.com/services/', title: 'Services', kind: 'page' },
       { url: 'https://bakshiandassociates.com/blog/gst/', title: 'GST', kind: 'post' }, { url: 'https://bakshiandassociates.com/blog/tds/', title: 'TDS', kind: 'post' }] }],
   blog_status_history: [{ blog_id: 'CL-0001-tp_0123456789', from_status: 'draft', to_status: 'in_review', changed_at: '2026-12-11T10:00:00Z',
     changed_by: 'pipeline', note: '<script>x</script>' }],
-  team_members: [{ user_id: 'u1', email: 'me@team.test', role, created_at: '2026-12-01T00:00:00Z' }],
+  team_members: [
+    { user_id: 'u1', email: 'me@team.test', role: signedInRole || 'viewer', active: true, created_at: '2026-12-01T00:00:00Z', added_by_email: '',
+      deactivated_at: null, last_sign_in_at: '2026-12-14T08:00:00Z' },
+    { user_id: 'u2', email: 'writer@team.test', role: 'contributor', active: true, created_at: '2026-12-02T00:00:00Z', added_by_email: 'me@team.test',
+      deactivated_at: null, last_sign_in_at: null }],
+  rbac_audit_log: [
+    { id: 2, at: '2026-12-14T09:00:00Z', actor_email: 'writer@team.test', action: 'access_denied', target_email: '', old_role: null, new_role: null,
+      permission: 'blogs.review', attempted: 'move_blog_status', target_ref: 'CL-0001-tp_0123456789: in_review -> approved' },
+    { id: 1, at: '2026-12-02T00:00:00Z', actor_email: 'me@team.test', action: 'member_added', target_email: 'writer@team.test', old_role: null,
+      new_role: 'contributor', permission: null, attempted: '', target_ref: '' }],
   client_schedules: [{ client_id: 'CL-0001', enabled: true, period: 'week', blogs_per_period: 2, days: [2, 4], time_of_day: '10:00:00', timezone: 'Asia/Kolkata', start_date: null, next_slot_at: '2026-12-15T04:30:00Z' }],
   schedule_slots: [{ client_id: 'CL-0001', slot_at: '2026-12-10T04:30:00Z', status: 'missed', blog_id: '', note: 'not filled within 6.0 h' }],
   topic_plans: [],
@@ -90,6 +109,8 @@ db.topic_plans.push(...[['tp_c000000001', 'GST late fee <b>guide</b>', 'gst late
   ['tp_c000000003', 'Far topic', 'far', 'queued'], ['tp_c000000004', 'Free topic', 'free', 'queued'], ['tp_c000000005', 'Backlog idea', 'idea', 'backlog'],
   ['tp_c000000009', 'POSH topic', 'posh', 'queued', 'CL-0002']].map(([plan_id, title, focus_keyword, status, client_id = 'CL-0001'], i) =>
   ({ plan_id, client_id, title, focus_keyword, status, created_at: `2026-12-0${i + 1}T00:00:00Z` })));
+db.blogs.push({ blog_id: 'CL-0001-tp_dddddddddd', client_id: 'CL-0001', title: 'Draft one', status: 'draft', review_flag: '', last_error: '',
+  legacy_sheet_row: null, published_url: '', created_at: '2026-12-07T10:00:00Z', status_changed_at: '2026-12-07T10:00:00Z', status_changed_by: 'pipeline' });
 db.blogs.push({ blog_id: 'CL-0001-tp_c000000001', client_id: 'CL-0001', title: 'GST late fee', status: 'created', review_flag: '', last_error: '',
   legacy_sheet_row: null, published_url: '', created_at: '2026-12-13T10:00:00Z', status_changed_at: '2026-12-13T10:00:00Z', status_changed_by: 'pipeline' });
 const log = [];
@@ -137,7 +158,19 @@ window.supabase = {
     from: builder,
     rpc: async (name, args) => {
       log.push({ rpc: name, args });
-      if (name === 'my_team_role') return { data: role === 'none' ? null : role, error: null };
+      if (name === 'my_access') {
+        return { data: { role: signedInRole, deactivated: role === 'deactivated', permissions: PERMS[role] || [] }, error: null };
+      }
+      if (name === 'client_has_wordpress_login') return { data: db.client_wordpress.some((r) => r.client_id === args.p_client_id), error: null };
+      if (name === 'team_member_list') return { data: db.team_members, error: null };
+      if (name === 'set_team_member_role') {
+        Object.assign(db.team_members.find((m) => m.user_id === args.p_user_id), { role: args.p_role });
+        return { data: {}, error: null };
+      }
+      if (name === 'set_team_member_active') {
+        Object.assign(db.team_members.find((m) => m.user_id === args.p_user_id), { active: args.p_active, deactivated_at: args.p_active ? null : '2026-12-14T10:00:00Z' });
+        return { data: {}, error: null };
+      }
       if (name === 'move_blog_status') {
         const b = db.blogs.find((x) => x.blog_id === args.p_blog_id);
         if (args.p_live_url === 'https://refused.test/x') return { data: null, error: { code: '23514', message: 'blog status cannot go from in_review to published' } };
@@ -168,14 +201,15 @@ window.supabase = {
       if (name === 'mark_notifications_read') {
         db.notifications.filter((n) => !n.read_at && (!args.p_ids || args.p_ids.includes(n.id))
           && (!args.p_client_id || n.client_id === args.p_client_id)).forEach((n) => Object.assign(n, { read_at: '2026-12-14T10:00:00Z', read_by: 'panel:me@team.test' }));
-        return { data: 1, error: null };
+        return { data: { marked: 1 }, error: null };
       }
-      if (name === 'remove_client_wordpress') { db.client_wordpress = db.client_wordpress.filter((r) => r.client_id !== args.p_client_id); return { data: true, error: null }; }
+      if (name === 'remove_client_wordpress') { db.client_wordpress = db.client_wordpress.filter((r) => r.client_id !== args.p_client_id); return { data: { removed: true }, error: null }; }
       return { data: null, error: null };
     },
     functions: {
       invoke: async (fn, { body }) => {
         log.push({ fn, body });
+        if (fn === 'team-invite') return { data: { ok: true, message: `Invite sent to ${body.email}; added as ${body.role}.` }, error: null };
         const row = db.client_wordpress.find((r) => r.client_id === body.client_id);
         Object.assign(row, { tested_at: '2026-12-14T09:05:00Z', test_ok: true, test_message: 'Connected as agent (author): can write, schedule and upload images' });
         return { data: { ok: true, message: row.test_message }, error: null };
@@ -207,6 +241,59 @@ let failures = 0;
 const check = (name, cond) => { console.log(`${cond ? '  ok  ' : '  FAIL'} ${name}`); if (!cond) failures++; };
 const nav = async (hash) => { location.hash = hash; window.dispatchEvent(new window.HashChangeEvent('hashchange')); await tick(); await tick(); };
 
+// Contributors and viewers (TK-1530): they see everything they may read, and none of the
+// controls they may not use. (The database refuses those calls anyway: database.test.mjs.)
+async function readOnlyScenario() {
+  const buttons = (label) => [...document.querySelectorAll('button')].filter((b) => b.textContent === label);
+  const links = (label) => [...document.querySelectorAll('a')].filter((a) => a.textContent === label);
+  check(`${role}: client list readable`, /Bakshi & Associates/.test(text()) && /POSH Workplace/.test(text()));
+  check(`${role}: no add, edit, pause or reactivate`, !links('Add client').length && !links('Edit').length
+    && !buttons('Pause').length && !buttons('Reactivate').length && links('View').length === 2);
+  check(`${role}: no team link`, !links('Team members').length);
+  check(`${role}: role shown`, document.querySelector('[data-role]').dataset.role === role);
+  await nav('#/clients/new');
+  check(`${role}: the add form is not reachable`, location.hash === '#/clients');
+  await nav('#/clients/CL-0001/edit');
+  check(`${role}: the edit form is not reachable`, location.hash === '#/clients/CL-0001');
+  await nav('#/clients/CL-0001');
+  check(`${role}: client page readable, no edit, pause or delete`, /Content profile/.test(text())
+    && !links('Edit settings').length && !buttons('Pause client').length && !buttons('Delete').length);
+  check(`${role}: no WordPress login card, login never read`, !/WordPress publishing/.test(text())
+    && !log.some((l) => l.table === 'client_wordpress') && /Approved blogs go to/.test(text()));
+  const rowOf = (id) => [...document.querySelectorAll('tbody tr')].find((r) => r.textContent.includes(id));
+  const change = (id) => [...rowOf(id).querySelectorAll('button')].find((b) => b.textContent === 'Change status');
+  check(`${role}: cannot approve or publish from review`, !change('CL-0001-tp_0123456789') && !change('CL-0001-tp_bbbbbbbbbb'));
+  if (role === 'contributor') {
+    check('contributor: a draft can be sent for review', Boolean(change('CL-0001-tp_dddddddddd')));
+    change('CL-0001-tp_dddddddddd').click();
+    await tick();
+    const opts = [...$('#mv_status').options];
+    check('contributor: the only move is "Send for review"', opts.length === 1 && opts[0].value === 'in_review' && /Send for review/.test(opts[0].textContent));
+    $('.status-form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+    await tick(); await tick(); await tick();
+    check('contributor: submit for review calls move_blog_status', log.some((l) => l.rpc === 'move_blog_status'
+      && l.args.p_blog_id === 'CL-0001-tp_dddddddddd' && l.args.p_status === 'in_review'));
+    check('contributor: no alerts read', !log.some((l) => l.table === 'notifications') && !/Alerts/.test(text()));
+  } else {
+    check('viewer: no status changes at all', !buttons('Change status').length);
+    check('viewer: alerts shown, but not "Mark read"', /Alerts · 1 unread/.test(text()) && !buttons('Mark read').length
+      && !document.querySelector('#alerts_read_all') && /Unread/.test(text()));
+  }
+  await nav('#/calendar');
+  await tick();
+  check(`${role}: calendar readable, no move, topic, swap, pause or schedule link`, Boolean(document.querySelector('tr[data-slot="11"]'))
+    && !buttons('Move').length && !buttons('Change topic').length && !buttons('Swap').length && !buttons('Pause client').length
+    && !links('Schedule settings').length);
+  await nav('#/overview');
+  check(`${role}: overview readable`, Boolean(document.querySelector('tr[data-client="CL-0001"]')));
+  check(`${role}: alerts on the overview only with alerts.view`, Boolean(document.querySelector('[data-alert]')) === (role === 'viewer')
+    && !document.querySelector('#alerts_read_all'));
+  await nav('#/team');
+  check(`${role}: sent back from the team page`, location.hash === '#/clients');
+  check(`${role}: never called a write`, !log.some((l) => ['insert', 'update', 'delete', 'upsert'].includes(l.op))
+    && !log.some((l) => l.rpc && /^(calendar_|set_|remove_|add_|mark_)/.test(l.rpc)));
+}
+
 await import('../app.js');
 await tick();
 check('signed out: login screen', /Sign in/.test(text()) && $('#email') && $('#password'));
@@ -215,10 +302,15 @@ $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
 await tick(); await tick(); await tick();
 if (role === 'none') {
   check('not on the team: no data, sign-out offered', /not on the team list/.test(text()) && !/Bakshi/.test(text()));
+} else if (role === 'deactivated') {
+  check('deactivated: no data, told access was switched off', /access to the panel was switched off/.test(text()) && !/Bakshi/.test(text()));
+} else if (readOnly) {
+  await readOnlyScenario();
 } else {
   check('client list after sign-in', /Clients/.test(text()) && /Bakshi & Associates/.test(text()) && /POSH Workplace/.test(text()));
   check('IDs and status pills', /CL-0001/.test(text()) && /Paused/.test(text()));
   check('team link only for admins', Boolean([...document.querySelectorAll('nav a')].find((a) => a.textContent === 'Team members')) === (role === 'admin'));
+  check('role shown in the navigation', document.querySelector('[data-role]').dataset.role === role);
   const search = $('#q'); search.value = 'posh'; search.dispatchEvent(new window.Event('input'));
   check('search filters rows', document.querySelectorAll('tbody tr').length === 1 && /POSH/.test($('tbody').textContent));
   search.value = ''; search.dispatchEvent(new window.Event('input'));
@@ -404,55 +496,78 @@ if (role === 'none') {
   check('cancel closes the dialog', !$('dialog'));
   check('link pool shown on the client page', /Internal-link pool/.test(text()) && /1 page and 2 posts on bakshiandassociates.com/.test(text())
     && /From sitemap/.test(text()));
-  // WordPress publishing (TK-1527)
-  const btn = (label) => [...document.querySelectorAll('button')].find((b) => b.textContent === label);
-  check('WordPress client without a login: test site, and a set-up button', /Not set up: approved blogs are published on the test site/.test(text())
-    && /The test site, until a WordPress login is saved/.test(text()) && Boolean(btn('Set up WordPress publishing')));
-  check('a sent blog shows its post on the client\'s site', Boolean(document.querySelector('a[href="https://bakshiandassociates.com/?p=812"]'))
-    && /On the client's site: scheduled for/.test(text()));
-  check('a failed send shows its error as text', /Sending to WordPress failed \(attempt 2\): WordPress refused <i>login<\/i> \(401\)/.test(text())
-    && !document.querySelector('#app i'));
-  btn('Set up WordPress publishing').click();
-  await tick();
-  check('login form prefilled with the website, password masked', $('#wp_url').value === 'https://bakshiandassociates.com' && $('#wp_pw').type === 'password'
-    && $('#wp_pw').autocomplete === 'new-password');
-  const wpForm = () => document.querySelector('.wp-form');
-  $('#wp_url').value = 'http://bakshiandassociates.com'; $('#wp_user').value = 'agent'; $('#wp_pw').value = 'abcd EFGH 1234 ijkl MNOP 5678';
-  wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
-  await tick();
-  check('http:// refused before saving', /must start with https:\/\//.test(text()) && !log.some((l) => l.rpc === 'set_client_wordpress'));
-  $('#wp_url').value = 'https://bakshiandassociates.com'; $('#wp_pw').value = 'hunter2';
-  wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
-  await tick();
-  check('a value that is not an application password is refused', /not an application password/.test(text()) && !log.some((l) => l.rpc === 'set_client_wordpress'));
-  $('#wp_pw').value = 'abcd EFGH 1234 ijkl MNOP 5678';
-  wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
-  await tick(); await tick(); await tick();
-  const setCall = log.filter((l) => l.rpc === 'set_client_wordpress').at(-1);
-  check('saving sends the login once, spaces dropped', setCall && setCall.args.p_app_password === 'abcdEFGH1234ijklMNOP5678'
-    && setCall.args.p_site_url === 'https://bakshiandassociates.com' && setCall.args.p_username === 'agent');
-  check('the password is never shown', !document.body.innerHTML.includes('abcdEFGH1234') && !document.body.innerHTML.includes('abcd EFGH 1234'));
-  check('the card shows the login without its password', /Application password/.test(text()) && /Set .* by me@team.test/.test(text())
-    && /Not tested yet/.test(text()) && /The client's WordPress site \(bakshiandassociates.com\)/.test(text()));
-  btn('Test connection').click();
-  await tick(); await tick(); await tick();
-  check('test connection runs the edge function and shows the result', log.some((l) => l.fn === 'wp-connection-test' && l.body.client_id === 'CL-0001')
-    && /Connection works: Connected as agent \(author\)/.test(text()));
-  btn('Change login').click();
-  await tick();
-  check('changing the login keeps the saved password unless a new one is typed', /Leave blank to keep the saved password/.test($('#wp_pw').placeholder));
-  $('#wp_user').value = 'editor';
-  wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
-  await tick(); await tick(); await tick();
-  check('a blank password is sent as null (kept)', log.filter((l) => l.rpc === 'set_client_wordpress').at(-1).args.p_app_password === null);
-  btn('Remove login').click();
-  await tick(); await tick(); await tick();
-  check('remove login', log.some((l) => l.rpc === 'remove_client_wordpress') && /Set up WordPress publishing/.test(text()));
+  // WordPress publishing (TK-1527): logins are admins' (credentials.manage, TK-1530)
+  if (role !== 'admin') {
+    check('no WordPress login card or login read for a manager', !/WordPress publishing/.test(text())
+      && !log.some((l) => l.table === 'client_wordpress') && log.some((l) => l.rpc === 'client_has_wordpress_login'));
+  } else {
+    // WordPress publishing (TK-1527)
+    const btn = (label) => [...document.querySelectorAll('button')].find((b) => b.textContent === label);
+    check('WordPress client without a login: test site, and a set-up button', /Not set up: approved blogs are published on the test site/.test(text())
+      && /The test site, until a WordPress login is saved/.test(text()) && Boolean(btn('Set up WordPress publishing')));
+    check('a sent blog shows its post on the client\'s site', Boolean(document.querySelector('a[href="https://bakshiandassociates.com/?p=812"]'))
+      && /On the client's site: scheduled for/.test(text()));
+    check('a failed send shows its error as text', /Sending to WordPress failed \(attempt 2\): WordPress refused <i>login<\/i> \(401\)/.test(text())
+      && !document.querySelector('#app i'));
+    btn('Set up WordPress publishing').click();
+    await tick();
+    check('login form prefilled with the website, password masked', $('#wp_url').value === 'https://bakshiandassociates.com' && $('#wp_pw').type === 'password'
+      && $('#wp_pw').autocomplete === 'new-password');
+    const wpForm = () => document.querySelector('.wp-form');
+    $('#wp_url').value = 'http://bakshiandassociates.com'; $('#wp_user').value = 'agent'; $('#wp_pw').value = 'abcd EFGH 1234 ijkl MNOP 5678';
+    wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
+    await tick();
+    check('http:// refused before saving', /must start with https:\/\//.test(text()) && !log.some((l) => l.rpc === 'set_client_wordpress'));
+    $('#wp_url').value = 'https://bakshiandassociates.com'; $('#wp_pw').value = 'hunter2';
+    wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
+    await tick();
+    check('a value that is not an application password is refused', /not an application password/.test(text()) && !log.some((l) => l.rpc === 'set_client_wordpress'));
+    $('#wp_pw').value = 'abcd EFGH 1234 ijkl MNOP 5678';
+    wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
+    await tick(); await tick(); await tick();
+    const setCall = log.filter((l) => l.rpc === 'set_client_wordpress').at(-1);
+    check('saving sends the login once, spaces dropped', setCall && setCall.args.p_app_password === 'abcdEFGH1234ijklMNOP5678'
+      && setCall.args.p_site_url === 'https://bakshiandassociates.com' && setCall.args.p_username === 'agent');
+    check('the password is never shown', !document.body.innerHTML.includes('abcdEFGH1234') && !document.body.innerHTML.includes('abcd EFGH 1234'));
+    check('the card shows the login without its password', /Application password/.test(text()) && /Set .* by me@team.test/.test(text())
+      && /Not tested yet/.test(text()) && /The client's WordPress site \(bakshiandassociates.com\)/.test(text()));
+    btn('Test connection').click();
+    await tick(); await tick(); await tick();
+    check('test connection runs the edge function and shows the result', log.some((l) => l.fn === 'wp-connection-test' && l.body.client_id === 'CL-0001')
+      && /Connection works: Connected as agent \(author\)/.test(text()));
+    btn('Change login').click();
+    await tick();
+    check('changing the login keeps the saved password unless a new one is typed', /Leave blank to keep the saved password/.test($('#wp_pw').placeholder));
+    // #29: the saved password is kept only for the same site and user.
+    const sets = () => log.filter((l) => l.rpc === 'set_client_wordpress').length;
+    const before = sets();
+    $('#wp_url').value = 'https://attacker.example';
+    $('#wp_url').dispatchEvent(new window.Event('input'));
+    check('a new site URL asks for the password again', $('#wp_pw').required && /Enter the password again/.test($('#wp_pw').placeholder));
+    wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
+    await tick(); await tick();
+    check('a new site URL with a blank password is refused before saving', /Enter the application password again/.test(text()) && sets() === before);
+    $('#wp_url').value = 'https://bakshiandassociates.com'; $('#wp_user').value = 'editor';
+    $('#wp_user').dispatchEvent(new window.Event('input'));
+    wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
+    await tick(); await tick();
+    check('a new user name with a blank password is refused before saving', /Enter the application password again/.test(text()) && sets() === before);
+    $('#wp_url').value = ' https://BakshiAndAssociates.com/ '; $('#wp_user').value = 'agent';
+    $('#wp_user').dispatchEvent(new window.Event('input'));
+    check('the same login, typed differently, keeps the saved password', !$('#wp_pw').required && /Leave blank/.test($('#wp_pw').placeholder));
+    wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
+    await tick(); await tick(); await tick(); await tick();
+    check('a blank password is sent as null (kept)', sets() === before + 1 && log.filter((l) => l.rpc === 'set_client_wordpress').at(-1).args.p_app_password === null);
+    btn('Remove login').click();
+    await tick(); await tick(); await tick();
+    check('remove login', log.some((l) => l.rpc === 'remove_client_wordpress') && /Set up WordPress publishing/.test(text()));
+  }
   check('delete only for admins', Boolean([...document.querySelectorAll('button')].find((b) => b.textContent === 'Delete')) === (role === 'admin'));
   [...document.querySelectorAll('button')].find((b) => b.textContent === 'Pause client').click();
   await tick(); await tick();
   check('pause from detail', db.clients[0].status === 'paused' && /Paused: research/.test(text()));
 
+  const btn = (label) => [...document.querySelectorAll('button')].find((b) => b.textContent === label);
   failing.add('blog_status_transitions').add('wordpress_deliveries').add('schedule_slots');
   await nav('#/clients/CL-0001');
   check('parts that did not load are named, the rest is shown', /statuses cannot be changed right now/.test(text()) && /Could not load what was sent to WordPress/.test(text())
@@ -474,7 +589,7 @@ if (role === 'none') {
   await tick();
 
   await nav('#/clients/CL-0002');
-  check('a client on another platform stays copy-paste', /automatic publishing is for WordPress clients only/.test(text())
+  check('a client on another platform stays copy-paste', (role !== 'admin' || /automatic publishing is for WordPress clients only/.test(text()))
     && /Copy-paste from the Blog Library tab/.test(text()) && !document.querySelector('#wp_pw'));
 
   const toggle = $('.sidebar-toggle');
@@ -563,21 +678,44 @@ if (role === 'none') {
   await nav('#/team');
   if (role === 'admin') {
     check('team page for admins', /Team members/.test(text()) && /me@team.test/.test(text()));
+    const tr = (email) => document.querySelector(`tr[data-row="${email}"]`);
+    check('roles explained, four to pick from', /Contributor/.test(text()) && JSON.stringify([...$('#new-role').options].map((o) => o.value))
+      === '["admin","manager","contributor","viewer"]' && $('#new-role').value === 'viewer');
+    check('last sign-in, status and who added them', /Never/.test(tr('writer@team.test').textContent) && /Active/.test(tr('writer@team.test').textContent)
+      && /Added by me@team.test/.test(tr('writer@team.test').textContent));
+    check('the only admin cannot be demoted or deactivated from the page', tr('me@team.test').querySelector('select').disabled
+      && tr('me@team.test').querySelector('[data-toggle]').disabled);
+    check('access log: refused attempts and changes', /Refused/.test(text()) && /Tried to change a blog status/.test(text())
+      && /without blogs.review/.test(text()) && /writer@team.test as Contributor/.test(text()));
     $('#new-email').value = 'new@team.test';
+    $('#new-role').value = 'contributor'; $('#new-role').dispatchEvent(new window.Event('change'));
+    check('role help follows the picked role', /send a finished draft for review/.test($('#new-role-help').textContent));
     $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
     await tick(); await tick();
-    const roleSelect = () => $('select[aria-label="Role of me@team.test"]');
-    const pick = async (value) => { roleSelect().value = value; roleSelect().dispatchEvent(new window.Event('change')); await tick(); await tick(); };
-    const roleCalls = () => log.filter((l) => l.rpc === 'set_team_member_role');
+    check('add teammate calls the admin-only function with the role', log.some((l) => l.rpc === 'add_team_member' && l.args.p_email === 'new@team.test' && l.args.p_role === 'contributor'));
+    await tick();
+    $('#new-email').value = 'invitee@team.test';
+    $('#invite').click();
+    await tick(); await tick(); await tick();
+    check('invite runs the team-invite function (no service key in the panel)', log.some((l) => l.fn === 'team-invite' && l.body.email === 'invitee@team.test'
+      && l.body.role === 'viewer' && /^https:\/\/admin.example\//.test(l.body.redirect_to)));
+    await tick();
+    const sel = tr('writer@team.test').querySelector('select');
+    const roleCalls = () => log.filter((l) => l.rpc === 'set_team_member_role').length;
     window.confirm = () => false;
-    await pick('member');
-    check('a role change that is not confirmed is put back', roleSelect().value === 'admin' && roleCalls().length === 0);
+    sel.value = 'manager'; sel.dispatchEvent(new window.Event('change'));
+    await tick(); await tick();
+    check('a role change that is not confirmed is put back', sel.value === 'contributor' && roleCalls() === 0);
     window.confirm = () => true;
-    await pick('member');
-    check('a confirmed role change is saved', roleCalls().length === 1 && roleCalls()[0].args.p_user_id === 'u1' && roleCalls()[0].args.p_role === 'member');
-    check('add teammate calls the admin-only function', log.some((l) => l.rpc === 'add_team_member' && l.args.p_email === 'new@team.test'));
+    sel.value = 'manager'; sel.dispatchEvent(new window.Event('change'));
+    await tick(); await tick(); await tick();
+    check('change a role', log.some((l) => l.rpc === 'set_team_member_role' && l.args.p_user_id === 'u2' && l.args.p_role === 'manager'));
+    tr('writer@team.test').querySelector('[data-toggle]').click();
+    await tick(); await tick(); await tick();
+    check('deactivate someone', log.some((l) => l.rpc === 'set_team_member_active' && l.args.p_user_id === 'u2' && l.args.p_active === false)
+      && /Deactivated/.test(tr('writer@team.test').textContent) && tr('writer@team.test').querySelector('[data-toggle]').textContent === 'Reactivate');
   } else {
-    check('members are sent back from the team page', location.hash === '#/clients');
+    check('non-admins are sent back from the team page', location.hash === '#/clients');
   }
 }
 check('no inline styles (the Content-Security-Policy blocks them)', !/\bstyle:/.test(readFileSync(new URL('../app.js', import.meta.url), 'utf8'))
