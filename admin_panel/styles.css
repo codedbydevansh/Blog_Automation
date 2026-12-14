@@ -144,7 +144,7 @@ input:hover, select:hover, textarea:hover { border-color: var(--muted); }
 @media (pointer: coarse) { input, select, textarea { font-size: 16px !important; } }   /* stops iOS zooming into the field */
 input[type="radio"], input[type="checkbox"] { width: 16px; height: 16px; margin: 0; flex: none; }
 .f { display: flex; flex-direction: column; gap: var(--s-1); min-width: 0; }
-.f > label, legend { font-size: var(--t-s); font-weight: 500; }
+.f > label, .f > .label, legend { font-size: var(--t-s); font-weight: 500; }
 .req { color: var(--danger); }
 .auth .req, .wp-form .req { display: none; }   /* every field there is required */
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-4); align-items: start; }
@@ -180,6 +180,7 @@ input[type="file"]:focus-visible + .btn { outline: 2px solid var(--link); outlin
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-l); min-width: 0; }
 .card.pad { padding: var(--s-5); display: flex; flex-direction: column; gap: var(--s-4); }
 .card.pad-s { padding: var(--s-4); display: flex; flex-direction: column; gap: var(--s-3); }
+#team-msg:empty { display: none; }
 .card.pad-s h2 { font-size: var(--t-m); }
 .sub { margin-top: 2px; font-size: var(--t-s); color: var(--muted); max-width: 72ch; }
 .card-head { padding: var(--s-4) var(--s-5); display: flex; flex-direction: column; gap: var(--s-3); border-bottom: 1px solid var(--border); }

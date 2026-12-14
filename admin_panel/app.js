@@ -178,6 +178,15 @@ async function busy(button, fn) {
   try { return await fn(); } finally { button.disabled = false; button.textContent = label; }
 }
 
+// Label, control, hint and error, tied together for screen readers.
+function field(id, label, input, hint) {
+  const described = [hint && `${id}-hint`, `${id}-err`, input.getAttribute('aria-describedby')].filter(Boolean).join(' ');
+  input.setAttribute('aria-describedby', described);
+  return h('div', { class: 'f' },
+    h('label', { for: id }, label, input.required ? h('span', { class: 'req', 'aria-hidden': 'true' }, ' *') : null), input,
+    hint ? h('span', { class: 'hint', id: `${id}-hint` }, hint) : null, h('span', { class: 'err', id: `${id}-err` }));
+}
+
 // Ask before something that matters. The first paragraph of `message` is the question, the rest explains it.
 function ask(message, action, danger = false) {
   const dlg = h('dialog', { class: 'ask', 'aria-labelledby': 'ask-title', 'aria-describedby': 'ask-text' });
@@ -254,9 +263,9 @@ function authCard(title, body) {
 }
 
 function renderLogin() {
-  const email = h('input', { type: 'email', id: 'email', autocomplete: 'username', placeholder: 'you@company.com', required: true });
-  const password = h('input', { type: 'password', id: 'password', autocomplete: 'current-password', required: true });
-  const msg = h('div', { role: 'status' });
+  const email = h('input', { type: 'email', id: 'email', autocomplete: 'username', placeholder: 'you@company.com', required: true, 'aria-describedby': 'auth-msg' });
+  const password = h('input', { type: 'password', id: 'password', autocomplete: 'current-password', required: true, 'aria-describedby': 'auth-msg' });
+  const msg = h('div', { role: 'status', id: 'auth-msg' });
   if (state.linkError) msg.replaceChildren(h('div', { class: 'notice error' }, `${state.linkError}. Ask for a new link.`));
   const show = (text, kind = 'info') => msg.replaceChildren(h('div', { class: `notice ${kind}` }, text));
   const redirectTo = `${location.origin}${location.pathname}`;
@@ -277,8 +286,8 @@ function renderLogin() {
       });
     },
   },
-  h('label', { class: 'f', for: 'email' }, 'Work email', email),
-  h('label', { class: 'f', for: 'password' }, 'Password', password),
+  field('email', 'Work email', email),
+  field('password', 'Password', password),
   signIn);
 
   magic.addEventListener('click', () => {
@@ -300,7 +309,7 @@ function renderLogin() {
 
   render(authCard('Sign in', [
     h('p', {}, 'Team members only. Accounts are added by an admin; there is no public sign-up.'),
-    msg, form, magic, h('div', {}, forgot),
+    msg, form, magic, h('div', { class: 'actions' }, forgot),
     h('div', { class: 'notice info' }, 'Supabase Auth signs you in; your account must also be on the team list. ',
       'Row Level Security blocks every table for anyone else, including direct API calls.'),
   ]));
@@ -308,9 +317,9 @@ function renderLogin() {
 }
 
 function renderSetPassword() {
-  const pw = h('input', { type: 'password', id: 'pw', autocomplete: 'new-password', minlength: MIN_PASSWORD, required: true });
-  const pw2 = h('input', { type: 'password', id: 'pw2', autocomplete: 'new-password', required: true });
-  const msg = h('div', { role: 'status' });
+  const pw = h('input', { type: 'password', id: 'pw', autocomplete: 'new-password', minlength: MIN_PASSWORD, required: true, 'aria-describedby': 'auth-msg' });
+  const pw2 = h('input', { type: 'password', id: 'pw2', autocomplete: 'new-password', required: true, 'aria-describedby': 'auth-msg' });
+  const msg = h('div', { role: 'status', id: 'auth-msg' });
   const save = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save password');
   const form = h('form', {
     class: 'auth-form', novalidate: true,
@@ -328,8 +337,8 @@ function renderSetPassword() {
       });
     },
   },
-  h('label', { class: 'f', for: 'pw' }, 'New password', pw, h('span', { class: 'hint' }, `At least ${MIN_PASSWORD} characters.`)),
-  h('label', { class: 'f', for: 'pw2' }, 'Repeat it', pw2),
+  field('pw', 'New password', pw, `At least ${MIN_PASSWORD} characters.`),
+  field('pw2', 'Repeat it', pw2),
   save);
   render(authCard('Set your password', [h('p', {}, `Signed in as ${state.email}. Choose a password for next time.`), msg, form]));
   pw.focus();
@@ -423,6 +432,12 @@ async function renderClientList() {
     h('option', { value: '' }, 'All platforms'),
     PLATFORMS.map(([v, label]) => h('option', { value: v, selected: f.platform === v }, label)));
 
+  function clearFilters() {
+    Object.assign(f, { q: '', status: 'all', platform: '' });
+    search.value = ''; platform.value = '';
+    refresh();
+    search.focus();
+  }
   function refresh() {
     statusButtons.forEach((b, i) => b.setAttribute('aria-pressed', String(['all', 'active', 'paused'][i] === f.status)));
     const q = f.q.trim().toLowerCase();
@@ -430,27 +445,30 @@ async function renderClientList() {
       && (!f.platform || c.platform === f.platform)
       && (!q || [c.name, c.website_url, c.niche, c.client_id].some((v) => (v || '').toLowerCase().includes(q))));
     tbody.replaceChildren(...shown.map((c) => {
-      const toggle = h('button', { type: 'button', class: `link-btn ${c.status === 'active' ? 'warn' : 'ok'}` },
-        c.status === 'active' ? 'Pause' : 'Reactivate');
+      const verb = c.status === 'active' ? 'Pause' : 'Reactivate';
+      const toggle = h('button', { type: 'button', id: `toggle-${c.client_id}`, 'aria-label': `${verb} ${c.name}`, class: `link-btn ${c.status === 'active' ? 'warn' : 'ok'}` }, verb);
       toggle.addEventListener('click', async () => {
         const next = c.status === 'active' ? 'paused' : 'active';
         if (await setStatus(c, next)) {
           c.status = next;
-          refresh();
+          refresh();   // rebuilds the rows: put the focus back on this one, or on the filter that hid it
+          (document.getElementById(toggle.id) || statusButtons.find((b) => b.getAttribute('aria-pressed') === 'true')).focus();
         }
       });
       return h('tr', {},
         h('th', { scope: 'row' }, h('div', { class: 'cell-main' },
           h('a', { class: 'name', href: `#/clients/${c.client_id}` }, c.name), h('span', { class: 'id' }, c.client_id))),
-        h('td', { class: 'muted wrap' }, c.website_url),
-        h('td', {}, platformPill(c.platform)),
-        h('td', {}, c.niche || h('span', { class: 'muted' }, 'Auto-detected')),
-        h('td', {}, statusPill(c.status)),
-        h('td', {}, h('div', { class: 'actions' }, h('a', { href: `#/clients/${c.client_id}/edit` }, 'Edit'), toggle)));
+        h('td', { class: 'muted wrap', 'data-label': 'Website' }, c.website_url),
+        h('td', { 'data-label': 'Platform' }, platformPill(c.platform)),
+        h('td', { 'data-label': 'Niche' }, c.niche || h('span', { class: 'muted' }, 'Auto-detected')),
+        h('td', { 'data-label': 'Status' }, statusPill(c.status)),
+        h('td', {}, h('div', { class: 'actions' }, h('a', { class: 'link-btn', href: `#/clients/${c.client_id}/edit`, 'aria-label': `Edit ${c.name}` }, 'Edit'), toggle)));
     }));
     if (!shown.length) {
       tbody.append(h('tr', {}, h('td', { colspan: 6, class: 'empty' },
-        clients.length ? 'No client matches these filters.' : 'No clients yet. Add the first one.')));
+        clients.length ? 'No client matches these filters.' : 'No clients yet. Add the first one.',
+        h('div', {}, clients.length ? h('button', { type: 'button', class: 'btn', onclick: clearFilters }, 'Clear filters')
+          : h('a', { class: 'btn', href: '#/clients/new' }, icon('plus'), 'Add client')))));
     }
     count.textContent = `Showing ${shown.length} of ${clients.length} client${clients.length === 1 ? '' : 's'}`;
   }
@@ -459,18 +477,17 @@ async function renderClientList() {
     h('div', { class: 'page-head' },
       h('div', {}, h('h1', {}, 'Clients'),
         h('p', {}, 'Central registry. Research, topic planning and generation read their settings from here. Paused clients are skipped.')),
-      h('a', { class: 'btn btn-primary', href: '#/clients/new' }, '+ Add client')),
+      h('a', { class: 'btn btn-primary', href: '#/clients/new' }, icon('plus'), 'Add client')),
     h('div', { class: 'filters' },
-      h('label', { class: 'filter grow', for: 'q' }, 'Search', search),
-      h('div', { class: 'filter', role: 'group', 'aria-label': 'Status' }, 'Status', h('div', { class: 'seg' }, statusButtons)),
-      h('label', { class: 'filter', for: 'platform' }, 'Platform', platform)),
-    h('div', { class: 'card table-wrap' }, h('table', { class: 't t-clients' },
+      h('div', { class: 'f grow' }, h('label', { for: 'q' }, 'Search'), search),
+      h('div', { class: 'f auto', role: 'group', 'aria-labelledby': 'status-label' }, h('span', { id: 'status-label', class: 'label' }, 'Status'), h('div', { class: 'seg' }, statusButtons)),
+      h('div', { class: 'f' }, h('label', { for: 'platform' }, 'Platform'), platform)),
+    h('div', { class: 'card table-wrap' }, h('table', { class: 't' },
       h('thead', {}, h('tr', {},
         h('th', { scope: 'col' }, 'Client'), h('th', { scope: 'col' }, 'Website'),
         h('th', { scope: 'col' }, 'Platform'), h('th', { scope: 'col' }, 'Niche'),
         h('th', { scope: 'col' }, 'Status'), h('th', { scope: 'col' }, 'Actions'))),
-      tbody)),
-    count,
+      tbody), h('div', { class: 'card-foot' }, count)),
   ]));
   refresh();
 }
@@ -514,11 +531,9 @@ async function renderClientForm(clientId) {
     sched = row;
   }
 
-  const field = (id, label, input, hint) => h('label', { class: 'f', for: id }, label, input,
-    hint ? h('span', { class: 'hint' }, hint) : null, h('span', { class: 'err', id: `${id}-err` }));
   const name = h('input', { type: 'text', id: 'name', value: c.name, maxlength: 200, placeholder: 'e.g. POSH Workplace', required: true });
   const url = h('input', { type: 'url', id: 'website_url', value: c.website_url, maxlength: 500, placeholder: 'https://example.com', required: true });
-  const urlHint = h('span', { class: 'hint' }, 'Saved as https://, lower-case host, no trailing slash. Crawled with SSRF protection (TK-1508).');
+  const urlHint = 'Saved as https://, lower-case host, no trailing slash. Crawled with SSRF protection (TK-1508).';
   url.addEventListener('blur', () => {
     const r = normalizeSiteUrl(url.value);
     if (r.url) { url.value = r.url; setErr('website_url', ''); }
@@ -533,9 +548,9 @@ async function renderClientForm(clientId) {
   // Content pillars: tags
   let pillars = [...(c.content_pillars || [])];
   const pillarChips = h('div', { class: 'chips' });
-  const pillarInput = h('input', { type: 'text', id: 'pillars', placeholder: 'Add a pillar and press Enter', maxlength: 150 });
+  const pillarInput = h('input', { type: 'text', id: 'pillars', placeholder: 'Add a pillar and press Enter', maxlength: 150, 'aria-describedby': 'pillars-hint pillars-err' });
   const drawPillars = () => pillarChips.replaceChildren(...pillars.map((p, i) => h('span', { class: 'chip' }, p,
-    h('button', { type: 'button', 'aria-label': `Remove pillar ${p}`, onclick: () => { pillars.splice(i, 1); drawPillars(); } }, '×'))));
+    h('button', { type: 'button', 'aria-label': `Remove pillar ${p}`, onclick: () => { pillars.splice(i, 1); drawPillars(); pillarInput.focus(); } }, icon('close')))));
   const addPillars = () => {
     for (const p of splitList(pillarInput.value)) {
       if (pillars.length >= 12) { setErr('pillars', 'Up to 12 pillars.'); break; }
@@ -548,12 +563,11 @@ async function renderClientForm(clientId) {
   pillarInput.addEventListener('blur', addPillars);
   drawPillars();
 
-  const radios = (nameAttr, options, current, kinds = {}) => h('div', { class: 'choices' }, options.map(([v, label, extra]) =>
-    h('label', { class: `choice ${kinds[v] || ''}` }, h('input', { type: 'radio', name: nameAttr, value: v, checked: current === v }), label,
+  const radios = (nameAttr, options, current) => h('div', { class: 'choices' }, options.map(([v, label, extra]) =>
+    h('label', { class: 'choice' }, h('input', { type: 'radio', name: nameAttr, value: v, checked: current === v }), label,
       extra ? h('span', { class: 'hint' }, extra) : null)));
   const platformGroup = radios('platform', PLATFORMS, c.platform);
-  const statusGroup = radios('status', [['active', 'Active'], ['paused', 'Paused', '— skipped by research and generation']], c.status,
-    { active: 'ok', paused: 'warn' });
+  const statusGroup = radios('status', [['active', 'Active'], ['paused', 'Paused', '— skipped by research and generation']], c.status);
 
   // Logo
   let pendingFile = null;
@@ -603,8 +617,8 @@ async function renderClientForm(clientId) {
     h('div', { class: 'grid-2' },
       h('fieldset', {}, h('legend', {}, 'Frequency'), periodGroup),
       field('sched_count', 'Blogs per period', schedCount)),
-    h('fieldset', {}, h('legend', {}, 'Preferred days'), dayBoxes,
-      h('span', { class: 'hint' }, 'Weekly: pick as many days as blogs. Monthly: blogs are spread over the chosen weekdays. None = spread evenly.'),
+    h('fieldset', { 'aria-describedby': 'sched_days-hint sched_days-err' }, h('legend', {}, 'Preferred days'), dayBoxes,
+      h('span', { class: 'hint', id: 'sched_days-hint' }, 'Weekly: pick as many days as blogs. Monthly: blogs are spread over the chosen weekdays. None = spread evenly.'),
       h('span', { class: 'err', id: 'sched_days-err' })),
     h('div', { class: 'grid-2' },
       field('sched_time', 'Time of day', schedTime),
@@ -635,7 +649,7 @@ async function renderClientForm(clientId) {
       h('h2', { id: 'h-basics' }, 'Basics'),
       h('div', { class: 'grid-2' },
         field('name', 'Client name', name),
-        h('label', { class: 'f', for: 'website_url' }, 'Website URL (research site)', url, urlHint, h('span', { class: 'err', id: 'website_url-err' }))),
+        field('website_url', 'Website URL (research site)', url, urlHint)),
       h('fieldset', {}, h('legend', {}, 'Platform'), platformGroup),
       h('fieldset', {}, h('legend', {}, 'Status'), statusGroup)),
     h('section', { class: 'card pad', 'aria-labelledby': 'h-profile' },
@@ -646,15 +660,14 @@ async function renderClientForm(clientId) {
         field('tone', 'Tone of voice', tone),
         field('audience', 'Target audience', audience),
         field('keywords', 'Keywords', keywords, 'Topic planning builds articles around these, one focus keyword per article.')),
-      h('label', { class: 'f', for: 'pillars' }, 'Content pillars', pillarChips, pillarInput,
-        h('span', { class: 'hint' }, 'Each pillar becomes a topic-planning theme. Up to 12.'), h('span', { class: 'err', id: 'pillars-err' }))),
+      h('div', { class: 'f' }, h('label', { for: 'pillars' }, 'Content pillars'), pillarChips, pillarInput,
+        h('span', { class: 'hint', id: 'pillars-hint' }, 'Each pillar becomes a topic-planning theme. Up to 12.'), h('span', { class: 'err', id: 'pillars-err' }))),
     h('section', { class: 'card pad', 'aria-labelledby': 'h-brand' },
       h('h2', { id: 'h-brand' }, 'Branding & notes'),
       h('div', { class: 'logo-row' }, logoBox,
         h('div', { class: 'logo-side' },
           h('div', { class: 'btn-row' },
-            h('label', { class: 'btn', for: 'logo-file', tabindex: 0, onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } } }, 'Upload logo'),
-            fileInput, removeBtn),
+            fileInput, h('label', { class: 'btn', for: 'logo-file' }, 'Upload logo'), removeBtn),
           field('logo_url', '…or logo URL', logoUrl, 'Used on featured images (TK-1504). An uploaded logo is used before the URL. PNG, JPEG or WebP.'))),
       field('notes', 'Notes', notes)),
     h('section', { class: 'card pad', 'aria-labelledby': 'h-sched' },
@@ -1116,10 +1129,10 @@ async function renderTeam() {
   const { data: me } = await sb.auth.getUser();
   const myId = me && me.user ? me.user.id : '';
 
-  const email = h('input', { type: 'email', id: 'new-email', placeholder: 'teammate@company.com', required: true });
+  const email = h('input', { type: 'email', id: 'new-email', placeholder: 'teammate@company.com', required: true, 'aria-describedby': 'team-msg' });
   const role = h('select', { id: 'new-role' }, h('option', { value: 'member' }, 'Member'), h('option', { value: 'admin' }, 'Admin'));
   const add = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Add to team');
-  const msg = h('div', { role: 'status' });
+  const msg = h('div', { role: 'status', id: 'team-msg' });
   const form = h('form', { novalidate: true, class: 'filters', onsubmit: (e) => {
     e.preventDefault();
     if (!email.value.trim()) return msg.replaceChildren(h('div', { class: 'notice error' }, 'Enter their email.'));
@@ -1130,8 +1143,8 @@ async function renderTeam() {
       renderTeam();
     });
   } },
-  h('label', { class: 'filter grow', for: 'new-email' }, 'Email of an invited account', email),
-  h('label', { class: 'filter', for: 'new-role' }, 'Role', role), add);
+  h('div', { class: 'f grow' }, h('label', { for: 'new-email' }, 'Email of an invited account'), email),
+  h('div', { class: 'f' }, h('label', { for: 'new-role' }, 'Role'), role), add);
 
   const rows = (data || []).map((m) => {
     const sel = h('select', { 'aria-label': `Role of ${m.email}`, class: 'role-select' },
@@ -1142,7 +1155,7 @@ async function renderTeam() {
       toast(`${m.email} is now ${sel.value === 'admin' ? 'an admin' : 'a member'}.`);
       if (m.user_id === myId) { state.role = undefined; route(); }
     });
-    const remove = h('button', { type: 'button', class: 'link-btn warn' }, 'Remove');
+    const remove = h('button', { type: 'button', class: 'link-btn danger', 'aria-label': `Remove ${m.email}` }, 'Remove');
     remove.addEventListener('click', async () => {
       const self = m.user_id === myId;
       if (!await ask(`Remove ${m.email} from the team?${self ? '\n\nThis is you: you lose access straight away.' : ''}\n\nTheir Supabase account stays; delete it in the Supabase dashboard if they are leaving.`, 'Remove', true)) return;
@@ -1151,8 +1164,8 @@ async function renderTeam() {
       toast(`${m.email} removed.`);
       if (self) { state.role = undefined; route(); } else renderTeam();
     });
-    return h('tr', {}, h('th', { scope: 'row' }, m.email, m.user_id === myId ? h('span', { class: 'muted' }, ' (you)') : null),
-      h('td', {}, sel), h('td', { class: 'muted' }, fmtDate(m.created_at)), h('td', {}, remove));
+    return h('tr', {}, h('th', { scope: 'row', class: 'wrap' }, m.email, m.user_id === myId ? h('span', { class: 'muted' }, ' (you)') : null),
+      h('td', { 'data-label': 'Role' }, sel), h('td', { class: 'muted', 'data-label': 'Added' }, fmtDate(m.created_at)), h('td', {}, remove));
   });
 
   render(shell('team', 'Team members', [
@@ -1162,7 +1175,7 @@ async function renderTeam() {
       h('div', {}, h('h2', { id: 'h-add' }, 'Add a teammate'),
         h('p', { class: 'sub' }, 'First invite them in the Supabase dashboard (Authentication → Users → Invite user). Once the invite is sent, add their email here.')),
       form, msg),
-    h('div', { class: 'card table-wrap' }, h('table', { class: 't t-team' },
+    h('div', { class: 'card table-wrap' }, h('table', { class: 't' },
       h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Email'), h('th', { scope: 'col' }, 'Role'),
         h('th', { scope: 'col' }, 'Added'), h('th', { scope: 'col' }, 'Actions'))),
       h('tbody', {}, rows))),
