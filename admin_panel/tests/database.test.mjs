@@ -188,6 +188,10 @@ await expectError('member cannot write topic plans', 'authenticated', MEMBER, TP
 await expectError('member cannot write site profiles', 'authenticated', MEMBER, `insert into public.site_profiles (client_id) values ('CL-0001')`, /permission denied/);
 const other = (await db.query(`insert into public.clients (name, website_url) values ('Other', 'other-client.example') returning client_id`)).rows[0].client_id;
 await expectAffected('pipeline saves a site profile', 'service_role', '', `insert into public.site_profiles (client_id, profile, profile_version) values ('CL-0001', '{"niche":"law"}', 2)`, 1);
+await expectAffected('pipeline saves the website logo it found', 'service_role', '', `update public.site_profiles set logo_url = 'https://law.example/logo.png', logo_checked_at = now() where client_id = 'CL-0001'`, 1);
+await expectError('a logo link that is not https is refused', 'service_role', '', `update public.site_profiles set logo_url = 'http://law.example/logo.png' where client_id = 'CL-0001'`, /check constraint|violates/);
+await expectError('a logo link with markup is refused', 'service_role', '', `update public.site_profiles set logo_url = 'https://x.example/"><script>' where client_id = 'CL-0001'`, /check constraint|violates/);
+await expectError('member cannot change the saved logo', 'authenticated', MEMBER, `update public.site_profiles set logo_url = ''`, /permission denied/);
 await expectAffected('pipeline queues a topic', 'service_role', '', TP('tp_1111111111', 'queued', 'How to Choose a CRM?', 'choose a crm'), 1);
 await expectError('the same title again is refused (case and punctuation ignored)', 'service_role', '', TP('tp_2222222222', 'backlog', 'how to choose a CRM', 'other keyword'), /duplicate key|unique/);
 await expectError('the same focus keyword again is refused', 'service_role', '', TP('tp_2222222222', 'queued', 'A different title', 'Choose a CRM'), /duplicate key|unique/);

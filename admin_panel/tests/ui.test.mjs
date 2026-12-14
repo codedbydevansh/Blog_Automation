@@ -55,6 +55,11 @@ const db = {
   client_link_pools: [{ client_id: 'CL-0001', website_host: 'bakshiandassociates.com', sources: ['sitemap'], notes: [], last_error: '',
     refreshed_at: '2026-12-14T08:00:00Z', targets: [{ url: 'https://bakshiandassociates.com/services/', title: 'Services', kind: 'page' },
       { url: 'https://bakshiandassociates.com/blog/gst/', title: 'GST', kind: 'post' }, { url: 'https://bakshiandassociates.com/blog/tds/', title: 'TDS', kind: 'post' }] }],
+  // Site research saved for CL-0002 only: CL-0001 shows what a client without research looks like.
+  site_profiles: [{ client_id: 'CL-0002', profile_updated_at: '2026-12-09T10:15:33Z', logo_url: 'https://poshworkplace.com/logo.png',
+    logo_checked_at: '2026-12-14T10:00:00Z', profile: { niche: 'POSH Act compliance', brand_tone: 'Formal', target_audience: 'HR teams in India',
+      business_purpose: 'Trains <b>internal committees</b>.', offerings: ['IC training', 'Audits'], geography: 'India',
+      content_pillars: ['POSH basics', 'Inquiry practice', 42] } }],
   blog_status_history: [{ blog_id: 'CL-0001-tp_0123456789', from_status: 'draft', to_status: 'in_review', changed_at: '2026-12-11T10:00:00Z',
     changed_by: 'pipeline', note: '<script>x</script>' }],
   team_members: [
@@ -311,8 +316,11 @@ async function blogsScenario() {
   check(`${role}: internal links, keywords and history`, document.querySelectorAll('.link-table > li').length === 1
     && /internal committee/.test(text()) && /req_abcdef123456/.test(text()) && /#812/.test(text()) && /7 min read/.test(text()));
   await nav('#/blog/CL-0001-tp_c000000001');
-  check(`${role}: a queued blog says what comes later`, /Not written yet/.test(text()) && Boolean(document.querySelector('.blog-cover.is-big.is-empty'))
-    && /The featured image is made when the blog is written/.test(text()) && /--sync-library/.test(text()) && !$('.serp'));
+  check(`${role}: a queued blog shows only what is known, with no empty placeholders`, /Not written yet/.test(text())
+    && Boolean(document.querySelector('[data-waiting]')) && /Topics planned from the client's website/.test(text())
+    && !document.querySelector('.blog-cover.is-big') && !$('.serp') && !$('#article-body') && !$('#h-links')
+    && !/Not yet|Chosen when written|URL slug|Length/.test($('#h-glance').closest('section').textContent)
+    && /gst late fee/i.test(text()) && /--sync-library/.test(text()));
   await nav('#/blog/CL-0001-tp_ffffffffff');
   check(`${role}: unknown blog`, /Blog not found/.test(text()));
   await nav('#/blog/not-a-blog');
@@ -547,7 +555,8 @@ if (role === 'none') {
     && !document.querySelector('a[href^="javascript:"]') && /Old Sheet1 row 32/.test(text()));
   check('calendar linked from the client page', Boolean(document.querySelector('a[href="#/calendar/CL-0001"]')));
   check('detail page', /Content profile/.test(text()) && /CL-0001-tp_0123456789/.test(text()) && /--client CL-0001/.test(text()));
-  check('registry vs auto-detected badges', /Registry/.test(text()) && /Auto-detected/.test(text()));
+  check('registry vs auto-detected badges', /Registry/.test(text()) && /Auto-detected/.test(text())
+    && /Site research has not run for this client yet/.test(text()) && /Not researched yet/.test(text()));
   check('notes rendered as text, not HTML', !document.querySelector('#app img[src="x"]') && /<img src=x onerror/.test(text()));
   check('uploaded logo shown via signed URL', Boolean(document.querySelector('.avatar img[src^="https://proj.supabase.co/sign/"]')));
   check('legacy sheet row shown for reference', /32/.test($('tbody').textContent));
@@ -690,6 +699,19 @@ if (role === 'none') {
   await tick();
 
   await nav('#/clients/CL-0002');
+  await tick();
+  const profile = () => $('#content-profile').textContent.replace(/\s+/g, ' ');
+  check('blank settings show the saved site research, marked as such', /Site research ran on/.test(text())
+    && /POSH Act compliance/.test(profile()) && /HR teams in India/.test(profile()) && /POSH basics/.test(profile())
+    && /IC training/.test(profile()) && /Main market/.test(profile()) && /Site research/.test(profile()) && !/42/.test(profile()));
+  check('a setting made in the panel wins over research', /Warm/.test(profile()) && !/Formal/.test(profile()));
+  check('research text is shown as text, not HTML', /<b>internal committees<\/b>/.test(profile()) && !document.querySelector('#content-profile b'));
+  check('the website logo is shown in the header', Boolean(document.querySelector('#client-logo.has-logo img[src="https://poshworkplace.com/logo.png"]'))
+    && /Found on the website/.test(profile()));
+  check('the logo falls back to the initials if it cannot load', (() => {
+    $('#client-logo img').dispatchEvent(new window.Event('error'));
+    return !$('#client-logo img') && $('#client-logo').textContent === 'PW';
+  })());
   check('a client on another platform stays copy-paste', (role !== 'admin' || /automatic publishing is for WordPress clients only/.test(text()))
     && /Copy-paste from the Blog Library tab/.test(text()) && !document.querySelector('#wp_pw'));
 

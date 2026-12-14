@@ -25,7 +25,8 @@ Settings (.env), all optional:
   TOPIC_PLANNER_MIN_QUEUE     low mark: plan only when fewer rows than this are waiting (default 3)
   TOPIC_PLANNER_TARGET_QUEUE  high mark: a planning run fills the queue up to this many rows (default 10)
   TOPIC_PLANNER_MAX_PER_DAY   hard cap on topics planned per site per 24h (default 10)
-  TOPIC_PLANNER_PROFILE_DAYS  re-crawl key pages and rebuild the profile after this many days (default 14)
+  TOPIC_PLANNER_PROFILE_DAYS  rebuild the saved site profile after this many days (default blank: never;
+                              it is researched once, see client_research, and --refresh-profile rebuilds it)
   TOPIC_PLANNER_POSTS_HOURS   reuse the saved post lists instead of crawling for this many hours (default 24)
   TOPIC_PLAN_DIR              local registry folder (default logs/topic_plans)
   CRAWL_MAX_PAGES             pages fetched per crawl (default 12)
@@ -1131,8 +1132,15 @@ def _profile_is_fresh(data: dict) -> bool:
         at = datetime.fromisoformat(data["profile_updated_at"])
     except ValueError:
         return False
-    days = _env_int("TOPIC_PLANNER_PROFILE_DAYS", 14, 0, 365)
-    return datetime.now(timezone.utc) - at < timedelta(days=days)
+    days = profile_max_days()
+    return days is None or datetime.now(timezone.utc) - at < timedelta(days=days)
+
+
+def profile_max_days() -> int | None:
+    """TOPIC_PLANNER_PROFILE_DAYS, or None (the default): a saved profile never expires."""
+    if not os.environ.get("TOPIC_PLANNER_PROFILE_DAYS", "").strip():
+        return None
+    return _env_int("TOPIC_PLANNER_PROFILE_DAYS", 0, 0, 365)
 
 
 def _idea_problem(idea: TopicIdea, profile: SiteProfile, index: TopicIndex) -> tuple[str, str, str, dict | None]:
@@ -1455,7 +1463,7 @@ def _plan_topics(
         _trace("step", "Key pages were not re-read: " + ("the saved site profile is recent" if fresh else
                        "only backlog ideas are planned, so the saved site profile is enough"), {
             "profile saved at": reg.get("profile_updated_at"),
-            "max age (TOPIC_PLANNER_PROFILE_DAYS)": _env_int("TOPIC_PLANNER_PROFILE_DAYS", 14, 0, 365),
+            "max age (TOPIC_PLANNER_PROFILE_DAYS)": profile_max_days() if profile_max_days() is not None else "none: researched once",
             "to rebuild it": "run with --refresh-profile"})
     else:
         profile_started = time.monotonic()

@@ -242,7 +242,9 @@ const linkButton = (label, href, { icon: name, kind = '', ...props } = {}) =>
 const ALERT_ICON = { info: 'info', success: 'test', warning: 'warning', danger: 'error' };
 const alertBox = (tone, content, props) => h('div', { class: `alert is-${tone}`, ...props }, icon(ALERT_ICON[tone]), h('div', {}, content));
 const pill = (label, status) => h('span', { class: `pill ${STATUS_TONE[status] || ''}`.trim() }, label);
-const source = (isSet) => h('span', { class: `source${isSet ? ' is-set' : ''}` }, icon(isSet ? 'registry' : 'auto'), isSet ? 'Registry' : 'Auto-detected');
+// Where a client setting comes from: set in the panel, found by site research, or not researched yet.
+const SOURCES = { set: ['registry', 'Registry', ' is-set'], found: ['auto', 'Site research', ' is-found'], auto: ['auto', 'Auto-detected', ''] };
+const source = (kind) => { const [name, label, cls] = SOURCES[kind]; return h('span', { class: `source${cls}` }, icon(name), label); };
 const grid2 = (...children) => h('div', { class: 'grid-2' }, h('div', {}, children));
 const initials = (name) => (String(name || '').match(/[\p{L}\p{N}]+/gu) || []).slice(0, 2).map((w) => w[0].toUpperCase()).join('');
 // One choice out of two to four. Marked straight away; `pick` redraws the page with the new data.
@@ -698,7 +700,10 @@ async function renderClientList() {
   renderLoading('clients', 'Clients', 'Loading clients…');
   const { data, error } = await sb.from('clients')
     .select('client_id,name,website_url,platform,niche,status').order('client_id');
+  const { data: researched } = await sb.from('site_profiles').select('client_id,profile');
   if (!here()) return undefined;
+  // A blank niche shows the one site research found.
+  const foundNiche = Object.fromEntries((researched || []).map((r) => [r.client_id, researchText(r.profile, 'niche')]));
   if (error) return renderProblem('clients', 'Clients', friendly(error));
   const clients = data || [];
   const f = state.filters;
@@ -724,7 +729,7 @@ async function renderClientList() {
     const q = f.q.trim().toLowerCase();
     const shown = clients.filter((c) => (f.status === 'all' || c.status === f.status)
       && (!f.platform || c.platform === f.platform)
-      && (!q || [c.name, c.website_url, c.niche, c.client_id].some((v) => (v || '').toLowerCase().includes(q))));
+      && (!q || [c.name, c.website_url, c.niche || foundNiche[c.client_id], c.client_id].some((v) => (v || '').toLowerCase().includes(q))));
     tbody.replaceChildren(...shown.map((c) => {
       const verb = c.status === 'active' ? 'Pause' : 'Reactivate';
       const toggle = h('button', { type: 'button', id: `toggle-${c.client_id}`, 'aria-label': `${verb} ${c.name}`, class: `btn btn-ghost btn-sm ${c.status === 'active' ? 'is-warning' : 'is-success'}` },
@@ -742,7 +747,7 @@ async function renderClientList() {
           h('a', { href: `#/clients/${c.client_id}` }, c.name), h('span', { class: 'mono text-muted' }, c.client_id))),
         h('td', { class: 'text-muted break', 'data-label': 'Website' }, c.website_url),
         h('td', { 'data-label': 'Platform' }, platformBadge(c.platform)),
-        h('td', { 'data-label': 'Niche' }, c.niche || h('span', { class: 'text-muted' }, 'Auto-detected')),
+        h('td', { 'data-label': 'Niche' }, c.niche || foundNiche[c.client_id] || h('span', { class: 'text-muted' }, 'Auto-detected')),
         h('td', { 'data-label': 'Status' }, statusPill(c.status)),
         h('td', {}, h('div', { class: 'table-actions' }, !can('clients.write')
           ? linkButton('View', `#/clients/${c.client_id}`, { icon: 'view', kind: 'btn-ghost btn-sm is-info', 'aria-label': `View ${c.name}` })
@@ -788,6 +793,24 @@ async function logoSrc(client) {
 function logoImg(src, alt) {
   return src ? h('img', { src, alt, referrerpolicy: 'no-referrer' }) : null;
 }
+
+// Site research saved for a client (site_profiles.profile): one text field, or a list field.
+function researchText(profile, key) {
+  const v = profile && typeof profile === 'object' ? profile[key] : '';
+  return typeof v === 'string' ? v.trim() : '';
+}
+function researchList(profile, key) {
+  const v = profile && typeof profile === 'object' ? profile[key] : null;
+  return Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()) : [];
+}
+// A client's saved site research. Before migration 20261225000000 there is no logo column:
+// the profile still shows, without the website logo.
+async function siteResearch(clientId) {
+  const read = (cols) => sb.from('site_profiles').select(cols).eq('client_id', clientId).maybeSingle();
+  const res = await read('profile,profile_updated_at,logo_url,logo_checked_at');
+  return res.error ? read('profile,profile_updated_at') : res;
+}
+const httpsUrl = (url) => (typeof url === 'string' && /^https:\/\/[^\s"'<>]+$/.test(url) ? url : '');
 
 async function renderClientForm(clientId) {
   const here = stillHere();
@@ -1106,7 +1129,7 @@ async function renderClientDetail(clientId, inPlace = false) {
   const here = stillHere();
   const page = { crumbs: [['Clients', '/clients']] };
   if (!inPlace) renderLoading('clients', clientId, 'Loading…', page);
-  const [{ data: c, error }, blogs, schedRes, slots, flow, poolRes, wpRes, deliveryRes, alertRes] = await Promise.all([
+  const [{ data: c, error }, blogs, schedRes, slots, flow, poolRes, wpRes, deliveryRes, alertRes, siteRes] = await Promise.all([
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,library_row_url,created_at,status_changed_at,'
       + 'status_changed_by,scheduled_for,published_at,review_flag,last_error')
@@ -1127,6 +1150,7 @@ async function renderClientDetail(clientId, inPlace = false) {
       ? sb.from('notifications').select(ALERT_COLUMNS).eq('client_id', clientId).is('resolved_at', null)
         .order('created_at', { ascending: false }).limit(50)
       : Promise.resolve({ data: [], error: null }),
+    siteResearch(clientId),
   ]);
   if (!here()) return undefined;
   // Admins read the login itself; everyone else only whether one is saved.
@@ -1139,12 +1163,36 @@ async function renderClientDetail(clientId, inPlace = false) {
   if (error) return renderProblem('clients', clientId, friendly(error), page);
   if (!c) return renderProblem('clients', 'Client not found', `${clientId} was not found.`, page, false);
 
-  const view = (label, value, fromRegistry, blankText = 'Blank — uses site research') =>
-    h('div', {}, h('dt', {}, label, source(fromRegistry)), h('dd', { class: fromRegistry ? null : 'text-muted' }, fromRegistry ? value : blankText));
+  // Site research, saved once per client: what a blank setting falls back to.
+  const site = siteRes.data || {};
+  const found = site.profile && typeof site.profile === 'object' ? site.profile : null;
+  const siteLogo = httpsUrl(site.logo_url);
+  const researched = found ? `Site research ran on ${fmtDate(site.profile_updated_at)}` : 'Site research has not run for this client yet';
+  const pending = 'Not researched yet — filled in on the next run';
   const chipList = (items) => h('div', { class: 'chips' }, items.map((t) => h('span', { class: 'chip' }, t)));
+  const has = (v) => (Array.isArray(v) ? v.length > 0 : Boolean(v));
+  // One setting: the panel's value, else what research found, else why it is blank.
+  const view = (label, mine, detected, show, blank = pending) => {
+    const kind = has(mine) ? 'set' : has(detected) ? 'found' : 'auto';
+    return h('div', {}, h('dt', {}, label, source(kind)),
+      h('dd', { class: kind === 'auto' ? 'text-muted' : null }, kind === 'set' ? show(mine) : kind === 'found' ? show(detected) : blank));
+  };
+  const plain = (v) => v;
+  const block = (v) => h('div', { class: 'prewrap' }, v);
+  const logoNote = c.logo_path ? 'Uploaded · used on featured images' : c.logo_url ? 'Logo URL · used on featured images'
+    : siteLogo ? h('a', { href: siteLogo, target: '_blank', rel: 'noopener noreferrer' }, 'Found on the website · used on featured images') : '';
+  const logoBlank = site.logo_checked_at ? 'None found on the website — upload one in Edit settings' : pending;
 
-  const logoBox = h('div', { class: 'avatar is-tile' }, initials(c.name));
-  logoSrc(c).then((src) => { if (src) logoBox.replaceChildren(logoImg(src, `${c.name} logo`)); });
+  // The logo in the header: the client's own, else the website's, else the initials.
+  const logoBox = h('div', { class: 'avatar is-tile', id: 'client-logo' }, initials(c.name));
+  const showLogo = (src) => {
+    if (!src) return;
+    const img = logoImg(src, `${c.name} logo`);
+    img.addEventListener('error', () => { logoBox.classList.remove('has-logo'); logoBox.replaceChildren(initials(c.name)); });
+    logoBox.classList.add('has-logo');
+    logoBox.replaceChildren(img);
+  };
+  logoSrc(c).then((src) => { if (here()) showLogo(src || siteLogo); });
 
   const toggle = !can('clients.write') ? null : button(c.status === 'active' ? 'Pause client' : 'Reactivate client', { icon: c.status === 'active' ? 'pause' : 'play', kind: c.status === 'active' ? 'is-warning' : 'is-success', id: 'toggle-client' });
   if (toggle) {
@@ -1220,15 +1268,18 @@ async function renderClientDetail(clientId, inPlace = false) {
       h('div', { class: 'detail-main' },
         failed('Could not load the alerts', alertRes),
         (alertRes.data || []).length ? alertsCard(alertRes.data, { clientId, reload: () => renderClientDetail(clientId, true) }) : null,
-        card('h-used', 'Content profile', { desc: 'Used to research, plan and write blogs. Each field is either set here or detected by site research.' },
-          h('div', { class: 'grid-2' }, h('dl', { class: 'kv' },
-            view('Niche / industry', c.niche, Boolean(c.niche)),
-            view('Tone of voice', c.tone_of_voice, Boolean(c.tone_of_voice)),
-            view('Target audience', h('div', { class: 'prewrap' }, c.target_audience), Boolean(c.target_audience)),
-            view('Keywords', chipList(c.keywords || []), (c.keywords || []).length > 0, 'None set — the model chooses keywords'),
-            view('Content pillars', chipList(c.content_pillars || []), (c.content_pillars || []).length > 0),
-            view('Logo', c.logo_path ? 'Uploaded · used on featured images' : 'URL · used on featured images',
-              Boolean(c.logo_path || c.logo_url), 'None — found on the website automatically')))),
+        card('h-used', 'Content profile', { desc: `Used to plan and write blogs. A setting made here wins; a blank one uses what site research `
+          + `found. ${researched}. It runs once and is saved, so it is not repeated for every blog.` },
+          h('div', { class: 'grid-2' }, h('dl', { class: 'kv', id: 'content-profile' },
+            found && researchText(found, 'business_purpose') ? view('What the business does', '', researchText(found, 'business_purpose'), block) : null,
+            view('Niche / industry', c.niche, researchText(found, 'niche'), plain),
+            view('Tone of voice', c.tone_of_voice, researchText(found, 'brand_tone'), plain),
+            view('Target audience', c.target_audience, researchText(found, 'target_audience'), block),
+            found && researchList(found, 'offerings').length ? view('Products & services', [], researchList(found, 'offerings'), chipList) : null,
+            view('Keywords', c.keywords || [], [], chipList, 'None set — the model chooses keywords for each blog'),
+            view('Content pillars', c.content_pillars || [], researchList(found, 'content_pillars'), chipList),
+            found && researchText(found, 'geography') ? view('Main market', '', researchText(found, 'geography'), plain) : null,
+            view('Logo', c.logo_path || c.logo_url ? logoNote : '', siteLogo ? logoNote : '', plain, logoBlank)))),
         h('section', { class: 'card', 'aria-labelledby': 'h-blogs' },
           h('div', { class: 'card-body' },
             h('div', { class: 'card-header' },
@@ -1903,7 +1954,7 @@ async function renderBlog(blogId, inPlace = false) {
     REVIEW_FLAG[b.review_flag] && b.status !== 'failed' ? alertBox('warning', `${REVIEW_FLAG[b.review_flag]}. Read the article and the checks below before approving.`) : null,
     flowRes.error ? alertBox('danger', `Could not load the status rules, so the status cannot be changed right now: ${friendly(flowRes.error)}`, { role: 'alert' }) : null,
     h('div', { class: 'detail' },
-      h('div', { class: 'detail-main' },
+      h('div', { class: 'detail-main' }, written ? [
         h('figure', { class: 'card blog-figure' }, blogCover(b, c.name, true),
           b.featured_image_alt && safeUrl(b.featured_image_url) ? h('figcaption', {}, h('strong', {}, 'Alt text: '), b.featured_image_alt) : null),
         seoCard,
@@ -1911,17 +1962,21 @@ async function renderBlog(blogId, inPlace = false) {
         card('h-links', 'Internal links in the article', { desc: 'Links to the client\'s own pages and posts, as found in the article.' },
           internal.length ? h('ol', { class: 'link-table' }, internal.map((l) => h('li', {},
             h('a', { href: l.url, ...newTab }, l.text || l.url), h('span', { class: 'mono text-muted text-xs break' }, l.url))))
-            : h('p', { class: 'text-muted' }, written ? 'None found in the article.' : 'Added when the blog is written.'))),
+            : h('p', { class: 'text-muted' }, 'None found in the article.')),
+      ] : h('section', { class: 'card', 'aria-labelledby': 'h-waiting', 'data-waiting': '' },
+        h('div', { class: 'empty-state' }, h('div', { class: 'empty-state-icon' }, icon('blogs')),
+          h('h2', { id: 'h-waiting' }, b.status === 'generating' ? 'Being written now' : 'Not written yet'),
+          stageHelp ? h('p', {}, stageHelp) : null))),
       h('aside', { class: 'detail-side', 'aria-label': 'Blog details' },
         sheetCard,
         card('h-status', 'Status', side, blogStatus(b, delivery), links.length ? h('div', { class: 'cluster' }, links) : null),
         card('h-glance', 'At a glance', side, kv([
-          ['Focus keyword', b.focus_keyword ? h('span', { class: 'chip is-accent' }, b.focus_keyword) : missing('Chosen when written')],
+          b.focus_keyword ? ['Focus keyword', h('span', { class: 'chip is-accent' }, b.focus_keyword)] : null,
           keywords.length ? ['Other keywords', h('div', { class: 'chips' }, keywords.map((k) => h('span', { class: 'chip' }, k)))] : null,
-          ['Length', b.word_count ? `${b.word_count.toLocaleString()} words · ${minutes} min read` : missing('Not written yet')],
-          ['URL slug', b.slug ? h('span', { class: 'mono break' }, `/${b.slug}/`) : missing('Not written yet')],
+          b.word_count ? ['Length', `${b.word_count.toLocaleString()} words · ${minutes} min read`] : null,
+          b.slug ? ['URL slug', h('span', { class: 'mono break' }, `/${b.slug}/`)] : null,
           ['Planned', fmtDate(b.created_at)],
-          ['Written', b.generated_at ? fmtDate(b.generated_at) : missing(written ? 'Time not recorded' : 'Not yet')],
+          b.generated_at ? ['Written', fmtDate(b.generated_at)] : null,
           ['Last change', fmtDate(lastChange(b)), b.status_changed_by ? ` · ${changedBy(b.status_changed_by)}` : ''],
           b.request_id ? ['Request ID', h('span', { class: 'mono' }, b.request_id)] : null,
           b.wp_post_id ? ['WordPress post', `#${b.wp_post_id}`] : null,

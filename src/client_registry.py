@@ -622,9 +622,11 @@ class ClientRegistry:
         return rows[0] if rows else None
 
     def save_site_profile(self, client_id: str, fields: dict) -> None:
-        """Upsert some of: profile, profile_version, profile_updated_at, crawl_cache, crawl_saved_at."""
+        """Upsert some of: profile, profile_version, profile_updated_at, crawl_cache, crawl_saved_at,
+        logo_url, logo_checked_at (client_research)."""
         _check_client_id(client_id)
-        allowed = ("profile", "profile_version", "profile_updated_at", "crawl_cache", "crawl_saved_at")
+        allowed = ("profile", "profile_version", "profile_updated_at", "crawl_cache", "crawl_saved_at",
+                   "logo_url", "logo_checked_at")
         body = {"client_id": client_id, **{k: v for k, v in fields.items() if k in allowed}}
         self._planner_request("POST", "site_profiles", params={"on_conflict": "client_id"}, json=body,
                               headers={"Prefer": "resolution=merge-duplicates,return=minimal"})

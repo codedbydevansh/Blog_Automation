@@ -77,7 +77,7 @@ Several research sites can share one WordPress site: list them all in the `Sites
 
 Limits and safety: robots.txt is respected; only the given host is fetched; at most `CRAWL_MAX_PAGES` (12) pages, 2 MB each, with timeouts; login, cart, legal, tag/author pages are skipped. The URL is user input, so a host that resolves to a private, loopback or link-local address is refused, and every redirect is re-checked.
 
-Key pages are only re-crawled when the saved profile is older than `TOPIC_PLANNER_PROFILE_DAYS` (14) or with `--refresh-profile`. Each crawl's post lists and link targets (research and publishing site) are saved in the registry, and a run skips the crawl entirely when:
+Each client's site is researched once and the profile is saved (with the logo the website declares, shown in the admin panel): a new active client on the next batch run, every client with `python src/runner.py --research-clients`. Key pages are only re-crawled with `--refresh-profile`, or when `TOPIC_PLANNER_PROFILE_DAYS` is set and the saved profile is older. Each crawl's post lists and link targets (research and publishing site) are saved in the registry, and a run skips the crawl entirely when:
 
 - **the saved post lists are recent** (younger than `TOPIC_PLANNER_POSTS_HOURS`, 24) and the profile is fresh. The model is still asked for ideas; or
 - **the backlog covers every topic asked for.** Each saved idea is re-checked against the saved post lists, earlier plans and the sheet, and queued with no crawl and no LLM call (the saved profile is used even past its age, since no new idea is made from it). When the backlog covers only part, the run crawls as usual and asks the model for the rest.

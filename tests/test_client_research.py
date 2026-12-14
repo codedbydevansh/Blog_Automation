@@ -1,0 +1,142 @@
+"""Site research runs once per client and is saved (client_research)."""
+
+from __future__ import annotations
+
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import client_research  # noqa: E402
+import topic_planner as tp  # noqa: E402
+from client_registry import Client  # noqa: E402
+from site_crawler import SiteSnapshot  # noqa: E402
+
+PROFILE = {"site_name": "Law", "business_purpose": "A law firm.", "target_audience": "Families", "brand_tone": "Plain",
+           "niche": "Family law", "content_pillars": ["Divorce (process and costs)"]}
+
+
+class FakeRegistry:
+    def __init__(self, rows=None, clients=()):
+        self.rows = dict(rows or {})
+        self.saves: list[tuple[str, dict]] = []
+        self.clients = list(clients)
+
+    def get_site_profile(self, cid):
+        return self.rows.get(cid)
+
+    def save_site_profile(self, cid, fields):
+        self.saves.append((cid, fields))
+        self.rows.setdefault(cid, {}).update(fields)
+
+    def active_clients(self):
+        return [c for c in self.clients if c.active]
+
+
+def client(cid="CL-0001", **kw):
+    return Client(client_id=cid, name="Law", website_url="https://law.example", **kw)
+
+
+def fakes(calls):
+    def crawl(url, deep=True):
+        calls.append(("crawl", url))
+        return SiteSnapshot(url=url, host="law.example", site_name="Law", language="en")
+
+    def ask(system, user, schema, opts):
+        calls.append(("ask",))
+        import json
+        return json.dumps(PROFILE)
+
+    def logo(site):
+        calls.append(("logo", site))
+        return b"png", "https://law.example/logo.png"
+
+    return dict(crawl=crawl, ask=ask, find_logo=logo)
+
+
+def test_new_client_is_researched_and_saved():
+    calls, reg = [], FakeRegistry()
+    out = client_research.research(client(), reg, **fakes(calls))
+    assert out.error == "" and out.profile == "saved" and out.logo == "found"
+    row = reg.rows["CL-0001"]
+    assert row["profile"]["niche"] == "Family law" and row["profile_version"] == tp.PROFILE_VERSION
+    assert row["logo_url"] == "https://law.example/logo.png" and row["logo_checked_at"]
+    assert row["crawl_cache"]["publish_host"] == "law.example"
+    assert [c[0] for c in calls] == ["crawl", "ask", "logo"]
+
+
+def test_saved_research_is_not_repeated():
+    calls = []
+    reg = FakeRegistry({"CL-0001": {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION,
+                                    "logo_url": "https://law.example/logo.png"}})
+    out = client_research.research(client(), reg, **fakes(calls))
+    assert calls == [] and reg.saves == [] and out.profile == "kept" and out.logo == "kept"
+
+
+def test_refresh_researches_again():
+    calls = []
+    reg = FakeRegistry({"CL-0001": {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION, "logo_url": "https://x.example/a.png"}})
+    out = client_research.research(client(), reg, refresh=True, **fakes(calls))
+    assert out.profile == "saved" and out.logo == "found" and len(calls) == 3
+
+
+def test_panel_logo_wins_and_is_not_searched():
+    calls, reg = [], FakeRegistry()
+    out = client_research.research(client(logo_url="https://cdn.example/mine.png"), reg, **fakes(calls))
+    assert out.logo == "skipped" and ("logo", "https://law.example") not in calls
+
+
+def test_no_logo_found_is_remembered_for_a_week():
+    now = datetime.now(timezone.utc)
+    recent = {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION, "logo_url": "", "logo_checked_at": now.isoformat()}
+    old = {**recent, "logo_checked_at": (now - timedelta(days=8)).isoformat()}
+    assert not client_research.logo_missing(recent) and client_research.logo_missing(old)
+    calls, reg = [], FakeRegistry()
+    f = fakes(calls)
+    f["find_logo"] = lambda site: None
+    out = client_research.research(client(), reg, **f)
+    assert out.logo == "none found" and reg.rows["CL-0001"]["logo_url"] == ""
+
+
+def test_unsafe_logo_link_is_not_saved():
+    calls, reg = [], FakeRegistry()
+    f = fakes(calls)
+    f["find_logo"] = lambda site: (b"png", 'https://law.example/a.png"><script>')
+    client_research.research(client(), reg, **f)
+    assert reg.rows["CL-0001"]["logo_url"] == ""
+
+
+def test_a_failing_site_is_reported_not_raised():
+    reg = FakeRegistry()
+
+    def crawl(url, deep=True):
+        raise RuntimeError("site down")
+
+    out = client_research.research(client(), reg, crawl=crawl, ask=lambda *a: "{}", find_logo=lambda s: None)
+    assert "site down" in out.error and out.profile == ""
+
+
+def test_batch_researches_only_new_active_clients(monkeypatch):
+    done = {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION, "logo_url": "https://law.example/logo.png"}
+    clients = [client("CL-0001"), client("CL-0002"), client("CL-0003", status="paused")]
+    reg = FakeRegistry({"CL-0001": done}, clients)
+    seen = []
+    monkeypatch.setattr(client_research, "research", lambda c, r, **kw: seen.append(c.client_id) or client_research.Outcome(c.client_id, "saved"))
+    client_research._failed_at.clear()
+    client_research.research_new_clients(reg)
+    assert seen == ["CL-0002"]
+    monkeypatch.setenv("CLIENT_RESEARCH_AUTO", "false")
+    assert client_research.research_new_clients(reg) == []
+
+
+def test_saved_profile_no_longer_expires(monkeypatch):
+    old = {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION,
+           "profile_updated_at": (datetime.now(timezone.utc) - timedelta(days=400)).isoformat()}
+    monkeypatch.delenv("TOPIC_PLANNER_PROFILE_DAYS", raising=False)
+    assert tp._profile_is_fresh(old)
+    monkeypatch.setenv("TOPIC_PLANNER_PROFILE_DAYS", "14")
+    assert not tp._profile_is_fresh(old)
+    monkeypatch.setenv("TOPIC_PLANNER_PROFILE_DAYS", "0")
+    assert not tp._profile_is_fresh({**old, "profile_updated_at": datetime.now(timezone.utc).isoformat()})

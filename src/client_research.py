@@ -1,0 +1,174 @@
+"""Site research once per client, saved in Supabase (site_profiles) and shown in the admin panel.
+
+What is saved for each client:
+  profile    niche, audience, tone of voice, content pillars, offerings, ... (the site profile
+             the topic planner uses), built from one crawl of the client's website and one
+             model call
+  logo_url   the logo the website declares (schema.org logo, header logo image, else its
+             apple-touch-icon), '' when it has none
+
+Research runs only for a client that has none saved yet: a new client is researched on the
+next batch run (active clients only), and `python src/runner.py --research-clients` does it
+for every client now. The saved profile is then reused by every planning run (it no longer
+expires, see TOPIC_PLANNER_PROFILE_DAYS) until `--research-clients --refresh-profile`
+rebuilds it. A setting filled in on the client's page in the admin panel always wins over
+what research found.
+
+Settings (.env):
+  CLIENT_RESEARCH_AUTO  true | false (default true): research new active clients in the batch run
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from collections.abc import Callable
+
+from reliability import env_flag
+
+logger = logging.getLogger("client_research")
+
+# A website searched without finding a logo is searched again after this long.
+LOGO_RECHECK = timedelta(days=7)
+# The batch run retries a client whose research failed after this long (this process only).
+RETRY_AFTER_S = 6 * 3600
+_failed_at: dict[str, float] = {}
+
+
+@dataclass
+class Outcome:
+    client_id: str
+    profile: str = ""     # "saved", "kept" or "" (failed: see error)
+    logo_url: str = ""
+    logo: str = ""        # "found", "none found", "kept", "skipped" or "" (failed)
+    error: str = ""
+
+    def describe(self) -> str:
+        parts = [f"profile {self.profile}" if self.profile else "",
+                 f"logo {self.logo}" + (f" ({self.logo_url})" if self.logo == "found" else "") if self.logo else ""]
+        text = ", ".join(p for p in parts if p) or "nothing done"
+        return f"{text}; problem: {self.error}" if self.error else text
+
+
+def auto_enabled() -> bool:
+    return env_flag("CLIENT_RESEARCH_AUTO", True)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse(value: Any) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def profile_missing(row: dict | None) -> bool:
+    from topic_planner import PROFILE_VERSION
+
+    return not row or not isinstance(row.get("profile"), dict) or (row.get("profile_version") or 1) < PROFILE_VERSION
+
+
+def logo_missing(row: dict | None, now: datetime | None = None) -> bool:
+    if not row:
+        return True
+    if str(row.get("logo_url") or "").strip():
+        return False
+    checked = _parse(row.get("logo_checked_at"))
+    return checked is None or (now or _now()) - checked >= LOGO_RECHECK
+
+
+def needs_research(row: dict | None) -> bool:
+    return profile_missing(row) or logo_missing(row)
+
+
+def _valid_logo_url(url: str) -> str:
+    url = (url or "").strip()
+    bad = any(ch.isspace() or ch in "\"'<>" for ch in url)
+    return url if url.startswith("https://") and len(url) <= 1000 and not bad else ""
+
+
+def research(client: Any, registry: Any, *, refresh: bool = False, ask: Callable | None = None,
+             crawl: Callable | None = None, find_logo: Callable | None = None) -> Outcome:
+    """Research one client's website and save what was found. Does only what is missing
+    (refresh: rebuild both). Never raises: problems are in the outcome's error."""
+    import topic_planner as tp
+
+    out = Outcome(client.client_id)
+    errors: list[str] = []
+    try:
+        row = registry.get_site_profile(client.client_id)
+    except Exception as exc:  # noqa: BLE001 - reported in the outcome
+        out.error = f"could not read the saved research: {exc}"
+        return out
+
+    if refresh or profile_missing(row):
+        try:
+            base = tp.normalize_site_url(client.website_url)
+            snap = (crawl or tp.crawl_site)(base, deep=True)
+            profile = tp.build_profile(snap, ask or tp.default_ask())
+            at = _now().isoformat(timespec="seconds")
+            registry.save_site_profile(client.client_id, {
+                "profile": profile.model_dump(), "profile_version": tp.PROFILE_VERSION, "profile_updated_at": at,
+                # The planner reuses these post lists when it plans for the same site.
+                "crawl_saved_at": at, "crawl_cache": {"saved_at": at, "publish_host": snap.host,
+                                                      "research": tp._snapshot_to_cache(snap), "publish": None}})
+            out.profile = "saved"
+        except Exception as exc:  # noqa: BLE001 - one client's site must not stop the others
+            errors.append(f"site profile: {str(exc)[:200]}")
+    else:
+        out.profile = "kept"
+
+    if client.has_logo:
+        out.logo = "skipped"   # the logo set in the admin panel is used
+    elif refresh or logo_missing(row):
+        import branding
+
+        try:
+            found = (find_logo or branding.fetch_website_logo)(client.website_url)
+            url = _valid_logo_url(found[1]) if found else ""
+            registry.save_site_profile(client.client_id, {"logo_url": url, "logo_checked_at": _now().isoformat(timespec="seconds")})
+            out.logo_url, out.logo = url, ("found" if url else "none found")
+        except Exception as exc:  # noqa: BLE001 - reported in the outcome
+            errors.append(f"logo: {str(exc)[:200]}")
+    else:
+        out.logo, out.logo_url = "kept", str((row or {}).get("logo_url") or "")
+
+    out.error = "; ".join(errors)
+    return out
+
+
+def research_new_clients(registry: Any, clients: list | None = None, *, limit: int = 2) -> list[Outcome]:
+    """Batch run: research active clients that have nothing saved yet (at most `limit` a run,
+    so a run with many new clients does not stall). A failed client waits RETRY_AFTER_S."""
+    if not auto_enabled():
+        return []
+    clients = clients if clients is not None else registry.active_clients()
+    outcomes: list[Outcome] = []
+    for client in clients:
+        if len(outcomes) >= limit:
+            break
+        if time.monotonic() - _failed_at.get(client.client_id, -RETRY_AFTER_S) < RETRY_AFTER_S:
+            continue
+        try:
+            row = registry.get_site_profile(client.client_id)
+        except Exception as exc:  # noqa: BLE001 - the table may be missing; try next run
+            logger.warning("Client research skipped: %s", str(exc)[:200])
+            return outcomes
+        if not (profile_missing(row) or (not client.has_logo and logo_missing(row))):
+            continue
+        outcome = research(client, registry)
+        outcomes.append(outcome)
+        if outcome.error:
+            _failed_at[client.client_id] = time.monotonic()
+            logger.warning("Site research for %s (%s): %s", client.client_id, client.host, outcome.describe())
+        else:
+            _failed_at.pop(client.client_id, None)
+            logger.info("Site research for %s (%s): %s", client.client_id, client.host, outcome.describe())
+    return outcomes

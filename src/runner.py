@@ -348,6 +348,8 @@ def run_batch(
                      if registry is not None and not registry_error else None)
             if sched is not None:
                 _schedule_targets(sites, sched)
+            if registry is not None and not registry_error and real_sheet:
+                _research_new_clients(registry)
             if (auto_plan_enabled() and real_sheet and not registry_error
                     and _auto_plan_topics(rows, notifier, sites, registry=registry, sched=sched)):
                 rows = sheet.rows()
@@ -1049,6 +1051,38 @@ def _cli_refresh_link_pools(client_ids: list[str]) -> int:
     return 1 if failed else 0
 
 
+def _cli_research_clients(client_ids: list[str], refresh: bool) -> int:
+    """Research each client's website once and save it (client_research): every client, paused
+    ones too, or the --client ones. Only what is missing, unless refresh."""
+    import client_research
+
+    _load_env_override(_ENV_PATH)
+    if not client_registry.configured():
+        print("error: client research needs the client registry (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)")
+        return 1
+    registry = ClientRegistry()
+    clients = [c for c in registry.list_clients() if not client_ids or c.client_id in client_ids]
+    missing = sorted(set(client_ids) - {c.client_id for c in clients})
+    for cid in missing:
+        print(f"! {cid}: not in the client registry")
+    failed = bool(missing)
+    for c in clients:
+        outcome = client_research.research(c, registry, refresh=refresh)
+        print(f"{'!' if outcome.error else ' '} {c.client_id} {c.host}: {outcome.describe()}")
+        failed = failed or bool(outcome.error)
+    return 1 if failed else 0
+
+
+def _research_new_clients(registry) -> None:
+    """New active clients get their site researched once (profile and logo). Never fails the batch."""
+    import client_research
+
+    try:
+        client_research.research_new_clients(registry)
+    except Exception as exc:  # noqa: BLE001 - the next run tries again
+        logger.warning("Client research failed: %s", redact(str(exc))[:300])
+
+
 def _raise_alerts(registry, notifier: Notifier) -> None:
     """TK-1529: per-client alerts (missed slots, failures, long reviews, low queues, behind
     schedule) to Discord and the admin panel. Never fails the batch."""
@@ -1485,6 +1519,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--refresh-link-pools", action="store_true",
                         help="TK-1526: rebuild the internal-link pool of every active client (or each --client), "
                              "from its own website's sitemap or a crawl, then exit")
+    parser.add_argument("--research-clients", action="store_true",
+                        help="Research each client's website once (niche, audience, tone, content pillars and its "
+                             "logo) and save it for the admin panel and planning; only what is missing, every client "
+                             "or each --client (with --refresh-profile: research again), then exit")
     parser.add_argument("--check-alerts", action="store_true",
                         help="TK-1529: check every client for alerts (missed slots, failures, long reviews, low "
                              "topic queues, behind schedule), post the due ones to Discord, then exit")
@@ -1559,6 +1597,8 @@ if __name__ == "__main__":
         raise SystemExit(_cli_sync_library(args.full))
     if args.refresh_link_pools:
         raise SystemExit(_cli_refresh_link_pools(list(_cli_clients)))
+    if args.research_clients:
+        raise SystemExit(_cli_research_clients(list(_cli_clients), args.refresh_profile))
     if args.sync_wordpress:
         raise SystemExit(_cli_sync_wordpress())
     if args.test_wordpress:

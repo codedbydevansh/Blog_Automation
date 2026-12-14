@@ -476,7 +476,8 @@ How the providers behave:
 | `TOPIC_PLANNER_MIN_QUEUE` | `3` | Low mark: plan only when fewer rows than this are waiting for the site |
 | `TOPIC_PLANNER_TARGET_QUEUE` | `10` | High mark: a planning run fills the site's queue up to this many rows (never below `min_queue`) |
 | `TOPIC_PLANNER_MAX_PER_DAY` | `10` | Hard cap on topics planned per site per 24 hours |
-| `TOPIC_PLANNER_PROFILE_DAYS` | `14` | Re-crawl key pages and rebuild the site profile after this many days |
+| `TOPIC_PLANNER_PROFILE_DAYS` | blank | Rebuild the saved site profile after this many days. Blank: never; each client is researched once (`--research-clients --refresh-profile` rebuilds it) |
+| `CLIENT_RESEARCH_AUTO` | `true` | Research a new active client's website (niche, audience, tone, pillars, logo) once, on the next batch run |
 | `TOPIC_PLANNER_POSTS_HOURS` | `24` | Reuse the saved post lists instead of crawling for this many hours (a top-up the backlog covers never crawls) |
 | `SCHEDULER_TICK_MINUTES` | `5` | How often `--mode scheduler` runs a batch |
 | `SCHEDULER_GRACE_HOURS` | `6` | A schedule slot found this late is still filled; later, it is recorded as missed (no catch-up burst) |
@@ -620,6 +621,7 @@ To run everything on a server instead (scheduler, trigger endpoint with HTTPS, D
 | `--then-run` | With `--plan-topics`: process the queued rows right away | — |
 | `--sync-library` | Mirror changed blogs from Supabase into the `Blog_Library` tab, then exit. Every batch does this at its end too | — |
 | `--full` | With `--sync-library`: rewrite every blog's row (e.g. after someone edited the tab) | — |
+| `--research-clients` | Research each client's website once (niche, audience, tone, content pillars, logo) and save it for planning and the admin panel; only what is missing, for every client or each `--client CL-…`. With `--refresh-profile`: research again | — |
 | `--refresh-link-pools` | TK-1526: rebuild the internal-link pool of every active client (or each `--client CL-…`) from its own website, then exit. Pools also rebuild themselves before an article when older than `LINK_POOL_HOURS` | — |
 | `--sync-wordpress` | TK-1527: send approved blogs of WordPress clients to their own sites and sync post status (draft / scheduled / published / deleted) back, then exit. The Discord bot does this every `WP_SYNC_MINUTES` | — |
 | `--test-wordpress` | TK-1527: with `--client CL-…`: check that client's saved WordPress login (HTTPS, sign-in, capabilities) and record the result | — |

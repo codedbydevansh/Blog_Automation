@@ -13,7 +13,7 @@
     "test:db": "node tests/database.test.mjs",
     "test:wp": "node --test tests/wp-check.test.mjs",
     "test:ui": "node tests/ui.test.mjs admin && node tests/ui.test.mjs manager && node tests/ui.test.mjs contributor && node tests/ui.test.mjs viewer && node tests/ui.test.mjs deactivated && node tests/ui.test.mjs none",
-    "serve": "python -m http.server 8788 --bind 127.0.0.1"
+    "serve": "python serve.py"
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.3.16",

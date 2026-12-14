@@ -104,7 +104,7 @@ Fill in **Project URL** and the **anon / publishable key** from **Project Settin
 The panel is static files, so any static host works: Cloudflare Pages, Netlify, Vercel, GitHub Pages or an internal web server. Upload the `admin_panel/` folder **with your `config.js`**. The panel can't be opened as a `file://` page, so to try it locally:
 
 ```bash
-cd admin_panel && python -m http.server 8788 --bind 127.0.0.1
+cd admin_panel && python serve.py   # like python -m http.server, but the browser always checks for updated files
 # open http://127.0.0.1:8788/ and add http://127.0.0.1:8788/ to the Redirect URLs in step 2
 ```
 
