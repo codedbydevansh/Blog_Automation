@@ -26,9 +26,11 @@ const db = {
     { blog_id: 'CL-0001-tp_0123456789', client_id: 'CL-0001', title: 'GST guide', status: 'in_review', review_flag: 'needs_review', last_error: '',
       legacy_sheet_row: 32, published_url: '', created_at: '2026-12-10T10:00:00Z', status_changed_at: '2026-12-11T10:00:00Z', status_changed_by: 'pipeline' },
     { blog_id: 'CL-0001-tp_aaaaaaaaaa', client_id: 'CL-0001', title: 'TDS guide', status: 'failed', review_flag: '', last_error: 'wordpress_draft: 401 <b>Unauthorized</b>',
+      library_row_url: 'javascript:alert(1)',
       legacy_sheet_row: null, published_url: '', created_at: '2026-12-09T10:00:00Z', status_changed_at: '2026-12-09T11:00:00Z', status_changed_by: 'pipeline' },
     { blog_id: 'CL-0001-tp_bbbbbbbbbb', client_id: 'CL-0001', title: 'ITR guide', status: 'scheduled', review_flag: '', last_error: '', scheduled_for: '2026-12-20T04:30:00Z',
-      legacy_sheet_row: null, published_url: '', created_at: '2026-12-08T10:00:00Z', status_changed_at: '2026-12-12T11:00:00Z', status_changed_by: 'wordpress:bakshiandassociates.com' },
+      library_row_url: 'https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&range=A3',
+      legacy_sheet_row: null, published_url: 'https://bakshiandassociates.com/itr-guide/', created_at: '2026-12-08T10:00:00Z', status_changed_at: '2026-12-12T11:00:00Z', status_changed_by: 'wordpress:bakshiandassociates.com' },
   ],
   client_wordpress: [],
   wordpress_deliveries: [{ blog_id: 'CL-0001-tp_bbbbbbbbbb', client_id: 'CL-0001', state: 'sent', wp_status: 'future',
@@ -48,7 +50,48 @@ const db = {
   team_members: [{ user_id: 'u1', email: 'me@team.test', role, created_at: '2026-12-01T00:00:00Z' }],
   client_schedules: [{ client_id: 'CL-0001', enabled: true, period: 'week', blogs_per_period: 2, days: [2, 4], time_of_day: '10:00:00', timezone: 'Asia/Kolkata', start_date: null, next_slot_at: '2026-12-15T04:30:00Z' }],
   schedule_slots: [{ client_id: 'CL-0001', slot_at: '2026-12-10T04:30:00Z', status: 'missed', blog_id: '', note: 'not filled within 6.0 h' }],
+  topic_plans: [],
+  notifications: [
+    { id: 1, client_id: 'CL-0001', blog_id: 'CL-0001-tp_aaaaaaaaaa', kind: 'generation_failed', title: 'Blog failed', resolved_at: null,
+      message: 'Bakshi & Associates (CL-0001): blog CL-0001-tp_aaaaaaaaaa <b>TDS guide</b> failed: 401', created_at: '2026-12-14T09:00:00Z',
+      sent_at: '2026-12-14T09:00:00Z', times_sent: 1, read_at: null, read_by: '' },
+    { id: 2, client_id: 'CL-0001', blog_id: '', kind: 'low_queue', title: 'Topic queue running low', resolved_at: null,
+      message: 'Bakshi & Associates (CL-0001): 1 of the 2 planned slot(s) in the next 7 day(s) have no topic', created_at: '2026-12-14T08:00:00Z',
+      sent_at: '2026-12-14T08:00:00Z', times_sent: 2, read_at: '2026-12-14T08:30:00Z', read_by: 'panel:me@team.test' },
+    { id: 3, client_id: 'CL-0002', blog_id: '', kind: 'behind', title: 'Client behind its schedule', resolved_at: '2026-12-13T00:00:00Z',
+      message: 'Resolved one', created_at: '2026-12-12T08:00:00Z', sent_at: null, times_sent: 0, read_at: null, read_by: '' },
+  ],
 };
+// Overview (TK-1529): what client_overview() returns.
+const overviewRow = (period) => [
+  { client_id: 'CL-0001', name: 'Bakshi & Associates', client_status: 'active', schedule_enabled: true, schedule_period: 'week', blogs_per_period: 2,
+    timezone: 'Asia/Kolkata', planned: period === 'week' ? 2 : 7, drafted: 1, in_review: 3, approved: 0, scheduled: 1, published: period === 'week' ? 0 : 4,
+    rejected: 0, failed: 1, period_done: 1, on_track: 'behind', behind_reason: '1 slot(s) missed this week', unread_alerts: 1,
+    last_generated_at: '2026-12-13T10:00:00Z', last_generated_title: 'GST <i>guide</i>', last_generated_blog_id: 'CL-0001-tp_0123456789',
+    next_planned_at: '2026-12-16T04:30:00Z', next_planned_title: 'GST late fee', queued_topics: 4, slots_soon: 2, slots_soon_without_topic: 1 },
+  { client_id: 'CL-0002', name: 'POSH Workplace', client_status: 'paused', schedule_enabled: false, schedule_period: null, blogs_per_period: null,
+    timezone: 'Asia/Kolkata', planned: 0, drafted: 0, in_review: 0, approved: 0, scheduled: 0, published: 1, rejected: 0, failed: 0,
+    period_done: 0, on_track: 'paused', behind_reason: null, unread_alerts: 0, last_generated_at: null, last_generated_title: null,
+    last_generated_blog_id: null, next_planned_at: null, next_planned_title: null, queued_topics: 1, slots_soon: 0, slots_soon_without_topic: 0 },
+];
+// Content calendar (TK-1528): slots relative to now, minutes rounded.
+const DAY = 24 * 3600e3;
+const at = (ms) => new Date(Math.floor((Date.now() + ms) / 60e3) * 60e3).toISOString();
+const calSlot = (slot_id, ms, extra = {}) => ({ slot_id, client_id: 'CL-0001', slot_at: at(ms), planned_at: at(ms), status: 'planned',
+  plan_id: null, blog_id: '', pinned: false, changed_by: '', changed_at: null, note: '', ...extra });
+db.schedule_slots.push(
+  calSlot(11, 2 * DAY, { plan_id: 'tp_c000000001' }),
+  calSlot(12, 4 * DAY, { planned_at: at(5 * DAY), plan_id: 'tp_c000000002', pinned: true, changed_by: 'panel:me@team.test' }),
+  calSlot(13, 6 * DAY),
+  calSlot(14, -2 * 3600e3, { status: 'claimed', plan_id: 'tp_0123456789', blog_id: 'CL-0001-tp_0123456789' }),
+  calSlot(15, 20 * DAY),
+  calSlot(16, 40 * DAY, { plan_id: 'tp_c000000003' }));
+db.topic_plans.push(...[['tp_c000000001', 'GST late fee <b>guide</b>', 'gst late fee', 'queued'], ['tp_c000000002', 'TDS on rent', 'tds on rent', 'queued'],
+  ['tp_c000000003', 'Far topic', 'far', 'queued'], ['tp_c000000004', 'Free topic', 'free', 'queued'], ['tp_c000000005', 'Backlog idea', 'idea', 'backlog'],
+  ['tp_c000000009', 'POSH topic', 'posh', 'queued', 'CL-0002']].map(([plan_id, title, focus_keyword, status, client_id = 'CL-0001'], i) =>
+  ({ plan_id, client_id, title, focus_keyword, status, created_at: `2026-12-0${i + 1}T00:00:00Z` })));
+db.blogs.push({ blog_id: 'CL-0001-tp_c000000001', client_id: 'CL-0001', title: 'GST late fee', status: 'created', review_flag: '', last_error: '',
+  legacy_sheet_row: null, published_url: '', created_at: '2026-12-13T10:00:00Z', status_changed_at: '2026-12-13T10:00:00Z', status_changed_by: 'pipeline' });
 const log = [];
 let session = null;
 let authCb = () => {};
@@ -57,6 +100,10 @@ function builder(table) {
   const api = {
     select() { return api; }, order() { return api; }, limit() { return api; },
     eq(col, val) { q.filters.push([col, val]); return api; },
+    in(col, vals) { q.filters.push((r) => vals.includes(r[col])); return api; },
+    gte(col, val) { q.filters.push((r) => r[col] !== undefined && r[col] >= val); return api; },
+    lt(col, val) { q.filters.push((r) => r[col] !== undefined && r[col] < val); return api; },
+    is(col, val) { q.filters.push((r) => (r[col] ?? null) === val); return api; },
     single() { q.single = true; return api; }, maybeSingle() { q.single = 'maybe'; return api; },
     insert(p) { q.op = 'insert'; q.payload = p; return api; },
     update(p) { q.op = 'update'; q.payload = p; return api; },
@@ -70,7 +117,7 @@ const failing = new Set();   // tables that answer with an error
 function run(q) {
   if (failing.has(q.table)) return { data: null, error: { message: 'Failed to fetch' } };
   log.push({ table: q.table, op: q.op, filters: q.filters, payload: q.payload });
-  let rows = db[q.table].filter((r) => q.filters.every(([c, v]) => r[c] === v));
+  let rows = db[q.table].filter((r) => q.filters.every((f) => (typeof f === 'function' ? f(r) : r[f[0]] === f[1])));
   if (q.op === 'insert') {
     if (db.clients.some((c) => c.website_url === q.payload.website_url)) return { data: null, error: { code: '23505', message: 'duplicate key' } };
     const row = { ...q.payload, client_id: `CL-${String(db.clients.length + 1).padStart(4, '0')}`, logo_path: '' };
@@ -103,6 +150,25 @@ window.supabase = {
           set_by: 'panel:me@team.test', tested_at: null, test_ok: null, test_message: '' };
         db.client_wordpress = db.client_wordpress.filter((r) => r.client_id !== args.p_client_id).concat([row]);
         return { data: { client_id: row.client_id, site_url: row.site_url, username: row.username }, error: null };
+      }
+      if (name.startsWith('calendar_')) {
+        const slot = (id) => db.schedule_slots.find((x) => x.slot_id === id);
+        if (name === 'calendar_move_slot') Object.assign(slot(args.p_slot_id), { planned_at: args.p_planned_at, pinned: true, changed_by: 'panel:me@team.test' });
+        if (name === 'calendar_set_topic') {
+          if (args.p_plan_id === 'tp_c000000004') return { data: null, error: { code: '23514', message: 'Calendar: that topic is already planned for 01 Jan 2027 10:00 (UTC). Swap the two slots instead.' } };
+          Object.assign(slot(args.p_slot_id), { plan_id: args.p_plan_id, pinned: true });
+        }
+        if (name === 'calendar_swap_topics') {
+          const [a, b] = [slot(args.p_slot_a), slot(args.p_slot_b)];
+          [a.plan_id, b.plan_id] = [b.plan_id, a.plan_id];
+        }
+        return { data: {}, error: null };
+      }
+      if (name === 'client_overview') return { data: overviewRow(args.p_period), error: null };
+      if (name === 'mark_notifications_read') {
+        db.notifications.filter((n) => !n.read_at && (!args.p_ids || args.p_ids.includes(n.id))
+          && (!args.p_client_id || n.client_id === args.p_client_id)).forEach((n) => Object.assign(n, { read_at: '2026-12-14T10:00:00Z', read_by: 'panel:me@team.test' }));
+        return { data: 1, error: null };
       }
       if (name === 'remove_client_wordpress') { db.client_wordpress = db.client_wordpress.filter((r) => r.client_id !== args.p_client_id); return { data: true, error: null }; }
       return { data: null, error: null };
@@ -166,7 +232,127 @@ if (role === 'none') {
   await tick();
   check('reactivate from the list', db.clients[1].status === 'active');
 
+  // ---- content calendar (TK-1528) ----
+  check('calendar in the navigation', Boolean([...document.querySelectorAll('nav a')].find((a) => a.textContent === 'Content calendar')));
+  await nav('#/calendar');
+  await tick();
+  const slotRow = (id) => document.querySelector(`tr[data-slot="${id}"]`);
+  const btnIn = (row, label) => [...row.querySelectorAll('button')].find((b) => b.textContent === label);
+  const istTime = (iso) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(iso));
+  check('calendar lists the planned slots of the next 4 weeks', slotRow(11) && slotRow(12) && slotRow(13) && slotRow(14) && slotRow(15) && !slotRow(16)
+    && !text().includes('Far topic'));
+  check('topic, focus keyword and blog status shown, as text', /GST late fee <b>guide<\/b>/.test(slotRow(11).textContent)
+    && /Focus keyword: gst late fee/.test(slotRow(11).textContent) && /Created/.test(slotRow(11).textContent) && !document.querySelector('#app b'));
+  check('times in the client\'s zone', slotRow(11).textContent.includes(istTime(db.schedule_slots.find((x) => x.slot_id === 11).planned_at))
+    && /Asia\/Kolkata/.test(slotRow(11).textContent));
+  check('a moved slot says so and who changed it', /Moved from/.test(slotRow(12).textContent) && /Changed by me@team.test/.test(slotRow(12).textContent));
+  check('a slot being generated cannot be changed', /Generating/.test(slotRow(14).textContent) && !btnIn(slotRow(14), 'Move'));
+  check('an empty slot says the scheduler fills it', /No topic yet/.test(slotRow(13).textContent));
+  check('client cards: schedule, pause, unscheduled client', /2 a week on Tue, Thu at 10:00 Asia\/Kolkata/.test(text())
+    && /No schedule: its topics are generated as soon as they are queued/.test(text()));
+
+  btnIn(slotRow(11), 'Move').click();
+  await tick();
+  const dateIn = $('#cal_date_11'); const timeIn = $('#cal_time_11');
+  check('move form prefilled with the slot\'s local date and time', /^\d{4}-\d{2}-\d{2}$/.test(dateIn.value) && timeIn.value === istTime(db.schedule_slots.find((x) => x.slot_id === 11).planned_at));
+  dateIn.value = '2020-01-01';
+  dateIn.closest('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick();
+  check('a time in the past is refused before saving', /Pick a date and time in the future/.test(text()) && !log.some((l) => l.rpc === 'calendar_move_slot'));
+  const target = new Date(Date.now() + 3 * DAY).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  dateIn.value = target; timeIn.value = '09:15';
+  dateIn.closest('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick(); await tick();
+  const mv = log.filter((l) => l.rpc === 'calendar_move_slot').at(-1);
+  const [y, mo, d] = target.split('-').map(Number);
+  check('move sends the IST time as UTC', mv && mv.args.p_slot_id === 11 && mv.args.p_planned_at === new Date(Date.UTC(y, mo - 1, d, 3, 45)).toISOString());
+
+  btnIn(slotRow(13), 'Change topic').click();
+  await tick();
+  const topicOpts = [...$('#cal_topic_13').options].map((o) => o.value);
+  check('topic choices: this client\'s free queued topics and backlog ideas only',
+    JSON.stringify(topicOpts) === '["tp_c000000004","tp_c000000005"]');
+  $('#cal_topic_13').value = 'tp_c000000004';
+  $('#cal_topic_13').closest('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick();
+  check('a change the database refuses is explained', /That topic is already planned for 01 Jan 2027/.test(text()) && !/Calendar:/.test(text()));
+  $('#cal_topic_13').value = 'tp_c000000005';
+  $('#cal_topic_13').closest('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick(); await tick();
+  const st = log.filter((l) => l.rpc === 'calendar_set_topic').at(-1);
+  check('a backlog idea is put in the slot', st.args.p_slot_id === 13 && st.args.p_plan_id === 'tp_c000000005'
+    && /Backlog idea: topic planning queues it/.test(slotRow(13).textContent));
+
+  btnIn(slotRow(11), 'Swap').click();
+  await tick();
+  const swapOpts = [...$('#cal_swap_11').options].map((o) => o.value);
+  check('swap offers this client\'s other open slots', JSON.stringify(swapOpts.sort()) === '["12","13","15"]');
+  $('#cal_swap_11').value = '12';
+  $('#cal_swap_11').closest('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick(); await tick();
+  const sw = log.filter((l) => l.rpc === 'calendar_swap_topics').at(-1);
+  check('swap sends both slots', sw.args.p_slot_a === 11 && sw.args.p_slot_b === 12 && /TDS on rent/.test(slotRow(11).textContent));
+
+  [...document.querySelectorAll('.seg button')].find((b) => b.textContent === '2 weeks').click();
+  await tick(); await tick();
+  check('2 weeks hides later slots', slotRow(13) && !slotRow(15));
+  [...document.querySelectorAll('.seg button')].find((b) => b.textContent === '4 weeks').click();
+  await tick(); await tick();
+  const pickClient = $('#cal_client'); pickClient.value = 'CL-0001'; pickClient.dispatchEvent(new window.Event('change'));
+  await tick(); await tick(); await tick();
+  check('one client at a time', location.hash === '#/calendar/CL-0001' && slotRow(11)
+    && ![...document.querySelectorAll('thead th')].some((t) => t.textContent === 'Client')
+    && document.querySelectorAll('[data-cal-client]').length === 1);
+  [...document.querySelectorAll('button')].find((b) => b.textContent === 'Pause client').click();
+  await tick(); await tick(); await tick();
+  check('pause from the calendar', db.clients[0].status === 'paused' && /Paused: nothing new is planned or generated/.test(text()));
+  [...document.querySelectorAll('button')].find((b) => b.textContent === 'Resume client').click();
+  await tick(); await tick(); await tick();
+  check('resume from the calendar', db.clients[0].status === 'active');
+
+  // ---- overview and alerts (TK-1529) ----
+  check('overview in the navigation', Boolean([...document.querySelectorAll('nav a')].find((a) => a.textContent === 'Overview')));
+  await nav('#/overview');
+  const ovRow = (id) => document.querySelector(`tr[data-client="${id}"]`);
+  const count = (id, key) => ovRow(id) && ovRow(id).querySelector(`[data-count="${key}"]`).textContent;
+  check('overview asks for this week', log.some((l) => l.rpc === 'client_overview' && l.args.p_period === 'week'));
+  check('one row per client with frequency and status', ovRow('CL-0001') && ovRow('CL-0002')
+    && /2 a week · 1 done this week/.test(ovRow('CL-0001').textContent) && /No schedule/.test(ovRow('CL-0002').textContent)
+    && /Paused/.test(ovRow('CL-0002').textContent) && /Active/.test(ovRow('CL-0001').textContent));
+  check('counts per status', count('CL-0001', 'planned') === '2' && count('CL-0001', 'in_review') === '3' && count('CL-0001', 'failed') === '1'
+    && count('CL-0002', 'published') === '1');
+  check('behind with its reason; paused shown as paused', /Behind/.test(ovRow('CL-0001').textContent)
+    && /1 slot\(s\) missed this week/.test(ovRow('CL-0001').textContent) && /Paused/.test(ovRow('CL-0002')
+      .querySelector('[data-track] .pill').textContent));
+  check('last generated, next planned and queued topics', /GST <i>guide<\/i>/.test(ovRow('CL-0001').textContent)
+    && !ovRow('CL-0001').querySelector('i') && /GST late fee/.test(ovRow('CL-0001').textContent)
+    && /1 slot this week without a topic/.test(ovRow('CL-0001').textContent) && /None yet/.test(ovRow('CL-0002').textContent));
+  check('totals line', /All clients/.test($('tfoot').textContent));
+  const alertItems = () => [...document.querySelectorAll('[data-alert]')].map((li) => Number(li.dataset.alert));
+  check('open alerts only, unread first, as text', JSON.stringify(alertItems()) === '[1,2]' && /1 unread/.test(text())
+    && /<b>TDS guide<\/b>/.test(text()) && !document.querySelector('[data-alert] b') && /Posted to Discord 2 times/.test(text())
+    && /Read by me@team.test/.test(text()));
+  check('an alert links to its client', Boolean(document.querySelector('[data-alert="1"] a[href="#/clients/CL-0001"]')));
+  [...document.querySelectorAll('[data-alert="1"] button')].find((b) => b.textContent === 'Mark read').click();
+  await tick(); await tick();
+  check('mark one read', log.some((l) => l.rpc === 'mark_notifications_read' && JSON.stringify(l.args.p_ids) === '[1]')
+    && db.notifications[0].read_at && !document.querySelector('#alerts_read_all'));
+  [...document.querySelectorAll('.seg button')].find((b) => b.textContent === 'This month').click();
+  await tick(); await tick();
+  check('switch to this month', log.filter((l) => l.rpc === 'client_overview').at(-1).args.p_period === 'month'
+    && count('CL-0001', 'published') === '4' && /This month/.test(text()));
+  db.notifications[0].read_at = null;
+
   await nav('#/clients/CL-0001');
+  check('client page shows its open alerts', /Alerts · 1 unread/.test(text()) && alertItems().length === 2);
+  $('#alerts_read_all').click();
+  await tick(); await tick();
+  check('mark all read for one client', log.some((l) => l.rpc === 'mark_notifications_read' && l.args.p_client_id === 'CL-0001')
+    && db.notifications.filter((n) => n.client_id === 'CL-0001').every((n) => n.read_at));
+  check('blogs link to their library row and live page', Boolean(document.querySelector('a[href="https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&range=A3"]'))
+    && Boolean(document.querySelector('a[href="https://bakshiandassociates.com/itr-guide/"]'))
+    && !document.querySelector('a[href^="javascript:"]') && /Old Sheet1 row 32/.test(text()));
+  check('calendar linked from the client page', Boolean(document.querySelector('a[href="#/calendar/CL-0001"]')));
   check('detail page', /Content profile/.test(text()) && /CL-0001-tp_0123456789/.test(text()) && /--client CL-0001/.test(text()));
   check('registry vs auto-detected badges', /Registry/.test(text()) && /Auto-detected/.test(text()));
   check('notes rendered as text, not HTML', !document.querySelector('#app img[src="x"]') && /<img src=x onerror/.test(text()));
@@ -291,9 +477,6 @@ if (role === 'none') {
   check('a client on another platform stays copy-paste', /automatic publishing is for WordPress clients only/.test(text())
     && /Copy-paste from the Blog Library tab/.test(text()) && !document.querySelector('#wp_pw'));
 
-  await nav('#/dashboard');
-  check('dashboard placeholder leads to the clients', /Coming soon/.test(text()) && Boolean(document.querySelector('.empty-state a[href="#/clients"]'))
-    && document.querySelector('[aria-current="page"].nav-item').textContent === 'Dashboard');
   const toggle = $('.sidebar-toggle');
   toggle.click();
   check('the sidebar collapses and is remembered', document.documentElement.dataset.sidebar === 'collapsed'

@@ -12,6 +12,7 @@ writes the blog there by blog ID (a retry updates the same record). The
     warning to say so;
   * a filter on every column, plus one saved filter view per client
     ("Client: <name>") in Data > Filter views;
+  * the admin panel links each blog to its row (blogs.library_row_url, TK-1529);
   * one Status per blog (TK-1525, see blog_status.py) with a dropdown of the allowed
     values, when and by whom it last changed, the review flag or error, the scheduled
     time and the live URL. Planned blogs show as Created before they are written.
@@ -368,7 +369,8 @@ class LibrarySheet:
         return where, len(ids)
 
     def write(self, rows: list[list[str]]) -> tuple[int, int]:
-        """Update the rows whose Blog ID is already there, append the rest. (updated, added)."""
+        """Update the rows whose Blog ID is already there, append the rest. (updated, added).
+        Where each blog went is left in self.written ({blog_id: sheet row})."""
         from gspread.utils import ValueInputOption
         from sheets_client import _retry_sheets
 
@@ -379,12 +381,15 @@ class LibrarySheet:
                           what="write blog library headers")
             last = 1
         updates, new = [], []
+        self.written: dict[str, int] = {}
         for row in rows:
             at = where.get(row[0])
             if at:
                 updates.append({"range": f"A{at}:{_LAST_COL}{at}", "values": [row]})
+                self.written[row[0]] = at
             else:
                 new.append(row)
+                self.written[row[0]] = last + len(new)
         if updates:
             # RAW: a title starting with = or + is stored as text, never run as a formula.
             _retry_sheets(lambda: ws.batch_update([dict(u) for u in updates], value_input_option=ValueInputOption.raw),
@@ -401,6 +406,16 @@ class LibrarySheet:
             _retry_sheets(lambda: ws.update(range_name=f"A{first}:{_LAST_COL}{needed}", values=new,
                                             value_input_option=ValueInputOption.raw), what="append blog library rows")
         return len(updates), len(new)
+
+    def row_url(self, row: int) -> str:
+        """A link that opens the tab at this row (TK-1529: the admin panel links to it). '' if unknown."""
+        try:
+            base = str(getattr(self.worksheet(), "url", "") or "")
+        except Exception:  # noqa: BLE001 - a link is a convenience
+            return ""
+        if not base.startswith("https://docs.google.com/spreadsheets/") or "#gid=" not in base:
+            return ""
+        return f"{base}&range=A{int(row)}"
 
     def ensure_client_views(self, clients: dict[str, str]) -> int:
         """A saved filter view per client ({client_id: name}); only missing ones are added. Returns how many."""
@@ -465,9 +480,12 @@ def sync(registry, sheet: LibrarySheet | None = None, *, full: bool = False, lim
     if not blogs:
         return result
     result.updated, result.added = sheet.write([sheet_row(b) for b in blogs])
+    written = getattr(sheet, "written", {}) or {}
     for b in blogs:
-        if not registry.mark_blog_mirrored(str(b["blog_id"]), int(b.get("revision") or 0)):
-            result.behind.append(str(b["blog_id"]))
+        bid = str(b["blog_id"])
+        url = sheet.row_url(written[bid]) if bid in written else ""
+        if not registry.mark_blog_mirrored(bid, int(b.get("revision") or 0), row_url=url):
+            result.behind.append(bid)
     try:
         sheet.ensure_client_views({str(b["client_id"]): str(b.get("client_name") or "") for b in blogs})
     except Exception as exc:  # noqa: BLE001 - the views are a convenience; the rows are what matter

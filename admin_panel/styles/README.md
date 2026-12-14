@@ -64,9 +64,9 @@ Never set text in `--green` or `--blue` on white: use `--success-fg` or `--link`
    ```
 
 2. Add its route in `route()`: `if (path === '/reports') return renderReports();`
-3. Add it to the sidebar in `buildFrame()`: `item('/reports', 'Reports', 'dashboard')`. Icons are in `icons.js`.
+3. Add it to the sidebar in `buildFrame()`: `item('/reports', 'Reports', 'overview')`. Icons are in `icons.js`.
 
-If the page waits for data, call `renderLoading(…)` first, `renderProblem(…)` if it fails, and check `stillHere()` after each wait. The client list is a short example.
+If the page waits for data, call `renderLoading(…)` first, `renderProblem(…)` if it fails, and check `stillHere()` after each wait. The client list is a short example. To redraw a page with new data, call it with `inPlace`: it keeps the scroll position and the focus (give buttons an `id` for that).
 
 This is the markup such a page makes. It needs no new CSS:
 
@@ -145,11 +145,15 @@ One primary button per page or dialog. Add `is-info`, `is-success`, `is-warning`
 </section>
 ```
 
-`is-compact` for a side column. `is-interactive` if the whole card is a link.
+To put a button or badge opposite the title, wrap both in `<div class="card-header">`. `is-compact` for a side column. `is-interactive` if the whole card is a link.
 
 ### Table
 
 See the page template. The wrapper is the container: below 660px each row becomes a record, and `data-label` names its values. `is-top` on the table aligns tall rows to the top. Row actions go in `<div class="table-actions">`.
+
+- Numbers: `is-num` on the cell and its heading, and `is-zero` to quieten a zero (hidden when stacked).
+- A heading between rows, such as a day: `<tr class="table-group"><th colspan="5" scope="colgroup">Wed 16 Dec 2026</th></tr>`.
+- Many columns: `is-wide` on the table, inside `<div class="table-scroll" tabindex="0" role="group" aria-labelledby="…">`. It scrolls sideways under its first column until it is narrow enough to stack.
 
 ### Pills, badges, chips (`pill`, `source`)
 
@@ -215,7 +219,7 @@ Set `aria-invalid="true"` on the input and write into its `field-error`; the lab
 </form>
 ```
 
-### Filter bar, search, segmented control
+### Filter bar, search, segmented control (`segmented`)
 
 ```html
 <div class="filter-bar">
@@ -229,13 +233,14 @@ Set `aria-invalid="true"` on the input and write into its `field-error`; the lab
 
 The segmented control slides for two to four buttons.
 
-### Alerts, code, key-value list, timeline (`alertBox`, `kv`)
+### Alerts, code, lists, timeline (`alertBox`, `kv`)
 
 ```html
 <div class="alert is-success"><div>Connection works.</div></div>
 <div class="alert is-danger" role="alert"><div>Could not reach the server.</div></div>
 <div class="code-block"><code>python src/runner.py --list-sites</code><button type="button" class="btn btn-sm">Copy</button></div>
 <dl class="kv"><div><dt>Platform</dt><dd>WordPress</dd></div></dl>
+<ul class="list" tabindex="0" aria-label="Alerts"><li>Unread item</li><li class="is-read">Read item</li></ul>
 <ol class="timeline"><li>Published<div class="cell-note">12 Dec 2026 · pipeline</div><p class="timeline-note">A note.</p></li></ol>
 ```
 
@@ -252,7 +257,7 @@ The segmented control slides for two to four buttons.
 
 `is-compact` on the empty state for use inside a table or dialog.
 
-### Dialog, menu, tooltip, toast (`ask`, `blogDialog`, `toast`)
+### Dialog, menu, tooltip, toast (`ask`, `subjectDialog`, `toast`)
 
 ```html
 <dialog class="dialog" aria-labelledby="d">

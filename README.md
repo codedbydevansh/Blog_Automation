@@ -32,6 +32,7 @@ Design documents: [content workflow](docs/content-workflow.md) · [SEO standard]
 - [Blog Status Flow](#-blog-status-flow)
 - [Internal Links on Any Platform](#-internal-links-on-any-platform)
 - [WordPress Publishing for WordPress Clients](#-wordpress-publishing-for-wordpress-clients)
+- [Overview and Alerts per Client](#-overview-and-alerts-per-client)
 - [Tech Stack](#-tech-stack)
 - [Project Structure](#-project-structure)
 - [Google Sheets Layout](#-google-sheets-layout)
@@ -217,6 +218,7 @@ Blog_Automation/
     ├── request_store.py        # per-request checkpoints (logs/requests/)
     ├── execution_log.py        # execution records (logs/executions.jsonl + sheet)
     ├── notifier.py             # Discord failure / manual-intervention alerts
+    ├── alerts.py               # TK-1529: per-client alerts (deduplicated) to Discord + Supabase notifications
     ├── llm_client.py           # provider routing, streaming, usage + cost tracking
     ├── topic_planner.py        # site profile, topic research, de-duplication, SEO + link plans
     ├── scheduler.py            # publishing schedules: due slots, claims, missed slots
@@ -452,6 +454,12 @@ How the providers behave:
 | `MAX_REQUESTS_PER_RUN` | `25` | Requests executed per batch (`0` = unlimited). Bounds LLM spend if the sheet is flooded; the rest wait for the next run |
 | `MAX_ALERTS_PER_RUN` | `25` | Discord alerts per batch; any beyond it are logged and summarised in one message |
 | `ALERT_ON_RETRY` | `false` | Post a Discord alert when a request fails and will be **retried automatically**. Off by default: those are only logged. Requests that end `FAILED` and need a person always alert |
+| `ALERTS_ENABLED` | `true` | TK-1529: per-client alerts after each batch (see *Overview and alerts per client*); needs the client registry |
+| `ALERT_REVIEW_HOURS` | `48` | A blog waiting in review (for approval) longer than this raises an alert |
+| `ALERT_REPEAT_HOURS` | `24` | An issue that is still open is posted to Discord again after this long |
+| `ALERT_MAX_SENDS` | `3` | Times one issue is posted at most; after that it stays in the admin panel only |
+| `ALERT_QUEUE_DAYS` | `7` | How far ahead the low-topic-queue alert looks at the content calendar |
+| `ALERT_MAX_PER_RUN` | `10` | Per-client alerts posted per batch; the rest are posted by the next run |
 | `REQUIRE_FULL_BRIEF` | `false` | Make Topic, Audience and Tone (columns A–C) mandatory instead of inferring them |
 | `REQUIRE_KEYWORDS` | `false` | Make Keywords (column M) mandatory |
 | `REQUIRE_WEBSITE` | `false` | Make Website (column N) mandatory |
@@ -469,7 +477,7 @@ How the providers behave:
 | `TOPIC_PLANNER_POSTS_HOURS` | `24` | Reuse the saved post lists instead of crawling for this many hours (a top-up the backlog covers never crawls) |
 | `SCHEDULER_TICK_MINUTES` | `5` | How often `--mode scheduler` runs a batch |
 | `SCHEDULER_GRACE_HOURS` | `6` | A schedule slot found this late is still filled; later, it is recorded as missed (no catch-up burst) |
-| `SCHEDULER_PLAN_DAYS` | `21` | A scheduled client's topic queue is filled up to its slots in this many days |
+| `SCHEDULER_PLAN_DAYS` | `28` | Days of slots in each scheduled client's content calendar; its topic queue is filled up to them |
 | `GENERATE_SOCIAL_POSTS` | `false` | `true` writes LinkedIn, X and Instagram posts (columns G-I) and scores them in the quality gate |
 | `BLOG_LIBRARY_ENABLED` | `true` | Store generated blogs in Supabase `blogs` and mirror them to the `Blog_Library` tab. Needs the client registry (`SUPABASE_URL` + key) |
 | `BLOG_LIBRARY_TAB` | `Blog_Library` | Name of the mirror tab (created on first sync) |
@@ -612,6 +620,7 @@ To run everything on a server instead (scheduler, trigger endpoint with HTTPS, D
 | `--refresh-link-pools` | TK-1526: rebuild the internal-link pool of every active client (or each `--client CL-…`) from its own website, then exit. Pools also rebuild themselves before an article when older than `LINK_POOL_HOURS` | — |
 | `--sync-wordpress` | TK-1527: send approved blogs of WordPress clients to their own sites and sync post status (draft / scheduled / published / deleted) back, then exit. The Discord bot does this every `WP_SYNC_MINUTES` | — |
 | `--test-wordpress` | TK-1527: with `--client CL-…`: check that client's saved WordPress login (HTTPS, sign-in, capabilities) and record the result | — |
+| `--check-alerts` | TK-1529: check every client for alerts now and post the due ones (each batch does this at its end) | — |
 | `--migrate-statuses` | One-off (TK-1525): fill Sheet1's Blog Status column (X) and move each library blog to the status its row implies (published / rejected / expired / needs review), then exit. With `--dry-run` it only prints what it would change | — |
 
 **Starting a run from Google Sheets.** `python src/trigger_server.py` exposes `POST /run`, which needs `Authorization: Bearer <key>` on every call. Missing or wrong keys get `401`/`403` and nothing runs. Keys live only in `.env` (`TRIGGER_API_KEYS`) and in the sheet's Apps Script **Script Properties**, never in cells, URLs or logs. Setup for Apps Script (and for n8n, if it is ever used) is in [docs/trigger-endpoint.md](docs/trigger-endpoint.md).
@@ -652,14 +661,27 @@ The suite covers the topic planner (de-duplication, backlog, internal links, pla
 
 Set a schedule per client in the [admin panel](admin_panel/README.md) (client → **Edit settings → Publishing schedule**): blogs per week or per month, preferred weekdays, time of day, time zone (default `Asia/Kolkata`) and an optional start date. Then run `python src/runner.py --mode scheduler`. Each run:
 
-- **Holds** a scheduled client's planned topics (rows with a Topic Plan ID). They are generated only when a slot claims them, oldest topic first. Rows typed in by hand, and clients without a schedule, are generated as soon as they are queued, as before.
-- **Claims** the client's earliest due slot in Supabase (`schedule_slots`) and generates one topic for it through the usual pipeline (quality gate, featured image, draft, sheet). At most one new slot per client per run.
+- **Keeps the content calendar.** Every slot the rules give in the next `SCHEDULER_PLAN_DAYS` (28) is written to Supabase (`schedule_slots`) as *planned*, and each planned slot without a topic gets the client's oldest waiting topic. The team sees and changes it in the panel's **Content calendar** (below).
+- **Holds** a scheduled client's planned topics (rows with a Topic Plan ID). They are generated only when their planned slot comes. Rows typed in by hand, and clients without a schedule, are generated as soon as they are queued, as before.
+- **Claims** the client's earliest due planned slot (planned → claimed, which only one run can do) and generates its topic through the usual pipeline (quality gate, featured image, draft, sheet). At most one new slot per client per run.
 - **Never duplicates.** The slot table is unique per client and slot time, and per topic, and the run lock still applies. A restart, an overlapping run or a retry cannot fill a slot twice or use one topic twice. A slot claimed by a run that crashed is resumed with the same topic.
-- **Records missed slots** found more than `SCHEDULER_GRACE_HOURS` (6) late, instead of generating a burst of catch-up blogs. A slot whose week or month already has its blogs (after a mid-week change) is recorded as skipped.
-- **Plans ahead.** Topic planning fills a scheduled client's queue up to its slots in the next `SCHEDULER_PLAN_DAYS` (21) once it drops below the low mark.
-- **Skips paused clients.** If the schedules cannot be read, every planned row of a registry client waits; nothing is generated off schedule.
+- **Records missed slots** found more than `SCHEDULER_GRACE_HOURS` (6) late, instead of generating a burst of catch-up blogs; a missed slot's topic stays queued for a later slot. A slot whose week or month already has its blogs (after a mid-week change) is recorded as skipped.
+- **Plans ahead.** Topic planning fills a scheduled client's queue up to its slots in the next `SCHEDULER_PLAN_DAYS` (28) once it drops below the low mark.
+- **Skips paused clients.** Nothing new is planned or generated for them; their calendar slots wait, and are recorded as missed if they pass while the client is paused. If the schedules cannot be read, every planned row of a registry client waits; nothing is generated off schedule.
 
-Changes in the panel apply from the next run, and slots before a change never count as missed. The panel shows each client's next slot and recent slots. Each run that claims, fills or misses a slot writes a decision log to `logs/site_runs/scheduler/`.
+Rule changes in the panel apply from the next run, and slots before a change never count as missed. Each run that adds, claims, fills or misses a slot writes a decision log to `logs/site_runs/scheduler/`.
+
+### Content calendar (TK-1528)
+
+**Content calendar** in the admin panel shows the next 2, 3 or 4 weeks of planned blogs for all clients or one client: the planned date and time in the client's time zone (default IST), the topic, its focus keyword and the blog's status. From there a team member can:
+
+- **Move** a planned blog to another date and time (entered in the client's time zone, up to 90 days ahead).
+- **Swap** the topics of two of a client's slots, or **change** a slot's topic to another queued topic or a backlog idea. A backlog idea is queued by topic planning first (even above the low mark), so it is in the sheet before its slot. Each topic is in one slot at most.
+- **Pause or resume** the client.
+
+Every change goes through a database function (`calendar_move_slot`, `calendar_set_topic`, `calendar_swap_topics`). Each one checks that the user is on the team and the slot has not started, and records who made the change. The scheduler follows the change on its next run: a moved slot is generated at its new time and never again at its old one. A slot whose topic left the queue (for example, generated by hand) gets the next waiting topic. Changing a schedule's rules plans its future slots again, except the ones the team moved or changed; switching a schedule off clears its future slots.
+
+Table changes: [`admin_panel/supabase/migrations/20261219000000_content_calendar.sql`](admin_panel/supabase/migrations/20261219000000_content_calendar.sql). Apply it before running this version of the pipeline: the scheduler reads the new slot columns.
 
 ## 📚 Blog library
 
@@ -754,6 +776,52 @@ A client whose platform is **WordPress** can have its approved blogs sent straig
 Table changes: [`admin_panel/supabase/migrations/20261217000000_client_wordpress.sql`](admin_panel/supabase/migrations/20261217000000_client_wordpress.sql). The panel's test button uses the [`wp-connection-test`](admin_panel/supabase/functions/wp-connection-test/) Edge Function.
 
 ---
+
+## 🔔 Overview and alerts per client
+
+**Overview** in the admin panel (team members only) has one row per client:
+
+- its frequency, how many blogs are done this week or month, and whether the client is Active or Paused;
+- counts for **this week** or **this month** of Planned, Drafted, In review, Approved, Scheduled, Published, Rejected and Failed blogs;
+- **On track** or **Behind** against its schedule, with the reason;
+- its last generated and next planned blog;
+- its queued topics, and its upcoming slots that have no topic.
+
+**How the numbers are worked out.** The counts come from the blog records in Supabase, never from sheet row numbers. Each blog is counted once, under its current status, if that status was set inside the period. These are the Status and Status Changed columns of the `Blog_Library` tab, so the two always agree. Planned means calendar slots in the period that have not started yet. Periods follow the client's time zone, and weeks start on Monday.
+
+**Behind** means one of these, in the schedule's current week or month:
+- a slot was missed or failed;
+- a planned slot is overdue by more than `SCHEDULER_GRACE_HOURS`;
+- the scheduler has not checked the client within that time.
+
+Everything comes from one database function, `client_overview()`. The panel uses it, and so does the alert pass below.
+
+**Client page.** Each blog shows its status, a **Library row** link to its row in the `Blog_Library` tab (recorded by each library sync) and a **Live page** link once it is published. The page also lists the client's open alerts.
+
+**Alerts.** At the end of each batch (or with `python src/runner.py --check-alerts`), every client is checked for:
+
+| Alert | When |
+|---|---|
+| Missed slot | a planned calendar slot was missed (posted once) |
+| Failed | a blog failed, with its error |
+| Publishing failed | an approved blog could not be sent to the client's WordPress site, with the error and the attempts so far |
+| Waiting for approval | a blog has been in review longer than `ALERT_REVIEW_HOURS` |
+| Low topic queue | planned slots in the next `ALERT_QUEUE_DAYS` have no topic |
+| Behind schedule | as on the Overview |
+
+Each alert names the client and the blog and is posted to Discord. Each one is also stored in the Supabase `notifications` table with the client ID, blog ID, type, message, created time and read flag. The Overview and the client page list the open alerts, and the team can mark them read.
+
+**Repeats.** Each issue has one open notification. It is posted once. While the issue lasts it is posted again only after `ALERT_REPEAT_HOURS`, and at most `ALERT_MAX_SENDS` times in all. When the issue goes away the notification is resolved; if the same issue comes back later, it opens again.
+
+Some failures are not posted again by this pass:
+- one the run's own failure alert already posted;
+- one the team chose not to hear about (an automatic retry with `ALERT_ON_RETRY` off).
+
+Either is posted only if it is still failed a repeat interval later.
+
+**No secrets.** Messages hold client names, blog IDs, titles and error text, all passed through the same redaction as the logs. The overview returns no credentials.
+
+Table changes: [`admin_panel/supabase/migrations/20261220000000_overview_alerts.sql`](admin_panel/supabase/migrations/20261220000000_overview_alerts.sql). Without it the pipeline runs as before: the alert pass reports that the migration is missing, and library rows are synced without the link.
 
 ## 🛡️ Reliability & Safety
  

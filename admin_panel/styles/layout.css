@@ -90,6 +90,7 @@
      end: it scrolls with the page until its last card is in view, then stays. */
   .detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-6); }
   .detail-main, .detail-side { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--sp-6); min-width: 0; }
+  .detail-main.card { align-self: start; }
   .detail-side { gap: var(--sp-4); }
   @container page (560px <= width < 1000px) { .detail-side { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @container page (width >= 1000px) {

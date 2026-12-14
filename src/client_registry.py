@@ -414,12 +414,77 @@ class ClientRegistry:
         self._request("PATCH", "/rest/v1/wordpress_deliveries", params={"blog_id": f"eq.{blog_id}"}, json=body,
                       headers={"Prefer": "return=minimal"})
 
-    def mark_blog_mirrored(self, blog_id: str, revision: int) -> bool:
-        """Clear sheet_dirty, unless the blog changed again since `revision` was read. True = cleared."""
-        resp = self._request("PATCH", "/rest/v1/blogs",
-                             params={"blog_id": f"eq.{blog_id}", "revision": f"eq.{int(revision)}"},
-                             json={"sheet_dirty": False}, headers={"Prefer": "return=representation"})
+    def mark_blog_mirrored(self, blog_id: str, revision: int, row_url: str = "") -> bool:
+        """Clear sheet_dirty, unless the blog changed again since `revision` was read. True = cleared.
+        row_url: the blog's Blog_Library row, for the admin panel's link (TK-1529)."""
+        params = {"blog_id": f"eq.{blog_id}", "revision": f"eq.{int(revision)}"}
+        body: dict[str, Any] = {"sheet_dirty": False}
+        if row_url:
+            body["library_row_url"] = row_url[:500]
+        resp = self._request("PATCH", "/rest/v1/blogs", params=params, json=body,
+                             headers={"Prefer": "return=representation"}, allow=(400,))
+        if resp.status_code == 400 and row_url and "library_row_url" in _error_detail(resp):
+            # The TK-1529 migration is not applied yet: mirror without the link.
+            resp = self._request("PATCH", "/rest/v1/blogs", params=params, json={"sheet_dirty": False},
+                                 headers={"Prefer": "return=representation"})
+        elif resp.status_code >= 400:
+            raise RegistryError(f"Supabase PATCH /rest/v1/blogs failed ({resp.status_code}): {_error_detail(resp)}")
         return bool(_json_list(resp, "/blogs"))
+
+    # -- overview and alerts (TK-1529, see alerts.py) ----------------------------------
+    def client_overview(self, period: str = "week", *, grace_hours: int = 6, queue_days: int = 7) -> list[dict] | None:
+        """One row per client from client_overview(): counts, on track / behind, queue.
+        None when the function does not exist yet (the TK-1529 migration is not applied)."""
+        if period not in ("week", "month"):
+            raise RegistryError(f"not an overview period: {period!r}")
+        resp = self._request("POST", "/rest/v1/rpc/client_overview", allow=(404,), json={
+            "p_period": period, "p_grace_hours": int(grace_hours), "p_queue_days": int(queue_days)})
+        if resp.status_code == 404:
+            return None
+        return [r for r in _json_list(resp, "client_overview") if isinstance(r, dict)]
+
+    def alert_blogs(self, statuses: tuple[str, ...] = (), blog_ids: Iterable[str] = ()) -> list[dict]:
+        """Blogs in these statuses, or with these IDs: what an alert says about them (no content)."""
+        params = {"select": "blog_id,client_id,title,status,status_changed_at,last_error,request_id",
+                  "order": "status_changed_at.asc", "limit": "500"}
+        ids = sorted({str(b) for b in blog_ids if b})
+        if ids:
+            if any(not re.fullmatch(r"CL-[0-9]{4,}-[A-Za-z0-9_]{6,60}", b) for b in ids):
+                raise RegistryError("not a blog id in the alert lookup")
+            params["blog_id"] = f"in.({','.join(ids)})"
+        elif statuses:
+            params["status"] = f"in.({','.join(statuses)})"
+        else:
+            return []
+        return [r for r in _json_list(self._request("GET", "/rest/v1/blogs", params=params), "/blogs") if isinstance(r, dict)]
+
+    def missed_slots(self, since: datetime) -> list[dict]:
+        resp = self._request("GET", "/rest/v1/schedule_slots", params={
+            "select": "slot_id,client_id,slot_at,planned_at,note", "status": "eq.missed",
+            "planned_at": f"gte.{_utc_iso(since)}", "order": "planned_at.asc", "limit": "500"})
+        return [r for r in _json_list(resp, "/schedule_slots") if isinstance(r, dict)]
+
+    def open_notifications(self) -> list[dict] | None:
+        """Notifications whose issue is still open. None when the table does not exist yet."""
+        resp = self._request("GET", "/rest/v1/notifications", allow=(404,), params={
+            "select": "id,client_id,blog_id,kind,dedupe_key,message,last_seen_at,sent_at,times_sent,read_at",
+            "resolved_at": "is.null", "order": "id.asc", "limit": "1000"})
+        if resp.status_code == 404:
+            return None
+        return [r for r in _json_list(resp, "/notifications") if isinstance(r, dict)]
+
+    def add_notification(self, row: dict) -> dict | None:
+        """Open a notification; None when one for the same issue is already open (another run)."""
+        resp = self._request("POST", "/rest/v1/notifications", json=row, allow=(409,),
+                             headers={"Prefer": "return=representation"})
+        if resp.status_code == 409:
+            return None
+        rows = [r for r in _json_list(resp, "/notifications") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def update_notification(self, notification_id: int, fields: dict) -> None:
+        self._request("PATCH", "/rest/v1/notifications", params={"id": f"eq.{int(notification_id)}"},
+                      json=fields, headers={"Prefer": "return=minimal"})
 
     # -- publishing schedules (TK-1523, see scheduler.py) ------------------------------
     def list_schedules(self) -> list[dict] | None:
@@ -431,38 +496,66 @@ class ClientRegistry:
         return [r for r in rows if isinstance(r, dict) and CLIENT_ID_RE.match(str(r.get("client_id") or ""))]
 
     def list_slots(self, client_ids: Iterable[str], since: datetime) -> list[dict]:
+        """Slots of these clients made by the rules, or planned (a moved slot keeps its rule time), since `since`."""
         ids = sorted(set(client_ids))
         for cid in ids:
             _check_client_id(cid)
         if not ids:
             return []
+        at = _utc_iso(since)
         resp = self._request("GET", "/rest/v1/schedule_slots", params={
-            "select": "client_id,slot_at,status,plan_id", "client_id": f"in.({','.join(ids)})",
-            "slot_at": f"gte.{_utc_iso(since)}", "order": "slot_at.asc"})
+            "select": "slot_id,client_id,slot_at,planned_at,status,plan_id,pinned", "client_id": f"in.({','.join(ids)})",
+            "or": f"(slot_at.gte.{at},planned_at.gte.{at})", "order": "planned_at.asc"})
         return [r for r in _json_list(resp, "/schedule_slots") if isinstance(r, dict)]
 
-    def _insert_slot(self, row: dict) -> bool:
-        """True when this call created the slot; False when it already existed (another run has it)."""
-        resp = self._request("POST", "/rest/v1/schedule_slots", params={"on_conflict": "client_id,slot_at"}, json=row,
-                             headers={"Prefer": "resolution=ignore-duplicates,return=representation"}, allow=(409,))
-        if resp.status_code == 409:   # the plan already fills another slot (unique plan_id)
+    def record_slot(self, client_id: str, slot_at: str, status: str, *, note: str = "", worker: str = "") -> dict | None:
+        """Write a slot the rules made: planned (in the content calendar), missed or skipped.
+
+        Returns the new row, or None when the slot already exists (another run wrote it).
+        """
+        _check_client_id(client_id)
+        if status not in ("planned", "missed", "skipped"):
+            raise RegistryError(f"not a slot status for record_slot: {status!r}")
+        resp = self._request("POST", "/rest/v1/schedule_slots", params={"on_conflict": "client_id,slot_at"},
+                             json={"client_id": client_id, "slot_at": slot_at, "planned_at": slot_at, "status": status,
+                                   "note": note[:500], "claimed_by": worker[:80]},
+                             headers={"Prefer": "resolution=ignore-duplicates,return=representation"})
+        rows = [r for r in _json_list(resp, "/schedule_slots") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def _patch_planned_slot(self, slot_id: int, conditions: dict, body: dict) -> bool:
+        """Change a slot that is still planned (and matches `conditions`). False = it was not."""
+        params = {"slot_id": f"eq.{int(slot_id)}", "status": "eq.planned", **conditions}
+        resp = self._request("PATCH", "/rest/v1/schedule_slots", params=params, json=body,
+                             headers={"Prefer": "return=representation"}, allow=(409,))
+        if resp.status_code == 409:   # the topic already fills another slot (unique plan_id)
             return False
         return bool(_json_list(resp, "/schedule_slots"))
 
-    def claim_slot(self, client_id: str, slot_at: str, *, plan_id: str, blog_id: str = "", worker: str = "") -> bool:
-        _check_client_id(client_id)
+    def set_slot_plan(self, slot_id: int, plan_id: str | None, *, current: str | None = None) -> bool:
+        """Give a planned slot a topic (plan_id), or take a stale one away (None).
+
+        current: the topic the slot must still have (None = it must have none), so a change
+        the team made a moment ago in the panel is never overwritten.
+        """
+        if plan_id is not None and not PLAN_ID_RE.match(plan_id):
+            raise RegistryError(f"not a plan id: {plan_id!r}")
+        if current is not None and not PLAN_ID_RE.match(current):
+            raise RegistryError(f"not a plan id: {current!r}")
+        cond = {"plan_id": f"eq.{current}" if current else "is.null"}
+        return self._patch_planned_slot(slot_id, cond, {"plan_id": plan_id, "blog_id": ""})
+
+    def claim_planned_slot(self, slot_id: int, plan_id: str, *, blog_id: str = "", worker: str = "") -> bool:
+        """Start a due planned slot with its topic. Only one run can: False = another run did, or the
+        team changed its topic since this run read the calendar."""
         if not PLAN_ID_RE.match(plan_id or ""):
             raise RegistryError(f"not a plan id: {plan_id!r}")
-        return self._insert_slot({"client_id": client_id, "slot_at": slot_at, "status": "claimed", "plan_id": plan_id,
-                                  "blog_id": blog_id[:80], "claimed_by": worker[:80]})
+        return self._patch_planned_slot(slot_id, {"plan_id": f"eq.{plan_id}"},
+                                        {"status": "claimed", "blog_id": blog_id[:80], "claimed_by": worker[:80]})
 
-    def record_slot(self, client_id: str, slot_at: str, status: str, *, note: str = "", worker: str = "") -> bool:
-        """A slot nothing is generated for (missed, skipped)."""
-        _check_client_id(client_id)
-        if status not in ("missed", "skipped"):
-            raise RegistryError(f"not a slot status for record_slot: {status!r}")
-        return self._insert_slot({"client_id": client_id, "slot_at": slot_at, "status": status,
-                                  "note": note[:500], "claimed_by": worker[:80]})
+    def miss_slot(self, slot_id: int, note: str = "") -> bool:
+        """A planned slot that was not filled in time: missed, and its topic is free for another slot."""
+        return self._patch_planned_slot(slot_id, {}, {"status": "missed", "plan_id": None, "note": note[:500]})
 
     def finish_slot(self, client_id: str, plan_id: str, status: str, *, request_id: str = "", blog_id: str = "") -> None:
         """The claimed slot of this topic is filled or failed."""

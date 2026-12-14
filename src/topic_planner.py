@@ -1343,6 +1343,7 @@ def _plan_topics(
     max_rounds: int = 3,
     publish_url: str = "",
     client: Any = None,
+    prefer: Iterable[str] = (),
 ) -> PlanResult:
     """The planning run itself (plan_topics wraps it in a decision log).
 
@@ -1352,6 +1353,7 @@ def _plan_topics(
     client: the site's client_registry.Client. Its niche, audience, tone, pillars and
     keywords replace what research detected (blank fields keep the detected value),
     and every plan gets its client_id and a stable blog_id.
+    prefer: backlog plan IDs to take before any other backlog idea (content-calendar slots).
     """
     count = max(1, min(int(count), MAX_BATCH))
     base = normalize_site_url(url)
@@ -1627,6 +1629,9 @@ def _plan_topics(
     target_ids = {t["url"]: i for i, t in enumerate(prompt_targets, 1)}
     backlog_kept: list[dict] = []        # what stays in the backlog after this run
     saved_backlog = registry.backlog(host)
+    # Ideas the team put in a content-calendar slot (TK-1528) go first, in slot order.
+    first = {pid: i for i, pid in enumerate(prefer or ())}
+    saved_backlog = sorted(saved_backlog, key=lambda e: first.get(str(e.get("plan_id") or ""), len(first)))
     if saved_backlog:
         cutoff = datetime.now(timezone.utc) - timedelta(days=BACKLOG_DAYS)
         usable = 0

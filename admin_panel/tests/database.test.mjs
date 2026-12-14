@@ -495,5 +495,166 @@ console.log('WordPress publishing (TK-1527)');
   none.state === 'cancelled' ? ok('without a login, an approved blog is not queued') : bad('no login', none.state);
 }
 
+console.log('content calendar (TK-1528)');
+{
+  const CAL = (await db.query(`insert into public.clients (name, website_url) values ('Cal', 'https://calendar-client.example') returning client_id`)).rows[0].client_id;
+  const OTHER = (await db.query(`insert into public.clients (name, website_url) values ('Cal2', 'https://calendar-other.example') returning client_id`)).rows[0].client_id;
+  await db.exec(`insert into public.client_schedules (client_id, period, blogs_per_period, days) values ('${CAL}', 'week', 2, array[2, 4]::smallint[]);
+    insert into public.topic_plans (plan_id, client_id, title, focus_keyword, status) values
+      ('tp_ca00000001', '${CAL}', 'One', 'one', 'queued'), ('tp_ca00000002', '${CAL}', 'Two', 'two', 'queued'),
+      ('tp_ca00000003', '${CAL}', 'Idea', 'idea', 'backlog'), ('tp_ca00000004', '${CAL}', 'Old', 'old', 'used'),
+      ('tp_ca00000005', '${OTHER}', 'Theirs', 'theirs', 'queued');`);
+  const slot = async (at, plan, status = 'planned') => (await as('service_role', '', `insert into public.schedule_slots (client_id, slot_at, status, plan_id)
+    values ('${CAL}', now() + interval '${at}', '${status}', ${plan ? `'${plan}'` : 'null'}) returning slot_id, planned_at = slot_at as same`)).rows[0];
+  const s1 = await slot('2 days', 'tp_ca00000001');
+  const s2 = await slot('4 days', 'tp_ca00000002');
+  const s3 = await slot('6 days', null);
+  const due = await slot('-1 hour', null);
+  const gen = await slot('-2 hours', null, 'claimed');
+  s1.same ? ok('a new slot is planned at its rule time') : bad('planned_at default', JSON.stringify(s1));
+  const one = async (id) => (await db.query(`select * from public.schedule_slots where slot_id = ${id}`)).rows[0];
+
+  await expectError('anon cannot move a slot', 'anon', '', `select public.calendar_move_slot(${s1.slot_id}, now() + interval '3 days')`, /permission denied/);
+  // OUTSIDER joined the team above: a signed-in user who is not on the team.
+  const STRANGER = '00000000-0000-0000-0000-0000000000ee';
+  await expectError('a non-member cannot move a slot', 'authenticated', STRANGER, `select public.calendar_move_slot(${s1.slot_id}, now() + interval '3 days')`, /only team members/);
+  await expectError('a non-member cannot swap topics', 'authenticated', STRANGER, `select public.calendar_swap_topics(${s1.slot_id}, ${s2.slot_id})`, /only team members/);
+  await expectError('a non-member cannot set a topic', 'authenticated', STRANGER, `select public.calendar_set_topic(${s1.slot_id}, 'tp_ca00000003')`, /only team members/);
+  await expectRows('a non-member reads no slots', 'authenticated', STRANGER, `select * from public.schedule_slots`, 0);
+  await expectError('a member cannot write slots directly', 'authenticated', MEMBER, `update public.schedule_slots set planned_at = now() + interval '9 days'`, /permission denied/);
+  await expectError('helpers are not callable', 'authenticated', MEMBER, `select public.calendar_open_slot(${s1.slot_id})`, /permission denied/);
+
+  await as('authenticated', MEMBER, `select public.calendar_move_slot(${s1.slot_id}, now() + interval '3 days 5 minutes 30 seconds')`);
+  let r = await one(s1.slot_id);
+  r.pinned && r.changed_by === 'panel:member@team.test' && new Date(r.planned_at).getUTCSeconds() === 0 && +new Date(r.planned_at) !== +new Date(r.slot_at)
+    ? ok('a member moves a slot: pinned, recorded, rule time kept') : bad('move', JSON.stringify(r));
+  await expectError('not into the past', 'authenticated', MEMBER, `select public.calendar_move_slot(${s1.slot_id}, now() - interval '1 day')`, /Calendar: pick a date and time in the future/);
+  await expectError('not more than 90 days ahead', 'authenticated', MEMBER, `select public.calendar_move_slot(${s1.slot_id}, now() + interval '100 days')`, /at most 90 days/);
+  await expectError('a due slot cannot be changed', 'authenticated', MEMBER, `select public.calendar_move_slot(${due.slot_id}, now() + interval '1 day')`, /due now/);
+  await expectError('a slot being generated cannot be changed', 'authenticated', MEMBER, `select public.calendar_move_slot(${gen.slot_id}, now() + interval '1 day')`, /being generated/);
+  await expectError('an unknown slot is explained', 'authenticated', MEMBER, `select public.calendar_move_slot(999999, now() + interval '1 day')`, /no longer exists/);
+
+  await as('authenticated', MEMBER, `select public.calendar_swap_topics(${s1.slot_id}, ${s2.slot_id})`);
+  r = [await one(s1.slot_id), await one(s2.slot_id)];
+  r[0].plan_id === 'tp_ca00000002' && r[1].plan_id === 'tp_ca00000001' && r[1].pinned ? ok('a member swaps two slots\' topics') : bad('swap', JSON.stringify(r));
+  await as('authenticated', MEMBER, `select public.calendar_swap_topics(${s1.slot_id}, ${s3.slot_id})`);
+  r = [await one(s1.slot_id), await one(s3.slot_id)];
+  r[0].plan_id === null && r[1].plan_id === 'tp_ca00000002' ? ok('swapping with an empty slot moves the topic') : bad('swap empty', JSON.stringify(r));
+  await expectError('the same slot twice is refused', 'authenticated', MEMBER, `select public.calendar_swap_topics(${s1.slot_id}, ${s1.slot_id})`, /two different slots/);
+
+  await as('authenticated', MEMBER, `select public.calendar_set_topic(${s1.slot_id}, 'tp_ca00000003')`);
+  (await one(s1.slot_id)).plan_id === 'tp_ca00000003' ? ok('a backlog idea can be put in a slot') : bad('set backlog', 'not set');
+  await expectError('no topic in two slots', 'authenticated', MEMBER, `select public.calendar_set_topic(${s1.slot_id}, 'tp_ca00000001')`, /already planned for/);
+  await expectError('not another client\'s topic', 'authenticated', MEMBER, `select public.calendar_set_topic(${s1.slot_id}, 'tp_ca00000005')`, /not one of this client's topics/);
+  await expectError('not a used topic', 'authenticated', MEMBER, `select public.calendar_set_topic(${s1.slot_id}, 'tp_ca00000004')`, /is used and cannot be planned again/);
+  await as('service_role', '', `insert into public.schedule_slots (client_id, slot_at, status, plan_id) values ('${OTHER}', now() + interval '3 days', 'planned', null)`);
+  const o1 = (await db.query(`select slot_id from public.schedule_slots where client_id = '${OTHER}'`)).rows[0].slot_id;
+  await expectError('no swap across clients', 'authenticated', MEMBER, `select public.calendar_swap_topics(${s1.slot_id}, ${o1})`, /same client/);
+  await expectError('a slot never changes client', 'service_role', '', `update public.schedule_slots set status = 'planning' where slot_id = ${s1.slot_id}`, /check constraint/);
+
+  // A rule change re-plans untouched future slots; the team's changes stay.
+  const s4 = await slot('8 days', null);
+  await as('authenticated', MEMBER, `update public.client_schedules set time_of_day = '11:00' where client_id = '${CAL}'`);
+  const left = (await db.query(`select slot_id from public.schedule_slots where client_id = '${CAL}' order by slot_id`)).rows.map((x) => x.slot_id);
+  !left.includes(s4.slot_id) && left.includes(s1.slot_id) && left.includes(due.slot_id) && left.includes(gen.slot_id)
+    ? ok('a rule change removes untouched future slots and keeps pinned, due and started ones') : bad('rule change', JSON.stringify(left));
+  await as('authenticated', MEMBER, `update public.client_schedules set enabled = false where client_id = '${CAL}'`);
+  const off = (await db.query(`select count(*)::int as n from public.schedule_slots where client_id = '${CAL}' and status = 'planned' and planned_at > now()`)).rows[0].n;
+  off === 0 ? ok('switching the schedule off removes every future planned slot') : bad('switch off', String(off));
+}
+
+console.log('overview and alerts (TK-1529)');
+{
+  const STRANGER = '00000000-0000-0000-0000-0000000000ee';
+  const OV = (await db.query(`insert into public.clients (name, website_url) values ('Overview', 'https://overview-client.example') returning client_id`)).rows[0].client_id;
+  const IDLE = (await db.query(`insert into public.clients (name, website_url, status) values ('Idle', 'https://idle-client.example', 'paused') returning client_id`)).rows[0].client_id;
+  await db.exec(`insert into public.client_schedules (client_id, period, blogs_per_period, timezone)
+      values ('${OV}', 'month', 4, 'Asia/Kolkata');`);
+  const checked = (when) => as('service_role', '', `update public.client_schedules set last_checked_at = ${when} where client_id = '${OV}'`);
+  {
+    const w = (await as('authenticated', MEMBER, `select on_track from public.client_overview()`)).rows;
+    w.some((x) => x.on_track === 'waiting') ? ok('a schedule the scheduler has not checked yet is waiting') : bad('waiting', JSON.stringify(w));
+  }
+  await checked('now()');
+  await db.exec(`
+    insert into public.topic_plans (plan_id, client_id, title, focus_keyword, status) values
+      ('tp_0a00000001', '${OV}', 'Queued one', 'q1', 'queued'), ('tp_0a00000002', '${OV}', 'Queued two', 'q2', 'queued'),
+      ('tp_0a00000003', '${OV}', 'Idea', 'idea', 'backlog');`);
+  // Blogs: two drafts and one in review this month, one published long ago (not counted).
+  const blog = async (n, status, changed) => {
+    const id = `${OV}-tp_0b0000000${n}`;
+    await db.exec(`insert into public.blogs (blog_id, client_id, plan_id, title, generated_at) values ('${id}', '${OV}', 'tp_0b0000000${n}', 'Blog ${n}', now() - interval '${n} hours')`);
+    await db.exec(`select set_config('app.blog_status_move', 'on', false);
+      update public.blogs set status = '${status}', status_changed_at = ${changed},
+        published_url = case when '${status}' = 'published' then 'https://overview-client.example/p${n}' else published_url end
+      where blog_id = '${id}';
+      select set_config('app.blog_status_move', '', false);`);
+    return id;
+  };
+  await blog(1, 'draft', 'now()');
+  await blog(2, 'draft', 'now()');
+  const review = await blog(3, 'in_review', 'now()');
+  await blog(4, 'published', `now() - interval '70 days'`);
+  // Calendar: an upcoming planned slot with a topic, one without, and a missed one this month.
+  await db.exec(`insert into public.schedule_slots (client_id, slot_at, status, plan_id) values
+      ('${OV}', now() + interval '2 days', 'planned', 'tp_0a00000001'),
+      ('${OV}', now() + interval '3 days', 'planned', null);`);
+  const row = async (period = 'week') => (await as('authenticated', MEMBER, `select * from public.client_overview('${period}')`)).rows;
+
+  await expectError('anon cannot read the overview', 'anon', '', `select * from public.client_overview()`, /permission denied/);
+  await expectError('a non-member cannot read the overview', 'authenticated', STRANGER, `select * from public.client_overview()`, /only team members/);
+  await expectError('the period is week or month', 'authenticated', MEMBER, `select * from public.client_overview('year')`, /week or month/);
+  let rows = await row('month');
+  let o = rows.find((x) => x.client_id === OV);
+  o && o.drafted === 2 && o.in_review === 1 && o.published === 0 && o.planned >= 0
+    ? ok('counts come from the blogs, by current status changed this month') : bad('counts', JSON.stringify(o));
+  o && o.queued_topics === 2 && o.slots_soon === 2 && o.slots_soon_without_topic === 1
+    ? ok('queued topics and upcoming slots without a topic') : bad('queue', JSON.stringify(o));
+  o && o.last_generated_blog_id === `${OV}-tp_0b00000001` && o.next_planned_title === 'Queued one'
+    ? ok('last generated and next planned blog') : bad('last/next', JSON.stringify(o));
+  o && o.on_track === 'on_track' && o.behind_reason === null ? ok('a client with nothing missed is on track') : bad('on track', JSON.stringify(o));
+  const idle = rows.find((x) => x.client_id === IDLE);
+  idle && idle.on_track === 'paused' && idle.client_status === 'paused' ? ok('a paused client is shown as paused') : bad('paused', JSON.stringify(idle));
+
+  await db.exec(`insert into public.schedule_slots (client_id, slot_at, status) values ('${OV}', now() - interval '1 minute', 'missed')`);
+  o = (await row()).find((x) => x.client_id === OV);
+  o.on_track === 'behind' && /1 slot\(s\) missed this month/.test(o.behind_reason)
+    ? ok('a missed slot this period puts the client behind') : bad('behind', JSON.stringify(o));
+  await checked(`now() - interval '2 days'`);
+  o = (await row()).find((x) => x.client_id === OV);
+  /has not checked this client since/.test(o.behind_reason) ? ok('a scheduler that stopped checking is reported') : bad('stale', JSON.stringify(o));
+
+  // Notifications: the pipeline writes them; the team reads them and marks them read.
+  await as('service_role', '', `insert into public.notifications (client_id, blog_id, kind, dedupe_key, message) values
+      ('${OV}', '${review}', 'review_waiting', 'review_waiting:${review}', 'Waiting in review'),
+      ('${OV}', '', 'low_queue', 'low_queue:${OV}', 'Queue low')`);
+  await expectError('one open notification per issue', 'service_role', '', `insert into public.notifications (client_id, kind, dedupe_key, message)
+      values ('${OV}', 'low_queue', 'low_queue:${OV}', 'Again')`, /duplicate key|unique/);
+  await as('service_role', '', `update public.notifications set resolved_at = now() where dedupe_key = 'low_queue:${OV}'`);
+  await expectAffected('a resolved issue can open again', 'service_role', '', `insert into public.notifications (client_id, kind, dedupe_key, message)
+      values ('${OV}', 'low_queue', 'low_queue:${OV}', 'Again')`, 1);
+  await expectError('only known kinds', 'service_role', '', `insert into public.notifications (kind, dedupe_key, message) values ('chatter', 'x', 'y')`, /check constraint/);
+  await expectError('anon reads no notifications', 'anon', '', `select * from public.notifications`, /permission denied/);
+  await expectRows('a non-member reads no notifications', 'authenticated', STRANGER, `select * from public.notifications`, 0);
+  await expectRows('a member reads notifications', 'authenticated', MEMBER, `select * from public.notifications where client_id = '${OV}'`, 3);
+  await expectError('a member cannot write notifications', 'authenticated', MEMBER, `update public.notifications set read_at = now()`, /permission denied/);
+  await expectError('a non-member cannot mark read', 'authenticated', STRANGER, `select public.mark_notifications_read()`, /only team members/);
+  (await row()).find((x) => x.client_id === OV).unread_alerts === 2 ? ok('the overview counts unread open alerts') : bad('unread', 'count');
+  const first = (await db.query(`select id from public.notifications where dedupe_key = 'review_waiting:${review}'`)).rows[0].id;
+  const marked = (await as('authenticated', MEMBER, `select public.mark_notifications_read(array[${first}]::bigint[]) as n`)).rows[0].n;
+  const after = (await db.query(`select read_at is not null as read, read_by from public.notifications where id = ${first}`)).rows[0];
+  marked === 1 && after.read && after.read_by === 'panel:member@team.test' ? ok('a member marks one notification read') : bad('mark one', JSON.stringify(after));
+  const rest = (await as('authenticated', MEMBER, `select public.mark_notifications_read(null, '${OV}') as n`)).rows[0].n;
+  rest === 2 ? ok('mark all read for a client') : bad('mark all', String(rest));
+
+  // The sheet row link is bookkeeping: it does not mark the blog changed again.
+  await db.exec(`update public.blogs set sheet_dirty = false where blog_id = '${review}'`);
+  const before = (await db.query(`select revision from public.blogs where blog_id = '${review}'`)).rows[0].revision;
+  await as('service_role', '', `update public.blogs set library_row_url = 'https://docs.google.com/spreadsheets/d/abc/edit#gid=1&range=A5' where blog_id = '${review}'`);
+  const lib = (await db.query(`select revision, sheet_dirty, library_row_url from public.blogs where blog_id = '${review}'`)).rows[0];
+  lib.revision === before && !lib.sheet_dirty && lib.library_row_url.endsWith('A5') ? ok('a library row link does not re-sync the blog') : bad('library link', JSON.stringify(lib));
+  await expectError('a library row link must be a Google Sheets URL', 'service_role', '', `update public.blogs set library_row_url = 'javascript:alert(1)' where blog_id = '${review}'`, /check constraint/);
+}
+
 console.log(failures ? `\n${failures} FAILED` : '\nall checks passed');
 process.exit(failures ? 1 : 0);

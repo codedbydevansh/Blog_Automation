@@ -35,6 +35,8 @@
   .card.is-compact .card-title { font-size: var(--fs-md); }
   .card.is-interactive { transition: box-shadow var(--dur-2), border-color var(--dur-2); }
   .card.is-interactive:hover { border-color: var(--border-strong); box-shadow: var(--shadow-2); }
+  .card-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); }
+  .card-header > :first-child { flex: 1 1 140px; min-width: 0; }
   .card-desc { margin-top: var(--sp-1); max-width: 72ch; font-size: var(--fs-sm); font-weight: 500; color: var(--text-muted); }
   .card-footer { padding: var(--sp-3) var(--sp-6); border-top: 1px solid var(--border); font-size: var(--fs-sm); color: var(--text-muted); }
 
@@ -45,10 +47,20 @@
   .table :is(th, td) { padding: 14px var(--sp-3); text-align: left; vertical-align: middle; font-weight: inherit; }
   .table thead th { position: sticky; top: var(--bar-h); z-index: var(--z-sticky); padding-block: 10px; background: var(--surface-2); border-bottom: 1px solid var(--border); font-size: var(--fs-xs); font-weight: 650; color: var(--text-muted); vertical-align: bottom; }
   .table tbody tr > * { transition: background-color var(--dur-1); }
-  .table tbody tr:not(.table-empty):hover > * { background: color-mix(in oklab, var(--surface-2) 70%, transparent); }
+  .table tbody tr:not(.table-empty, .table-group):hover > * { background: color-mix(in oklab, var(--surface-2) 70%, transparent); }
   .table.is-top tbody :is(th, td) { vertical-align: top; }
   .table .table-actions { display: flex; gap: 2px; margin: -5px 0 -5px -10px; }
   .table.is-top .table-actions { flex-direction: column; align-items: flex-start; }
+  .table-group > th { padding-block: 10px; background: var(--surface-2); font-size: var(--fs-sm); font-weight: 700; }
+  .table tbody tr.table-group:hover > * { background: var(--surface-2); }
+  .table .is-num { text-align: right; }
+  .table tbody .is-zero, .table tfoot .is-zero { color: var(--text-muted); }
+  .table tbody .is-num:not(.is-zero) { font-weight: 650; }
+  .table tfoot > tr > * { border-top: 1px solid var(--border-strong); background: var(--surface-2); font-weight: 700; }
+  /* For a table with many columns: it scrolls sideways under its first column until it is narrow enough to stack. */
+  .table-scroll { overflow-x: auto; }
+  .table-scroll:focus-visible { outline-offset: -3px; animation: none; }
+  .table-scroll .table thead th { position: static; top: auto; }
   .cell-title { display: grid; gap: 2px; justify-items: start; }
   .cell-title > :first-child { font-weight: 650; color: var(--text); text-decoration: none; overflow-wrap: anywhere; transition: color var(--dur-1); }
   .cell-title > a:first-child:hover { color: var(--link); }
@@ -60,14 +72,25 @@
     .table :is(th, td):first-child { padding-left: var(--sp-6); }
     .table :is(th, td):last-child { padding-right: var(--sp-5); }
     .table tbody tr:not(:first-child) > * { border-top: 1px solid var(--border); }
+    .table.is-wide { min-width: 1060px; font-size: var(--fs-sm); }
+    .table.is-wide :is(th, td):not(:first-child) { padding-inline: 7px; }
+    .table.is-wide :is(th, td):last-child { padding-right: var(--sp-5); }
+    .table.is-wide :is(th, td):first-child { position: sticky; left: 0; z-index: 1; min-width: 164px; }
+    .table.is-wide tbody th { background: var(--surface); }
+    .table.is-wide :is(thead, tfoot) th:first-child { background: var(--surface-2); }
+    .table.is-wide .cell-note { min-width: 92px; }
   }
   @container table (width < 660px) {
-    .table, .table :is(tbody, tr, th, td) { display: block; }
+    .table, .table :is(tbody, tfoot, tr, th, td) { display: block; }
     .table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-    .table tbody tr { padding: var(--sp-4) var(--sp-5); }
+    .table :is(tbody, tfoot) tr { padding: var(--sp-4) var(--sp-5); }
+    .table tfoot tr { border-top: 1px solid var(--border-strong); background: var(--surface-2); }
+    .table tbody tr.table-group { padding-block: var(--sp-2); background: var(--surface-2); }
+    .table :is(td:empty, .is-zero) { display: none; }
+    .table .is-num { text-align: left; }
     .table tbody tr:not(:first-child) { border-top: 1px solid var(--border); }
-    .table tbody tr > :is(th, td) { padding: var(--sp-1) 0; border: 0; background: none; }
-    .table td[data-label] { display: grid; grid-template-columns: 116px minmax(0, 1fr); gap: var(--sp-3); align-items: baseline; }
+    .table :is(tbody, tfoot) tr > :is(th, td) { padding: var(--sp-1) 0; border: 0; background: none; }
+    .table td[data-label]:not(.is-zero) { display: grid; grid-template-columns: 116px minmax(0, 1fr); gap: var(--sp-3); align-items: baseline; }
     .table td[data-label]::before { content: attr(data-label); font-size: var(--fs-xs); font-weight: 600; color: var(--text-muted); }
     .table .table-actions, .table.is-top .table-actions { flex-flow: row wrap; margin-block: var(--sp-1) 0; }
   }
@@ -131,7 +154,7 @@
 
   .filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
   .filter-bar > .search, .filter-bar > .is-wide { flex: 1 1 280px; }
-  .filter-bar > .input { flex: 0 1 180px; width: auto; }
+  .filter-bar > .input { flex: 0 1 auto; width: auto; min-width: min(180px, 100%); max-width: 100%; }
   .form-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--sp-3); }
   .form-row > .field { flex: 0 1 180px; }
   .form-row > .field.is-wide { flex: 1 1 280px; }
@@ -182,6 +205,10 @@
   .kv dt { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--fs-xs); font-weight: 600; color: var(--text-muted); }
   .kv dd { margin-top: 2px; overflow-wrap: anywhere; }
   .kv .chips { margin-top: 6px; }
+  .list { max-height: 420px; overflow-y: auto; }
+  .list:focus-visible { outline-offset: -3px; animation: none; }
+  .list > li { display: grid; gap: var(--sp-2); padding: var(--sp-4) var(--sp-6); border-top: 1px solid var(--border); }
+  .list > .is-read { color: var(--text-muted); }
   .avatar { display: grid; place-items: center; width: 34px; height: 34px; flex: none; overflow: hidden; border: 1px solid var(--border); border-radius: var(--r-full); background: var(--surface-3); color: var(--text); font-size: var(--fs-xs); font-weight: 700; letter-spacing: .02em; }
   .avatar.is-tile { width: 56px; height: 56px; border-radius: var(--r-lg); font-size: var(--fs-lg); }
   .avatar.is-drop { width: 120px; height: 120px; border: 1px dashed var(--border-field); border-radius: var(--r-lg); color: var(--text-muted); font-weight: 600; }
