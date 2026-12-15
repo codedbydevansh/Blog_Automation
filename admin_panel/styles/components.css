@@ -301,6 +301,10 @@
   .kv dt { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--fs-xs); font-weight: 600; color: var(--text-muted); }
   .kv dd { margin-top: 2px; overflow-wrap: anywhere; }
   .kv .chips { margin-top: 6px; }
+  /* The client's blog images its featured image style was learned from (client page). */
+  .style-samples { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .style-samples > a { display: block; width: 84px; aspect-ratio: 16 / 10; overflow: hidden; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-3); }
+  .style-samples img { width: 100%; height: 100%; object-fit: cover; }
   .list { max-height: 420px; overflow-y: auto; }
   .list:focus-visible { outline-offset: -3px; animation: none; }
   .list > li { display: grid; gap: var(--sp-2); padding: var(--sp-4) var(--sp-6); border-top: 1px solid var(--border); }

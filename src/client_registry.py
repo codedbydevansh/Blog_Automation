@@ -131,6 +131,10 @@ class Client:
     status: str = "active"
     min_queue: int | None = None
     max_per_day: int | None = None
+    # Featured images (image_style.py): a style typed in the admin panel ('' = researched),
+    # and whether the blog title is drawn on the image: auto (as the client's blog does), on, off.
+    image_style: str = ""
+    image_text: str = "auto"
     extra: dict = field(default_factory=dict, compare=False, repr=False)
 
     @property
@@ -159,6 +163,7 @@ class Client:
         status = _text(row, "status", 20).lower()
         logo_path = _text(row, "logo_path", 300)
         logo_url = _text(row, "logo_url", 1000)
+        image_text = _text(row, "image_text", 10).lower()
         return cls(
             client_id=client_id,
             name=_text(row, "name", 200),
@@ -175,6 +180,8 @@ class Client:
             status="active" if status == "active" else "paused",
             min_queue=_opt_int(row, "min_queue"),
             max_per_day=_opt_int(row, "max_per_day"),
+            image_style=_text(row, "image_style", 700),
+            image_text=image_text if image_text in ("on", "off") else "auto",
         )
 
 
@@ -641,10 +648,10 @@ class ClientRegistry:
 
     def save_site_profile(self, client_id: str, fields: dict) -> None:
         """Upsert some of: profile, profile_version, profile_updated_at, crawl_cache, crawl_saved_at,
-        logo_url, logo_checked_at (client_research)."""
+        logo_url, logo_checked_at, image_style, image_style_checked_at (client_research)."""
         _check_client_id(client_id)
         allowed = ("profile", "profile_version", "profile_updated_at", "crawl_cache", "crawl_saved_at",
-                   "logo_url", "logo_checked_at")
+                   "logo_url", "logo_checked_at", "image_style", "image_style_checked_at")
         body = {"client_id": client_id, **{k: v for k, v in fields.items() if k in allowed}}
         self._planner_request("POST", "site_profiles", params={"on_conflict": "client_id"}, json=body,
                               headers={"Prefer": "resolution=merge-duplicates,return=minimal"})

@@ -350,19 +350,27 @@ def test_batch_generates_active_clients_only_and_records_status(monkeypatch):
                         "CL-0002", website_url="https://paused.example", status="paused")]),
                     ("POST", "/rest/v1/blogs"): Resp(201),
                     ("POST", "/rest/v1/rpc/move_blog_status"): Resp(200, {"steps": ["in_review"]}),
-                    ("GET", "/rest/v1/client_schedules"): Resp(200, [])})   # nobody is scheduled
+                    ("GET", "/rest/v1/client_schedules"): Resp(200, []),   # nobody is scheduled
+                    # the client's featured image style, learned from its blog
+                    ("GET", "/rest/v1/site_profiles"): Resp(200, [{"client_id": "CL-0001", "image_style": {
+                        "style": "Editorial photo, navy and gold palette.", "text_on_image": True}}])})
     monkeypatch.setattr(runner, "_open_registry", lambda notifier: (reg, ""))
+    monkeypatch.setattr(runner, "_research_new_clients", lambda registry: None)
+    monkeypatch.setenv("FEATURED_IMAGE_ENABLED", "true")
     monkeypatch.setattr(runner, "research_sites", lambda **k: [])
     monkeypatch.setattr(runner, "_plan_of", lambda req: plans.get(req.plan_id))
     monkeypatch.setenv("TOPIC_PLANNER_ENABLED", "false")
-    processed = []
+    processed, styles = [], []
 
     class Processor:
         def __init__(self, **k):
             pass
 
         def process(self, req, trigger, index, note=""):
+            import image_style
+
             processed.append(req.plan_id)
+            styles.append(image_style.current())
             return SimpleNamespace(status="COMPLETED", request_id="req_000000000001")
 
     monkeypatch.setattr(runner, "RequestProcessor", Processor)
@@ -371,6 +379,8 @@ def test_batch_generates_active_clients_only_and_records_status(monkeypatch):
     runner.run_batch(services=object(), sheet=Sheet(rows), store=object(), exec_log=object(), notifier=N(),
                      config=object(), use_lock=False, load_env=False)
     assert processed == ["tp_aaaaaaaaaa"]                     # the paused client's row waits
+    # its featured image is drawn in the style learned from its blog, with the title on it
+    assert styles[0].style == "Editorial photo, navy and gold palette." and styles[0].text_on_image
     posts = [c for c in reg._session.calls if c.method == "POST" and c.url.endswith("/rest/v1/blogs")]
     assert [p.json[0]["blog_id"] for p in posts] == ["CL-0001-tp_aaaaaaaaaa"]
     assert posts[0].json[0]["request_id"] == "req_000000000001"

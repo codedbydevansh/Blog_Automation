@@ -9,9 +9,12 @@ Then these settings (.env):
                    1. The brand's own website: LOGO_SITE_URL, else the site the
                       article was planned from (a row of the Sites tab, set per
                       article by the runner with for_site()), else RESEARCH_SITE_URL.
-                      Its logo is read the way search engines read it: the
-                      schema.org "logo" in its structured data, else the header
-                      <img> marked as the logo, else its apple-touch-icon.
+                      Its site icon comes first (the square mark browsers show in
+                      the tab: WordPress Site Icon, web app manifest icons,
+                      apple-touch-icon, <link rel="icon">), the largest version
+                      the site offers. Only a site without one falls back to its
+                      wordmark logo: the schema.org "logo", else the header <img>
+                      marked as the logo.
                    2. WordPress (WP_SITE_URL): the site logo set under
                       Appearance > Customize > Site Identity, else its site icon.
   LOGO_POSITION    bottom-right (default), bottom-left, top-right or top-left.
@@ -51,6 +54,7 @@ POSITIONS = ("bottom-right", "bottom-left", "top-right", "top-left")
 _MAX_LOGO_BYTES = 5 * 1024 * 1024
 _MAX_LOGO_PIXELS = 16_000_000
 _CACHE_TTL_S = 24 * 3600   # a logo changed in WordPress is picked up within a day
+_LOOKUP_VERSION = 2        # 2: the site icon comes before the wordmark logo
 _RASTER = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 
 _memo: dict[str, object] = {}
@@ -185,24 +189,42 @@ def brand_site_url() -> str:
     return ""
 
 
+def _declared_size(sizes: str) -> int:
+    """The largest side in a sizes attribute ("32x32 192x192" -> 192; "any" or none -> 0)."""
+    best = 0
+    for part in (sizes or "").lower().split():
+        w, _, h = part.partition("x")
+        if w.isdigit() and h.isdigit():
+            best = max(best, min(int(w), int(h)))
+    return best
+
+
 class _LogoParser(HTMLParser):
-    """Logo candidates in a page, best first: schema.org logo, header logo <img>, apple-touch-icon."""
+    """Site icons (with their declared size) and wordmark logo candidates in a page."""
 
     def __init__(self, site_name: str) -> None:
         super().__init__(convert_charrefs=True)
         self.site_name = site_name.lower()
         self.schema: list[str] = []
         self.imgs: list[str] = []
-        self.touch: list[str] = []
+        self.icons: list[tuple[str, int]] = []   # (href, declared size)
+        self.manifest = ""
         self._ld = False
         self._ld_text: list[str] = []
 
     def handle_starttag(self, tag, attrs):
         a = {k: (v or "") for k, v in attrs}
+        rel = a.get("rel", "").lower().split()
         if tag == "script" and "ld+json" in a.get("type", "").lower():
             self._ld, self._ld_text = True, []
-        elif tag == "link" and "apple-touch-icon" in a.get("rel", "").lower() and a.get("href"):
-            self.touch.append(a["href"])
+        elif tag == "link" and a.get("href") and "manifest" in rel:
+            self.manifest = self.manifest or a["href"]
+        elif tag == "link" and a.get("href") and "mask-icon" not in rel and any("icon" in r for r in rel):
+            # apple-touch-icon is 180 px when it does not say
+            size = _declared_size(a.get("sizes", "")) or (180 if any(r.startswith("apple-touch-icon") for r in rel) else 0)
+            self.icons.append((a["href"], size))
+        elif tag == "meta" and a.get("name", "").lower() == "msapplication-tileimage" and a.get("content"):
+            self.icons.append((a["content"], 144))
         elif tag == "img":
             src = a.get("src") or (a.get("srcset") or "").split(" ")[0]
             hint = " ".join((src, a.get("class", ""), a.get("id", ""), a.get("alt", ""))).lower()
@@ -220,7 +242,8 @@ class _LogoParser(HTMLParser):
             self.schema.extend(_schema_logos("".join(self._ld_text)))
 
     def candidates(self) -> list[str]:
-        return self.schema + self.imgs + self.touch
+        """Wordmark logos, best first (used only when the site has no icon)."""
+        return self.schema + self.imgs
 
 
 def _schema_logos(raw: str) -> list[str]:
@@ -294,12 +317,78 @@ def _is_raster(data: bytes) -> bool:
     return data.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8")) or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
 
 
-def fetch_website_logo(site: str) -> tuple[bytes, str] | None:
-    """(bytes, url) of the logo a website declares, or None. SVG candidates are skipped."""
+# The smallest site icon worth using; smaller ones (16 px favicons) fall back to the wordmark.
+MIN_ICON_PX = 32
+_MAX_ICON_TRIES = 6
+
+
+def _image_size(data: bytes) -> tuple[int, int]:
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data)) as img:
+        return img.size
+
+
+def _icon_candidates(page_url: str, parser: _LogoParser, fetch) -> list[tuple[str, int]]:
+    """(url, declared size) of the site's icons, largest first: the WordPress Site Icon
+    (its original upload, often 512 px), the web app manifest's icons, then the page's
+    <link rel="icon"> / apple-touch-icon / tile image."""
+    found: list[tuple[str, int]] = []
+    parts = urlsplit(page_url)
+    base = f"{parts.scheme}://{parts.netloc}"
+    try:
+        idx = fetch(f"{base}/wp-json/?_fields=site_icon_url")
+        if idx is not None and idx.status < 400 and "json" in (idx.content_type or ""):
+            url = str((json.loads(idx.text) or {}).get("site_icon_url") or "")
+            if url:
+                found.append((url, 512))
+    except (ValueError, AttributeError):
+        pass
+    if parser.manifest:
+        try:
+            man = fetch(urljoin(page_url, parser.manifest))
+            if man is not None and man.status < 400:
+                for icon in (json.loads(man.text) or {}).get("icons") or []:
+                    if isinstance(icon, dict) and icon.get("src"):
+                        found.append((urljoin(man.url, str(icon["src"])), _declared_size(str(icon.get("sizes") or ""))))
+        except (ValueError, AttributeError):
+            pass
+    found += [(urljoin(page_url, href.strip()), size) for href, size in parser.icons]
+    return sorted(found, key=lambda c: -c[1])
+
+
+def _best_icon(page_url: str, parser: _LogoParser, fetch) -> tuple[bytes, str] | None:
+    """The largest raster site icon actually served (declared sizes are often wrong)."""
+    best: tuple[int, bytes, str] | None = None
+    seen: set[str] = set()
+    for url, _ in _icon_candidates(page_url, parser, fetch):
+        url = _unwrap_image_proxy(url)
+        path = urlsplit(url).path.lower()
+        if url in seen or path.endswith((".svg", ".ico")) or len(seen) >= _MAX_ICON_TRIES:
+            continue
+        seen.add(url)
+        try:
+            data = _download_public(url)
+            if not _is_raster(data):
+                continue
+            w, h = _image_size(data)
+        except Exception as exc:  # noqa: BLE001 - try the next icon
+            logger.info("Site icon %s skipped: %s", url[:120], exc)
+            continue
+        side = min(w, h)
+        if side >= MIN_ICON_PX and 0.8 <= w / h <= 1.25 and (best is None or side > best[0]):
+            best = (side, data, url)
+    return (best[1], best[2]) if best else None
+
+
+def fetch_website_logo(site: str, fetch=None) -> tuple[bytes, str] | None:
+    """(bytes, url) of the website's mark, or None: its site icon (largest version), else
+    the wordmark logo it declares. SVG and ICO files are skipped."""
     from site_crawler import CrawlError, http_fetch
 
+    fetch = fetch or http_fetch
     try:
-        page = http_fetch(site)
+        page = fetch(site)
     except CrawlError as exc:
         raise ValueError(str(exc)) from exc
     if page is None or page.status >= 400:
@@ -307,6 +396,9 @@ def fetch_website_logo(site: str) -> tuple[bytes, str] | None:
     host = (urlsplit(page.url).hostname or "").removeprefix("www.")
     parser = _LogoParser(host.split(".")[0])
     parser.feed(page.text)
+    icon = _best_icon(page.url, parser, fetch)
+    if icon:
+        return icon
     seen: set[str] = set()
     for raw in parser.candidates():
         url = _unwrap_image_proxy(urljoin(page.url, raw.strip()))
@@ -349,7 +441,9 @@ def _cached_wordpress_logo() -> bytes | None:
     tag = "" if source == "wordpress" else "-" + hashlib.sha1(source.encode()).hexdigest()[:10]
     file, meta = cache / f"site-logo{tag}.img", cache / f"site-logo{tag}.json"
     try:
-        cached_source = json.loads(meta.read_text(encoding="utf-8")).get("site") if meta.exists() else None
+        info = json.loads(meta.read_text(encoding="utf-8")) if meta.exists() else {}
+        # Cached before site icons came first (no "lookup" mark): looked up again.
+        cached_source = info.get("site") if info.get("lookup") == _LOOKUP_VERSION else None
     except ValueError:
         cached_source = None
     fresh = file.exists() and time.time() - file.stat().st_mtime < _CACHE_TTL_S
@@ -367,7 +461,8 @@ def _cached_wordpress_logo() -> bytes | None:
     data, url = found
     cache.mkdir(parents=True, exist_ok=True)
     file.write_bytes(data)
-    meta.write_text(json.dumps({"site": source, "source_url": url, "fetched_at": int(time.time())}), encoding="utf-8")
+    meta.write_text(json.dumps({"site": source, "source_url": url, "fetched_at": int(time.time()),
+                                "lookup": _LOOKUP_VERSION}), encoding="utf-8")
     logger.info("Logo for featured images: %s", url)
     return data
 
@@ -468,6 +563,13 @@ def _trim(logo):
 # ---------------------------------------------------------------------------
 # Stamping
 # ---------------------------------------------------------------------------
+def _has_own_background(logo) -> bool:
+    """True for a mark drawn on its own solid tile (most site icons): nearly all of it is opaque."""
+    alpha = logo.getchannel("A")
+    opaque = sum(alpha.point(lambda v: 1 if v > 200 else 0).getdata())
+    return opaque >= 0.8 * logo.width * logo.height
+
+
 def _luminance(img) -> float:
     """Mean perceived brightness 0-255 of the opaque pixels."""
     from PIL import ImageStat
@@ -537,6 +639,21 @@ def apply_watermark(img, logo=None, where: str | None = None):
     if logo.height * scale > max_h:
         scale = max_h / logo.height
     mark = logo.resize((max(1, round(logo.width * scale)), max(1, round(logo.height * scale))), Image.Resampling.LANCZOS)
+    if scale > 2:
+        # A small site icon (e.g. a 32 px favicon) enlarged: restore crisp edges.
+        from PIL import ImageFilter
+
+        mark = mark.filter(ImageFilter.UnsharpMask(radius=1.5, percent=90, threshold=2))
+
+    if _has_own_background(logo):
+        # An app-icon style mark (letter on its own rounded tile) is legible as it is.
+        margin = max(12, round(w * 0.022))
+        where = where or position()
+        x = s_right - margin - mark.width if where.endswith("right") else s_left + margin
+        y = s_bottom - margin - mark.height if where.startswith("bottom") else s_top + margin
+        overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+        overlay.alpha_composite(mark, (x, y))
+        return Image.alpha_composite(base, overlay).convert("RGB")
 
     pad = max(8, round(mark.height * 0.28))
     margin = max(12, round(w * 0.022))

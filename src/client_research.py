@@ -6,6 +6,9 @@ What is saved for each client:
              model call
   logo_url   the logo the website declares (schema.org logo, header logo image, else its
              apple-touch-icon), '' when it has none
+  image_style  the look of the featured images already on the client's blog, described by a
+             vision model (image_style.py), {} when the blog shows none; new featured
+             images are generated in that style, never copied
 
 Research runs only for a client that has none saved yet: a new client is researched on the
 next batch run (active clients only), and `python src/runner.py --research-clients` does it
@@ -33,6 +36,8 @@ logger = logging.getLogger("client_research")
 
 # A website searched without finding a logo is searched again after this long.
 LOGO_RECHECK = timedelta(days=7)
+# A blog where no featured images were found (or the look could not be read) is looked at again after this long.
+IMAGE_STYLE_RECHECK = timedelta(days=30)
 # The batch run retries a client whose research failed after this long (this process only).
 RETRY_AFTER_S = 6 * 3600
 _failed_at: dict[str, float] = {}
@@ -44,11 +49,13 @@ class Outcome:
     profile: str = ""     # "saved", "kept" or "" (failed: see error)
     logo_url: str = ""
     logo: str = ""        # "found", "none found", "kept", "skipped" or "" (failed)
+    image_style: str = "" # "found", "none found", "kept", "off" or "" (failed)
     error: str = ""
 
     def describe(self) -> str:
         parts = [f"profile {self.profile}" if self.profile else "",
-                 f"logo {self.logo}" + (f" ({self.logo_url})" if self.logo == "found" else "") if self.logo else ""]
+                 f"logo {self.logo}" + (f" ({self.logo_url})" if self.logo == "found" else "") if self.logo else "",
+                 f"image style {self.image_style}" if self.image_style else ""]
         text = ", ".join(p for p in parts if p) or "nothing done"
         return f"{text}; problem: {self.error}" if self.error else text
 
@@ -84,8 +91,24 @@ def logo_missing(row: dict | None, now: datetime | None = None) -> bool:
     return checked is None or (now or _now()) - checked >= LOGO_RECHECK
 
 
+def image_style_missing(row: dict | None, now: datetime | None = None) -> bool:
+    """No image style saved yet, or none found and the recheck time has passed."""
+    import image_style
+
+    if not image_style.research_enabled():
+        return False
+    if not row:
+        return True
+    found = row.get("image_style")
+    if isinstance(found, dict) and str(found.get("style") or "").strip():
+        # Saved before brand colours were added: look again (only this step runs).
+        return int(found.get("version") or 1) < image_style.STYLE_VERSION
+    checked = _parse(row.get("image_style_checked_at"))
+    return checked is None or (now or _now()) - checked >= IMAGE_STYLE_RECHECK
+
+
 def needs_research(row: dict | None) -> bool:
-    return profile_missing(row) or logo_missing(row)
+    return profile_missing(row) or logo_missing(row) or image_style_missing(row)
 
 
 def _valid_logo_url(url: str) -> str:
@@ -95,9 +118,10 @@ def _valid_logo_url(url: str) -> str:
 
 
 def research(client: Any, registry: Any, *, refresh: bool = False, ask: Callable | None = None,
-             crawl: Callable | None = None, find_logo: Callable | None = None) -> Outcome:
+             crawl: Callable | None = None, find_logo: Callable | None = None,
+             find_style: Callable | None = None) -> Outcome:
     """Research one client's website and save what was found. Does only what is missing
-    (refresh: rebuild both). Never raises: problems are in the outcome's error."""
+    (refresh: rebuild all of it). Never raises: problems are in the outcome's error."""
     import topic_planner as tp
 
     out = Outcome(client.client_id)
@@ -140,6 +164,21 @@ def research(client: Any, registry: Any, *, refresh: bool = False, ask: Callable
     else:
         out.logo, out.logo_url = "kept", str((row or {}).get("logo_url") or "")
 
+    import image_style
+
+    if not image_style.research_enabled():
+        out.image_style = "off"
+    elif refresh or image_style_missing(row):
+        try:
+            found = (find_style or image_style.research)(client.website_url)
+            registry.save_site_profile(client.client_id, {
+                "image_style": found or {}, "image_style_checked_at": _now().isoformat(timespec="seconds")})
+            out.image_style = "found" if found else "none found"
+        except Exception as exc:  # noqa: BLE001 - reported in the outcome; retried on a later run
+            errors.append(f"image style: {str(exc)[:200]}")
+    else:
+        out.image_style = "kept"
+
     out.error = "; ".join(errors)
     return out
 
@@ -161,7 +200,7 @@ def research_new_clients(registry: Any, clients: list | None = None, *, limit: i
         except Exception as exc:  # noqa: BLE001 - the table may be missing; try next run
             logger.warning("Client research skipped: %s", str(exc)[:200])
             return outcomes
-        if not (profile_missing(row) or (not client.has_logo and logo_missing(row))):
+        if not (profile_missing(row) or (not client.has_logo and logo_missing(row)) or image_style_missing(row)):
             continue
         outcome = research(client, registry)
         outcomes.append(outcome)

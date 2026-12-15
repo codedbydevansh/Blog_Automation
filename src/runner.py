@@ -36,6 +36,7 @@ import blog_library
 import blog_status
 import link_pool
 import branding
+import image_style
 import client_registry
 from client_registry import ClientRegistry, RegistryError
 
@@ -432,6 +433,7 @@ def run_batch(
                     continue
                 try:
                     with (branding.for_site(brand_site_for(req, sites, plan), logo=_client_logo(registry, client)),
+                          image_style.for_client(_client_image_style(registry, client)),
                           link_pool.for_client(registry, client)):
                         record = processor.process(req, trigger, index, note=_library_note(registry, client, req, plan))
                         records.append(record)
@@ -688,7 +690,11 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
             plan_registry = topic_store(site.client, registry, site.url)
             # Queued rows carry the publishing site in their Website cell. With one
             # site every waiting row counts; with several, only the rows planned from it.
-            plan_ids = {p.plan_id for p in plan_registry.plans(host)} if len(sites) > 1 else None
+            # A registry client counts only its own plans, even when it is the only active site:
+            # rows of a paused or deleted client on the same WordPress site never run for it, and
+            # counting them left its queue looking full forever (row of a deleted client, 2026-12-15).
+            plan_ids = ({p.plan_id for p in plan_registry.plans(host)}
+                        if len(sites) > 1 or site.client is not None else None)
             done_today = plans_in_last_day(plan_registry, host)
         except Exception as exc:  # noqa: BLE001 - e.g. the planner tables are not migrated yet
             logger.error("Topic planner skipped %s: could not read its topic plans: %s", host, exc)
@@ -884,6 +890,25 @@ def _client_logo(registry: ClientRegistry | None, client) -> tuple[str, Any] | N
     if client.logo_url:
         return client.logo_key, lambda: branding.download_logo_url(client.logo_url)
     return None
+
+
+def _client_image_style(registry: ClientRegistry | None, client) -> image_style.ClientStyle | None:
+    """The look of the client's featured images: its admin panel setting, else the style
+    research learned from its blog. None (the default style, no text) without a client."""
+    if client is None or not featured_image_enabled():
+        return None
+    found: dict = {}
+    if registry is not None:
+        try:
+            found = (registry.get_site_profile(client.client_id) or {}).get("image_style") or {}
+        except Exception as exc:  # noqa: BLE001 - best effort: never holds back the article
+            logger.warning("Image style of %s not read (%s); its panel setting or the default is used",
+                           client.client_id, str(exc)[:200])
+    chosen = image_style.resolve(client.image_style, client.image_text, found)
+    if chosen.source or chosen.text_on_image:
+        logger.info("Featured image for %s: %s style, %s", client.client_id, chosen.source or "default",
+                    "title drawn on the image" if chosen.text_on_image else "no text")
+    return chosen
 
 
 def _record_blogs(registry: ClientRegistry | None, plans: list) -> None:

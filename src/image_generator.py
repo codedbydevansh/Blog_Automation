@@ -8,7 +8,9 @@ Settings (.env):
   IMAGE_MODEL              OpenRouter image model
                            (default bytedance-seed/seedream-5-0-flash)
   IMAGE_ASPECT_RATIO       default 16:9 (a wide blog header)
-  IMAGE_STYLE              optional style sentence appended to the prompt
+  IMAGE_STYLE              optional style sentence appended to the prompt. A registry
+                           client's own style (image_style.py: typed in the admin panel,
+                           else learned from its blog's images) wins over it
   IMAGE_MAX_WIDTH          resize to at most this many pixels wide (default and
                            ceiling 2048: 2K, 2048x1152 at 16:9; no side is ever
                            over 2048), then sharpen lightly
@@ -39,6 +41,7 @@ from urllib.parse import urlsplit
 import requests
 
 import branding
+import image_style
 import safe_http
 from llm_client import OPENROUTER_URL, _headers, record_usage
 from reliability import env_flag
@@ -127,14 +130,25 @@ def output_modalities(model: str) -> list[str]:
 
 def build_prompt(title: str, summary: str = "", scene: str = "", keyword: str = "") -> str:
     """scene: the exact scene to draw, which is also the image's alt text, so the two match.
-    keyword: the article's focus keyword. The picture must show its meaning without any
-    words, so a reader who sees only the image can tell what the article is about.
+    keyword: the article's focus keyword. The picture must show its meaning through what it
+    shows, so a reader who sees only the image can tell what the article is about.
+
+    The client's style (image_style.for_client, set by the runner) decides the look. The
+    model never draws text: for a client with text on images it leaves the left side calm,
+    and generate_featured_image sets the title there itself (image_style.draw_headline).
     """
+    client = image_style.current()
+    headline = client.text_on_image
     title = _plain(title)[:200]
     summary = _plain(summary)[:300]
     scene = _plain(scene)[:300]
     keyword = _plain(keyword)[:80]
-    style = os.environ.get("IMAGE_STYLE", "").strip() or DEFAULT_STYLE
+    if client.style:
+        # Same look as the client's own blog images; the picture itself is new.
+        style = (f"Style, matching the rest of this blog: {client.style} Create a new, original image "
+                 "in this style; do not copy any existing picture.")
+    else:
+        style = os.environ.get("IMAGE_STYLE", "").strip() or DEFAULT_STYLE
     parts = [
         f'A featured header image for a blog article titled "{title}".',
     ]
@@ -148,10 +162,18 @@ def build_prompt(title: str, summary: str = "", scene: str = "", keyword: str = 
         parts.append(f"The article's main point: {summary}")
     if scene:
         parts.append(f"Depict exactly this scene: {scene}")
-    composition = (
-        "Composition: one clear focal subject, uncluttered background, wide 16:9 framing, the subject "
-        "kept in the centre of the frame (the edges may be cropped)."
-    )
+    if headline:
+        composition = (
+            "Composition: wide 16:9 banner. Put the one clear focal subject in the right half of the frame. "
+            "Keep the left 45% of the frame calm and simple: softly blurred background in the darker tones "
+            "of the scene, with no people, hands, faces or important objects there, because a headline is "
+            "placed over it later."
+        )
+    else:
+        composition = (
+            "Composition: one clear focal subject, uncluttered background, wide 16:9 framing, the subject "
+            "kept in the centre of the frame (the edges may be cropped)."
+        )
     if branding.watermark_enabled():
         corner = branding.position().replace("-", " ")
         composition += (
@@ -165,7 +187,7 @@ def build_prompt(title: str, summary: str = "", scene: str = "", keyword: str = 
     )
     parts.append(
         "Strictly no text: no letters, words, numbers, captions, signs or labels, no readable writing on "
-        "papers or screens, and no logos or watermarks."
+        "papers, documents or screens (keep them blank or out of focus), and no logos or watermarks."
     )
     parts.append(style)
     return " ".join(parts)
@@ -281,11 +303,13 @@ def to_jpeg(data: bytes) -> bytes:
     return _encode_within_budget(img, "JPEG")
 
 
-def optimise_for_web(data: bytes, mime: str, logo=None) -> tuple[bytes, str]:
-    """Resize to IMAGE_MAX_WIDTH, sharpen, stamp the logo, and re-encode as WebP (or
-    IMAGE_FORMAT=jpeg) within IMAGE_MAX_KB.
+def optimise_for_web(data: bytes, mime: str, logo=None, headline: str = "",
+                     style: image_style.ClientStyle | None = None) -> tuple[bytes, str]:
+    """Resize to IMAGE_MAX_WIDTH, sharpen, set the headline, stamp the logo, and re-encode as
+    WebP (or IMAGE_FORMAT=jpeg) within IMAGE_MAX_KB.
 
     logo: an RGBA PIL image (branding.load_logo()), or None for no watermark.
+    headline: the blog title to set on the image in the client's brand colours ('' = none).
     Without Pillow the original is kept.
     """
     try:
@@ -320,6 +344,8 @@ def optimise_for_web(data: bytes, mime: str, logo=None) -> tuple[bytes, str]:
                 # Downscaling softens fine detail; a light unsharp mask restores crisp edges
                 # without halos (threshold 3 leaves smooth skin and sky alone).
                 img = img.filter(ImageFilter.UnsharpMask(radius=1.2, percent=60, threshold=3))
+            if headline:
+                img = image_style.draw_headline(img, headline, style or image_style.ClientStyle())
             if logo is not None:
                 img = branding.apply_watermark(img, logo)
             out = _encode_within_budget(img, fmt)
@@ -338,7 +364,8 @@ def generate_featured_image(
     scene: the scene to draw (the article's image_alt). The image is drawn from it and it
     becomes the alt text, so the two describe the same picture. summary is used without one.
     keyword: the focus keyword. The picture is drawn to show its meaning; the keyword
-    itself is never written on the image.
+    itself is never drawn by the model. A client with text on images gets its title set on
+    the image by image_style.draw_headline, spelled exactly, in its brand colours.
     timeout: a healthy generation takes 15-60s; one that has not answered in 90s has hung,
     and the caller's retry is quicker than waiting longer.
     """
@@ -411,7 +438,9 @@ def generate_featured_image(
     mime = _sniff_mime(raw)
     if mime is None:
         raise ImageGenerationError("Image model returned data that is not a PNG, JPEG or WebP image")
-    out, mime = optimise_for_web(raw, mime, branding.load_logo())
+    client = image_style.current()
+    headline = image_style.headline_for(title) if client.text_on_image else ""
+    out, mime = optimise_for_web(raw, mime, branding.load_logo(), headline, client)
     logger.info("Featured image generated by %s (%d KB, $%.4f)", served_model, len(out) // 1024, cost)
     return GeneratedImage(
         data=out, mime=mime, alt_text=alt_text_for(title, scene), prompt=prompt, model=served_model, cost_usd=cost,

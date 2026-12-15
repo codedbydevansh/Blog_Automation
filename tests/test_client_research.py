@@ -16,6 +16,9 @@ from site_crawler import SiteSnapshot  # noqa: E402
 
 PROFILE = {"site_name": "Law", "business_purpose": "A law firm.", "target_audience": "Families", "brand_tone": "Plain",
            "niche": "Family law", "content_pillars": ["Divorce (process and costs)"]}
+STYLE = {"style": "Editorial photo, navy and gold palette, warm wood desk, gavel and law books.", "mode": "photo",
+         "text_on_image": True, "layout": "headline left, subject right", "samples": ["https://law.example/a.png"],
+         "colors": ["#0b1d3a", "#d4af37"], "font": "serif", "version": 3}
 
 
 class FakeRegistry:
@@ -53,7 +56,11 @@ def fakes(calls):
         calls.append(("logo", site))
         return b"png", "https://law.example/logo.png"
 
-    return dict(crawl=crawl, ask=ask, find_logo=logo)
+    def style(site):
+        calls.append(("style", site))
+        return dict(STYLE)
+
+    return dict(crawl=crawl, ask=ask, find_logo=logo, find_style=style)
 
 
 def test_new_client_is_researched_and_saved():
@@ -64,22 +71,25 @@ def test_new_client_is_researched_and_saved():
     assert row["profile"]["niche"] == "Family law" and row["profile_version"] == tp.PROFILE_VERSION
     assert row["logo_url"] == "https://law.example/logo.png" and row["logo_checked_at"]
     assert row["crawl_cache"]["publish_host"] == "law.example"
-    assert [c[0] for c in calls] == ["crawl", "ask", "logo"]
+    assert row["image_style"]["style"].startswith("Editorial photo") and row["image_style_checked_at"]
+    assert out.image_style == "found"
+    assert [c[0] for c in calls] == ["crawl", "ask", "logo", "style"]
 
 
 def test_saved_research_is_not_repeated():
     calls = []
     reg = FakeRegistry({"CL-0001": {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION,
-                                    "logo_url": "https://law.example/logo.png"}})
+                                    "logo_url": "https://law.example/logo.png", "image_style": STYLE}})
     out = client_research.research(client(), reg, **fakes(calls))
     assert calls == [] and reg.saves == [] and out.profile == "kept" and out.logo == "kept"
+    assert out.image_style == "kept"
 
 
 def test_refresh_researches_again():
     calls = []
     reg = FakeRegistry({"CL-0001": {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION, "logo_url": "https://x.example/a.png"}})
     out = client_research.research(client(), reg, refresh=True, **fakes(calls))
-    assert out.profile == "saved" and out.logo == "found" and len(calls) == 3
+    assert out.profile == "saved" and out.logo == "found" and out.image_style == "found" and len(calls) == 4
 
 
 def test_panel_logo_wins_and_is_not_searched():
@@ -114,12 +124,14 @@ def test_a_failing_site_is_reported_not_raised():
     def crawl(url, deep=True):
         raise RuntimeError("site down")
 
-    out = client_research.research(client(), reg, crawl=crawl, ask=lambda *a: "{}", find_logo=lambda s: None)
+    out = client_research.research(client(), reg, crawl=crawl, ask=lambda *a: "{}", find_logo=lambda s: None,
+                                   find_style=lambda s: {})
     assert "site down" in out.error and out.profile == ""
 
 
 def test_batch_researches_only_new_active_clients(monkeypatch):
-    done = {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION, "logo_url": "https://law.example/logo.png"}
+    done = {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION, "logo_url": "https://law.example/logo.png",
+            "image_style": STYLE}
     clients = [client("CL-0001"), client("CL-0002"), client("CL-0003", status="paused")]
     reg = FakeRegistry({"CL-0001": done}, clients)
     seen = []
@@ -140,3 +152,53 @@ def test_saved_profile_no_longer_expires(monkeypatch):
     assert not tp._profile_is_fresh(old)
     monkeypatch.setenv("TOPIC_PLANNER_PROFILE_DAYS", "0")
     assert not tp._profile_is_fresh({**old, "profile_updated_at": datetime.now(timezone.utc).isoformat()})
+
+
+def test_blog_without_images_is_looked_at_again_after_a_month():
+    now = datetime.now(timezone.utc)
+    base = {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION, "logo_url": "https://law.example/logo.png"}
+    assert client_research.image_style_missing(base)        # never looked at
+    recent = {**base, "image_style": {}, "image_style_checked_at": now.isoformat()}
+    assert not client_research.image_style_missing(recent)
+    old = {**recent, "image_style_checked_at": (now - timedelta(days=31)).isoformat()}
+    assert client_research.image_style_missing(old)
+    calls, reg = [], FakeRegistry({"CL-0001": dict(base)})
+    f = fakes(calls)
+    f["find_style"] = lambda site: {}
+    out = client_research.research(client(), reg, **f)
+    assert out.image_style == "none found" and reg.rows["CL-0001"]["image_style"] == {}
+    assert out.profile == "kept" and ("crawl", "https://law.example") not in calls   # only the missing part runs
+
+
+def test_existing_client_gets_only_its_image_style_in_the_batch(monkeypatch):
+    done = {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION, "logo_url": "https://law.example/logo.png"}
+    reg = FakeRegistry({"CL-0001": done}, [client("CL-0001")])
+    seen = []
+    monkeypatch.setattr(client_research, "research", lambda c, r, **kw: seen.append(c.client_id) or client_research.Outcome(c.client_id, "kept"))
+    client_research._failed_at.clear()
+    client_research.research_new_clients(reg)
+    assert seen == ["CL-0001"]
+    monkeypatch.setenv("IMAGE_STYLE_RESEARCH", "false")
+    seen.clear()
+    client_research.research_new_clients(reg)
+    assert seen == []
+
+
+def test_image_style_failure_is_reported_and_retried():
+    calls, reg = [], FakeRegistry()
+    f = fakes(calls)
+
+    def broken(site):
+        raise RuntimeError("vision model HTTP 503")
+
+    f["find_style"] = broken
+    out = client_research.research(client(), reg, **f)
+    assert "image style: vision model HTTP 503" in out.error and out.image_style == ""
+    assert "image_style_checked_at" not in reg.rows["CL-0001"]   # tried again on a later run
+
+
+def test_style_saved_before_brand_colours_is_researched_again():
+    old = {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION, "logo_url": "https://law.example/logo.png",
+           "image_style": {k: v for k, v in STYLE.items() if k not in ("colors", "font", "version")}}
+    assert client_research.image_style_missing(old)
+    assert not client_research.image_style_missing({**old, "image_style": STYLE})

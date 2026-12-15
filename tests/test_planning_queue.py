@@ -4,6 +4,7 @@ Planning refills the queue in one go (low/high mark), a top-up the backlog cover
 crawl and no LLM call, and the saved post lists are reused while they are fresh.
 """
 import logging
+from types import SimpleNamespace
 import sys
 from pathlib import Path
 
@@ -232,3 +233,21 @@ def test_a_skipped_planning_run_says_why(planner_env, caplog):
         runner._auto_plan_topics(_rows(3), _NoAlerts(), [runner.ResearchSite(SITE, 3, 10)])
     assert calls == []
     assert "3 row(s) waiting, not below the low mark of 3" in caplog.text
+
+
+def test_a_registry_client_ignores_rows_of_other_clients_on_the_same_wordpress_site(planner_env, monkeypatch):
+    """2026-12-15: Bakshi was the only active client; a NEW row of a deleted client (CL-0012) on
+    the shared WordPress site counted as its queue, so nothing was ever planned for it."""
+    runner, calls = planner_env
+
+    class Store:
+        def plans(self, host):
+            return []                      # this client has nothing queued
+
+    monkeypatch.setattr("topic_planner.topic_store", lambda client, registry, url: Store())
+    rows = _rows(1)
+    rows[1][COLUMNS["topic_plan_id"]] = "tp_c0e156d117"   # another (deleted) client's planned row
+    client = SimpleNamespace(client_id="CL-0001")
+    runner._auto_plan_topics(rows, _NoAlerts(), [runner.ResearchSite(SITE, 1, 17, client=client)])
+    assert [c for c, _ in calls] == [10]                  # 0 of its own waiting: filled up to the target
+    assert calls[0][1].startswith("0 row(s) waiting, below the low mark of 1")

@@ -64,6 +64,7 @@ const state = {
   perms: new Set(),    // the signed-in user's permission keys (my_access); the database checks them again
   deactivated: false,
   email: '',
+  userId: '',         // who the page was drawn for (a re-reported sign-in of the same person changes nothing)
   filters: { q: '', status: 'all', platform: '' },
   calendarWeeks: 4,
   blogFilters: { q: '', stage: 'all', sort: 'changed' },
@@ -252,6 +253,8 @@ const pill = (label, status) => h('span', { class: `pill ${STATUS_TONE[status] |
 // Where a client setting comes from: set in the panel, found by site research, or not researched yet.
 const SOURCES = { set: ['registry', 'Registry', ' is-set'], found: ['auto', 'Site research', ' is-found'], auto: ['auto', 'Auto-detected', ''],
   perblog: ['auto', 'Chosen per blog', ''] };
+// Whether a client's featured images carry the blog title as a headline (clients.image_text).
+const IMAGE_TEXT = [['auto', 'Auto', '— as the client\'s own blog images do'], ['on', 'Always'], ['off', 'Never']];
 const source = (kind) => { const [name, label, cls] = SOURCES[kind]; return h('span', { class: `source${cls}` }, icon(name), label); };
 const grid2 = (...children) => h('div', { class: 'grid-2' }, h('div', {}, children));
 const initials = (name) => (String(name || '').match(/[\p{L}\p{N}]+/gu) || []).slice(0, 2).map((w) => w[0].toUpperCase()).join('');
@@ -340,9 +343,13 @@ async function boot() {
   sb = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
     auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
   });
-  sb.auth.onAuthStateChange((event) => {
+  sb.auth.onAuthStateChange((event, session) => {
     if (event === 'PASSWORD_RECOVERY') state.needPassword = true;
-    if (event === 'SIGNED_OUT') { state.role = undefined; state.perms = new Set(); state.email = ''; }
+    if (event === 'SIGNED_OUT') { state.role = undefined; state.perms = new Set(); state.email = ''; state.userId = ''; }
+    // supabase-js reports SIGNED_IN again whenever the browser tab regains focus (it re-checks
+    // the saved session). Only a different person signing in redraws the page; otherwise
+    // switching tabs would reload the page and lose whatever was being typed.
+    if (event === 'SIGNED_IN' && session && session.user && session.user.id === state.userId) return;
     if (event === 'SIGNED_IN' || event === 'SIGNED_OUT' || event === 'PASSWORD_RECOVERY') setTimeout(route, 0);
   });
   window.addEventListener('hashchange', route);
@@ -361,6 +368,7 @@ async function route() {
   const session = data.session;
   if (!session) return renderLogin();
   state.email = session.user.email || '';
+  state.userId = session.user.id || '';
   if (state.needPassword) return renderSetPassword();
   // Asked on every page: a role change or deactivation shows on the next click, not the next sign-in.
   const { data: access, error } = await sb.rpc('my_access');
@@ -865,11 +873,12 @@ function researchList(profile, key) {
   const v = profile && typeof profile === 'object' ? profile[key] : null;
   return Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()) : [];
 }
-// A client's saved site research. Before migration 20261225000000 there is no logo column:
-// the profile still shows, without the website logo.
+// A client's saved site research. Before migrations 20261225000000 (logo) and 20261227000000
+// (image style) those columns are missing: the profile still shows, without them.
 async function siteResearch(clientId) {
   const read = (cols) => sb.from('site_profiles').select(cols).eq('client_id', clientId).maybeSingle();
-  const res = await read('profile,profile_updated_at,logo_url,logo_checked_at');
+  let res = await read('profile,profile_updated_at,logo_url,logo_checked_at,image_style,image_style_checked_at');
+  if (res.error) res = await read('profile,profile_updated_at,logo_url,logo_checked_at');
   return res.error ? read('profile,profile_updated_at') : res;
 }
 const httpsUrl = (url) => (typeof url === 'string' && /^https:\/\/[^\s"'<>]+$/.test(url) ? url : '');
@@ -882,7 +891,7 @@ async function renderClientForm(clientId) {
   let c = {
     name: '', website_url: '', platform: 'wordpress', status: 'active', niche: '', tone_of_voice: '',
     target_audience: '', keywords: [], content_pillars: [], logo_url: '', logo_path: '', notes: '',
-    min_queue: null, max_per_day: null,
+    min_queue: null, max_per_day: null, image_style: '', image_text: 'auto',
   };
   if (editing) {
     renderLoading('clients', 'Edit client', 'Loading…', page);
@@ -982,6 +991,10 @@ async function renderClientForm(clientId) {
 
   const notes = h('textarea', { id: 'notes', maxlength: 5000, placeholder: 'Anything the team should know. Never put CMS passwords or API keys here.' });
   notes.value = c.notes;
+  // Featured image look (src/image_style.py). Blank: the style site research learned from the client's blog images.
+  const imageStyle = h('textarea', { id: 'image_style', maxlength: 700, placeholder: 'Learned from the blog — e.g. Editorial photo, navy and gold palette, warm wood desk, gavel and law books' });
+  imageStyle.value = c.image_style || '';
+  const imageTextGroup = radios('image_text', IMAGE_TEXT, IMAGE_TEXT.some(([v]) => v === c.image_text) ? c.image_text : 'auto');
   const minQueue = h('input', { type: 'number', id: 'min_queue', min: 0, max: 50, step: 1, value: c.min_queue ?? '', placeholder: 'Default' });
   const maxPerDay = h('input', { type: 'number', id: 'max_per_day', min: 0, max: 100, step: 1, value: c.max_per_day ?? '', placeholder: 'Default' });
 
@@ -1059,6 +1072,8 @@ async function renderClientForm(clientId) {
         h('div', { class: 'stack flex-1' },
           h('div', { class: 'cluster' }, fileInput, h('label', { class: 'btn', for: 'logo-file' }, icon('upload'), 'Upload logo'), removeBtn),
           field('logo_url', '…or logo URL', logoUrl, 'Used on featured images. An uploaded logo is used before the URL. PNG, JPEG or WebP.'))),
+      field('image_style', 'Featured image style', imageStyle, 'Every featured image is new, drawn in this style. Leave blank to use the style site research learned from the client\'s own blog images. A title on the image is set by the pipeline in the client\'s brand colours, spelled exactly.'),
+      h('fieldset', { class: 'field' }, h('legend', {}, 'Blog title on images'), imageTextGroup),
       field('notes', 'Notes', notes)),
     card('h-sched', 'Publishing schedule', { desc: 'With a schedule, the next four weeks of blogs appear in the content calendar and one topic is generated at each planned time. Without one, topics are generated as soon as they are queued. Changing these rules plans the calendar again from the next scheduled run; blogs the team moved or changed there are kept.' },
       h('label', { class: 'choice', for: 'sched_enabled' }, schedOn, 'Publish on a schedule'),
@@ -1087,7 +1102,7 @@ async function renderClientForm(clientId) {
       ['Niche / industry', text(niche), 'Auto-detected'], ['Tone of voice', text(tone), 'Auto-detected'], ['Target audience', text(audience), 'Auto-detected'],
       [`Keywords${words.length ? ` (${words.length})` : ''}`, words.join(', '), 'None set'],
       [`Content pillars${pillars.length ? ` (${pillars.length})` : ''}`, pillars.join(', '), 'Auto-detected'],
-      ['Logo', logo, 'Found on the website'], ['Notes', text(notes), 'None'],
+      ['Logo', logo, 'Found on the website'], ['Image style', text(imageStyle), 'Learned from the blog'], ['Notes', text(notes), 'None'],
       ['Publishing schedule', schedule.enabled ? describeSchedule(schedule) : '', 'Not scheduled'], ['Planning queue', queue, 'Defaults'],
     ];
     const done = details.filter(([, value]) => value).length;
@@ -1141,6 +1156,7 @@ async function renderClientForm(clientId) {
       niche: niche.value.trim(), tone_of_voice: tone.value.trim(), target_audience: audience.value.trim(),
       keywords: splitList(keywords.value), content_pillars: pillars,
       logo_url: logo.url, notes: notes.value.trim(), min_queue: mq.value, max_per_day: mpd.value,
+      image_style: imageStyle.value.trim(), image_text: form.querySelector('input[name=image_text]:checked')?.value || 'auto',
     };
     if (removeLogo) payload.logo_path = '';
 
@@ -1256,6 +1272,24 @@ async function renderClientDetail(clientId, inPlace = false) {
   const logoNote = c.logo_path ? 'Uploaded · used on featured images' : c.logo_url ? 'Logo URL · used on featured images'
     : siteLogo ? h('a', { href: siteLogo, target: '_blank', rel: 'noopener noreferrer' }, 'Found on the website · used on featured images') : '';
   const logoBlank = site.logo_checked_at ? 'None found on the website — upload one in Edit settings' : notYet;
+  // The featured image look, typed in the panel or else learned from the client's own blog images.
+  const learned = site.image_style && typeof site.image_style === 'object' ? site.image_style : {};
+  const learnedStyle = typeof learned.style === 'string' ? learned.style.trim() : '';
+  const samples = (Array.isArray(learned.samples) ? learned.samples : []).map(httpsUrl).filter(Boolean).slice(0, 5);
+  const styleBlank = site.image_style_checked_at ? 'No featured images found on the blog — the default photo style is used' : notYet;
+  const styleView = (v) => h('div', { class: 'stack gap-1' }, h('div', { class: 'prewrap' }, v),
+    !c.image_style && samples.length ? h('div', { class: 'style-samples', 'aria-label': 'Blog images the style was learned from' },
+      samples.map((u, i) => h('a', { href: u, target: '_blank', rel: 'noopener noreferrer', title: `Blog image ${i + 1}` },
+        logoImg(u, `Blog image ${i + 1}`)))) : null,
+    !c.image_style && samples.length ? h('span', { class: 'text-muted text-xs' }, `Learned from ${samples.length} images on the blog. New images are drawn fresh in this style, never copied.`) : null);
+  const textChoice = IMAGE_TEXT.some(([v]) => v === c.image_text) ? c.image_text : 'auto';
+  const textNote = textChoice === 'on' ? 'Always — the blog title is drawn on every featured image'
+    : textChoice === 'off' ? 'Never — featured images carry no text'
+      : site.image_style_checked_at ? `Auto — ${learned.text_on_image ? 'the title is set on the image, as on the client\'s blog' : 'no text, as on the client\'s blog'}`
+        : 'Auto — decided by site research';
+  // The headline is set by the pipeline (never drawn by the image model) in the brand colours research found.
+  const brandColors = (Array.isArray(learned.colors) ? learned.colors : []).filter((x) => /^#[0-9a-f]{6}$/i.test(x)).slice(0, 4);
+  const typeNote = brandColors.length ? `Headline in ${learned.font === 'serif' ? 'serif' : 'sans-serif'} type, brand colours ${brandColors.join(' · ')}` : '';
 
   // The logo in the header: the client's own, else the website's, else the initials.
   const logoBox = h('div', { class: 'avatar is-tile', id: 'client-logo' }, initials(c.name));
@@ -1353,7 +1387,10 @@ async function renderClientDetail(clientId, inPlace = false) {
             view('Keywords', c.keywords || [], [], chipList, 'None set — the model chooses keywords for each blog', 'perblog'),
             view('Content pillars', c.content_pillars || [], researchList(found, 'content_pillars'), chipList),
             found && researchText(found, 'geography') ? view('Main market', '', researchText(found, 'geography'), plain) : null,
-            view('Logo', c.logo_path || c.logo_url ? logoNote : '', siteLogo ? logoNote : '', plain, logoBlank)))),
+            view('Logo', c.logo_path || c.logo_url ? logoNote : '', siteLogo ? logoNote : '', plain, logoBlank),
+            view('Featured image style', c.image_style || '', learnedStyle, styleView, styleBlank),
+            h('div', {}, h('dt', {}, 'Blog title on images', source(textChoice === 'auto' ? (site.image_style_checked_at ? 'found' : 'auto') : 'set')),
+              h('dd', {}, textNote, textChoice !== 'off' && typeNote ? h('div', { class: 'text-muted text-xs' }, typeNote) : null))))),
         h('section', { class: 'card', 'aria-labelledby': 'h-blogs' },
           h('div', { class: 'card-body' },
             h('div', { class: 'card-header' },
@@ -1458,13 +1495,15 @@ function blogLinks(b) {
 // ---------------------------------------------------------------------------
 const WP_STATE = { draft: 'draft', pending: 'pending review', private: 'private', future: 'scheduled', publish: 'published', trash: 'in the trash', deleted: 'deleted' };
 // As normalize_wordpress_url() in the database: trimmed, https:// added when no scheme,
-// scheme and host lower-case, no trailing slash.
+// scheme and host lower-case, WordPress's own paths cut off (a pasted login or dashboard
+// address: /wp-login.php, /wp-admin/…, /wp-json/…, /xmlrpc.php), no trailing slash.
 function normalizeWpUrl(raw) {
   let v = String(raw || '').trim();
   if (!v) return '';
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = 'https://' + v;
   const m = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)/.exec(v);
   if (m) v = m[1].toLowerCase() + '://' + m[2].toLowerCase() + m[3];
+  v = v.replace(/\/(wp-login\.php|wp-admin|wp-json|xmlrpc\.php)(\/.*)?$/i, '');
   return v.replace(/\/+$/, '');
 }
 const hostOf = (url) => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return url; } };
@@ -1496,6 +1535,8 @@ function wordpressForm(c, login, done) {
       : login ? 'Enter the password again: the site or user changed' : 'xxxx xxxx xxxx xxxx xxxx xxxx';
   };
   url.addEventListener('input', pwHint);
+  // A pasted login or dashboard address (…/wp-login.php, …/wp-admin/) becomes the site address.
+  url.addEventListener('blur', () => { if (/^https:\/\//i.test(url.value.trim())) { url.value = normalizeWpUrl(url.value); pwHint(); } });
   user.addEventListener('input', pwHint);
   pwHint();
   const msg = h('div', { role: 'status', id: 'wp-msg' });
@@ -1503,8 +1544,8 @@ function wordpressForm(c, login, done) {
   const cancel = button('Cancel');
   cancel.addEventListener('click', done);
   const form = h('form', { class: 'form-stack is-all-required wp-form', 'aria-label': 'WordPress login' },
-    field('wp_url', 'WordPress site URL (https://)', url),
-    field('wp_user', 'WordPress user name', user),
+    field('wp_url', 'WordPress site URL (https://)', url, 'The site\'s home address, e.g. https://example.com — not the /wp-login.php or /wp-admin page (those are removed when you save).'),
+    field('wp_user', 'WordPress user name', user, 'The user\'s login name (or e-mail) in WordPress, as on its profile page — not its role.'),
     field('wp_pw', 'Application password', pw,
       'In WordPress: Users → Profile → Application Passwords. Use an Author or Editor account. '
       + 'The password is stored encrypted and cannot be read back here.'),

@@ -242,7 +242,7 @@ window.supabase = {
       getSession: async () => ({ data: { session } }),
       getUser: async () => ({ data: { user: { id: 'u1' } } }),
       onAuthStateChange: (cb) => { authCb = cb; },
-      signInWithPassword: async ({ email }) => { session = { user: { email } }; authCb('SIGNED_IN'); return { error: null }; },
+      signInWithPassword: async ({ email }) => { session = { user: { id: 'u1', email } }; authCb('SIGNED_IN', session); return { error: null }; },
       signOut: async () => { session = null; authCb('SIGNED_OUT'); },
     },
     storage: { from: () => ({
@@ -629,6 +629,12 @@ if (role === 'none') {
     check('login form prefilled with the website, password masked', $('#wp_url').value === 'https://bakshiandassociates.com' && $('#wp_pw').type === 'password'
       && $('#wp_pw').autocomplete === 'new-password');
     const wpForm = () => document.querySelector('.wp-form');
+    for (const pasted of ['https://bakshiandassociates.com/wp-login.php', 'https://BakshiandAssociates.com/wp-admin/post-new.php?x=1']) {
+      $('#wp_url').value = pasted; $('#wp_url').dispatchEvent(new window.Event('blur'));
+      check(`a pasted ${pasted.includes('login') ? 'login' : 'dashboard'} address becomes the site address`, $('#wp_url').value === 'https://bakshiandassociates.com');
+    }
+    $('#wp_url').value = 'https://example.com/blog/wp-admin/'; $('#wp_url').dispatchEvent(new window.Event('blur'));
+    check('a sub-folder install keeps its folder', $('#wp_url').value === 'https://example.com/blog');
     $('#wp_url').value = 'http://bakshiandassociates.com'; $('#wp_user').value = 'agent'; $('#wp_pw').value = 'abcd EFGH 1234 ijkl MNOP 5678';
     wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
     await tick();
@@ -728,9 +734,18 @@ if (role === 'none') {
   check('and expands again', !document.documentElement.dataset.sidebar && window.localStorage.getItem('blog-admin-sidebar') === null);
 
   await nav('#/clients/new');
-  check('the summary starts empty', /New client/.test($('.summary').textContent) && /0 of 9 details/.test($('.summary').textContent));
+  check('the summary starts empty', /New client/.test($('.summary').textContent) && /0 of 10 details/.test($('.summary').textContent));
   $('#niche').value = 'Fact checking'; $('#niche').dispatchEvent(new window.Event('input', { bubbles: true }));
-  check('the summary follows the form', /Fact checking/.test($('.summary').textContent) && /1 of 9 details/.test($('.summary').textContent));
+  check('the summary follows the form', /Fact checking/.test($('.summary').textContent) && /1 of 10 details/.test($('.summary').textContent));
+  check('the featured image style and title setting are on the form', Boolean($('#image_style'))
+    && [...document.querySelectorAll('input[name=image_text]')].map((r) => r.value).join() === 'auto,on,off'
+    && document.querySelector('input[name=image_text]:checked')?.value === 'auto');
+  // supabase-js reports SIGNED_IN again when the browser tab regains focus: the page must stay as it is.
+  $('#niche').value = 'Typed before switching tabs';
+  authCb('SIGNED_IN', session); await tick(); await tick();
+  check('switching browser tabs does not reload the page', $('#niche') && $('#niche').value === 'Typed before switching tabs');
+  authCb('SIGNED_IN', { user: { id: 'someone-else', email: 'other@team.test' } }); await tick(); await tick();
+  check('a different person signing in does redraw it', $('#niche') && $('#niche').value === '');
   $('#niche').value = '';
   check('add form', /Add client/.test(text()) && $('#website_url'));
   $('#name').value = '  LetMeCheck ';
