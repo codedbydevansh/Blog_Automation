@@ -133,6 +133,8 @@
   .field-error { color: var(--danger-fg); font-weight: 600; }
   .field-error:empty { display: none; }
   .field:has([aria-invalid="true"]) > :is(label, legend) { color: var(--danger-fg); }
+  .field-label-row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+  .field-label-row > label { font-size: var(--fs-sm); font-weight: 650; }
   .req { color: var(--danger-fg); }
   .is-all-required .req { display: none; }
   .input { width: 100%; min-height: var(--control); padding: 0 var(--sp-3); border: 1px solid var(--border-field); border-radius: var(--r-md); background-color: var(--surface); color: var(--text); transition: border-color var(--dur-1), box-shadow var(--dur-2) var(--ease-out); }
