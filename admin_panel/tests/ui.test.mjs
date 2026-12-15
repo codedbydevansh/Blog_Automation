@@ -612,6 +612,24 @@ if (role === 'none') {
     $('#generate-cancel').click();
     await tick(); await tick();
     check('stopping it brings the button back', log.some((l) => l.rpc === 'cancel_blog_generation' && l.args.p_id === 4) && $('#generate-blog'));
+    {
+      // Just added: site research runs now, so Content profile shows a loader until it is saved.
+      db.clients[0].created_at = new Date().toISOString();
+      await nav('#/clients/CL-0001');
+      check('a new client shows a research loader under Content profile', $('#research-progress .spinner') && !$('#content-profile')
+        && /Auto-detecting the content profile from bakshiandassociates\.com/.test(text())
+        && /1\. Reading the website/.test($('#research-progress .generate-steps li.is-current').textContent));
+      db.site_profiles.push({ client_id: 'CL-0001', profile: { target_audience: 'Chartered accountants' }, profile_updated_at: new Date().toISOString(),
+        logo_url: '', logo_checked_at: null, image_style: null, image_style_checked_at: null });
+      await nav('#/clients/CL-0001');
+      check('the loader waits for the image style once the profile is in (the uploaded logo skips the logo step)',
+        /3\. Learning the featured image style/.test($('#research-progress .generate-steps li.is-current').textContent));
+      db.site_profiles.at(-1).image_style_checked_at = new Date().toISOString();
+      await nav('#/clients/CL-0001');
+      check('the profile shows once research is complete', !$('#research-progress') && /Chartered accountants/.test($('#content-profile').textContent));
+      db.site_profiles.pop();
+      delete db.clients[0].created_at;
+    }
     const was = db.clients[1].status;
     db.clients[1].status = 'paused';   // earlier steps may have reactivated it
     await nav('#/clients/CL-0002');

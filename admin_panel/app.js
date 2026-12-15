@@ -1360,6 +1360,56 @@ function generateBox(c, reload) {
   return box;
 }
 
+// Site research of a newly added client (run-on-save, runner.NewClientWatch): the Content profile
+// card shows a loader until the profile, logo and image style are saved, then the page is redrawn.
+const RESEARCH_POLL_MS = 4000;
+const RESEARCH_WINDOW_MS = 30 * 60 * 1000;      // a client older than this with no research is not "in progress"
+const RESEARCH_SLOW_MS = 2 * 60 * 1000;         // nothing saved this long: the pipeline is probably not running
+const RESEARCH_STEP_WAIT_MS = 10 * 60 * 1000;   // logo / image style not saved this long after the profile: show what there is
+const RESEARCH_STEPS = ['Reading the website and building the profile', 'Finding the logo', 'Learning the featured image style'];
+
+// Which research step is still running for this client, or -1 when there is nothing to wait for.
+function researchStep(c, site) {
+  if (c.status !== 'active') return -1;
+  const found = site.profile && typeof site.profile === 'object';
+  if (!found) return Date.now() - new Date(c.created_at).getTime() < RESEARCH_WINDOW_MS ? 0 : -1;
+  if (Date.now() - new Date(site.profile_updated_at).getTime() > RESEARCH_STEP_WAIT_MS) return -1;
+  // A column missing (older database) or a step that does not run counts as done.
+  const logoDone = !('logo_checked_at' in site) || site.logo_checked_at || site.logo_url || c.logo_path || c.logo_url;
+  if (!logoDone) return 1;
+  const styleDone = !('image_style_checked_at' in site) || site.image_style_checked_at || c.image_style;
+  return styleDone ? -1 : 2;
+}
+
+function researchLoader(c, site, reload) {
+  const box = h('div', { class: 'generate-box', id: 'research-progress', 'aria-live': 'polite' });
+  const draw = (step) => {
+    const waited = Date.now() - new Date(c.created_at).getTime();
+    const label = step === 0 && waited > RESEARCH_SLOW_MS
+      ? 'Still researching… If this takes long, check that the pipeline is running (runner.py --mode scheduler).'
+      : `${RESEARCH_STEPS[step]}…`;
+    box.replaceChildren(
+      h('div', { class: 'generate-status', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }),
+        `Auto-detecting the content profile from ${hostOf(c.website_url) || 'the website'}. ${label}`),
+      h('progress', { class: 'meter', max: 100, value: [20, 65, 85][step], 'aria-label': 'Site research progress' }),
+      h('ol', { class: 'generate-steps' }, RESEARCH_STEPS.map((s, i) =>
+        h('li', { class: i < step ? 'is-done' : i === step ? 'is-current' : null }, `${i + 1}. ${s}`))),
+      h('div', { class: 'stack gap-1', 'aria-hidden': 'true' }, bone('is-medium'), bone(), bone('is-short'), bone('is-medium')),
+      h('span', { class: 'text-muted text-xs' }, 'The profile appears here when research finishes. You can leave this page; it carries on.'));
+  };
+  async function poll() {
+    if (!box.isConnected) return;   // the page was left or redrawn
+    const res = await siteResearch(c.client_id);
+    if (!box.isConnected) return;
+    if (!res.error && researchStep(c, res.data || {}) < 0) return reload();
+    if (!res.error) draw(researchStep(c, res.data || {}));
+    setTimeout(poll, RESEARCH_POLL_MS);
+  }
+  draw(researchStep(c, site));
+  setTimeout(poll, RESEARCH_POLL_MS);
+  return box;
+}
+
 async function renderClientDetail(clientId, inPlace = false) {
   const here = stillHere();
   const page = { crumbs: [['Clients', '/clients']] };
@@ -1402,7 +1452,9 @@ async function renderClientDetail(clientId, inPlace = false) {
   const site = siteRes.data || {};
   const found = site.profile && typeof site.profile === 'object' ? site.profile : null;
   const siteLogo = httpsUrl(site.logo_url);
-  const researched = found ? `Site research ran on ${fmtDate(site.profile_updated_at)}` : 'Site research has not run for this client yet';
+  const researching = researchStep(c, site);
+  const researched = researching >= 0 ? 'Site research is running now'
+    : found ? `Site research ran on ${fmtDate(site.profile_updated_at)}` : 'Site research has not run for this client yet';
   const notYet = 'Not researched yet — filled in on the next run';
   // Research that ran and came back empty is not "not researched yet": the next run reuses it.
   const pending = found ? 'Site research found none — set it in Edit settings' : notYet;
@@ -1528,7 +1580,11 @@ async function renderClientDetail(clientId, inPlace = false) {
         (alertRes.data || []).length ? alertsCard(alertRes.data, { clientId, reload: () => renderClientDetail(clientId, true) }) : null,
         card('h-used', 'Content profile', { desc: `Used to plan and write blogs. A setting made here wins; a blank one uses what site research `
           + `found. ${researched}. It runs once and is saved, so it is not repeated for every blog.` },
-          h('div', { class: 'grid-2' }, h('dl', { class: 'kv', id: 'content-profile' },
+          researching >= 0 ? researchLoader(c, site, async () => {
+            const y = window.scrollY;
+            await renderClientDetail(clientId, true);
+            window.scrollTo(0, y);
+          }) : h('div', { class: 'grid-2' }, h('dl', { class: 'kv', id: 'content-profile' },
             found && researchText(found, 'business_purpose') ? view('What the business does', '', researchText(found, 'business_purpose'), block) : null,
             view('Niche / industry', c.niche, researchText(found, 'niche'), plain),
             view('Tone of voice', c.tone_of_voice, researchText(found, 'brand_tone'), plain),
