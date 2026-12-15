@@ -623,6 +623,9 @@ console.log('content calendar (TK-1528)');
   await as('authenticated', MEMBER, `update public.client_schedules set enabled = false where client_id = '${CAL}'`);
   const off = (await db.query(`select count(*)::int as n from public.schedule_slots where client_id = '${CAL}' and status = 'planned' and planned_at > now()`)).rows[0].n;
   off === 0 ? ok('switching the schedule off removes every future planned slot') : bad('switch off', String(off));
+  r = [await one(due.slot_id), await one(gen.slot_id)];
+  r[0] === undefined && r[1]?.status === 'claimed'
+    ? ok('switching off removes a due planned slot too and leaves a started one') : bad('switch off due', JSON.stringify(r));
 }
 
 console.log('overview and alerts (TK-1529)');
