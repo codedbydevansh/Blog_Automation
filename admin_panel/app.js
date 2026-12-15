@@ -104,16 +104,23 @@ const svg = (tag, attrs, ...children) => {
 // Always decorative: the control it sits in has the name.
 const icon = (name) => svg('svg', { class: 'icon', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, ...ICONS[name].map(([tag, attrs]) => svg(tag, attrs)));
 
-// Our own drawing in the spirit of the Synapse mark: one large dot, ringed by smaller ones.
+// The Synapse mark, as drawn on synapsetechsolution.com (its header's #i-logo symbol):
+// a blue core ringed by an arc of dots, and a small violet planet trailed by dots.
+const BRAND_ARC = [[60.5, 60.4, 3.2], [58, 46, 4.4], [60.5, 31.6, 5], [67.8, 19, 5], [79, 9.6, 4.6], [92.7, 4.6, 4.1],
+  [107.3, 4.6, 3.6], [121, 9.6, 3], [132.2, 19, 2.4], [139.5, 31.6, 1.8]];
+const BRAND_TRAIL = [[9, 42, 1.7], [8, 56, 2], [15, 68, 2.4], [28, 73, 2.9], [41, 67, 3.2], [12, 30, 1.3]];
 function brand() {
-  const ring = Array.from({ length: 9 }, (_, i) => {
-    const a = (95 + i * 27) * Math.PI / 180;
-    return svg('circle', { cx: (25 + 12.4 * Math.cos(a)).toFixed(1), cy: (15 - 12.4 * Math.sin(a)).toFixed(1), r: (1.6 - Math.abs(i - 3) * 0.13).toFixed(2) });
-  });
-  const mark = svg('svg', { class: 'brand-mark', viewBox: '0 0 38 30', 'aria-hidden': 'true' },
-    svg('defs', {}, svg('linearGradient', { id: 'brand-gradient', x1: '0', x2: '1', y1: '0', y2: '1' },
-      svg('stop', { class: 'from', offset: '0' }), svg('stop', { class: 'to', offset: '.75' }))),
-    svg('circle', { class: 'dot-main', cx: 25, cy: 15, r: 8.6 }), svg('g', { class: 'dots' }, ...ring, svg('circle', { cx: 5, cy: 16, r: 3 })));
+  const dots = (list) => list.map(([cx, cy, r]) => svg('circle', { cx, cy, r }));
+  const mark = svg('svg', { class: 'brand-mark', viewBox: '0 0 150 80', 'aria-hidden': 'true' },
+    svg('defs', {},
+      svg('linearGradient', { id: 'brand-dots', x1: '0', x2: '1', y1: '1', y2: '0' },
+        svg('stop', { offset: '0', 'stop-color': '#7b4fd8' }), svg('stop', { offset: '1', 'stop-color': '#3a74f2' })),
+      svg('radialGradient', { id: 'brand-core', cx: '.38', cy: '.32', r: '.8' },
+        svg('stop', { offset: '0', 'stop-color': '#2f86ff' }), svg('stop', { offset: '1', 'stop-color': '#0f55e6' }))),
+    svg('circle', { cx: 100, cy: 46, r: 29, fill: 'url(#brand-core)' }),
+    svg('g', { fill: 'url(#brand-dots)' }, ...dots(BRAND_ARC)),
+    svg('circle', { cx: 26, cy: 50, r: 12, fill: '#7b4fd8' }),
+    svg('g', { fill: '#6d52dc' }, ...dots(BRAND_TRAIL)));
   return h('div', { class: 'brand' }, mark, h('span', { class: 'brand-name sidebar-text' }, h('span', {}, 'SYNAPSE'), h('small', {}, 'Blog Agent')));
 }
 
