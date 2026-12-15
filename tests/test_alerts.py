@@ -16,7 +16,7 @@ import notifier as nt  # noqa: E402
 from test_client_registry import Resp, registry  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
-SETTINGS = alerts.Settings(review_hours=48, repeat_hours=24, max_sends=3, queue_days=7, max_per_run=10, grace_hours=6)
+SETTINGS = alerts.Settings(review_hours=48, repeat_hours=24, max_sends=3, max_per_run=10, grace_hours=6)
 
 
 def _overview(**kw) -> dict:
@@ -36,7 +36,7 @@ class FakeRegistry:
         self.rows: list[dict] | None = [] if notifications else None
         self.broken: set[str] = set()
 
-    def client_overview(self, period, grace_hours, queue_days):
+    def client_overview(self, period, grace_hours, queue_days=7):
         if "overview" in self.broken:
             raise cr.RegistryError("Supabase down")
         return self.overview
@@ -104,10 +104,9 @@ def test_each_kind_names_the_client_and_blog():
     note = FakeNotifier()
     result = _run(reg, note)
     kinds = sorted(r["kind"] for r in reg.rows)
-    assert kinds == sorted(alerts.KINDS) and result.posted == 6 and result.opened == 6
+    assert kinds == sorted(alerts.KINDS) and result.posted == 5 and result.opened == 5
     by = {r["kind"]: r for r in reg.rows}
     assert "Acme (CL-0001)" in by["behind"]["message"] and "1 slot(s) missed this week" in by["behind"]["message"]
-    assert "1 of the 2 planned slot(s) in the next 7 day(s) have no topic; 3 topic(s) are queued" in by["low_queue"]["message"]
     assert "Sun 13 Dec 10:00 IST" in by["missed_slot"]["message"]
     assert "CL-0001-tp_0123456789" in by["generation_failed"]["message"] and "model returned nothing" in by["generation_failed"]["message"]
     assert "waited for approval for 3.0 days" in by["review_waiting"]["message"] and by["review_waiting"]["blog_id"] == "CL-0001-tp_aaaaaaaaaa"
@@ -156,6 +155,15 @@ def test_a_fixed_issue_is_resolved_and_can_open_again():
     reg.blogs[0]["status"] = "failed"
     _run(reg, note, now=NOW + timedelta(hours=2))
     assert len(reg.rows) == 2 and len(note.posts) == 2
+
+
+def test_an_open_alert_of_a_retired_kind_is_resolved():
+    reg = FakeRegistry()
+    reg.rows.append({"id": 1, "kind": "low_queue", "dedupe_key": "low_queue:CL-0001", "message": "old",
+                     "sent_at": NOW.isoformat(), "times_sent": 1, "read_at": None, "resolved_at": None})
+    reg.broken.add("overview")      # even when nothing else could be checked
+    result = _run(reg)
+    assert reg.by_kind("low_queue")[0]["resolved_at"] == NOW.isoformat() and result.resolved == 1
 
 
 def test_an_unreadable_source_resolves_nothing_of_its_kind():
@@ -235,8 +243,8 @@ def test_registry_calls_for_alerts():
         reg.client_overview("year")
     assert reg.open_notifications() == [] and reg._session.calls[-1].params["resolved_at"] == "is.null"
     assert reg.open_notifications() is None
-    assert reg.add_notification({"kind": "low_queue"}) == {"id": 1}
-    assert reg.add_notification({"kind": "low_queue"}) is None    # already open (another run)
+    assert reg.add_notification({"kind": "behind"}) == {"id": 1}
+    assert reg.add_notification({"kind": "behind"}) is None    # already open (another run)
     reg.update_notification(5, {"resolved_at": "x"})
     assert reg._session.calls[-1].params == {"id": "eq.5"}
     reg.alert_blogs(("failed", "in_review"))

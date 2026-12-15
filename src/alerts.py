@@ -6,7 +6,6 @@ At the end of each batch run the pipeline checks every client for:
   generation_failed  a blog failed (generation, or any pipeline step), with its error
   publish_failed     an approved blog could not be sent to the client's WordPress site
   review_waiting     a blog has waited in review (for approval) longer than ALERT_REVIEW_HOURS
-  low_queue          planned slots in the next ALERT_QUEUE_DAYS have no topic to write
   behind             the client fell behind its publishing schedule this week / month
 
 Each issue is one row in the `notifications` table (its dedupe_key), shown in the admin
@@ -27,7 +26,6 @@ Settings (.env), all optional:
   ALERT_REVIEW_HOURS    a blog in review longer than this raises review_waiting (default 48)
   ALERT_REPEAT_HOURS    an open issue is posted again after this long (default 24)
   ALERT_MAX_SENDS       times one issue is posted at most (default 3)
-  ALERT_QUEUE_DAYS      how far ahead low_queue looks at the calendar (default 7)
   ALERT_MAX_PER_RUN     Discord posts per run; the rest wait for the next run (default 10)
 """
 from __future__ import annotations
@@ -44,13 +42,12 @@ from reliability import env_flag, redact
 logger = logging.getLogger("alerts")
 
 MISSED_LOOKBACK = timedelta(days=7)    # missed slots older than this are not reported
-KINDS = ("missed_slot", "generation_failed", "publish_failed", "review_waiting", "low_queue", "behind")
+KINDS = ("missed_slot", "generation_failed", "publish_failed", "review_waiting", "behind")
 TITLES = {
     "missed_slot": "Missed planned slot",
     "generation_failed": "Blog failed",
     "publish_failed": "Publishing to WordPress failed",
     "review_waiting": "Blog waiting for approval",
-    "low_queue": "Topic queue running low",
     "behind": "Client behind its schedule",
 }
 NEXT_STEPS = {
@@ -61,7 +58,6 @@ NEXT_STEPS = {
     "publish_failed": "Check the client's WordPress login in the admin panel (Test connection). Failed sends are "
                       "retried automatically a few times.",
     "review_waiting": "Approve or reject it in Discord or in the admin panel.",
-    "low_queue": "Run topic planning for the client, or put backlog ideas in the empty slots of the content calendar.",
     "behind": "Open the client's content calendar: check missed slots, topics and that the scheduler runs.",
 }
 ONCE = {"missed_slot"}   # an event, not a lasting condition: never posted again
@@ -86,7 +82,6 @@ class Settings:
     review_hours: int = 48
     repeat_hours: int = 24
     max_sends: int = 3
-    queue_days: int = 7
     max_per_run: int = 10
     grace_hours: int = 6
 
@@ -98,7 +93,6 @@ class Settings:
             review_hours=_env_int("ALERT_REVIEW_HOURS", 48, 1, 24 * 30),
             repeat_hours=_env_int("ALERT_REPEAT_HOURS", 24, 1, 24 * 30),
             max_sends=_env_int("ALERT_MAX_SENDS", 3, 1, 20),
-            queue_days=_env_int("ALERT_QUEUE_DAYS", 7, 1, 62),
             max_per_run=_env_int("ALERT_MAX_PER_RUN", 10, 0, 100),
             grace_hours=int(grace().total_seconds() // 3600),
         )
@@ -180,12 +174,12 @@ def collect(registry: Any, settings: Settings, now: datetime) -> tuple[list[Find
 
     clients: dict[str, dict] = {}
     try:
-        rows = registry.client_overview("week", grace_hours=settings.grace_hours, queue_days=settings.queue_days)
+        rows = registry.client_overview("week", grace_hours=settings.grace_hours)
         if rows is None:
             problems.append("client_overview() is missing: apply the TK-1529 migration")
         else:
             clients = {str(r.get("client_id")): r for r in rows}
-            checked |= {"low_queue", "behind"}
+            checked.add("behind")
     except Exception as exc:  # noqa: BLE001
         problems.append(f"overview: {_clean(exc, 200)}")
 
@@ -203,12 +197,6 @@ def collect(registry: Any, settings: Settings, now: datetime) -> tuple[list[Find
                 "behind", f"behind:{cid}:{start.date().isoformat() if start else period}", cid,
                 f"{name(cid)} is behind its schedule ({c.get('blogs_per_period')} a {period}; "
                 f"{c.get('period_done') or 0} done this {period}): {_clean(c.get('behind_reason'))}."))
-        empty, soon = int(c.get("slots_soon_without_topic") or 0), int(c.get("slots_soon") or 0)
-        if empty > 0:
-            findings.append(Finding(
-                "low_queue", f"low_queue:{cid}", cid,
-                f"{name(cid)}: {empty} of the {soon} planned slot(s) in the next {settings.queue_days} day(s) "
-                f"have no topic; {int(c.get('queued_topics') or 0)} topic(s) are queued."))
 
     try:
         for s in registry.missed_slots(now - MISSED_LOOKBACK):
@@ -319,7 +307,9 @@ def run(registry: Any, notifier: Any, *, settings: Settings | None = None, now: 
             result.posted += 1
     found = {f.key for f in findings}
     for key, row in by_key.items():
-        if key not in found and str(row.get("kind")) in checked:
+        kind = str(row.get("kind"))
+        # a kind no longer raised (e.g. low_queue, retired) can never be found again: resolve it
+        if key not in found and (kind in checked or kind not in KINDS):
             registry.update_notification(row["id"], {"resolved_at": stamp})
             result.resolved += 1
     return result

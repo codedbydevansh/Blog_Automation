@@ -461,7 +461,6 @@ How the providers behave:
 | `ALERT_REVIEW_HOURS` | `48` | A blog waiting in review (for approval) longer than this raises an alert |
 | `ALERT_REPEAT_HOURS` | `24` | An issue that is still open is posted to Discord again after this long |
 | `ALERT_MAX_SENDS` | `3` | Times one issue is posted at most; after that it stays in the admin panel only |
-| `ALERT_QUEUE_DAYS` | `7` | How far ahead the low-topic-queue alert looks at the content calendar |
 | `ALERT_MAX_PER_RUN` | `10` | Per-client alerts posted per batch; the rest are posted by the next run |
 | `REQUIRE_FULL_BRIEF` | `false` | Make Topic, Audience and Tone (columns A–C) mandatory instead of inferring them |
 | `REQUIRE_KEYWORDS` | `false` | Make Keywords (column M) mandatory |
@@ -812,7 +811,6 @@ Everything comes from one database function, `client_overview()`. The panel uses
 | Failed | a blog failed, with its error |
 | Publishing failed | an approved blog could not be sent to the client's WordPress site, with the error and the attempts so far |
 | Waiting for approval | a blog has been in review longer than `ALERT_REVIEW_HOURS` |
-| Low topic queue | planned slots in the next `ALERT_QUEUE_DAYS` have no topic |
 | Behind schedule | as on the Overview |
 
 Each alert names the client and the blog and is posted to Discord. Each one is also stored in the Supabase `notifications` table with the client ID, blog ID, type, message, created time and read flag. The Overview and the client page list the open alerts, and the team can mark them read.
