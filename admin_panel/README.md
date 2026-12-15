@@ -76,7 +76,7 @@ Plans now link to Sheet1 by ID: the **Blog ID** column (V) and the **Topic Plan 
 In **Authentication**:
 
 - **Sign In / Providers → Email:** turn **Allow new users to sign up** *off*. Leave email + password on. Magic links keep working for existing accounts.
-- **URL Configuration:** set **Site URL** to where the panel is hosted (e.g. `https://admin.yourcompany.com/`), and add the same address under **Redirect URLs**. Invite, magic-link and password-reset emails send people there.
+- **URL Configuration:** set **Site URL** to where the panel is hosted (e.g. `https://admin.yourcompany.com/`), and add the same address under **Redirect URLs**. Invite and password-reset emails send people there.
 - Optional: in **Sign In / Providers**, set a minimum password length of 12 to match the panel.
 
 ### 3. Make yourself the first admin

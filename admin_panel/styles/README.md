@@ -312,3 +312,20 @@ Open with `showModal()`, close with `closeDialog(dlg)` so the exit plays. `await
 ## Utilities
 
 `stack`, `cluster`, `gap-1`, `gap-2`, `gap-4`, `gap-6`, `flex-1`, `text-muted`, `text-sm`, `text-xs`, `mono`, `break`, `prewrap`, `truncate`, `sr-only`, `hidden`.
+
+### Stat tiles
+
+A row of headline numbers above a list. The tone (`is-success`, `is-warning`, `is-info`) colours the icon, the top edge and the glow; with no tone, the icon sits on the brand gradient.
+
+```html
+<div class="stats" role="group" aria-label="Client totals">
+  <div class="stat is-success">
+    <span class="stat-icon" aria-hidden="true"><svg class="icon">…</svg></span>
+    <div class="stat-text"><span class="stat-label">Active</span><span class="stat-value">4</span><span class="stat-hint">100% of clients</span></div>
+  </div>
+</div>
+```
+
+### Client rows
+
+`table is-clients` inside `card table-wrap is-registry`. The first cell is `cell-client`: an `avatar is-row` (logo or initials) beside a `cell-title` with an `id-chip`. Websites are a `site-link` showing the bare domain; long niches use `cell-niche` (two lines, then an ellipsis). A `tr.is-paused` is dimmed.

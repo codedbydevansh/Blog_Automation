@@ -397,7 +397,6 @@ function renderLogin() {
   const sent = 'If that email belongs to a team account, a link is on its way. It works once and expires soon.';
 
   const signIn = button('Sign in', { type: 'submit', kind: 'btn-primary' });
-  const magic = button('Email me a magic link');
   const forgot = button('Forgot password?', { kind: 'btn-ghost btn-sm' });
 
   const form = h('form', {
@@ -415,15 +414,6 @@ function renderLogin() {
   field('password', 'Password', password),
   signIn);
 
-  magic.addEventListener('click', () => {
-    if (!email.value.trim()) return show('Enter your work email first.', 'error');
-    busy(magic, async () => {
-      // shouldCreateUser: false. A magic link never creates an account (no public sign-up).
-      const { error } = await sb.auth.signInWithOtp({ email: email.value.trim(), options: { shouldCreateUser: false, emailRedirectTo: redirectTo } });
-      if (error && !/signups not allowed|not found/i.test(error.message)) return show(friendly(error), 'error');
-      show(sent, 'ok');
-    });
-  });
   forgot.addEventListener('click', () => {
     if (!email.value.trim()) return show('Enter your work email first.', 'error');
     busy(forgot, async () => {
@@ -434,7 +424,7 @@ function renderLogin() {
 
   render(authCard('Sign in', [
     h('p', {}, 'Team members only. Accounts are added by an admin; there is no public sign-up.'),
-    msg, form, magic, h('div', { class: 'cluster' }, forgot),
+    msg, form, h('div', { class: 'cluster' }, forgot),
     alertBox('info', 'Your account must also be on the team list. Nobody else can see or change any data.'),
   ]), email);
 }
@@ -700,17 +690,19 @@ async function renderClientList() {
   const here = stillHere();
   renderLoading('clients', 'Clients', 'Loading clients…');
   const { data, error } = await sb.from('clients')
-    .select('client_id,name,website_url,platform,niche,status').order('client_id');
-  const { data: researched } = await sb.from('site_profiles').select('client_id,profile');
+    .select('client_id,name,website_url,platform,niche,status,logo_path,logo_url').order('client_id');
+  const { data: researched } = await sb.from('site_profiles').select('client_id,profile,logo_url');
   if (!here()) return undefined;
   // A blank niche shows the one site research found.
   const foundNiche = Object.fromEntries((researched || []).map((r) => [r.client_id, researchText(r.profile, 'niche')]));
   if (error) return renderProblem('clients', 'Clients', friendly(error));
   const clients = data || [];
   const f = state.filters;
+  const rowLogo = clientLogos(researched, 'is-row');
 
   const tbody = h('tbody');
   const count = h('p', { role: 'status' });
+  const stats = h('div', { class: 'stats', role: 'group', 'aria-label': 'Client totals' });
   const statusButtons = [['all', 'All'], ['active', 'Active'], ['paused', 'Paused']].map(([v, label]) =>
     h('button', { type: 'button', 'aria-pressed': String(f.status === v), onclick: () => { f.status = v; refresh(); } }, label));
   const search = h('input', { class: 'input', type: 'search', 'aria-label': 'Search clients', id: 'q', value: f.q, placeholder: 'Name, URL, niche or client ID',
@@ -743,12 +735,16 @@ async function renderClientList() {
           (document.getElementById(toggle.id) || statusButtons.find((b) => b.getAttribute('aria-pressed') === 'true')).focus();
         }
       });
-      return h('tr', {},
-        h('th', { scope: 'row' }, h('div', { class: 'cell-title' },
-          h('a', { href: `#/clients/${c.client_id}` }, c.name), h('span', { class: 'mono text-muted' }, c.client_id))),
-        h('td', { class: 'text-muted break', 'data-label': 'Website' }, c.website_url),
+      const niche = c.niche || foundNiche[c.client_id];
+      const site = httpsUrl(c.website_url) || (/^http:\/\//.test(c.website_url || '') ? c.website_url : '');
+      return h('tr', { class: c.status === 'paused' ? 'is-paused' : null },
+        h('th', { scope: 'row' }, h('div', { class: 'cell-client' }, rowLogo(c), h('div', { class: 'cell-title' },
+          h('a', { href: `#/clients/${c.client_id}` }, c.name), h('span', { class: 'id-chip' }, c.client_id)))),
+        h('td', { 'data-label': 'Website' }, site
+          ? h('a', { class: 'site-link', href: site, ...newTab, 'aria-label': `${hostOf(site)} (opens in a new tab)` }, h('span', {}, hostOf(site)), icon('external'))
+          : h('span', { class: 'text-muted break' }, c.website_url || '—')),
         h('td', { 'data-label': 'Platform' }, platformBadge(c.platform)),
-        h('td', { 'data-label': 'Niche' }, c.niche || foundNiche[c.client_id] || h('span', { class: 'text-muted' }, 'Auto-detected')),
+        h('td', { 'data-label': 'Niche' }, niche ? h('span', { class: 'cell-niche', title: niche }, niche) : h('span', { class: 'text-muted' }, 'Auto-detected')),
         h('td', { 'data-label': 'Status' }, statusPill(c.status)),
         h('td', {}, h('div', { class: 'table-actions' }, !can('clients.write')
           ? linkButton('View', `#/clients/${c.client_id}`, { icon: 'view', kind: 'btn-ghost btn-sm is-info', 'aria-label': `View ${c.name}` })
@@ -761,6 +757,17 @@ async function renderClientList() {
           : emptyState('clients', 'No clients yet.'))));
     }
     count.textContent = `Showing ${shown.length} of ${clients.length} client${clients.length === 1 ? '' : 's'}`;
+    const active = clients.filter((c) => c.status === 'active').length;
+    stats.replaceChildren(...[
+      ['clients', 'Total clients', clients.length, 'In the registry', ''],
+      ['play', 'Active', active, clients.length ? `${Math.round((active / clients.length) * 100)}% of clients` : 'None yet', 'is-success'],
+      ['pause', 'Paused', clients.length - active, 'Skipped by every run', 'is-warning'],
+      ['grid', 'Platforms', new Set(clients.map((c) => c.platform).filter(Boolean)).size,
+        `${clients.filter((c) => c.platform === 'wordpress').length} on WordPress`, 'is-info'],
+    ].map(([ic, label, value, hint, tone]) => h('div', { class: `stat ${tone}`.trim() },
+      h('span', { class: 'stat-icon', 'aria-hidden': 'true' }, icon(ic)),
+      h('div', { class: 'stat-text' }, h('span', { class: 'stat-label' }, label), h('span', { class: 'stat-value' }, String(value)),
+        h('span', { class: 'stat-hint' }, hint)))));
   }
 
   refresh();
@@ -769,12 +776,13 @@ async function renderClientList() {
       subtitle: 'Central registry. Research, topic planning and generation read their settings from here. Paused clients are skipped.',
       actions: can('clients.write') ? linkButton('Add client', '#/clients/new', { icon: 'plus', kind: 'btn-primary' }) : null,
     }),
+    stats,
     h('div', { class: 'filter-bar' },
       h('div', { class: 'search' }, icon('search'), search,
         h('button', { type: 'button', class: 'btn btn-ghost btn-icon btn-sm', 'aria-label': 'Clear search', 'data-tip': 'Clear search', onclick: () => { f.q = ''; search.value = ''; refresh(); search.focus(); } }, icon('close'))),
       h('div', { class: 'seg', role: 'group', 'aria-label': 'Status' }, statusButtons),
       platform),
-    h('div', { class: 'card table-wrap' }, h('table', { class: 'table' },
+    h('div', { class: 'card table-wrap is-registry' }, h('table', { class: 'table is-clients' },
       h('thead', {}, h('tr', {}, ['Client', 'Website', 'Platform', 'Niche', 'Status', 'Actions'].map((t) => h('th', { scope: 'col' }, t)))),
       tbody), h('div', { class: 'card-footer' }, count)),
   ]));
@@ -783,6 +791,25 @@ async function renderClientList() {
 // ---------------------------------------------------------------------------
 // Add / edit client
 // ---------------------------------------------------------------------------
+// Each client's logo: its own upload, else the one site research found, else its initials.
+// Returns a function that draws the box for a client; each logo is looked up once.
+function clientLogos(profiles, cls) {
+  const siteLogos = new Map((profiles || []).map((r) => [r.client_id, httpsUrl(r.logo_url)]));
+  const logos = new Map();
+  return (c) => {
+    const box = h('span', { class: `avatar ${cls}`, 'aria-hidden': 'true' }, initials(c.name) || '·');
+    if (!logos.has(c.client_id)) logos.set(c.client_id, logoSrc(c).then((src) => src || siteLogos.get(c.client_id) || ''));
+    logos.get(c.client_id).then((src) => {
+      if (!src) return;
+      const img = logoImg(src, '');
+      img.addEventListener('error', () => { box.classList.remove('has-logo'); box.replaceChildren(initials(c.name) || '·'); });
+      box.classList.add('has-logo');
+      box.replaceChildren(img);
+    });
+    return box;
+  };
+}
+
 async function logoSrc(client) {
   if (client.logo_path) {
     const { data } = await sb.storage.from(LOGO_BUCKET).createSignedUrl(client.logo_path, 600);
@@ -1757,21 +1784,7 @@ async function renderBlogs(clientId, inPlace = false) {
         .filter(Boolean).join(' · ')))));
   const sheetLink = (c) => (sheetViewUrl(c.library_view_url) ? h('a', { class: 'btn btn-sm', href: c.library_view_url, ...newTab,
     'aria-label': `${c.name} blogs in Google Sheets` }, icon('sheet'), 'Sheet') : null);
-  // Each client's logo: its own upload, else the one found on its website, else its initials. Looked up once per page.
-  const siteLogos = new Map((logoRes.data || []).map((r) => [r.client_id, httpsUrl(r.logo_url)]));
-  const logos = new Map();
-  const groupLogo = (c) => {
-    const box = h('span', { class: 'avatar is-group', 'aria-hidden': 'true' }, initials(c.name) || '·');
-    if (!logos.has(c.client_id)) logos.set(c.client_id, logoSrc(c).then((src) => src || siteLogos.get(c.client_id) || ''));
-    logos.get(c.client_id).then((src) => {
-      if (!src) return;
-      const img = logoImg(src, '');
-      img.addEventListener('error', () => { box.classList.remove('has-logo'); box.replaceChildren(initials(c.name) || '·'); });
-      box.classList.add('has-logo');
-      box.replaceChildren(img);
-    });
-    return box;
-  };
+  const groupLogo = clientLogos(logoRes.data, 'is-group');
   const groupHead = (c, drawn, count, Tag) => h('div', { class: 'blog-group-head' },
     groupLogo(c),
     h('div', { class: 'blog-group-text' },
