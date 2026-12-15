@@ -390,8 +390,29 @@ async function route() {
 // ---------------------------------------------------------------------------
 // Sign in
 // ---------------------------------------------------------------------------
-function authCard(title, body) {
-  return h('div', { class: 'auth' }, h('main', { class: 'card auth-card' }, brand(), h('h1', {}, title), body));
+// Signed out, or not let in: the brand on one side, the task on the other. The brand side is always dark,
+// like the site's hero; the task side follows the theme.
+function authCard(title, body, focusOn) {
+  const dot = (cx, cy, r) => svg('circle', { cx, cy, r });
+  // The mark's ring of dots, drawn large behind the panel. Decoration only.
+  const ring = svg('svg', { class: 'auth-ring', viewBox: '0 0 400 400', 'aria-hidden': 'true' },
+    ...Array.from({ length: 22 }, (_, i) => {
+      const a = (100 + i * 12) * Math.PI / 180;
+      return dot((200 + 150 * Math.cos(a)).toFixed(1), (200 - 150 * Math.sin(a)).toFixed(1), (2.2 + 4.6 * Math.sin(Math.PI * i / 21)).toFixed(1));
+    }));
+  const hero = h('aside', { class: 'auth-hero', 'aria-label': 'About this panel' }, ring, brand(),
+    h('div', { class: 'auth-pitch' },
+      h('span', { class: 'eyebrow' }, 'Blog Agent Admin'),
+      h('p', { class: 'auth-headline' }, 'Every client\'s blog, from plan to published.'),
+      h('ul', { class: 'auth-points' }, [
+        ['overview', 'Overview and alerts for every client'],
+        ['calendar', 'A content calendar from each publishing schedule'],
+        ['status', 'Review, approve and publish to each client\'s site'],
+      ].map(([name, text]) => h('li', {}, h('span', { class: 'auth-point-icon' }, icon(name)), text)))),
+    h('p', { class: 'auth-foot' }, 'Synapse Solutions · team members only'));
+  return h('div', { class: 'auth' }, hero,
+    h('main', { class: 'auth-main' }, h('div', { class: 'auth-theme' }, themeButton()),
+      h('div', { class: 'auth-panel' }, h('h1', {}, title), body)));
 }
 
 function renderLogin() {
@@ -404,8 +425,14 @@ function renderLogin() {
   const sent = 'If that email belongs to a team account, a link is on its way. It works once and expires soon.';
 
   const signIn = button('Sign in', { type: 'submit', kind: 'btn-primary' });
-  const forgot = button('Forgot password?', { kind: 'btn-ghost btn-sm' });
+  const forgot = button('Forgot password?', { kind: 'btn-ghost btn-sm is-info' });
 
+  // "Forgot password?" sits on the password's label line.
+  const passwordField = field('password', 'Password', password);
+  const label = passwordField.querySelector('label');
+  const labelRow = h('div', { class: 'field-label-row' });
+  label.before(labelRow);
+  labelRow.append(label, forgot);
   const form = h('form', {
     class: 'form-stack is-all-required', novalidate: true,
     onsubmit: (e) => {
@@ -418,7 +445,7 @@ function renderLogin() {
     },
   },
   field('email', 'Work email', email),
-  field('password', 'Password', password),
+  passwordField,
   signIn);
 
   forgot.addEventListener('click', () => {
@@ -430,9 +457,9 @@ function renderLogin() {
   });
 
   render(authCard('Sign in', [
-    h('p', {}, 'Team members only. Accounts are added by an admin; there is no public sign-up.'),
-    msg, form, h('div', { class: 'cluster' }, forgot),
-    alertBox('info', 'Your account must also be on the team list. Nobody else can see or change any data.'),
+    h('p', { class: 'auth-lead' }, 'Team members only. Accounts are added by an admin; there is no public sign-up.'),
+    msg, form,
+    h('p', { class: 'auth-note' }, icon('info'), 'Your account must also be on the team list. Nobody else can see or change any data.'),
   ]), email);
 }
 
@@ -460,12 +487,12 @@ function renderSetPassword() {
   field('pw', 'New password', pw, `At least ${MIN_PASSWORD} characters.`),
   field('pw2', 'Repeat it', pw2),
   save);
-  render(authCard('Set your password', [h('p', {}, `Signed in as ${state.email}. Choose a password for next time.`), msg, form]), pw);
+  render(authCard('Set your password', [h('p', { class: 'auth-lead' }, `Signed in as ${state.email}. Choose a password for next time.`), msg, form]), pw);
 }
 
 function renderNotOnTeam() {
   render(authCard('No access', [
-    h('p', {}, state.deactivated
+    h('p', { class: 'auth-lead' }, state.deactivated
       ? `${state.email} is signed in, but its access to the panel was switched off by an admin, so no data is shown.`
       : `${state.email} is signed in but is not on the team list, so no data is shown.`),
     h('p', {}, state.deactivated ? 'Ask an admin to reactivate you under Team members.' : 'Ask an admin to add you under Team members.'),

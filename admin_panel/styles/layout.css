@@ -44,7 +44,7 @@
 
   @media (width >= 900px) {
     :root[data-sidebar="collapsed"] {
-      & .sidebar-text { opacity: 0; translate: -6px 0; pointer-events: none; }
+      & .sidebar .sidebar-text { opacity: 0; translate: -6px 0; pointer-events: none; }
       & .sidebar-head { height: 92px; }
       & .sidebar-toggle { top: 52px; right: 4px; }
       & .user-menu-button { display: block; }
@@ -108,13 +108,49 @@
     .form-actions > .btn { flex: 1; }
   }
 
-  .auth { min-height: 100dvh; display: grid; place-items: center; padding: var(--sp-8) var(--sp-4); }
-  .auth-card { width: 100%; max-width: 420px; padding: var(--sp-8); display: grid; gap: var(--sp-4); }
+  /* ---- signed out: brand panel and task ---- */
+  .auth { min-height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr); }
+  .auth-hero { color-scheme: dark; position: relative; isolation: isolate; overflow: hidden; display: flex; flex-direction: column; gap: var(--sp-10);
+    padding: var(--sp-8) var(--sp-10); background: var(--black); color: var(--text); }
+  .auth-hero::before { content: ""; position: absolute; inset: 0; z-index: -2;
+    background: radial-gradient(34rem 26rem at 92% 108%, color-mix(in oklab, var(--accent-to) 42%, transparent), transparent 70%),
+      radial-gradient(26rem 22rem at 70% 86%, color-mix(in oklab, var(--accent-from) 34%, transparent), transparent 70%); }
+  .auth-ring { position: absolute; z-index: -1; right: -230px; bottom: -230px; width: 600px; fill: var(--violet); opacity: .45; pointer-events: none; }
+  .auth-pitch { margin-block: auto; display: grid; justify-items: start; gap: var(--sp-5); max-width: 30rem; }
+  .auth-headline { font-size: var(--fs-display); font-weight: 700; line-height: 1.04; letter-spacing: var(--track-display); text-wrap: balance; }
+  .auth-points { display: grid; gap: var(--sp-3); color: var(--text-muted); font-weight: 550; }
+  .auth-points li { display: flex; align-items: center; gap: var(--sp-3); }
+  .auth-point-icon { display: grid; place-items: center; width: 32px; height: 32px; flex: none; border: 1px solid var(--pill-border); border-radius: var(--r-md); background: var(--pill-bg); color: var(--blue-bright); }
+  .auth-point-icon .icon { width: 16px; height: 16px; }
+  .auth-foot { font-size: var(--fs-xs); font-weight: 600; letter-spacing: var(--track-caps); text-transform: uppercase; color: var(--text-muted); }
+  .auth-main { position: relative; display: grid; place-items: center; padding: var(--sp-16) var(--sp-6); }
+  .auth-theme { position: absolute; top: var(--sp-4); right: var(--sp-4); }
+  .auth-panel { width: min(400px, 100%); display: grid; gap: var(--sp-5); }
+  .auth-panel > h1 { font-size: var(--fs-2xl); }
+  .auth-lead { margin-top: calc(var(--sp-3) * -1); color: var(--text-muted); }
+  .auth-panel [role="status"]:empty { display: none; }
+  .auth-panel .btn { width: 100%; }
+  .auth-panel .field-label-row .btn { width: auto; margin: -6px -10px -6px 0; }
+  .auth-note { display: flex; gap: var(--sp-2); font-size: var(--fs-sm); color: var(--text-muted); }
+  .auth-note .icon { width: 16px; height: 16px; margin-top: 2px; color: var(--link); }
+  @media (width >= 960px) {
+    .auth { grid-template-columns: minmax(400px, 5fr) 6fr; }
+    .auth-hero { position: sticky; top: 0; height: 100dvh; }
+  }
+  @media (width < 960px) {
+    .auth { grid-template-rows: auto 1fr; }
+    .auth-hero { flex-direction: row; align-items: center; justify-content: space-between; padding: var(--sp-4) var(--sp-5); }
+    .auth-hero :is(.auth-pitch, .auth-foot) { display: none; }
+    .auth-ring { width: 220px; right: -60px; bottom: -120px; }
+    .auth-main { place-items: start center; padding: var(--sp-10) var(--sp-5) var(--sp-12); }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .auth-panel { animation: page-in var(--dur-3) var(--ease-out) both; }
+  }
 
   @media (width < 600px) {
     .topbar { padding: 0 var(--sp-3); }
     .page { padding: var(--sp-4) var(--sp-4) var(--sp-12); }
-    .auth-card { padding: var(--sp-6) var(--sp-5); }
     .form-actions { margin: 0 calc(var(--sp-4) * -1); padding: var(--sp-3) var(--sp-4); }
     .form-actions > .btn { flex: 1; }
   }
