@@ -294,6 +294,18 @@
   .code-block .is-copied { --btn-text: var(--success-fg); }
   .code-block .is-copied .icon { animation: pop var(--dur-3) var(--ease-spring); }
   @keyframes pop { from { scale: .4; opacity: 0; } }
+
+  /* "Generate blog" on a client page: the button, then the run's progress in place. */
+  .generate-box { display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4); border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
+  .generate-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-3); }
+  .generate-text { display: grid; gap: 2px; min-width: 0; flex: 1 1 260px; }
+  .generate-text strong { font-size: var(--fs-sm); color: var(--text); }
+  .generate-text span { font-size: var(--fs-xs); color: var(--text-muted); }
+  .generate-status { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-sm); font-weight: 550; color: var(--text); }
+  .generate-status .spinner { flex: none; color: var(--info-fg); }
+  .generate-steps { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-3); margin: 0; padding: 0; list-style: none; font-size: var(--fs-xs); color: var(--text-muted); }
+  .generate-steps li.is-done { color: var(--success-fg); }
+  .generate-steps li.is-current { color: var(--text); font-weight: 600; }
   .alert { --tone-bg: var(--surface-2); --tone-fg: var(--text-muted); --tone-border: var(--border); display: flex; align-items: flex-start; gap: 10px; padding: 10px var(--sp-3); border: 1px solid var(--tone-border); border-radius: var(--r-md); background: var(--tone-bg); color: var(--tone-fg); font-size: var(--fs-sm); font-weight: 550; overflow-wrap: anywhere; }
   .alert > .icon { margin-top: 1px; }
   .alert > div { min-width: 0; }

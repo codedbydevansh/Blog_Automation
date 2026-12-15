@@ -712,8 +712,10 @@ def create_wordpress_draft(
     """
     # Always a draft: the Discord approval flow is the only path to publishing.
     site_url, auth, headers = _wp_auth_and_url()
+    site = _site.get()
     clean_title = sanitize_post_title(title)
-    clean_html = sanitize_post_html(html_content)
+    # Links to the site the draft is on stay followed (a client's own site, or the test site).
+    clean_html = sanitize_post_html(html_content, site_host=site.host if site is not None else None)
     if not clean_title or not clean_html:
         raise WordPressError(
             "Post title or content is empty after HTML sanitisation; refusing to create draft.",

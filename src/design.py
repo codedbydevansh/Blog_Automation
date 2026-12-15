@@ -103,9 +103,15 @@ def recent_graphic_kinds(history: list[dict], last: int = 3) -> list[str]:
 
 def variety_block(design: dict, history: list[dict]) -> str:
     """Prompt lines telling the planner/writer what to vary this time."""
-    recent = recent_graphic_kinds(history)
-    fresh = [k for k in GRAPHIC_KINDS if k not in recent]
+    import visuals
+
+    skipped = sorted(visuals.skipped_kinds())
+    recent = [k for k in recent_graphic_kinds(history) if k not in skipped]
+    fresh = [k for k in GRAPHIC_KINDS if k not in recent and k not in skipped]
     lines = ["VARIETY (readers see many of our posts; this one must not look like the last ones):"]
+    if skipped:
+        lines.append(f"- NEVER use these graphic kinds, the client does not want them: {', '.join(skipped)}. "
+                     "Use a table or another graphic kind instead.")
     if recent:
         lines.append(f"- Graphic kinds used in recent posts: {', '.join(recent)}. Prefer different kinds this time"
                      + (f" ({', '.join(fresh)})" if fresh else "") + ", as long as they fit the content.")

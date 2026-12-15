@@ -416,6 +416,7 @@ class Env:
         self.records: list = []
         self.notifier_limit = 25
         self.notify_retries = False
+        self.site_key = ""   # '' = the test site; a host = a client's own site (client_wordpress.draft_site)
 
     def services(self) -> Services:
         return Services(
@@ -432,6 +433,7 @@ class Env:
             generate_image=self.images if self.images_enabled else None,
             upload_image=wp_publisher.upload_featured_image if self.images_enabled else None,
             set_featured_media=wp_publisher.set_post_featured_media if self.images_enabled else None,
+            site_key=lambda: self.site_key,
         )
 
     def run(self) -> list:
@@ -744,6 +746,28 @@ def s_crash(d: Path, ok: Checks) -> Env:
     [r2] = env.run()
     ok(r2.status == "COMPLETED" and r2.trigger == "resume", "resumed and completed")
     ok(len(env.wp.posts) == 1 and env.llm.calls == 1 and len(env.discord.cards) == 1, "one draft, one generation, one card")
+    return env
+
+
+@scenario("draft_site_switched_before_review", "idempotency", "A client's WordPress login is tested while a request is mid-way: its image and draft are made again on the new site; a request already sent for review stays where it is.")
+def s_site_switch(d: Path, ok: Checks) -> Env:
+    env = Env(d, [make_row()])
+    env.audit.plan = ["crash"]
+    [r1] = env.run()
+    ok(r1.status == "INTERRUPTED" and env.status(2) == "WP_DRAFT_CREATED", "draft made on the test site, then the process died")
+    env.site_key = "client.example"
+    [r2] = env.run()
+    state = env.store.load(r2.request_id) or {}
+    ok(r2.status == "COMPLETED" and state.get("wp_site") == "client.example", "finished on the client's site")
+    ok("wordpress_draft" not in r2.reused_checkpoints and "wordpress_media" not in r2.reused_checkpoints,
+       "image and draft were not reused from the test site")
+    ok(env.llm.calls == 1, "the article was not written again")
+    env.site_key = ""
+    env.sheet.set(2, "status", "RETRY")
+    [r3] = env.run()
+    state = env.store.load(r3.request_id) or {}
+    ok(state.get("wp_site") == "client.example" and "wordpress_draft" in r3.reused_checkpoints,
+       "after review started, the draft stays on the site it was sent from")
     return env
 
 

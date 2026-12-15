@@ -492,6 +492,7 @@ How the providers behave:
 | `LINK_POOL_ENABLED` | `true` | A registry client's articles link to the client's own website, from its link pool (TK-1526). Needs the client registry |
 | `LINK_POOL_HOURS` | `24` | Rebuild a client's link pool before an article when it is older than this (1-720) |
 | `WP_CLIENT_PUBLISHING` | `true` | Approved blogs of clients on WordPress with a saved login go to their own site as a draft or scheduled post (TK-1527). Needs the client registry. `false`: every client stays copy-paste |
+| `WP_CLIENT_DRAFTS` | `true` | Once a client's WordPress login passes **Test connection** in the admin panel, its review drafts (images, graphics, the draft) are made on its own site instead of `WP_SITE_URL`. Drafts only: nothing is published without a person. `false`: review drafts stay on the test site until approval |
 | `WP_SYNC_MINUTES` | `15` | How often the Discord bot sends due posts and syncs post status back from client sites (5-1440) |
 | `LINK_POOL_VERIFY` | `true` | Fetch each link candidate first; only pages answering 200 on the client's site are offered |
 | `TOPIC_PLAN_DIR` | `logs/topic_plans` | Local registry of site profiles and plans, for sites that are not registry clients (clients use Supabase `site_profiles` / `topic_plans`; see [docs/topic-planner.md](docs/topic-planner.md#where-the-planner-keeps-its-state)) |

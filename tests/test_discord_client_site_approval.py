@@ -147,3 +147,35 @@ def test_a_registry_error_never_publishes_on_the_test_site(calls, monkeypatch):
     assert calls.log == [], "nothing is recorded in the sheet, the ledger or Supabase"
     assert _buttons_enabled(view)
     assert len(calls.messages) == 1 and "client registry error" in calls.messages[0] and "try again" in calls.messages[0]
+
+
+def test_a_draft_on_a_clients_site_is_never_published_from_the_test_site_path(calls, monkeypatch):
+    """The client's login was removed after its review draft was made on its own site: the
+    post ID means another post on the test site, so nothing is published or recorded."""
+    published = []
+
+    async def validated(interaction):
+        return True, dict(REC, wp_post_id="812", preview_url="https://bakshiandassociates.com/?p=812")
+
+    monkeypatch.setenv("WP_SITE_URL", "https://test-site.example")
+    monkeypatch.setattr(client_wordpress, "target_for_request", lambda request_id, registry=None: None)
+    monkeypatch.setattr(bot, "publish_wordpress_post_by_id", lambda post_id: published.append(post_id) or "https://test")
+    interaction = SimpleNamespace(message=None, channel=None, user=SimpleNamespace(id=1))
+
+    async def run():
+        view = bot.ApprovalView("apr_abc", 812)
+        monkeypatch.setattr(view, "_validate_and_lock", validated)
+        await view._on_approve(interaction)
+        return view
+
+    view = asyncio.run(run())
+    assert published == [] and calls.log == [] and _buttons_enabled(view)
+    assert len(calls.messages) == 1 and "client's own WordPress site" in calls.messages[0]
+
+
+@pytest.mark.parametrize("url,on_test_site", [
+    ("https://test-site.example/?p=5", True), ("https://www.test-site.example/?p=5", True), ("", True),
+    ("https://bakshiandassociates.com/?p=5", False)])
+def test_which_drafts_are_on_the_test_site(monkeypatch, url, on_test_site):
+    monkeypatch.setenv("WP_SITE_URL", "https://test-site.example")
+    assert bot._draft_on_test_site(url) is on_test_site

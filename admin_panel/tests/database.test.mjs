@@ -923,5 +923,105 @@ console.log('client sheet view link');
   }
 }
 
+console.log('delete a client with all its data (admins only, paused, name typed)');
+{
+  // Here MEMBER is the only admin and OUTSIDER a manager (see "roles and permissions").
+  const BOSS = MEMBER;
+  const MANAGER = OUTSIDER;
+  const cid = (await as('service_role', '', `insert into public.clients (name, website_url) values ('Doomed Co', 'https://doomed.example') returning client_id`)).rows[0].client_id;
+  await as('service_role', '', `insert into public.topic_plans (plan_id, client_id, status, title, focus_keyword) values
+    ('tp_dddddddddd', '${cid}', 'used', 'Doomed one', 'doomed one'), ('tp_eeeeeeeeee', '${cid}', 'queued', 'Doomed two', 'doomed two')`);
+  await as('service_role', '', `insert into public.blogs (blog_id, client_id, plan_id, title) values ('${cid}-tp_dddddddddd', '${cid}', 'tp_dddddddddd', 'Doomed one')`);
+  await as('service_role', '', `insert into public.client_schedules (client_id) values ('${cid}')`);
+  const call = (name) => `select public.delete_client_fully('${cid}', '${name}')`;
+  await expectDenied('a manager cannot delete a client fully', MANAGER, call('Doomed Co'));
+  await expectError('an active client must be paused first', 'authenticated', BOSS, call('Doomed Co'), /Pause Doomed Co first/);
+  await as('authenticated', BOSS, `update public.clients set status = 'paused' where client_id = '${cid}'`);
+  await expectError('the typed name must match', 'authenticated', BOSS, call('Doomed'), /does not match/);
+  await expectError('a plain delete is still refused', 'authenticated', BOSS, `delete from public.clients where client_id = '${cid}'`, /foreign key/);
+  const res = (await as('authenticated', BOSS, `${call('  Doomed Co ')} as r`)).rows[0].r;
+  res && res.blogs === 1 && res.topic_plans === 2 ? ok('admin deletes the client, its blog and its topic plans') : bad('delete_client_fully', JSON.stringify(res));
+  const left = (await db.query(`select
+      (select count(*) from public.clients where client_id = '${cid}')::int c,
+      (select count(*) from public.blogs where client_id = '${cid}')::int b,
+      (select count(*) from public.topic_plans where client_id = '${cid}')::int p,
+      (select count(*) from public.client_schedules where client_id = '${cid}')::int s,
+      (select count(*) from public.blog_status_history where blog_id = '${cid}-tp_dddddddddd')::int h`)).rows[0];
+  Object.values(left).every((n) => n === 0) ? ok('nothing of the client is left') : bad('leftovers', JSON.stringify(left));
+  const log = (await db.query(`select actor_email, attempted, target_ref from public.rbac_audit_log where action = 'client_deleted'`)).rows;
+  log.length === 1 && log[0].actor_email === 'member@team.test' && log[0].target_ref === `${cid} Doomed Co` && /1 blog/.test(log[0].attempted)
+    ? ok('the delete is in the access log') : bad('audit', JSON.stringify(log));
+  await expectError('anon cannot call it', 'anon', '', call('Doomed Co'), /permission denied/);
+}
+
+console.log('generate blog requests (admin panel button -> pipeline)');
+{
+  // Here MEMBER is the only admin and OUTSIDER a manager.
+  const MANAGER = OUTSIDER;
+  const cid = (await as('service_role', '', `insert into public.clients (name, website_url) values ('Gen Co', 'https://gen.example') returning client_id`)).rows[0].client_id;
+  const ask = (sub) => as('authenticated', sub, `select public.request_blog_generation('${cid}') as r`).then((x) => x.rows[0].r);
+  const first = await ask(MANAGER);
+  first && first.status === 'queued' && first.requested_by_email === 'outsider@gmail.test'
+    ? ok('a manager asks for a blog: queued, with who asked') : bad('request', JSON.stringify(first));
+  const again = await ask(MEMBER);
+  again.id === first.id ? ok('a second click returns the open request, not a new one') : bad('second click', JSON.stringify(again));
+  await expectError('the panel cannot write requests directly', 'authenticated', MEMBER,
+    `insert into public.generate_requests (client_id) values ('${cid}')`, /permission denied|row-level security/);
+  await expectError('the panel cannot take a request', 'authenticated', MEMBER, `select * from public.claim_generate_request()`, /permission denied/);
+  await expectError('anon cannot ask', 'anon', '', `select public.request_blog_generation('${cid}')`, /permission denied/);
+  await expectRows('the team sees the progress', 'authenticated', MANAGER, `select * from public.generate_requests where client_id = '${cid}'`, 1);
+
+  const claimed = (await as('service_role', '', `select * from public.claim_generate_request()`)).rows;
+  claimed.length === 1 && claimed[0].id === first.id && claimed[0].status === 'planning' && claimed[0].started_at
+    ? ok('the pipeline takes it (queued -> planning)') : bad('claim', JSON.stringify(claimed));
+  const none = (await as('service_role', '', `select * from public.claim_generate_request()`)).rows;
+  none.length === 0 ? ok('a taken request is not taken twice') : bad('claim twice', JSON.stringify(none));
+  await expectError('a request being worked on cannot be stopped yet', 'authenticated', MEMBER, `select public.cancel_blog_generation(${first.id})`, /working on it/);
+
+  await as('service_role', '', `update public.generate_requests set updated_at = now() - interval '2 hours' where id = ${first.id}`);
+  await as('service_role', '', `select * from public.claim_generate_request()`);
+  const stale = (await db.query(`select status, message from public.generate_requests where id = ${first.id}`)).rows[0];
+  stale.status === 'failed' && /stopped before it finished/.test(stale.message) ? ok('a request left running by a dead process is closed') : bad('stale', JSON.stringify(stale));
+
+  const next = await ask(MANAGER);
+  next.id !== first.id && next.status === 'queued' ? ok('after it closed, the client can ask again') : bad('ask again', JSON.stringify(next));
+  // A restarted pipeline frees what it had taken; another machine's requests are left alone.
+  const taken = (await as('service_role', '', `select * from public.claim_generate_request('vps-1')`)).rows[0];
+  taken && taken.worker === 'vps-1' ? ok('the pipeline that took it is recorded') : bad('worker', JSON.stringify(taken));
+  const other = (await as('service_role', '', `select public.release_generate_requests('laptop') as n`)).rows[0].n;
+  const mine = (await as('service_role', '', `select public.release_generate_requests('vps-1') as n`)).rows[0].n;
+  const freed = (await db.query(`select status, message from public.generate_requests where id = ${next.id}`)).rows[0];
+  other === 0 && mine === 1 && freed.status === 'failed' && /restarted/.test(freed.message)
+    ? ok('a restarted pipeline frees only its own requests') : bad('release', JSON.stringify({ other, mine, freed }));
+  await expectError('the panel cannot free requests', 'authenticated', MEMBER, `select public.release_generate_requests('vps-1')`, /permission denied/);
+  const stuck = await ask(MANAGER);
+  await as('service_role', '', `select * from public.claim_generate_request('gone')`);
+  await as('service_role', '', `update public.generate_requests set updated_at = now() - interval '11 minutes' where id = ${stuck.id}`);
+  const stopped = (await as('authenticated', MANAGER, `select public.cancel_blog_generation(${stuck.id}) as r`)).rows[0].r;
+  stopped.status === 'failed' && /Stopped in the admin panel/.test(stopped.message)
+    ? ok('a request that has not moved for 10 minutes can be stopped from the panel') : bad('stop stuck', JSON.stringify(stopped));
+  const after = await ask(MANAGER);
+  const cancelled = (await as('authenticated', MANAGER, `select public.cancel_blog_generation(${after.id}) as r`)).rows[0].r;
+  cancelled.status === 'cancelled' ? ok('a queued request can be cancelled') : bad('cancel', JSON.stringify(cancelled));
+
+  await as('service_role', '', `update public.clients set status = 'paused' where client_id = '${cid}'`);
+  await expectError('a paused client cannot ask', 'authenticated', MANAGER, `select public.request_blog_generation('${cid}')`, /is paused/);
+  await as('service_role', '', `delete from public.clients where client_id = '${cid}'`);
+  const gone = (await db.query(`select count(*)::int n from public.generate_requests where client_id = '${cid}'`)).rows[0].n;
+  gone === 0 ? ok('deleting the client removes its requests') : bad('cascade', String(gone));
+}
+
+console.log('article layout per client');
+{
+  const cid = (await as('service_role', '', `insert into public.clients (name, website_url) values ('Layout Co', 'https://layout.example') returning client_id`)).rows[0].client_id;
+  const row = (await db.query(`select show_toc, hidden_graphics from public.clients where client_id = '${cid}'`)).rows[0];
+  row.show_toc === true && row.hidden_graphics.length === 0 ? ok('a new client has the contents box and every graphic kind') : bad('defaults', JSON.stringify(row));
+  await expectAffected('the team turns the contents box and checklists off', 'authenticated', MEMBER,
+    `update public.clients set show_toc = false, hidden_graphics = array['checklist'] where client_id = '${cid}'`, 1);
+  await expectError('an unknown graphic kind is refused', 'authenticated', MEMBER,
+    `update public.clients set hidden_graphics = array['pie'] where client_id = '${cid}'`, /check constraint/);
+  await as('service_role', '', `delete from public.clients where client_id = '${cid}'`);
+}
+
 console.log(failures ? `\n${failures} FAILED` : '\nall checks passed');
 process.exit(failures ? 1 : 0);

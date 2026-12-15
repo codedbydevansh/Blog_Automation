@@ -141,6 +141,7 @@ class FakeRegistry:
                          "post_id": None, "wp_status": "", "wp_date": None, "wp_link": "", "updated_at": NOW.isoformat()}
         self.moves: list[tuple[str, dict]] = []
         self.tests: list[tuple[bool, str]] = []
+        self.test_ok: bool | None = True   # "Test connection" in the panel passed
 
     def blog_by_request(self, request_id):
         return self.blog if request_id == self.blog["request_id"] else None
@@ -150,6 +151,12 @@ class FakeRegistry:
 
     def wordpress_login(self, client_id):
         return dict(self.login) if self.login else None
+
+    def wordpress_login_status(self, client_id):
+        if not self.login:
+            return None
+        return {"client_id": client_id, "site_url": self.login["site_url"], "username": self.login["username"],
+                "test_ok": self.test_ok}
 
     def get_blog(self, blog_id, select="*"):
         return dict(self.blog) if blog_id == self.blog["blog_id"] else None
@@ -574,3 +581,71 @@ def test_image_copies_send_a_named_user_agent(monkeypatch):
     assert (data, mime) == (b"\x89PNG data", "image/png")
     assert seen["headers"]["User-Agent"].startswith("ContentAgent/")
     assert seen["allow_redirects"] is False
+
+
+# ---------------------------------------------------------------------------
+# Review drafts on the client's own site (once its login passed the connection test)
+# ---------------------------------------------------------------------------
+def test_a_tested_login_moves_the_review_drafts_to_the_clients_site(site):
+    reg = FakeRegistry()
+    assert cw.draft_site(reg, reg.client).host == "bakshiandassociates.com"
+
+
+@pytest.mark.parametrize("change", ["untested", "failed_test", "no_login", "not_wordpress", "switched_off", "no_registry"])
+def test_otherwise_review_drafts_stay_on_the_test_site(site, monkeypatch, change):
+    reg = FakeRegistry(platform="webflow" if change == "not_wordpress" else "wordpress", login=change != "no_login")
+    reg.test_ok = {"untested": None, "failed_test": False}.get(change, True)
+    if change == "switched_off":
+        monkeypatch.setenv("WP_CLIENT_DRAFTS", "off")
+    assert cw.draft_site(None if change == "no_registry" else reg, reg.client) is None
+
+
+def test_a_login_lookup_error_drafts_on_the_test_site(site):
+    reg = FakeRegistry()
+
+    def fail(*a, **k):
+        raise RuntimeError("Supabase timed out")
+
+    reg.wordpress_login_status = fail
+    assert cw.draft_site(reg, reg.client) is None
+
+
+def test_a_login_changed_after_its_test_is_not_used(site):
+    reg = FakeRegistry()
+    status = reg.wordpress_login_status("CL-0001")
+    reg.wordpress_login_status = lambda client_id: {**status, "site_url": "https://old-site.example"}
+    assert cw.draft_site(reg, reg.client) is None
+
+
+def test_the_review_draft_is_made_on_the_clients_site_and_approval_updates_it(site):
+    """The draft, its images and its internal links are on the client's site; approval sends
+    the same post again as a draft: no second post, no second featured image, never published."""
+    reg = FakeRegistry(blog_status_="in_review")
+    html = '<h2>Steps</h2><p>Read our <a href="https://bakshiandassociates.com/services/">services</a>.</p>'
+    with cw.drafts_on_client_site(reg, reg.client) as used:
+        assert used is not None and wp.active_site().host == "bakshiandassociates.com"
+        media = wp.upload_featured_image(b"PNGDATA", "image/png", "GST audit checklist on a desk",
+                                         "GST Audit Checklist", "req_abc123def456", "gst-audit-checklist")
+        draft = wp.create_wordpress_draft("GST Audit Checklist", html, request_id="req_abc123def456",
+                                          featured_media=media["media_id"], slug="gst-audit-checklist")
+    assert wp.active_site() is None
+    (post,) = site.posts.values()
+    assert post["status"] == "draft" and draft["post_id"] == post["id"]
+    assert 'href="https://bakshiandassociates.com/services/"' in post["content"] and "nofollow" not in post["content"]
+    uploads = len(site.media)
+
+    reg.blog.update(status="approved", content_html=html, featured_image_url=media["source_url"])
+    res = cw.deliver(reg.blog["blog_id"], reg, now=NOW, fetch=fetch)
+    assert res.state == "sent" and res.status == "draft"
+    assert list(site.posts) == [post["id"]] and site.posts[post["id"]]["status"] == "draft"
+    assert len(site.media) == uploads and site.posts[post["id"]]["featured_media"] == media["media_id"]
+    assert all(c[2].get("status") != "publish" for c in site.calls)
+
+
+def test_a_client_without_the_contents_box_never_gets_it_on_a_re_send(site):
+    reg = FakeRegistry()
+    reg.client.show_toc = False
+    reg.blog["content_html"] = "".join(f"<h2>Section {i}</h2><p>Text {i}.</p>" for i in range(1, 6))
+    assert cw.deliver(reg.blog["blog_id"], reg, now=NOW, fetch=fetch).state == "sent"
+    (post,) = site.posts.values()
+    assert "In this article" not in post["content"] and "Section 5" in post["content"]

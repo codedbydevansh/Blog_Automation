@@ -38,6 +38,8 @@ import functools
 import html as html_lib
 import io
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -123,10 +125,30 @@ class VisualDraft(BaseModel):
                                     "bar/donut: label + value; stats: label = the figure, detail = its meaning")
 
 
+# Graphic kinds the current client does not want (clients.hidden_graphics), set per article.
+_skipped: ContextVar[frozenset[str]] = ContextVar("skipped_graphic_kinds", default=frozenset())
+
+
+@contextmanager
+def skipping(kinds):
+    """Inside it, graphics of these kinds are never planned (design.variety_block) or drawn."""
+    token = _skipped.set(frozenset(str(k).strip().lower() for k in (kinds or ()) if str(k).strip()))
+    try:
+        yield
+    finally:
+        _skipped.reset(token)
+
+
+def skipped_kinds() -> frozenset[str]:
+    return _skipped.get()
+
+
 def usable_specs(specs) -> list[VisualSpec]:
-    """Specs that can be drawn honestly; malformed ones are dropped, not guessed at."""
+    """Specs that can be drawn honestly; malformed ones are dropped, not guessed at, and so
+    are kinds the client does not want (skipping()): their placeholders are then removed."""
     out: list[VisualSpec] = []
     seen: set[str] = set()
+    skipped = skipped_kinds()
     for raw in specs or []:
         try:
             if isinstance(raw, VisualSpec):
@@ -138,6 +160,8 @@ def usable_specs(specs) -> list[VisualSpec]:
         except (ValueError, TypeError):
             continue
         items = [i for i in spec.items if i.label.strip()]
+        if spec.kind in skipped:
+            continue
         if spec.id in seen or not spec.title.strip() or not spec.alt_text.strip():
             continue
         low, high = ITEM_RANGE[spec.kind]

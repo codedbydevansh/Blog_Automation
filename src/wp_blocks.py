@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 _VOID = {"img", "br", "hr", "wbr", "input", "source", "col", "area", "base", "embed", "link", "meta", "param", "track"}
 _TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)\b([^>]*?)(/?)>")
@@ -84,10 +86,24 @@ TOC_MIN_H2 = 4
 TOC_TITLE = "In this article"
 
 
+# Per client (clients.show_toc): False = no contents box for this client's posts.
+_toc_off: ContextVar[bool] = ContextVar("toc_off", default=False)
+
+
+@contextmanager
+def toc_for(show: bool):
+    """Inside it, show=False turns the contents box off; show=True follows WP_TOC."""
+    token = _toc_off.set(not show)
+    try:
+        yield
+    finally:
+        _toc_off.reset(token)
+
+
 def toc_enabled() -> bool:
     from reliability import env_flag
 
-    return env_flag("WP_TOC", True)
+    return not _toc_off.get() and env_flag("WP_TOC", True)
 
 
 def _anchor(text: str, used: set[str]) -> str:

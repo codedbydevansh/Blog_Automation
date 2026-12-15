@@ -8,6 +8,9 @@ copy-paste from the Blog_Library tab (TK-1524), as before.
     in Vault, readable by the pipeline only (migration 20261217000000_client_wordpress).
     It never goes to the sheet, logs, decision logs or Discord: error texts are scrubbed
     of it, and wp_publisher.WPSite keeps it out of every repr.
+  * Once that login passes "Test connection" (test_ok), the client's review drafts are
+    made on its own site too (draft_site, WP_CLIENT_DRAFTS): images, graphics and the
+    draft, never published. Without a tested login they stay on the test site.
   * Approving a blog (Discord, or the admin panel) queues it in `wordpress_deliveries`
     (a database trigger). deliver() sends it as a draft, or as a scheduled post
     (status=future) when the blog is Scheduled: never published. A re-send updates the
@@ -31,6 +34,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from html import unescape
@@ -54,6 +58,54 @@ def enabled() -> bool:
     import client_registry
 
     return env_flag("WP_CLIENT_PUBLISHING", True) and client_registry.configured()
+
+
+def drafts_enabled() -> bool:
+    """WP_CLIENT_DRAFTS (default on): a client whose login passed its connection test gets
+    its review drafts on its own site instead of the test site (WP_SITE_URL)."""
+    return enabled() and env_flag("WP_CLIENT_DRAFTS", True)
+
+
+def draft_site(registry, client) -> wp.WPSite | None:
+    """The client's own WordPress site for its review drafts, or None (the test site).
+
+    Only a WordPress client whose saved login passed "Test connection" in the admin panel
+    (test_ok; a changed login clears it until it is tested again). Drafts only: nothing is
+    published from here, and approval still sends the post as a draft (see deliver()).
+    Any lookup problem means the test site, as before: the approval step decides again.
+    """
+    if registry is None or client is None or not drafts_enabled():
+        return None
+    if getattr(client, "platform", "") != "wordpress":
+        return None
+    try:
+        status = registry.wordpress_login_status(client.client_id)
+        if not status or status.get("test_ok") is not True:
+            return None
+        login = registry.wordpress_login(client.client_id)
+    except Exception as exc:  # noqa: BLE001 - fall back to the test site, never fail the row
+        logger.warning("Could not read the WordPress login of %s; drafting on the test site: %s",
+                       client.client_id, type(exc).__name__)
+        return None
+    if not login:
+        return None
+    site = _site(login)
+    if site.host != _host(str(status.get("site_url") or "")):
+        return None   # the login changed between the two reads: not the one that was tested
+    return site
+
+
+@contextmanager
+def drafts_on_client_site(registry, client):
+    """Inside it, the pipeline's WordPress calls (images, graphics, the draft) go to the
+    client's own site when draft_site() gives one; otherwise to the test site."""
+    site = draft_site(registry, client)
+    if site is None:
+        yield None
+        return
+    logger.info("Drafting for %s on its own WordPress site %s", client.client_id, site.host)
+    with wp.using_site(site):
+        yield site
 
 
 def sync_minutes() -> int:
@@ -236,7 +288,8 @@ def _prepare(blog: dict, site: wp.WPSite, fetch=None) -> tuple[str, int | None]:
             html = html.replace(f'src="{old}"', f'src="{new}"').replace(f'src="{old.replace("&", "&amp;")}"', f'src="{new}"')
     featured = None
     image = str(blog.get("featured_image_url") or "")
-    if image:
+    # Already on this site (the review draft was made here): the post keeps its featured image.
+    if image and _host(image) != site.host:
         featured = int(_rehost(image, str(blog.get("featured_image_alt") or ""), blog, site, fetch)["media_id"])
     return html, featured
 
@@ -349,7 +402,10 @@ def _send_claimed(reg, blog_id: str, row: dict, attempts: int, settle, now: date
     previous = int(row["post_id"]) if (row.get("post_id") and row.get("wp_status") not in ("trash", "deleted")
                                        and _same_site(row, site)) else None
     try:
-        with wp.using_site(site):
+        import wp_blocks
+
+        # The client's layout holds on a re-send too: no contents box when it is switched off.
+        with wp.using_site(site), wp_blocks.toc_for(getattr(client, "show_toc", True)):
             html, featured = _prepare(blog, site, fetch)
             sent = wp.send_post(
                 str(blog.get("title") or ""), html, request_id=request_id, status=status, publish_at=when,

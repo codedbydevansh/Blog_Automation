@@ -38,6 +38,7 @@ import link_pool
 import branding
 import image_style
 import client_registry
+import client_wordpress
 from client_registry import ClientRegistry, RegistryError
 
 from content_evaluator import ContentRequest
@@ -281,7 +282,27 @@ def build_services() -> Services:
         set_featured_media=set_post_featured_media if images else None,
         render_visual=_render_visual if visuals_enabled() else None,
         upload_visual=upload_featured_image if visuals_enabled() else None,
+        site_key=_draft_site_key,
     )
+
+
+@contextmanager
+def _article_layout(client):
+    """The client's article layout (admin panel): its contents box and unwanted graphic kinds."""
+    import visuals
+    import wp_blocks
+
+    with (wp_blocks.toc_for(getattr(client, "show_toc", True) if client is not None else True),
+          visuals.skipping(getattr(client, "hidden_graphics", ()) if client is not None else ())):
+        yield
+
+
+def _draft_site_key() -> str:
+    """'' while drafting on the test site; the client's host inside drafts_on_client_site()."""
+    import wp_publisher
+
+    site = wp_publisher.active_site()
+    return site.host if site is not None else ""
 
 
 def visuals_enabled() -> bool:
@@ -317,11 +338,16 @@ def run_batch(
     config: PipelineConfig | None = None,
     use_lock: bool = True,
     load_env: bool = True,
+    generate: bool = False,
 ) -> list[ExecutionRecord]:
     """Process every eligible row once. Returns one record per execution.
 
     Each row runs in isolation: a failure is recorded on that row and the
     loop moves on to the next.
+
+    generate: answer one "Generate blog" click from the admin panel instead (GenerateWatch):
+    plan one new topic for that client and write only that row, whatever the planner's
+    queue limits and the client's publishing schedule say.
     """
     if load_env:
         _load_env_override(_ENV_PATH)
@@ -329,6 +355,7 @@ def run_batch(
     lock_path = os.environ.get("LOCK_FILE_PATH", "logs/agent.lock")
     notifier = notifier or Notifier()
     records: list[ExecutionRecord] = []
+    job: GenerateJob | None = None
 
     try:
         with (run_lock(lock_path) if use_lock else _no_lock()):
@@ -357,11 +384,19 @@ def run_batch(
                      if registry is not None and not registry_error else None)
             if sched is not None:
                 _schedule_targets(sites, sched)
-            if registry is not None and not registry_error and real_sheet:
-                _research_new_clients(registry)
-            if (auto_plan_enabled() and real_sheet and not registry_error
-                    and _auto_plan_topics(rows, notifier, sites, registry=registry, sched=sched)):
+            if generate:
+                # Taken only now, inside the run lock: while another run is busy it stays queued.
+                job = _start_generate_job(registry, registry_error, real_sheet, sites, notifier)
+                if job is None:
+                    return records
                 rows = sheet.rows()
+                only_rows, only_request_ids = {job.row}, None
+            else:
+                if registry is not None and not registry_error and real_sheet:
+                    _research_new_clients(registry)
+                if (auto_plan_enabled() and real_sheet and not registry_error
+                        and _auto_plan_topics(rows, notifier, sites, registry=registry, sched=sched)):
+                    rows = sheet.rows()
             if len(rows) <= 1:
                 logger.info("No rows found in worksheet.")
                 return records
@@ -415,7 +450,7 @@ def run_batch(
                         logger.info("Row %d skipped: %s", row_idx, reason)
                         waiting_on_client += 1
                         continue
-                if (sched is not None and trigger is Trigger.NEW
+                if (sched is not None and trigger is Trigger.NEW and job is None
                         and sched.holds(row_idx, client.client_id if client else "", req.plan_id)):
                     waiting_on_slot += 1   # left as it is: a later run gives it a schedule slot
                     continue
@@ -434,7 +469,9 @@ def run_batch(
                 try:
                     with (branding.for_site(brand_site_for(req, sites, plan), logo=_client_logo(registry, client)),
                           image_style.for_client(_client_image_style(registry, client)),
-                          link_pool.for_client(registry, client)):
+                          link_pool.for_client(registry, client),
+                          client_wordpress.drafts_on_client_site(registry, client),
+                          _article_layout(client)):
                         record = processor.process(req, trigger, index, note=_library_note(registry, client, req, plan))
                         records.append(record)
                     _record_blog(registry, plan, client, req, record, store, sheet)
@@ -451,6 +488,8 @@ def run_batch(
                 logger.info("%d row(s) wait for a paused client (or the client registry) and were not generated", waiting_on_client)
             if waiting_on_slot:
                 logger.info("%d planned row(s) wait for their client's next schedule slot", waiting_on_slot)
+            if job is not None:
+                job.finish(records)
             if sched is not None:
                 trace_path = sched.write_trace()
                 if trace_path:
@@ -470,7 +509,155 @@ def run_batch(
         # their status and are picked up by the next run.
         logger.exception("Batch execution failed")
         notifier.system_alert("Blog automation batch failed", f"{type(exc).__name__}: {exc}")
+        if job is not None and not job.closed:
+            job.fail(f"The run failed: {type(exc).__name__}. Click Generate blog to try again.")
     return records
+
+
+# ---------------------------------------------------------------------------
+# "Generate blog" in the admin panel: one new blog for one client, now
+# ---------------------------------------------------------------------------
+@dataclass
+class GenerateJob:
+    """One click of "Generate blog" (Supabase generate_requests), as the pipeline works on it.
+    Progress goes back to the row the panel watches; a failed write is only logged."""
+
+    registry: Any = field(repr=False)
+    request_id: int
+    client_id: str
+    row: int = 0
+    blog_id: str = ""
+    closed: bool = False
+
+    def update(self, status: str, message: str, **fields: Any) -> None:
+        body: dict[str, Any] = {"status": status, "message": message, **fields}
+        if status in ("done", "failed"):
+            body["finished_at"] = _now_utc_iso()
+            self.closed = True
+        try:
+            self.registry.update_generate_request(self.request_id, body)
+        except Exception as exc:  # noqa: BLE001 - the blog itself is recorded elsewhere
+            logger.warning("Could not update generate request %s (%s): %s", self.request_id, status,
+                           redact(str(exc))[:200])
+
+    def fail(self, message: str) -> None:
+        logger.warning("Generate blog for %s failed: %s", self.client_id, message)
+        self.update("failed", message)
+
+    def finish(self, records: list[ExecutionRecord]) -> None:
+        rec = next((r for r in records if r.sheet_row == self.row), None)
+        if rec is None:
+            self.fail("The planned topic was not written (the client may have been paused meanwhile).")
+        elif rec.status == "COMPLETED":
+            self.update("done", "The blog is In Review: open it below to review and approve it.")
+        else:
+            again = " The next run tries again by itself." if rec.status == "RETRY_REQUIRED" else ""
+            self.fail(f"Writing failed at {rec.error_stage or 'a step'}: {redact(rec.error_message)[:300]}{again}")
+
+
+def _start_generate_job(registry, registry_error: str, real_sheet: bool, sites: "list[ResearchSite]",
+                        notifier: Notifier) -> GenerateJob | None:
+    """Take the oldest "Generate blog" click and plan its topic. The job (with the queued
+    row to write) or None: nothing waiting, or the click already answered with a failure."""
+    if registry is None or registry_error or not real_sheet:
+        return None
+    try:
+        req = registry.claim_generate_request(worker_name())
+    except Exception as exc:  # noqa: BLE001 - stays queued: the next poll asks again
+        logger.warning("Could not take a Generate blog request: %s", redact(str(exc))[:200])
+        return None
+    if not req:
+        return None
+    job = GenerateJob(registry, int(req["id"]), str(req.get("client_id") or ""))
+    logger.info("Generate blog for %s (admin panel request %s): planning one topic", job.client_id, job.request_id)
+    site = next((s for s in sites if s.client is not None and s.client.client_id == job.client_id), None)
+    if site is None:
+        job.fail("The client is paused or no longer active, so no blog was generated.")
+        return None
+    publish_url = publish_site_url()
+    problem = _plan_site_problem(site.url, publish_url)
+    if problem:
+        job.fail(problem)
+        return None
+    try:
+        from topic_planner import SheetsTopicSink, plan_topics, topic_store
+
+        # One topic, now: the low mark, the daily cap and the publishing schedule do not apply.
+        result = plan_topics(site.url, 1, sink=SheetsTopicSink(), registry=topic_store(site.client, registry, site.url),
+                             publish_url=publish_url, client=site.client,
+                             reason="Generate blog in the admin panel: one topic now (queue limits and schedule not applied)")
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Topic planning for Generate blog failed for %s", job.client_id)
+        notifier.system_alert("Topic planner failed", f"{site.host}: {type(exc).__name__}: {str(exc)[:500]}")
+        job.fail(f"Planning a topic failed: {type(exc).__name__}: {redact(str(exc))[:250]}")
+        return None
+    _record_blogs(registry, result.plans)
+    if not result.queued_rows or not result.plans:
+        why = "; ".join(str(s.get("reason") or "") for s in (result.skipped or [])[:2] if isinstance(s, dict))
+        job.fail("No new topic could be planned" + (f": {why}" if why else " (every idea repeated an existing post)."))
+        return None
+    plan = result.plans[0]
+    job.row = int(result.queued_rows[0])
+    job.blog_id = str(getattr(plan, "blog_id", "") or "")
+    job.update("writing", "Writing the article, its images and the WordPress draft",
+               blog_id=job.blog_id, title=str(plan.title or "")[:300])
+    return job
+
+
+def worker_name() -> str:
+    """Which pipeline this is, for the Generate blog requests it takes: PIPELINE_WORKER_NAME,
+    else the machine's host name (fixed in docker-compose.yml, so a new container is the same worker)."""
+    import socket
+
+    return (os.environ.get("PIPELINE_WORKER_NAME", "").strip() or socket.gethostname() or "pipeline")[:200]
+
+
+class GenerateWatch:
+    """Answers "Generate blog" clicks within seconds (--mode scheduler, every NEW_CLIENT_POLL_SECONDS).
+
+    A cheap read first; only when a click waits does it start a batch (generate=True), which
+    takes the request inside the run lock. If another run holds the lock, the request stays
+    queued and the next poll tries again.
+    """
+
+    def __init__(self, registry_factory: Any = ClientRegistry, run: Any = None) -> None:
+        self._factory = registry_factory
+        self._run = run or run_batch
+        self._registry: Any = None
+        self._failing = False
+        self._released = False
+
+    def _release_leftovers(self) -> None:
+        """Once per start: requests this pipeline took before it was stopped are closed, so
+        their clients can click again. Only while holding the run lock (no batch of ours runs)."""
+        try:
+            with run_lock(os.environ.get("LOCK_FILE_PATH", "logs/agent.lock")):
+                closed = self._registry.release_generate_requests(worker_name())
+        except LockHeldError:
+            return   # a run is busy: try on the next poll
+        except Exception as exc:  # noqa: BLE001 - never let the clean-up block new clicks
+            logger.warning("Could not free Generate blog requests left open by the last stop: %s", redact(str(exc))[:200])
+            closed = 0
+        self._released = True
+        if closed:
+            logger.warning("Closed %d Generate blog request(s) left open when this pipeline last stopped.", closed)
+
+    def poll(self) -> None:
+        try:
+            if self._registry is None:
+                self._registry = self._factory()
+            if not self._released:
+                self._release_leftovers()
+            waiting = self._registry.has_queued_generate_request()
+        except (RegistryError, ValueError, TypeError, KeyError) as exc:
+            if not self._failing:
+                logger.warning("Generate-blog check failed (tried again shortly): %s", redact(str(exc))[:200])
+            self._failing = True
+            return
+        self._failing = False
+        if waiting:
+            logger.info("Generate blog clicked in the admin panel: running it now.")
+            self._run(generate=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1557,6 +1744,8 @@ def start_scheduler(mode: str, daily_time: str, interval_minutes: int, run_on_st
             schedule.every(poll).seconds.do(watch.poll)
             logger.info("Run-on-save: a client added in the admin panel starts a batch within %d seconds "
                         "(NEW_CLIENT_POLL_SECONDS).", poll)
+            schedule.every(poll).seconds.do(GenerateWatch().poll)
+            logger.info("Generate blog: a click in the admin panel is answered within %d seconds.", poll)
     elif mode == "interval":
         logger.info("Starting interval scheduler every %d minutes.", interval_minutes)
         schedule.every(interval_minutes).minutes.do(run_batch)

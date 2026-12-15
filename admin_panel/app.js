@@ -217,7 +217,7 @@ function friendly(error) {
   const code = error.code || '';
   const msg = error.message || String(error);
   if (code === '23505') return 'A client with this website already exists. Search the list for it instead.';
-  if (code === '23503') return 'This client has blogs on record, so it cannot be deleted. Pause it instead.';
+  if (code === '23503') return 'This client still has blogs or topic plans on record. Pause it, then use Delete to remove it with all its data.';
   if (code === '23514') {
     if (/^Calendar: /.test(msg)) { const m = msg.replace(/^Calendar: /, ''); return m.charAt(0).toUpperCase() + m.slice(1); }
     if (/blog status|live URL|scheduled blog|date and time/.test(msg)) return msg.charAt(0).toUpperCase() + msg.slice(1) + '.';
@@ -254,6 +254,9 @@ const pill = (label, status) => h('span', { class: `pill ${STATUS_TONE[status] |
 const SOURCES = { set: ['registry', 'Registry', ' is-set'], found: ['auto', 'Site research', ' is-found'], auto: ['auto', 'Auto-detected', ''],
   perblog: ['auto', 'Chosen per blog', ''] };
 // Whether a client's featured images carry the blog title as a headline (clients.image_text).
+// In-article graphics the pipeline can draw (src/visuals.py); a client can switch kinds off (clients.hidden_graphics).
+const GRAPHIC_KINDS = [['checklist', 'Checklist cards'], ['flow', 'Step-by-step flow'], ['timeline', 'Timeline'], ['comparison', 'Two-column comparison'],
+  ['cards', 'Key-point cards'], ['rating', 'Rating scale'], ['bar', 'Bar chart'], ['donut', 'Donut chart'], ['stats', 'Big figures']];
 const IMAGE_TEXT = [['auto', 'Auto', '— as the client\'s own blog images do'], ['on', 'Always'], ['off', 'Never']];
 const source = (kind) => { const [name, label, cls] = SOURCES[kind]; return h('span', { class: `source${cls}` }, icon(name), label); };
 const grid2 = (...children) => h('div', { class: 'grid-2' }, h('div', {}, children));
@@ -303,6 +306,34 @@ function ask(message, action, danger = false) {
   dlg.showModal();
   (danger ? no : yes).focus();
   return new Promise((done) => dlg.addEventListener('close', () => { closeDialog(dlg); done(dlg.returnValue === 'yes'); }, { once: true }));
+}
+
+// Like ask(), for what cannot be undone: the button only works once `expected` is typed exactly.
+// Resolves to what was typed (the database checks it again), or null when cancelled.
+function askTyped(message, action, expected) {
+  const dlg = h('dialog', { class: 'dialog', 'aria-labelledby': 'ask-title', 'aria-describedby': 'ask-text' });
+  if (!dlg.showModal) {   // jsdom (tests) and very old browsers
+    const typed = window.prompt(`${message}\n\nType ${expected} to confirm.`);
+    return Promise.resolve(typed != null && typed.trim() === expected.trim() ? typed.trim() : null);
+  }
+  const [title, ...rest] = message.split('\n\n');
+  const input = h('input', { type: 'text', id: 'ask-typed', autocomplete: 'off', spellcheck: 'false' });
+  const matches = () => input.value.trim() === expected.trim();
+  const no = button('Cancel', { onclick: () => closeDialog(dlg) });
+  const yes = button(action, { kind: 'btn-danger', disabled: true, onclick: () => { if (matches()) closeDialog(dlg, 'yes'); } });
+  input.addEventListener('input', () => { yes.disabled = !matches(); });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && matches()) { e.preventDefault(); closeDialog(dlg, 'yes'); } });
+  dlg.append(h('h2', { id: 'ask-title' }, title),
+    h('div', { class: 'dialog-text', id: 'ask-text' }, rest.map((t) => h('p', {}, t))),
+    field('ask-typed', `Type ${expected} to confirm`, input),
+    h('div', { class: 'dialog-actions' }, no, yes));
+  app.append(dlg);
+  dlg.showModal();
+  input.focus();
+  return new Promise((done) => dlg.addEventListener('close', () => {
+    closeDialog(dlg);
+    done(dlg.returnValue === 'yes' ? input.value.trim() : null);
+  }, { once: true }));
 }
 
 // One tooltip for everything with data-tip. It only repeats a name the control already has, so it is
@@ -891,7 +922,7 @@ async function renderClientForm(clientId) {
   let c = {
     name: '', website_url: '', platform: 'wordpress', status: 'active', niche: '', tone_of_voice: '',
     target_audience: '', keywords: [], content_pillars: [], logo_url: '', logo_path: '', notes: '',
-    min_queue: null, max_per_day: null, image_style: '', image_text: 'auto',
+    min_queue: null, max_per_day: null, image_style: '', image_text: 'auto', show_toc: true, hidden_graphics: [],
   };
   if (editing) {
     renderLoading('clients', 'Edit client', 'Loading…', page);
@@ -995,6 +1026,11 @@ async function renderClientForm(clientId) {
   const imageStyle = h('textarea', { id: 'image_style', maxlength: 700, placeholder: 'Learned from the blog — e.g. Editorial photo, navy and gold palette, warm wood desk, gavel and law books' });
   imageStyle.value = c.image_style || '';
   const imageTextGroup = radios('image_text', IMAGE_TEXT, IMAGE_TEXT.some(([v]) => v === c.image_text) ? c.image_text : 'auto');
+  // Article layout: the "In this article" contents box and the graphic kinds this client does not want.
+  const showToc = h('input', { type: 'checkbox', id: 'show_toc', checked: c.show_toc !== false });
+  const hiddenGraphics = new Set(c.hidden_graphics || []);
+  const graphicBoxes = h('div', { class: 'choices', id: 'graphics' }, GRAPHIC_KINDS.map(([v, label]) =>
+    h('label', { class: 'choice' }, h('input', { type: 'checkbox', name: 'graphic_kind', value: v, checked: !hiddenGraphics.has(v) }), label)));
   const minQueue = h('input', { type: 'number', id: 'min_queue', min: 0, max: 50, step: 1, value: c.min_queue ?? '', placeholder: 'Default' });
   const maxPerDay = h('input', { type: 'number', id: 'max_per_day', min: 0, max: 100, step: 1, value: c.max_per_day ?? '', placeholder: 'Default' });
 
@@ -1074,6 +1110,12 @@ async function renderClientForm(clientId) {
           field('logo_url', '…or logo URL', logoUrl, 'Used on featured images. An uploaded logo is used before the URL. PNG, JPEG or WebP.'))),
       field('image_style', 'Featured image style', imageStyle, 'Every featured image is new, drawn in this style. Leave blank to use the style site research learned from the client\'s own blog images. A title on the image is set by the pipeline in the client\'s brand colours, spelled exactly.'),
       h('fieldset', { class: 'field' }, h('legend', {}, 'Blog title on images'), imageTextGroup),
+      h('fieldset', { class: 'field', 'aria-describedby': 'graphics-hint' }, h('legend', {}, 'Article layout'),
+        h('label', { class: 'choice', for: 'show_toc' }, showToc, 'Show the “In this article” contents box at the top of long posts'),
+        h('span', { class: 'field-label' }, 'Graphics the articles may use'),
+        graphicBoxes,
+        h('span', { class: 'field-hint', id: 'graphics-hint' }, 'Turn the contents box off when the website builds its own from the H2 headings. '
+          + 'Untick a graphic kind to never use it for this client. Tables are always allowed.')),
       field('notes', 'Notes', notes)),
     card('h-sched', 'Publishing schedule', { desc: 'With a schedule, the next four weeks of blogs appear in the content calendar and one topic is generated at each planned time. Without one, topics are generated as soon as they are queued. Changing these rules plans the calendar again from the next scheduled run; blogs the team moved or changed there are kept.' },
       h('label', { class: 'choice', for: 'sched_enabled' }, schedOn, 'Publish on a schedule'),
@@ -1157,6 +1199,8 @@ async function renderClientForm(clientId) {
       keywords: splitList(keywords.value), content_pillars: pillars,
       logo_url: logo.url, notes: notes.value.trim(), min_queue: mq.value, max_per_day: mpd.value,
       image_style: imageStyle.value.trim(), image_text: form.querySelector('input[name=image_text]:checked')?.value || 'auto',
+      show_toc: showToc.checked,
+      hidden_graphics: [...form.querySelectorAll('input[name=graphic_kind]')].filter((b) => !b.checked).map((b) => b.value),
     };
     if (removeLogo) payload.logo_path = '';
 
@@ -1213,6 +1257,109 @@ async function renderClientForm(clientId) {
 // ---------------------------------------------------------------------------
 // Client detail
 // ---------------------------------------------------------------------------
+// "Generate blog": one new blog for the client, now. The click leaves a request in Supabase
+// (generate_requests); the pipeline picks it up within seconds, plans one topic and writes it,
+// whatever the planning limits and the publishing schedule say. The box follows its progress
+// until the blog is In Review. Nothing is published.
+const GEN_STEPS = [['queued', 'Waiting for the pipeline'], ['planning', 'Planning a topic'], ['writing', 'Writing the blog'], ['done', 'In Review']];
+const GEN_OPEN = new Set(['queued', 'planning', 'writing']);
+const GEN_POLL_MS = 4000;
+const GEN_SLOW_QUEUE_MS = 2 * 60 * 1000;   // queued this long: the pipeline is probably not running
+const GEN_STUCK_MS = 10 * 60 * 1000;       // taken but unchanged this long: it may be stopped (the database agrees at 10 min)
+
+function generateBox(c, reload) {
+  const box = h('div', { class: 'generate-box', id: 'generate-box', 'aria-live': 'polite' });
+  const allowed = can('clients.write');
+  const active = c.status === 'active';
+  let timer = 0;
+  let seen = null;   // the request shown, so a finish is noticed once
+
+  const intro = (extra) => h('div', { class: 'generate-text' },
+    h('strong', {}, 'Generate a blog for this client'),
+    h('span', {}, extra || 'Plans one new topic and writes it now: the planning queue limits and the publishing schedule do not apply. '
+      + 'The blog lands In Review here; nothing is published.'));
+
+  const startBtn = () => {
+    const btn = button('Generate blog', { icon: 'auto', kind: 'btn-primary', id: 'generate-blog',
+      disabled: !active, title: active ? null : 'Reactivate the client to generate a blog' });
+    btn.addEventListener('click', () => busy(btn, async () => {
+      const { data, error } = await sb.rpc('request_blog_generation', { p_client_id: c.client_id });
+      if (error) return toast(friendly(error), 'error');
+      if (data && data.code) return toast(friendly(data), 'error');   // refused (403)
+      show(data);
+      schedule();
+    }));
+    return btn;
+  };
+
+  const steps = (status) => {
+    const at = GEN_STEPS.findIndex(([s]) => s === status);
+    return h('ol', { class: 'generate-steps' }, GEN_STEPS.map(([s, label], i) =>
+      h('li', { class: i < at || status === 'done' ? 'is-done' : i === at ? 'is-current' : null }, `${i + 1}. ${label}`)));
+  };
+
+  function show(r) {
+    seen = r;
+    if (!r || !GEN_OPEN.has(r.status)) {
+      const recent = r && r.finished_at && Date.now() - new Date(r.finished_at).getTime() < 15 * 60 * 1000;
+      const note = !recent ? null
+        : r.status === 'done' ? alertBox('success', [h('strong', {}, r.title || 'The blog'), ' is ready In Review below.'])
+          : r.status === 'failed' ? alertBox('danger', ['Generate blog failed: ', r.message || 'unknown error'], { role: 'alert' })
+            : null;
+      box.replaceChildren(h('div', { class: 'generate-row' },
+        intro(active ? null : 'Paused: reactivate the client to generate a blog.'), allowed ? startBtn() : null), note);
+      return;
+    }
+    const waited = Date.now() - new Date(r.created_at).getTime();
+    const stuck = r.status !== 'queued' && Date.now() - new Date(r.updated_at || r.started_at || r.created_at).getTime() > GEN_STUCK_MS;
+    const label = stuck ? 'No progress for over 10 minutes: the pipeline may have been stopped. Stop this request to try again.'
+      : r.status === 'queued'
+      ? (waited > GEN_SLOW_QUEUE_MS ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)? Another run may also be busy.'
+        : 'Waiting for the pipeline to start…')
+      : r.status === 'planning' ? 'Researching the site and planning a new topic…'
+        : `Writing “${r.title || 'the blog'}”: article, images and WordPress draft. This takes a few minutes.`;
+    const pct = { queued: 10, planning: 35, writing: 70 }[r.status];
+    let cancel = null;
+    if ((r.status === 'queued' || stuck) && allowed) {
+      cancel = button(stuck ? 'Stop' : 'Cancel', { kind: 'btn-sm btn-ghost', id: 'generate-cancel' });
+      cancel.addEventListener('click', () => busy(cancel, async () => {
+        const { data, error } = await sb.rpc('cancel_blog_generation', { p_id: r.id });
+        if (error) return toast(friendly(error), 'error');
+        if (data && data.code) return toast(friendly(data), 'error');
+        toast(stuck ? 'Stopped. You can generate a blog again.' : 'Generate blog cancelled.');
+        show(data);
+      }));
+    }
+    box.replaceChildren(
+      h('div', { class: 'generate-row' },
+        h('div', { class: 'generate-status', role: 'status' }, stuck ? icon('warning') : h('span', { class: 'spinner', 'aria-hidden': 'true' }), label),
+        cancel),
+      h('progress', { class: 'meter', max: 100, value: pct, 'aria-label': 'Generate blog progress' }),
+      steps(r.status),
+      r.requested_by_email ? h('span', { class: 'text-muted text-xs' }, `Asked by ${r.requested_by_email} · ${fmtDate(r.created_at)}`) : null);
+  }
+
+  async function poll() {
+    if (!box.isConnected) return;   // the page was left or redrawn: this box is gone
+    const { data, error } = await sb.from('generate_requests').select('*').eq('client_id', c.client_id)
+      .order('created_at', { ascending: false }).limit(1).maybeSingle();
+    if (!box.isConnected) return;
+    if (error) { schedule(); return; }   // a blip: try again
+    const wasOpen = seen && GEN_OPEN.has(seen.status);
+    show(data);
+    if (data && GEN_OPEN.has(data.status)) schedule();
+    else if (wasOpen && data && data.status === 'done') reload();   // the new blog appears in the list
+  }
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(poll, GEN_POLL_MS);
+  }
+
+  box.replaceChildren(h('div', { class: 'generate-row' }, intro(), h('span', { class: 'spinner', 'aria-hidden': 'true' })));
+  setTimeout(poll, 0);   // once the page holding the box is drawn (poll stops for a box not on the page)
+  return box;
+}
+
 async function renderClientDetail(clientId, inPlace = false) {
   const here = stillHere();
   const page = { crumbs: [['Clients', '/clients']] };
@@ -1311,23 +1458,26 @@ async function renderClientDetail(clientId, inPlace = false) {
   const del = state.role === 'admin' ? button('Delete', { icon: 'trash', kind: 'btn-danger-ghost' }) : null;
   if (del) {
     del.addEventListener('click', async () => {
-      if (!await ask(`Delete ${c.name} (${c.client_id}) for good?\n\nOnly clients with no blogs can be deleted; otherwise pause it.`, 'Delete', true)) return;
-      const { error: e } = await sb.from('clients').delete().eq('client_id', c.client_id);
+      if (c.status !== 'paused') {
+        await ask(`Pause ${c.name} before deleting it\n\nA client is deleted only while paused, so no run or schedule is working on it. Pause it, then delete it.`, 'OK');
+        return;
+      }
+      const count = (table) => sb.from(table).select('client_id', { count: 'exact', head: true }).eq('client_id', c.client_id);
+      const [b, p] = await Promise.all([count('blogs'), count('topic_plans')]);
+      const n = (res, one) => (res.error || res.count == null ? `all its ${one}s` : `${res.count} ${one}${res.count === 1 ? '' : 's'}`);
+      const typed = await askTyped(`Delete ${c.name} (${c.client_id}) and all its data?\n\n`
+        + `This removes ${n(b, 'blog')}, ${n(p, 'topic plan')}, its site research, schedule and calendar slots, link pool, `
+        + 'WordPress login and alerts. It cannot be undone.\n\n'
+        + 'Posts already on the client\'s WordPress site and rows in the Google Sheet are not touched.', 'Delete for good', c.name);
+      if (typed == null) return;
+      const { data: res, error: e } = await sb.rpc('delete_client_fully', { p_client_id: c.client_id, p_confirm_name: typed });
       if (e) return toast(friendly(e), 'error');
+      if (res && res.code) return toast(friendly(res), 'error');   // refused (403): shaped like an error
       if (c.logo_path) await sb.storage.from(LOGO_BUCKET).remove([c.logo_path]);
-      toast(`${c.name} deleted.`);
+      toast(`${c.name} deleted, with ${res.blogs} blog(s) and ${res.topic_plans} topic plan(s).`);
       go('/clients');
     });
   }
-
-  const cmd = `python src/runner.py --plan-topics --client ${c.client_id} --dry-run`;
-  const copy = button('Copy', { icon: 'copy', kind: 'btn-sm' });
-  copy.addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(cmd); toast('Command copied.'); } catch { toast('Select the command and copy it.', 'error'); return; }
-    copy.classList.add('is-copied');
-    copy.replaceChildren(icon('check'), 'Copied');
-    setTimeout(() => { copy.classList.remove('is-copied'); copy.replaceChildren(icon('copy'), 'Copy'); }, 1800);
-  });
 
   const transitions = flow.data || [];
   const COLS = 5;
@@ -1390,7 +1540,12 @@ async function renderClientDetail(clientId, inPlace = false) {
             view('Logo', c.logo_path || c.logo_url ? logoNote : '', siteLogo ? logoNote : '', plain, logoBlank),
             view('Featured image style', c.image_style || '', learnedStyle, styleView, styleBlank),
             h('div', {}, h('dt', {}, 'Blog title on images', source(textChoice === 'auto' ? (site.image_style_checked_at ? 'found' : 'auto') : 'set')),
-              h('dd', {}, textNote, textChoice !== 'off' && typeNote ? h('div', { class: 'text-muted text-xs' }, typeNote) : null))))),
+              h('dd', {}, textNote, textChoice !== 'off' && typeNote ? h('div', { class: 'text-muted text-xs' }, typeNote) : null)),
+            h('div', {}, h('dt', {}, 'Article layout', source('set')),
+              h('dd', { id: 'article-layout' }, c.show_toc === false ? 'No “In this article” contents box' : '“In this article” contents box on long posts',
+                h('div', { class: 'text-muted text-xs' }, (c.hidden_graphics || []).length
+                  ? `Graphics never used: ${GRAPHIC_KINDS.filter(([v]) => c.hidden_graphics.includes(v)).map(([, l]) => l).join(', ')}`
+                  : 'Every graphic kind may be used')))))),
         h('section', { class: 'card', 'aria-labelledby': 'h-blogs' },
           h('div', { class: 'card-body' },
             h('div', { class: 'card-header' },
@@ -1400,9 +1555,7 @@ async function renderClientDetail(clientId, inPlace = false) {
               h('div', { class: 'cluster' },
                 sheetViewUrl(c.library_view_url) ? sheetButton('Google Sheets', c.library_view_url, 'btn-sm') : null,
                 linkButton('Open in Blogs', `#/blogs/${c.client_id}`, { icon: 'blogs', kind: 'btn-sm', id: 'open-blogs' }))),
-            h('div', { class: 'stack gap-2' },
-              h('span', { class: 'field-label' }, 'Run topic planning for this client (drop --dry-run to queue)'),
-              h('div', { class: 'code-block' }, h('code', {}, cmd), copy)),
+            generateBox(c, () => renderClientDetail(clientId, true)),
             failed('Could not load the status rules, so statuses cannot be changed right now', flow),
             failed('Could not load what was sent to WordPress', deliveryRes),
             blogs.error ? alertBox('danger', friendly(blogs.error)) : null),
@@ -2304,7 +2457,7 @@ function swapForm(s, others, tz, titleOf, done) {
 // Team members and the access log (users.manage: admins). Every change goes through an
 // admin-only function in Supabase, which also writes rbac_audit_log.
 // ---------------------------------------------------------------------------
-const AUDIT_TONE = { access_denied: 'is-danger', removed: 'is-danger', deactivated: 'is-danger', role_changed: 'is-warning', member_added: 'is-success', reactivated: 'is-success' };
+const AUDIT_TONE = { access_denied: 'is-danger', client_deleted: 'is-danger', removed: 'is-danger', deactivated: 'is-danger', role_changed: 'is-warning', member_added: 'is-success', reactivated: 'is-success' };
 const roleOptions = (selected) => ROLES.map((r) => h('option', { value: r, selected: r === selected }, ROLE_LABEL[r]));
 
 async function renderTeam(inPlace = false) {
@@ -2415,6 +2568,7 @@ async function renderTeam(inPlace = false) {
     }
     if (r.action === 'role_changed') return `${who}: ${ROLE_LABEL[r.old_role] || r.old_role} → ${ROLE_LABEL[r.new_role] || r.new_role}`;
     if (r.action === 'member_added') return `${who} as ${ROLE_LABEL[r.new_role] || r.new_role}`;
+    if (r.action === 'client_deleted') return `${r.target_ref}${r.attempted ? `, with ${r.attempted}` : ''}`;
     return who;
   };
   const logRows = (logRes.data || []).map((r) => h('tr', { 'data-audit': r.action },

@@ -115,6 +115,10 @@ def _opt_int(row: dict, key: str) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
+# In-article graphic kinds (visuals.py, design.GRAPHIC_KINDS), for clients.hidden_graphics.
+GRAPHIC_KINDS = ("flow", "rating", "checklist", "timeline", "comparison", "cards", "bar", "donut", "stats")
+
+
 @dataclass(frozen=True)
 class Client:
     client_id: str
@@ -135,6 +139,10 @@ class Client:
     # and whether the blog title is drawn on the image: auto (as the client's blog does), on, off.
     image_style: str = ""
     image_text: str = "auto"
+    # Article layout (admin panel): the "In this article" contents box, and graphic kinds
+    # never used for this client (visuals.py kinds).
+    show_toc: bool = True
+    hidden_graphics: tuple[str, ...] = ()
     extra: dict = field(default_factory=dict, compare=False, repr=False)
 
     @property
@@ -182,6 +190,8 @@ class Client:
             max_per_day=_opt_int(row, "max_per_day"),
             image_style=_text(row, "image_style", 700),
             image_text=image_text if image_text in ("on", "off") else "auto",
+            show_toc=row.get("show_toc") is not False,
+            hidden_graphics=tuple(k for k in _strings(row, "hidden_graphics", 9) if k in GRAPHIC_KINDS),
         )
 
 
@@ -465,6 +475,37 @@ class ClientRegistry:
         if "last_error" in body:
             body["last_error"] = str(body["last_error"] or "")[:1000]
         self._request("PATCH", "/rest/v1/wordpress_deliveries", params={"blog_id": f"eq.{blog_id}"}, json=body,
+                      headers={"Prefer": "return=minimal"})
+
+    # -- "Generate blog" in the admin panel (runner.GenerateWatch) ----------------------
+    def has_queued_generate_request(self) -> bool:
+        """Is any click of "Generate blog" waiting? (A cheap read, every few seconds.)"""
+        resp = self._request("GET", "/rest/v1/generate_requests",
+                             params={"select": "id", "status": "eq.queued", "limit": "1"})
+        return bool([r for r in _json_list(resp, "/generate_requests") if isinstance(r, dict)])
+
+    def claim_generate_request(self, worker: str = "") -> dict | None:
+        """Take the oldest queued request (queued -> planning), atomically, recording which
+        pipeline took it; None when none waits."""
+        resp = self._request("POST", "/rest/v1/rpc/claim_generate_request", json={"p_worker": str(worker)[:200]})
+        rows = [r for r in _json_list(resp, "claim_generate_request") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def release_generate_requests(self, worker: str) -> int:
+        """Close as failed whatever this pipeline had taken and left open (it was stopped or
+        restarted). Call only while holding the run lock. Returns how many were closed."""
+        resp = self._request("POST", "/rest/v1/rpc/release_generate_requests", json={"p_worker": str(worker)[:200]})
+        try:
+            return int(resp.json() or 0)
+        except (ValueError, TypeError):
+            return 0
+
+    def update_generate_request(self, request_id: int, fields: dict) -> None:
+        body = {**fields, "updated_at": _utc_iso(datetime.now(UTC))}
+        for key, cap in (("message", 500), ("title", 300), ("blog_id", 100)):
+            if key in body:
+                body[key] = str(body[key] or "")[:cap]
+        self._request("PATCH", "/rest/v1/generate_requests", params={"id": f"eq.{int(request_id)}"}, json=body,
                       headers={"Prefer": "return=minimal"})
 
     def mark_blog_mirrored(self, blog_id: str, revision: int, row_url: str = "") -> bool:

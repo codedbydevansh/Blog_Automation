@@ -146,6 +146,10 @@ class Services:
     # In-article graphics (src/visuals.py). None disables them: placeholders are removed, tables stay.
     render_visual: Callable[[dict], tuple] | None = None      # spec -> (bytes, mime, width, height)
     upload_visual: Callable[..., dict] | None = None          # same signature as upload_image
+    # The WordPress site the WordPress calls go to now: '' for the test site (WP_SITE_URL),
+    # else the client's own host (client_wordpress.draft_site). Media IDs and post IDs
+    # only mean something on the site they were made on.
+    site_key: Callable[[], str] = lambda: ""
 
 
 def _now_iso() -> str:
@@ -287,6 +291,23 @@ class RequestProcessor:
                     "[%s] inputs changed after the WordPress draft was created; keeping the existing draft",
                     rec.execution_id,
                 )
+            # The draft site changed since this request uploaded anything (a client's tested
+            # WordPress login was added, removed or changed): before it reached review, redo
+            # the uploads and the draft on the new site. After that it stays where it is.
+            site = self.s.site_key() or ""
+            if state.get("wp_site", "") != site:
+                if state.get("audit"):
+                    logger.info("[%s] draft stays on %s (already sent for review)",
+                                rec.execution_id, state.get("wp_site") or "the test site")
+                else:
+                    if state.get("wp") or state.get("media") or state.get("visuals"):
+                        logger.info("[%s] drafting on %s now: images and the draft are made there again",
+                                    rec.execution_id, site or "the test site")
+                    state["wp"] = None
+                    state["media"] = None
+                    state["visuals"] = {}
+                    state["wp_site"] = site
+
             state["fingerprint"] = fingerprint
             state["inputs"] = {
                 "title": req.title,

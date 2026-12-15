@@ -16,7 +16,7 @@ export const ROLE_HELP = {
 
 export const AUDIT_LABEL = {
   member_added: 'Added', role_changed: 'Role changed', deactivated: 'Deactivated', reactivated: 'Reactivated',
-  removed: 'Removed', access_denied: 'Refused',
+  removed: 'Removed', access_denied: 'Refused', client_deleted: 'Client deleted',
 };
 
 // What a refused call was trying to do, in words.
@@ -26,6 +26,8 @@ export const ATTEMPT_LABEL = {
   calendar_set_topic: 'change a calendar topic', calendar_swap_topics: 'swap calendar topics',
   set_client_wordpress: 'set a WordPress login', remove_client_wordpress: 'remove a WordPress login',
   mark_notifications_read: 'mark alerts read', 'wp-connection-test': 'test a WordPress login', 'team-invite': 'invite someone',
+  delete_client_fully: 'delete a client',
+  request_blog_generation: 'generate a blog', cancel_blog_generation: 'cancel a blog generation',
 };
 
 export const can = (perms, key) => Boolean(perms && perms.has(key));

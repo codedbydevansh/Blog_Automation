@@ -136,6 +136,17 @@ def _safe_url(url: str) -> str:
     return _md(url) or "N/A"
 
 
+def _draft_on_test_site(preview_url: str) -> bool:
+    """Is the draft behind this preview link on the test site (WP_SITE_URL)? A record
+    without a link (made before links were stored) counts as the test site, as before."""
+    from urllib.parse import urlsplit
+
+    import seo
+
+    host = (urlsplit((preview_url or "").strip()).hostname or "").lower().removeprefix("www.")
+    return not host or host == seo.site_host()
+
+
 def _allowed_user_ids() -> set[int]:
     raw = os.environ.get("DISCORD_APPROVER_IDS", "")
     ids: set[int] = set()
@@ -489,6 +500,16 @@ class ApprovalView(discord.ui.View):
             return
         if target is not None:
             await self._approve_for_client_site(interaction, rec, target, blog_title, actor)
+            return
+        # Publishing below is for drafts on the test site only. A draft made on a client's
+        # own site (its login was removed since) must never be published from here: its post
+        # ID means another post on the test site, and client posts are published by people.
+        if not _draft_on_test_site(rec.get("preview_url", "")):
+            logger.warning("Approval of %s refused: its draft is not on the test site", self.approval_id)
+            await _safe_followup_send(
+                interaction, "This draft is on the client's own WordPress site, but the client has no "
+                "tested WordPress login now. Nothing was published or recorded: save and test the login "
+                "in the admin panel, then approve again.", ephemeral=True)
             return
 
         try:

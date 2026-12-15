@@ -42,6 +42,7 @@ const db = {
       legacy_sheet_row: null, published_url: 'https://bakshiandassociates.com/itr-guide/', created_at: '2026-12-08T10:00:00Z', status_changed_at: '2026-12-12T11:00:00Z', status_changed_by: 'wordpress:bakshiandassociates.com' },
   ],
   client_wordpress: [],
+  generate_requests: [],
   wordpress_deliveries: [{ blog_id: 'CL-0001-tp_bbbbbbbbbb', client_id: 'CL-0001', state: 'sent', wp_status: 'future',
     wp_link: 'https://bakshiandassociates.com/?p=812', wp_date: '2026-12-20T04:30:00Z', last_error: '', attempts: 1 },
   { blog_id: 'CL-0001-tp_aaaaaaaaaa', client_id: 'CL-0001', state: 'failed', wp_status: '', wp_link: '', wp_date: null,
@@ -183,6 +184,19 @@ window.supabase = {
       log.push({ rpc: name, args });
       if (name === 'my_access') {
         return { data: { role: signedInRole, deactivated: role === 'deactivated', permissions: PERMS[role] || [] }, error: null };
+      }
+      if (name === 'request_blog_generation') {
+        const open = db.generate_requests.find((r) => r.client_id === args.p_client_id && ['queued', 'planning', 'writing'].includes(r.status));
+        if (open) return { data: open, error: null };
+        const row = { id: db.generate_requests.length + 1, client_id: args.p_client_id, status: 'queued', message: '', blog_id: '', title: '',
+          requested_by_email: 'me@team.test', created_at: new Date().toISOString(), finished_at: null };
+        db.generate_requests.push(row);
+        return { data: row, error: null };
+      }
+      if (name === 'cancel_blog_generation') {
+        const r = db.generate_requests.find((x) => x.id === args.p_id);
+        Object.assign(r, { status: 'cancelled', message: 'Cancelled in the admin panel', finished_at: new Date().toISOString() });
+        return { data: r, error: null };
       }
       if (name === 'client_has_wordpress_login') return { data: db.client_wordpress.some((r) => r.client_id === args.p_client_id), error: null };
       if (name === 'team_member_list') return { data: db.team_members, error: null };
@@ -358,6 +372,8 @@ async function readOnlyScenario() {
   await nav('#/clients/CL-0001');
   check(`${role}: client page readable, no edit, pause or delete`, /Content profile/.test(text())
     && !links('Edit settings').length && !buttons('Pause client').length && !buttons('Delete').length);
+  await tick();
+  check(`${role}: no Generate blog button`, !$('#generate-blog') && $('#generate-box'));
   check(`${role}: no WordPress login card, login never read`, !/WordPress publishing/.test(text())
     && !log.some((l) => l.table === 'client_wordpress') && /Approved blogs go to/.test(text()));
   const rowOf = (id) => [...document.querySelectorAll('tbody tr')].find((r) => r.textContent.includes(id));
@@ -559,7 +575,51 @@ if (role === 'none') {
     && Boolean(document.querySelector('a[href="https://bakshiandassociates.com/itr-guide/"]'))
     && !document.querySelector('a[href^="javascript:"]') && /Old Sheet1 row 32/.test(text()));
   check('calendar linked from the client page', Boolean(document.querySelector('a[href="#/calendar/CL-0001"]')));
-  check('detail page', /Content profile/.test(text()) && /CL-0001-tp_0123456789/.test(text()) && /--client CL-0001/.test(text()));
+  check('detail page', /Content profile/.test(text()) && /CL-0001-tp_0123456789/.test(text()) && !/--plan-topics/.test(text()));
+  {
+    // "Generate blog": a request for the pipeline, then its progress in place of the button.
+    await tick();
+    const genBtn = $('#generate-blog');
+    check('generate blog button on the client page', genBtn && !genBtn.disabled && /queue limits and the publishing schedule do not apply/.test(text()));
+    genBtn.click();
+    await tick(); await tick();
+    check('generate blog asks the pipeline for this client', log.some((l) => l.rpc === 'request_blog_generation' && l.args.p_client_id === 'CL-0001')
+      && /Waiting for the pipeline to start/.test(text()) && $('#generate-box .spinner') && $('#generate-box progress').value === 10 && !$('#generate-blog'));
+    [...$('#generate-box').querySelectorAll('button')].find((b) => b.textContent === 'Cancel').click();
+    await tick(); await tick();
+    check('a queued generation can be cancelled', log.some((l) => l.rpc === 'cancel_blog_generation') && $('#generate-blog')
+      && db.generate_requests[0].status === 'cancelled');
+    // Newest first: the fake ignores order(), the panel asks for the newest request.
+    db.generate_requests.unshift({ id: 2, client_id: 'CL-0001', status: 'writing', message: '', blog_id: 'CL-0001-tp_ffffffffff',
+      title: 'GST <b>refunds</b>', requested_by_email: 'me@team.test', created_at: new Date().toISOString(), finished_at: null });
+    await nav('#/clients/CL-0001');
+    await tick();
+    check('a running generation shows its step and title as text', /Writing “GST <b>refunds<\/b>”/.test(text())
+      && $('#generate-box progress').value === 70 && /3\. Writing the blog/.test($('.generate-steps li.is-current').textContent)
+      && !$('#generate-box b'));
+    Object.assign(db.generate_requests[0], { status: 'failed', message: 'No new topic could be planned', finished_at: new Date().toISOString() });
+    await nav('#/clients/CL-0001');
+    await tick();
+    check('a failed generation says why and offers the button again', /Generate blog failed: No new topic could be planned/.test(text()) && $('#generate-blog'));
+    // Taken but unchanged for over 10 minutes: the pipeline may have stopped, so it can be stopped here.
+    const old = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+    db.generate_requests.unshift({ id: 4, client_id: 'CL-0001', status: 'planning', message: '', blog_id: '', title: '',
+      requested_by_email: 'me@team.test', created_at: old, started_at: old, updated_at: old, finished_at: null });
+    await nav('#/clients/CL-0001');
+    await tick();
+    check('a request with no progress for 10 minutes offers Stop', /No progress for over 10 minutes/.test(text()) && $('#generate-cancel')
+      && $('#generate-cancel').textContent === 'Stop' && !$('#generate-box .spinner'));
+    $('#generate-cancel').click();
+    await tick(); await tick();
+    check('stopping it brings the button back', log.some((l) => l.rpc === 'cancel_blog_generation' && l.args.p_id === 4) && $('#generate-blog'));
+    const was = db.clients[1].status;
+    db.clients[1].status = 'paused';   // earlier steps may have reactivated it
+    await nav('#/clients/CL-0002');
+    await tick();
+    db.clients[1].status = was;
+    check('a paused client cannot generate', $('#generate-blog') && $('#generate-blog').disabled);
+    await nav('#/clients/CL-0001');
+  }
   check('registry vs auto-detected badges', /Registry/.test(text()) && /Auto-detected/.test(text())
     && /Site research has not run for this client yet/.test(text()) && /Not researched yet/.test(text()));
   check('notes rendered as text, not HTML', !document.querySelector('#app img[src="x"]') && /<img src=x onerror/.test(text()));
@@ -759,9 +819,16 @@ if (role === 'none') {
   await tick();
   check('http logo URL refused before saving', /must start with https/.test(text()) && !db.clients.find((c) => c.name === 'LetMeCheck'));
   $('#logo_url').value = '';
+  check('article layout: contents box on and every graphic kind allowed for a new client', $('#show_toc').checked
+    && [...document.querySelectorAll('input[name=graphic_kind]')].length === 9
+    && [...document.querySelectorAll('input[name=graphic_kind]')].every((b) => b.checked));
+  $('#show_toc').checked = false;
+  document.querySelector('input[name=graphic_kind][value=checklist]').checked = false;
   $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
   await tick(); await tick(); await tick();
   const added = db.clients.find((c) => c.name === 'LetMeCheck');
+  check('article layout saved: no contents box, no checklist graphics', added && added.show_toc === false
+    && JSON.stringify(added.hidden_graphics) === '["checklist"]');
   check('client saved with normalised values', added && added.website_url === 'https://www.letmecheck.ai' && added.platform === 'webflow'
     && JSON.stringify(added.content_pillars) === '["Accuracy","Trust"]' && added.keywords.length === 3 && added.status === 'active');
   check('goes to the new client', location.hash === `#/clients/${added && added.client_id}`);

@@ -41,6 +41,8 @@ services:
   scheduler:
     <<: *app
     command: ["python", "src/runner.py", "--mode", "scheduler", "--run-on-start"]
+    # A fixed name: Generate blog requests this pipeline took are freed when it restarts.
+    hostname: blog-scheduler
     environment:
       <<: *paths
 
