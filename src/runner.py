@@ -5,6 +5,7 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime as datetime_cls
 from typing import Any
 from pathlib import Path
 import schedule
@@ -298,6 +299,11 @@ def _sheet_log_sink():
     return append_execution_log
 
 
+# Batches in this process that got past the run lock. NewClientWatch compares it before and after
+# run_batch() to know whether its batch ran or was skipped because another run held the lock.
+_batches_started = 0
+
+
 def run_batch(
     only_request_ids: set[str] | None = None,
     only_rows: set[int] | None = None,
@@ -325,6 +331,8 @@ def run_batch(
 
     try:
         with (run_lock(lock_path) if use_lock else _no_lock()):
+            global _batches_started
+            _batches_started += 1
             if services is None:
                 problems = preflight_errors()
                 if problems:
@@ -1445,6 +1453,71 @@ def list_failed() -> list[dict[str, str]]:
     return out
 
 
+def new_client_poll_seconds() -> int:
+    """NEW_CLIENT_POLL_SECONDS: how often --mode scheduler looks for clients just added (default 5, 0 = off)."""
+    raw = os.environ.get("NEW_CLIENT_POLL_SECONDS", "").strip()
+    try:
+        value = int(raw) if raw else 5
+    except ValueError:
+        logger.warning("NEW_CLIENT_POLL_SECONDS=%r is not a whole number: using 5", raw)
+        return 5
+    return 0 if value <= 0 else max(5, min(value, 600))
+
+
+class NewClientWatch:
+    """Run-on-save: a client added in the admin panel starts a batch within seconds instead of at the next tick.
+
+    Every 5 seconds (by default) it asks Supabase for active clients added after the newest one it has seen.
+    A new one starts a batch at once: its site is researched, its topics planned and, with no schedule,
+    its first blogs written. Only adding a client does this; editing, pausing or reactivating one
+    waits for the next tick as before. If another run holds the lock, the batch is tried again on the
+    next poll until one runs, so the new client is never left for the slower tick.
+    """
+
+    def __init__(self, registry_factory: Any = ClientRegistry, run: Any = None) -> None:
+        self._factory = registry_factory
+        self._run = run or run_batch
+        self._registry: Any = None
+        self._since: datetime_cls | None = None     # newest created_at seen, from the database's clock
+        self._since_text = ""
+        self._pending: dict[str, None] = {}       # new clients whose batch has not run yet (ordered)
+        self._failing = False
+
+    def poll(self) -> None:
+        try:
+            if self._registry is None:
+                self._registry = self._factory()
+            if self._since is None:
+                self._mark(self._registry.newest_client_created_at() or "1970-01-01T00:00:00+00:00")
+                return
+            for row in self._registry.active_clients_created_after(self._since_text):
+                self._pending[str(row["client_id"])] = None
+                self._mark(str(row["created_at"]))
+        except (RegistryError, ValueError, TypeError, KeyError) as exc:
+            if not self._failing:   # once per outage, not every poll
+                logger.warning("New-client check failed (tried again shortly): %s", redact(str(exc))[:200])
+            self._failing = True
+            return
+        if self._failing:
+            logger.info("New-client check works again.")
+            self._failing = False
+        if not self._pending:
+            return
+        names = ", ".join(self._pending)
+        logger.info("New client added (%s): running a batch now instead of waiting for the next tick.", names)
+        before = _batches_started
+        self._run()
+        if _batches_started > before:
+            self._pending.clear()
+        else:
+            logger.info("Batch for new client %s did not start (another run is active): trying again shortly.", names)
+
+    def _mark(self, created_at: str) -> None:
+        when = datetime_cls.fromisoformat(created_at.replace("Z", "+00:00"))
+        if self._since is None or when > self._since:
+            self._since, self._since_text = when, when.isoformat()
+
+
 def start_scheduler(mode: str, daily_time: str, interval_minutes: int, run_on_start: bool) -> None:
     if mode == "scheduler":
         # Publishing schedules (TK-1523): each run fills the slots that are due, so it runs often.
@@ -1452,6 +1525,13 @@ def start_scheduler(mode: str, daily_time: str, interval_minutes: int, run_on_st
         logger.info("Starting the publishing scheduler: a batch every %d minutes (SCHEDULER_TICK_MINUTES).",
                     interval_minutes)
         schedule.every(interval_minutes).minutes.do(run_batch)
+        poll = new_client_poll_seconds()
+        if poll and client_registry.configured():
+            watch = NewClientWatch()
+            watch.poll()   # remembers the newest client now; the batch below covers everything up to here
+            schedule.every(poll).seconds.do(watch.poll)
+            logger.info("Run-on-save: a client added in the admin panel starts a batch within %d seconds "
+                        "(NEW_CLIENT_POLL_SECONDS).", poll)
     elif mode == "interval":
         logger.info("Starting interval scheduler every %d minutes.", interval_minutes)
         schedule.every(interval_minutes).minutes.do(run_batch)

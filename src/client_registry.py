@@ -256,6 +256,24 @@ class ClientRegistry:
     def active_clients(self) -> list[Client]:
         return [c for c in self.list_clients() if c.active]
 
+    # Run-on-save (runner.NewClientWatch). created_at is set by the database and cannot be changed,
+    # so "created after the newest one seen" means "added since", whatever this computer's clock says.
+    def _created_rows(self, params: dict) -> list[dict]:
+        rows = self._request("GET", "/rest/v1/clients", params={"select": "client_id,created_at", **params}).json()
+        if not isinstance(rows, list):
+            raise RegistryError("Supabase returned an unexpected reply for /clients")
+        return [r for r in rows if isinstance(r, dict) and r.get("client_id") and r.get("created_at")]
+
+    def newest_client_created_at(self) -> str:
+        """When the newest client (active or paused) was added; '' when there are none."""
+        rows = self._created_rows({"order": "created_at.desc", "limit": "1"})
+        return str(rows[0]["created_at"]) if rows else ""
+
+    def active_clients_created_after(self, since: str, limit: int = 20) -> list[dict]:
+        """Active clients added after `since` (a created_at from the database), oldest first."""
+        return self._created_rows({"status": "eq.active", "created_at": f"gt.{since}",
+                                   "order": "created_at.asc", "limit": str(limit)})
+
     def get_client(self, client_id: str) -> Client | None:
         return next((c for c in self.list_clients() if c.client_id == client_id), None)
 

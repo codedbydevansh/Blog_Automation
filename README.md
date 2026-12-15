@@ -480,6 +480,7 @@ How the providers behave:
 | `CLIENT_RESEARCH_AUTO` | `true` | Research a new active client's website (niche, audience, tone, pillars, logo) once, on the next batch run |
 | `TOPIC_PLANNER_POSTS_HOURS` | `24` | Reuse the saved post lists instead of crawling for this many hours (a top-up the backlog covers never crawls) |
 | `SCHEDULER_TICK_MINUTES` | `5` | How often `--mode scheduler` runs a batch |
+| `NEW_CLIENT_POLL_SECONDS` | `5` | Run-on-save: how often `--mode scheduler` checks for a client just added in the admin panel; a new active client starts a batch at once (research, topic planning, and its first blogs if it has no schedule) instead of waiting for the next tick. `0` turns it off |
 | `SCHEDULER_GRACE_HOURS` | `6` | A schedule slot found this late is still filled; later, it is recorded as missed (no catch-up burst) |
 | `SCHEDULER_PLAN_DAYS` | `28` | Days of slots in each scheduled client's content calendar; its topic queue is filled up to them |
 | `GENERATE_SOCIAL_POSTS` | `false` | `true` writes LinkedIn, X and Instagram posts (columns G-I) and scores them in the quality gate |
