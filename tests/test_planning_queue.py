@@ -251,3 +251,65 @@ def test_a_registry_client_ignores_rows_of_other_clients_on_the_same_wordpress_s
     runner._auto_plan_topics(rows, _NoAlerts(), [runner.ResearchSite(SITE, 1, 17, client=client)])
     assert [c for c, _ in calls] == [10]                  # 0 of its own waiting: filled up to the target
     assert calls[0][1].startswith("0 row(s) waiting, below the low mark of 1")
+
+
+# ---------------------------------------------------------------------------
+# A publishing schedule gets its topics whatever the low mark and the daily cap say
+# (2026-12-16: Bakshi's 22:27 slot was due with no topic, because TOPIC_PLANNER_MIN_QUEUE=0
+# and TOPIC_PLANNER_MAX_PER_DAY=0 stopped all planning).
+# ---------------------------------------------------------------------------
+def _scheduled_site(runner, slots, min_queue=0, per_day=0):
+    site = runner.ResearchSite(SITE, min_queue, per_day)
+    site.scheduled, site.target_queue = True, slots
+    site.target_reason = f"its schedule has {slots} slot(s) in the next 28 days"
+    return site
+
+
+def test_a_scheduled_client_gets_topics_with_planning_switched_off(planner_env):
+    runner, calls = planner_env
+    runner._auto_plan_topics(_rows(0), _NoAlerts(), [_scheduled_site(runner, 5)])
+    [(count, reason)] = calls
+    assert count == 5
+    assert reason.startswith("0 row(s) waiting for 5 slot(s) of its publishing schedule")
+    assert "the low mark and the daily cap do not apply" in reason
+
+
+def test_a_scheduled_client_plans_only_the_topics_its_slots_lack(planner_env, caplog):
+    runner, calls = planner_env
+    runner._auto_plan_topics(_rows(3), _NoAlerts(), [_scheduled_site(runner, 5)])
+    assert [c for c, _ in calls] == [2]
+    calls.clear()
+    with caplog.at_level(logging.INFO):
+        runner._auto_plan_topics(_rows(5), _NoAlerts(), [_scheduled_site(runner, 5)])
+    assert calls == [] and "5 row(s) waiting cover the 5 slot(s) of its publishing schedule" in caplog.text
+
+
+def test_a_big_schedule_is_planned_over_a_few_runs(planner_env):
+    runner, calls = planner_env
+    runner._auto_plan_topics(_rows(0), _NoAlerts(), [_scheduled_site(runner, 28)])
+    [(count, reason)] = calls
+    assert count == runner.SCHEDULED_PLAN_STEP and "18 more on the next runs" in reason
+
+
+def test_an_unscheduled_client_still_follows_the_zero_settings(planner_env, caplog):
+    runner, calls = planner_env
+    with caplog.at_level(logging.INFO):
+        runner._auto_plan_topics(_rows(0), _NoAlerts(), [runner.ResearchSite(SITE, 0, 0)])
+    assert calls == [] and "not below the low mark of 0" in caplog.text
+
+
+def test_schedule_targets_mark_only_scheduled_clients():
+    import runner
+
+    class Sched:
+        def scheduled(self, cid):
+            return cid == "CL-0001"
+
+        def upcoming(self, cid, days):
+            return 5
+
+    on = runner.ResearchSite(SITE, 0, 0, client=SimpleNamespace(client_id="CL-0001"))
+    off = runner.ResearchSite("https://other.example", 0, 0, client=SimpleNamespace(client_id="CL-0002"))
+    runner._schedule_targets([on, off], Sched())
+    assert on.scheduled and on.target_queue == 5
+    assert not off.scheduled and off.target_queue == 0

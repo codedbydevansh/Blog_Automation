@@ -65,6 +65,7 @@ from request_store import RequestStore
 from scheduler import HeldRow, ScheduleRun
 from scheduler import plan_days as scheduler_plan_days
 from scheduler import tick_minutes as scheduler_tick_minutes
+from scheduler import grace as scheduler_grace
 from sheets_client import (
     COLUMNS,
     append_execution_log,
@@ -731,6 +732,8 @@ class ResearchSite:
     # upcoming slots (TK-1523), with the reason shown in the planning log.
     target_queue: int = field(default=0, compare=False)
     target_reason: str = field(default="", compare=False)
+    # The client has a publishing schedule: its slots get topics whatever the low mark and daily cap.
+    scheduled: bool = field(default=False, compare=False)
 
     @property
     def host(self) -> str:
@@ -892,6 +895,11 @@ def _site_note(site: ResearchSite, result: str) -> None:
         logger.warning("Could not update the Sites tab row %d: %s", site.row, exc)
 
 
+# Topics planned at most per run for one scheduled client: a schedule with many slots is
+# filled over a few runs (every SCHEDULER_TICK_MINUTES) instead of one long research call.
+SCHEDULED_PLAN_STEP = 10
+
+
 def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[ResearchSite] | None = None,
                       registry: ClientRegistry | None = None, sched: ScheduleRun | None = None) -> bool:
     """Refill a site's queue once it falls below min_queue (the low mark), up to
@@ -899,6 +907,11 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
 
     Backlog ideas the team put in a content-calendar slot (TK-1528) are planned first,
     and even above the low mark, so they are queued before their slot comes.
+
+    A client with a publishing schedule is not held to the low mark or the daily cap: its
+    slots in the next SCHEDULER_PLAN_DAYS always get topics (up to SCHEDULED_PLAN_STEP a
+    run), as a Generate blog click always gets one. TOPIC_PLANNER_MIN_QUEUE=0 and
+    MAX_PER_DAY=0 then only stop planning for clients without a schedule.
 
     Never fatal: a failed plan is alerted and the batch carries on with the rows it has.
     """
@@ -945,25 +958,41 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
         waiting = _waiting_rows(rows, site_host(publish_url), plan_ids)
         cid = getattr(site.client, "client_id", "")
         wanted = sched.backlog_wanted(cid, scheduler_plan_days()) if sched is not None and cid else []
-        # Low/high mark: plan only below min_queue, then fill up to the target, so research
-        # runs once every several blogs instead of after each one.
-        if waiting >= site.min_queue and not wanted:
-            logger.info("Topic planner skipped %s: %d row(s) waiting, not below the low mark of %d",
-                        host, waiting, site.min_queue)
-            continue
-        target = max(site.min_queue, site.target_queue or target_queue)
-        budget = site.max_per_day - done_today
-        count = min(max(target - waiting if waiting < site.min_queue else 0, len(wanted)), budget)
-        if count <= 0:
-            logger.info("Topic planner skipped %s: %d row(s) waiting, below the low mark of %d, but the daily "
-                        "cap of %d is reached", host, waiting, site.min_queue, site.max_per_day)
-            continue
-        reason = ((f"{waiting} row(s) waiting, below the low mark of {site.min_queue}: planning {count} to fill "
-                   f"up to {target}" + (f" ({site.target_reason})" if site.target_queue and site.target_reason else "")
-                   if waiting < site.min_queue else
-                   f"{waiting} row(s) waiting, not below the low mark of {site.min_queue}: planning {count}")
-                  + (f" ({len(wanted)} backlog idea(s) the team put in the content calendar go first)" if wanted else "")
-                  + (f" (daily cap of {site.max_per_day} leaves {budget})" if budget < max(target - waiting, len(wanted)) else ""))
+        backlog_note = f" ({len(wanted)} backlog idea(s) the team put in the content calendar go first)" if wanted else ""
+        if site.scheduled:
+            # A publishing schedule asks for its blogs, as a Generate blog click does: its slots
+            # get topics whatever the low mark and the daily cap (TOPIC_PLANNER_MIN_QUEUE /
+            # MAX_PER_DAY, or the client's own) say, and however many blogs were made today.
+            short = max(site.target_queue - waiting, len(wanted))
+            if short <= 0:
+                logger.info("Topic planner skipped %s: %d row(s) waiting cover the %d slot(s) of its publishing schedule",
+                            host, waiting, site.target_queue)
+                continue
+            count = min(short, SCHEDULED_PLAN_STEP)
+            reason = (f"{waiting} row(s) waiting for {site.target_queue} slot(s) of its publishing schedule "
+                      f"({site.target_reason}): planning {count}" + backlog_note
+                      + (f" ({short - count} more on the next runs)" if short > count else "")
+                      + " (the low mark and the daily cap do not apply to a schedule)")
+        else:
+            # Low/high mark: plan only below min_queue, then fill up to the target, so research
+            # runs once every several blogs instead of after each one.
+            if waiting >= site.min_queue and not wanted:
+                logger.info("Topic planner skipped %s: %d row(s) waiting, not below the low mark of %d",
+                            host, waiting, site.min_queue)
+                continue
+            target = max(site.min_queue, site.target_queue or target_queue)
+            budget = site.max_per_day - done_today
+            count = min(max(target - waiting if waiting < site.min_queue else 0, len(wanted)), budget)
+            if count <= 0:
+                logger.info("Topic planner skipped %s: %d row(s) waiting, below the low mark of %d, but the daily "
+                            "cap of %d is reached", host, waiting, site.min_queue, site.max_per_day)
+                continue
+            reason = ((f"{waiting} row(s) waiting, below the low mark of {site.min_queue}: planning {count} to fill "
+                       f"up to {target}" + (f" ({site.target_reason})" if site.target_queue and site.target_reason else "")
+                       if waiting < site.min_queue else
+                       f"{waiting} row(s) waiting, not below the low mark of {site.min_queue}: planning {count}")
+                      + backlog_note
+                      + (f" (daily cap of {site.max_per_day} leaves {budget})" if budget < max(target - waiting, len(wanted)) else ""))
         logger.info("Topic planner for %s: %s", host, reason)
         try:
             result = plan_topics(site.url, count, sink=SheetsTopicSink(), registry=plan_registry,
@@ -1047,6 +1076,7 @@ def _schedule_targets(sites: list[ResearchSite], sched: ScheduleRun) -> None:
         if cid and sched.scheduled(cid):
             site.target_queue = max(1, sched.upcoming(cid, days))
             site.target_reason = f"its schedule has {site.target_queue} slot(s) in the next {days} days"
+            site.scheduled = True
 
 
 def _held_rows(rows: list[list[str]], gate: "ClientGate | None", sched: ScheduleRun) -> tuple[list[HeldRow], set[str]]:
@@ -1769,39 +1799,128 @@ class NewClientWatch:
         self._pending: dict[str, None] = {}       # new clients whose batch has not run yet (ordered)
         self._failing = False
 
+    # What is watched, and how the log names it (ScheduleWatch watches schedules instead).
+    _STAMP = "created_at"
+    _CHECK = "New-client check"
+    _WHY = "New client added"
+    _WHAT = "new client"
+
+    def _newest(self) -> str:
+        return self._registry.newest_client_created_at()
+
+    def _after(self, since: str) -> list[dict]:
+        return self._registry.active_clients_created_after(since)
+
     def poll(self) -> None:
         try:
             if self._registry is None:
                 self._registry = self._factory()
             if self._since is None:
-                self._mark(self._registry.newest_client_created_at() or "1970-01-01T00:00:00+00:00")
+                self._mark(self._newest() or "1970-01-01T00:00:00+00:00")
                 return
-            for row in self._registry.active_clients_created_after(self._since_text):
+            for row in self._after(self._since_text):
                 self._pending[str(row["client_id"])] = None
-                self._mark(str(row["created_at"]))
+                self._mark(str(row[self._STAMP]))
         except (RegistryError, ValueError, TypeError, KeyError) as exc:
             if not self._failing:   # once per outage, not every poll
-                logger.warning("New-client check failed (tried again shortly): %s", redact(str(exc))[:200])
+                logger.warning("%s failed (tried again shortly): %s", self._CHECK, redact(str(exc))[:200])
             self._failing = True
             return
         if self._failing:
-            logger.info("New-client check works again.")
+            logger.info("%s works again.", self._CHECK)
             self._failing = False
         if not self._pending:
             return
         names = ", ".join(self._pending)
-        logger.info("New client added (%s): running a batch now instead of waiting for the next tick.", names)
+        logger.info("%s (%s): running a batch now instead of waiting for the next tick.", self._WHY, names)
         before = _batches_started
         self._run()
         if _batches_started > before:
             self._pending.clear()
         else:
-            logger.info("Batch for new client %s did not start (another run is active): trying again shortly.", names)
+            logger.info("Batch for %s %s did not start (another run is active): trying again shortly.", self._WHAT, names)
 
     def _mark(self, created_at: str) -> None:
         when = datetime_cls.fromisoformat(created_at.replace("Z", "+00:00"))
         if self._since is None or when > self._since:
             self._since, self._since_text = when, when.isoformat()
+
+
+class ScheduleWatch(NewClientWatch):
+    """"Schedule blogs" in the admin panel: a schedule switched on or changed there starts a batch
+    within seconds, so the content calendar is planned (slots, and a topic for each) at once
+    instead of at the next tick. The blogs themselves are still written only when each slot comes.
+
+    It watches client_schedules.effective_from, which the database moves only when the rules
+    change; the pipeline's own writes (next slot, last checked) never move it, so a batch does
+    not set off another. A schedule switched off starts nothing: the database closes its slots.
+    """
+
+    _STAMP = "effective_from"
+    _CHECK = "Schedule check"
+    _WHY = "Publishing schedule saved"
+    _WHAT = "the schedule of"
+
+    def _newest(self) -> str:
+        return self._registry.newest_schedule_change()
+
+    def _after(self, since: str) -> list[dict]:
+        return self._registry.schedules_turned_on_after(since)
+
+
+class SlotWatch:
+    """Starts a scheduled blog at its time: every NEW_CLIENT_POLL_SECONDS it asks for planned
+    slots whose time has come (and is under SCHEDULER_GRACE_HOURS old). A slot not answered yet
+    starts a batch at once, instead of waiting up to SCHEDULER_TICK_MINUTES for the next tick;
+    the batch claims the slot and writes its blog (planning its topic first if none waits).
+
+    Each slot is answered once. If that batch could not start it (no topic could be planned),
+    the regular ticks try again, not this watch every few seconds. If another run holds the
+    lock, the slot waits and the next poll tries again.
+    """
+
+    def __init__(self, registry_factory: Any = ClientRegistry, run: Any = None, clock: Any = None) -> None:
+        from datetime import UTC
+
+        self._factory = registry_factory
+        self._run = run or run_batch
+        self._clock = clock or (lambda: datetime_cls.now(UTC))
+        self._registry: Any = None
+        self._done: set[int] = set()           # slots a batch already ran for
+        self._pending: dict[int, str] = {}     # due slots whose batch has not run yet -> client id
+        self._failing = False
+
+    def poll(self) -> None:
+        try:
+            if self._registry is None:
+                self._registry = self._factory()
+            now = self._clock()
+            rows = self._registry.due_planned_slots(now - scheduler_grace(), now)
+            due = {int(r["slot_id"]): str(r["client_id"]) for r in rows}
+        except (RegistryError, ValueError, TypeError, KeyError) as exc:
+            if not self._failing:   # once per outage, not every poll
+                logger.warning("Due-slot check failed (tried again shortly): %s", redact(str(exc))[:200])
+            self._failing = True
+            return
+        if self._failing:
+            logger.info("Due-slot check works again.")
+            self._failing = False
+        self._done &= set(due)                 # forget slots that are started, missed or moved
+        for sid, cid in due.items():
+            if sid not in self._done:
+                self._pending[sid] = cid
+        self._pending = {sid: cid for sid, cid in self._pending.items() if sid in due}
+        if not self._pending:
+            return
+        names = ", ".join(sorted(set(self._pending.values())))
+        logger.info("Scheduled blog due (%s): starting it now instead of waiting for the next tick.", names)
+        before = _batches_started
+        self._run()
+        if _batches_started > before:
+            self._done.update(self._pending)
+            self._pending.clear()
+        else:
+            logger.info("Batch for the scheduled blog of %s did not start (another run is active): trying again shortly.", names)
 
 
 def start_scheduler(mode: str, daily_time: str, interval_minutes: int, run_on_start: bool) -> None:
@@ -1820,6 +1939,12 @@ def start_scheduler(mode: str, daily_time: str, interval_minutes: int, run_on_st
                         "(NEW_CLIENT_POLL_SECONDS).", poll)
             schedule.every(poll).seconds.do(GenerateWatch().poll)
             logger.info("Generate blog: a click in the admin panel is answered within %d seconds.", poll)
+            sched_watch = ScheduleWatch()
+            sched_watch.poll()   # remembers the newest schedule change; the batch below covers the rest
+            schedule.every(poll).seconds.do(sched_watch.poll)
+            logger.info("Schedule blogs: a schedule saved in the admin panel is planned within %d seconds.", poll)
+            schedule.every(poll).seconds.do(SlotWatch().poll)
+            logger.info("Scheduled blogs: a slot's blog starts within %d seconds of its time.", poll)
         if client_registry.configured():
             import blog_actions
 

@@ -24,6 +24,13 @@ for (const k of ['window', 'document', 'location', 'history', 'navigator', 'Node
 window.scrollTo = () => {};
 window.confirm = () => true;
 globalThis.URL.createObjectURL = () => 'blob:x';
+// An empty value passed straight to the DOM (el.replaceChildren(null)) shows as the text "null". Watch every screen.
+const strayText = [];
+new window.MutationObserver((records) => {
+  for (const r of records) for (const n of r.addedNodes) {
+    if (n.nodeType === 3 && /^(null|undefined)$/.test(n.data.trim())) strayText.push(n.parentElement ? n.parentElement.outerHTML.slice(0, 120) : n.data);
+  }
+}).observe(document.body, { childList: true, subtree: true });
 
 // ---- fake supabase ----
 const db = {
@@ -88,6 +95,21 @@ const db = {
       message: 'Resolved one', created_at: '2026-12-12T08:00:00Z', sent_at: null, times_sent: 0, read_at: null, read_by: '' },
   ],
 };
+// Activity feed: what the triggers write; `need` decides who sees each (Row Level Security, faked in run()).
+const recent = (min) => new Date(Date.now() - min * 60e3).toISOString();
+db.activity = [
+  { id: 1, client_id: 'CL-0001', client_name: 'Bakshi & Associates', blog_id: 'CL-0001-tp_0123456789', kind: 'blog_in_review', tone: 'success',
+    title: 'Blog ready for review', message: '“GST <b>guide</b>” is In Review.', link: '', actor: 'pipeline', need: 'blogs.read', created_at: recent(1) },
+  { id: 2, client_id: 'CL-0001', client_name: 'Bakshi & Associates', blog_id: 'CL-0001-tp_0123456789', kind: 'wordpress_draft_done', tone: 'success',
+    title: 'WordPress draft sent', message: '“GST guide” is a draft on example.com.', link: 'https://example.com/?p=1', actor: 'me@team.test', need: 'blogs.review', created_at: recent(2) },
+  { id: 3, client_id: 'CL-0001', client_name: 'Bakshi & Associates', blog_id: '', kind: 'schedule_saved', tone: 'info',
+    title: 'Publishing schedule saved', message: 'Blogs 1 a week at 22:27 Asia/Kolkata.', link: '', actor: 'me@team.test', need: 'schedule.write', created_at: recent(3) },
+  { id: 4, client_id: '', client_name: '', blog_id: '', kind: 'member_added', tone: 'success',
+    title: 'Team member added', message: 'new@team.test as viewer.', link: '', actor: 'me@team.test', need: 'users.manage', created_at: recent(4) },
+  { id: 5, client_id: 'CL-0001', client_name: 'Bakshi & Associates', blog_id: '', kind: 'slot_missed', tone: 'warning',
+    title: 'Scheduled blog missed', message: 'The blog planned for 16 Dec 22:27 was not written: no topic.', link: '', actor: 'pipeline', need: 'blogs.read', created_at: recent(5) },
+];
+db.activity_reads = [];
 // Overview (TK-1529): what client_overview() returns.
 const overviewRow = (period) => [
   { client_id: 'CL-0001', name: 'Bakshi & Associates', client_status: 'active', schedule_enabled: true, schedule_period: 'week', blogs_per_period: 2,
@@ -164,6 +186,7 @@ function run(q) {
   if (failing.has(q.table)) return { data: null, error: { message: 'Failed to fetch' } };
   log.push({ table: q.table, op: q.op, filters: q.filters, payload: q.payload });
   let rows = db[q.table].filter((r) => q.filters.every((f) => (typeof f === 'function' ? f(r) : r[f[0]] === f[1])));
+  if (q.table === 'activity') rows = rows.filter((r) => (PERMS[role] || []).includes(r.need));   // the database's RLS
   if (q.op === 'insert') {
     if (db.clients.some((c) => c.website_url === q.payload.website_url)) return { data: null, error: { code: '23505', message: 'duplicate key' } };
     const row = { ...q.payload, client_id: `CL-${String(db.clients.length + 1).padStart(4, '0')}`, logo_path: '' };
@@ -172,8 +195,10 @@ function run(q) {
   else if (q.op === 'delete') { db[q.table] = db[q.table].filter((r) => !rows.includes(r)); }
   else if (q.op === 'upsert') {
     const hit = db[q.table].find((r) => r.client_id === q.payload.client_id);
-    if (hit) Object.assign(hit, q.payload); else db[q.table].push({ ...q.payload });
-    rows = [];
+    // client_schedules_before_write: a rule change moves effective_from (the scheduler has not looked yet).
+    const stamp = q.table === 'client_schedules' ? { effective_from: new Date().toISOString() } : {};
+    if (hit) Object.assign(hit, q.payload, stamp); else db[q.table].push({ ...q.payload, ...stamp });
+    rows = [db[q.table].find((r) => r.client_id === q.payload.client_id)];
   }
   if (q.single) return { data: rows[0] ?? null, error: rows[0] || q.single === 'maybe' ? null : { message: 'not found' } };
   return { data: rows, error: null };
@@ -274,6 +299,11 @@ window.supabase = {
         return { data: {}, error: null };
       }
       if (name === 'client_overview') return { data: overviewRow(args.p_period), error: null };
+      if (name === 'mark_activity_read') {
+        const mine = db.activity.filter((a) => (PERMS[role] || []).includes(a.need) && (!args.p_ids || args.p_ids.includes(a.id)));
+        mine.forEach((a) => { if (!db.activity_reads.some((r) => r.activity_id === a.id)) db.activity_reads.push({ activity_id: a.id }); });
+        return { data: mine.length, error: null };
+      }
       if (name === 'mark_notifications_read') {
         db.notifications.filter((n) => !n.read_at && (!args.p_ids || args.p_ids.includes(n.id))
           && (!args.p_client_id || n.client_id === args.p_client_id)).forEach((n) => Object.assign(n, { read_at: '2026-12-14T10:00:00Z', read_by: 'panel:me@team.test' }));
@@ -574,6 +604,37 @@ async function discordScenario() {
 
 // Contributors and viewers (TK-1530): they see everything they may read, and none of the
 // controls they may not use. (The database refuses those calls anyway: database.test.mjs.)
+// Activity on the Overview: each role sees its own operations, and marks them read for itself.
+async function activityScenario() {
+  db.activity_reads = [];
+  await nav('#/overview');
+  await tick(); await tick();
+  const seen = () => [...document.querySelectorAll('[data-activity]')].map((li) => Number(li.dataset.activity));
+  const want = { admin: [1, 2, 3, 4, 5], manager: [1, 2, 3, 5], contributor: [1, 5], viewer: [1, 5] }[role];
+  check(`${role}: activity shows the operations this role may do`, JSON.stringify(seen()) === JSON.stringify(want)
+    && new RegExp(`Activity · ${want.length} unread`).test($('#activity').textContent));
+  check(`${role}: activity is text, with who did it, the client and the blog`, /“GST <b>guide<\/b>” is In Review/.test($('#activity').textContent)
+    && !$('#activity b') && /by pipeline/.test($('[data-activity="1"]').textContent)
+    && $('[data-activity="1"] a[href="#/clients/CL-0001"]') && $('[data-activity="1"] a[href="#/blog/CL-0001-tp_0123456789"]'));
+  if (want.includes(2)) check(`${role}: a WordPress draft message links to the draft`, Boolean($('[data-activity="2"] a[href="https://example.com/?p=1"]')));
+  [...$('[data-activity="1"]').querySelectorAll('button')].find((b) => b.textContent === 'Mark read').click();
+  await tick(); await tick();
+  check(`${role}: mark one activity read (for me) hides it`, log.some((l) => l.rpc === 'mark_activity_read' && JSON.stringify(l.args.p_ids) === '[1]')
+    && !seen().includes(1) && new RegExp(`Activity · ${want.length - 1} unread`).test($('#activity').textContent));
+  $('#activity_show_read').click();
+  await tick();
+  check(`${role}: show read brings it back, marked Read`, seen().includes(1) && $('[data-activity="1"]').classList.contains('is-read')
+    && /Read/.test($('[data-activity="1"]').textContent));
+  $('#activity_read_all').click();
+  await tick(); await tick();
+  check(`${role}: mark all activity read`, log.some((l) => l.rpc === 'mark_activity_read' && !l.args.p_ids)
+    && /^Activity$/.test($('#h-activity').textContent) && !$('#activity_read_all'));
+  $('#activity_show_read').click();
+  await tick();
+  check(`${role}: nothing new after mark all`, seen().length === 0 && /Nothing new/.test($('#activity').textContent));
+  db.activity_reads = [];
+}
+
 async function readOnlyScenario() {
   const buttons = (label) => [...document.querySelectorAll('button')].filter((b) => b.textContent === label);
   const links = (label) => [...document.querySelectorAll('a')].filter((a) => a.textContent === label);
@@ -591,6 +652,8 @@ async function readOnlyScenario() {
     && !links('Edit settings').length && !buttons('Pause client').length && !buttons('Delete').length);
   await tick();
   check(`${role}: no Generate blog button`, !$('#generate-blog') && $('#generate-box'));
+  check(`${role}: the schedule is shown, but no Schedule blogs button`, !$('#schedule-blogs') && !$('#schedule-off')
+    && /2 a week on Tue, Thu/.test($('#schedule-box').textContent));
   check(`${role}: no WordPress login card, login never read`, !/WordPress publishing/.test(text())
     && !log.some((l) => l.table === 'client_wordpress') && /Approved blogs go to/.test(text()));
   const rowOf = (id) => [...document.querySelectorAll('tbody tr')].find((r) => r.textContent.includes(id));
@@ -625,7 +688,8 @@ async function readOnlyScenario() {
   await nav('#/team');
   check(`${role}: sent back from the team page`, location.hash === '#/clients');
   check(`${role}: never called a write`, !log.some((l) => ['insert', 'update', 'delete', 'upsert'].includes(l.op))
-    && !log.some((l) => l.rpc && /^(calendar_|set_|remove_|add_|mark_)/.test(l.rpc)));
+    && !log.some((l) => l.rpc && /^(calendar_|set_|remove_|add_|mark_notifications)/.test(l.rpc)));
+  await activityScenario();   // marking activity read is personal: allowed for every role
 }
 
 await import('../app.js');
@@ -781,6 +845,7 @@ if (role === 'none') {
   check('switch to this month', log.filter((l) => l.rpc === 'client_overview').at(-1).args.p_period === 'month'
     && count('CL-0001', 'published') === '4' && /This month/.test(text()));
   db.notifications[0].read_at = null;
+  await activityScenario();
 
   await nav('#/clients/CL-0001');
   check('client page shows its open alerts', /Alerts · 1 unread/.test(text()) && alertItems().length === 2);
@@ -853,6 +918,70 @@ if (role === 'none') {
     await tick();
     db.clients[1].status = was;
     check('a paused client cannot generate', $('#generate-blog') && $('#generate-blog').disabled);
+    {
+      // "Schedule blogs": the publishing schedule set on the client page, then followed until it is planned.
+      await nav('#/clients/CL-0001');
+      await tick(); await tick();
+      check('a scheduled client shows its schedule and Change schedule', $('#schedule-blogs')?.textContent === 'Change schedule'
+        && $('#schedule-off') && /2 a week on Tue, Thu at 10:00 Asia\/Kolkata/.test($('#schedule-box').textContent));
+      // The slot being written (slot 14, claimed): its progress under the schedule, as Generate blog shows it.
+      const s14 = db.schedule_slots.find((x) => x.slot_id === 14);
+      check('a scheduled blog being written shows its progress', $('#schedule-progress .spinner')
+        && /Writing the scheduled blog for .*“GST/.test($('#schedule-progress').textContent)
+        && /2\. Writing the blog/.test($('#schedule-progress .generate-steps li.is-current').textContent) && $('#schedule-blogs'));
+      Object.assign(s14, { status: 'filled', updated_at: new Date().toISOString() });
+      await nav('#/clients/CL-0001');
+      await tick(); await tick();
+      check('a scheduled blog that just finished is announced', !$('#schedule-progress')
+        && /is ready In Review below/.test($('#schedule-box .alert.is-success')?.textContent || ''));
+      Object.assign(s14, { status: 'failed', note: 'quality gate <b>failed</b>' });
+      await nav('#/clients/CL-0001');
+      await tick(); await tick();
+      check('a scheduled blog that failed says why, as text', /The scheduled blog for .* failed: quality gate <b>failed<\/b>/.test($('#schedule-box .alert.is-danger')?.textContent || '')
+        && !$('#schedule-box b'));
+      Object.assign(s14, { updated_at: new Date(Date.now() - 3600e3).toISOString() });
+      db.schedule_slots.push(calSlot(99, -60e3));
+      await nav('#/clients/CL-0001');
+      await tick(); await tick();
+      check('a due slot without a topic shows its topic being planned', /is due: planning its topic first/.test($('#schedule-progress')?.textContent || ''));
+      Object.assign(db.schedule_slots.at(-1), { status: 'missed', note: 'not filled within 6.0 h', updated_at: new Date().toISOString() });
+      await nav('#/clients/CL-0001');
+      await tick(); await tick();
+      check('a missed slot is reported', /was missed: not filled within 6\.0 h/.test($('#schedule-box .alert.is-warning')?.textContent || ''));
+      db.schedule_slots.pop();
+      Object.assign(s14, { status: 'claimed', note: '' });
+      delete s14.updated_at;
+      await nav('#/clients/CL-0002');
+      check('an unscheduled client offers Schedule blogs', $('#schedule-blogs')?.textContent === 'Schedule blogs' && !$('#schedule-off'));
+      $('#schedule-blogs').click();
+      await tick();
+      check('Schedule blogs opens the schedule fields in place', $('#schedule-box #sched_count') && $('#schedule-save') && $('#schedule-cancel'));
+      $('#sched_tz').value = 'Mars/Base';
+      const writes = () => log.filter((l) => l.table === 'client_schedules' && l.op === 'upsert').length;
+      const before = writes();
+      $('#schedule-box form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await tick(); await tick();
+      check('a bad schedule is not saved and says why', writes() === before && /Unknown time zone/.test($('#schedule-box').textContent));
+      $('#sched_tz').value = 'Asia/Kolkata';
+      $('#sched_count').value = '3';
+      $('#schedule-box form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await tick(); await tick(); await tick();
+      const row = db.client_schedules.find((x) => x.client_id === 'CL-0002');
+      check('Schedule blogs saves a switched-on schedule for this client', row && row.enabled === true && row.blogs_per_period === 3
+        && row.timezone === 'Asia/Kolkata' && writes() === before + 1);
+      check('then it shows the calendar being planned', $('#schedule-box .spinner') && $('#schedule-box progress')
+        && /Planning the content calendar/.test($('#schedule-box').textContent)
+        && /2\. Planning the content calendar/.test($('#schedule-box .generate-steps li.is-current').textContent) && !$('#schedule-blogs'));
+      Object.assign(row, { last_checked_at: new Date(Date.now() + 1000).toISOString(), next_slot_at: '2026-12-21T04:30:00Z' });
+      await nav('#/clients/CL-0002');
+      check('once the scheduler has looked, the next blog is shown', $('#schedule-blogs')?.textContent === 'Change schedule'
+        && /3 a week at 10:00 Asia\/Kolkata/.test($('#schedule-box').textContent) && /Next blog:/.test($('#schedule-box').textContent));
+      $('#schedule-off').click();
+      await tick(); await tick(); await tick();
+      check('Turn off switches the schedule off and keeps its rules', row.enabled === false && row.blogs_per_period === 3
+        && $('#schedule-blogs')?.textContent === 'Schedule blogs');
+      db.client_schedules = db.client_schedules.filter((x) => x.client_id !== 'CL-0002');   // later steps expect none
+    }
     await nav('#/clients/CL-0001');
   }
   check('registry vs auto-detected badges', /Registry/.test(text()) && /Auto-detected/.test(text())
@@ -1167,6 +1296,9 @@ if (role === 'none') {
 check('no inline styles (the Content-Security-Policy blocks them)', !/\bstyle:/.test(readFileSync(new URL('../app.js', import.meta.url), 'utf8'))
   && !document.querySelector('[style]'));
 check('no ticket numbers or setting names in what people read', !/'[^'\n]*(TK-\d|TOPIC_PLANNER|SSRF|Row Level)[^'\n]*'/.test(readFileSync(new URL('../app.js', import.meta.url), 'utf8')));
+check('no "null" or "undefined" shown where a value is empty, on any screen', !strayText.length);
+if (strayText.length) console.log('stray text in:', strayText.slice(0, 5).join(' | '));
+check('content is replaced with fill(), which skips empty values', !/\.replaceChildren\((?!\))/.test(readFileSync(new URL('../app.js', import.meta.url), 'utf8').replace(/^.*\/\/.*$/gm, '')));
 check('no runtime errors', errors.length === 0);
 if (errors.length) console.log(errors.join('\n'));
 console.log(failures ? `${failures} FAILED` : 'all UI checks passed');

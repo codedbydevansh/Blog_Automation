@@ -141,3 +141,156 @@ def test_registry_queries_ask_supabase_for_the_right_rows():
     assert second["status"] == "eq.active" and second["created_at"] == "gt.2026-12-11T08:00:00+00:00"
     assert second["order"] == "created_at.asc"
     assert reg.newest_client_created_at() == ""
+
+
+# -- "Schedule blogs" in the admin panel (runner.ScheduleWatch) ----------------------------
+class FakeSchedules:
+    def __init__(self, newest="2026-12-15T09:00:00+00:00"):
+        self.newest = newest
+        self.rows = []          # switched-on schedules, as Supabase would hold them
+        self.down = False
+
+    def newest_schedule_change(self):
+        if self.down:
+            raise RegistryError("client registry unreachable")
+        return self.newest
+
+    def schedules_turned_on_after(self, since):
+        if self.down:
+            raise RegistryError("client registry unreachable")
+        return [r for r in self.rows if r["effective_from"] > since]
+
+
+@pytest.fixture
+def sched_setup():
+    reg, batch = FakeSchedules(), FakeBatch()
+    watch = runner.ScheduleWatch(registry_factory=lambda: reg, run=batch)
+    watch.poll()   # first poll: remembers the newest change, runs nothing
+    return reg, batch, watch
+
+
+def test_a_schedule_saved_in_the_panel_starts_one_batch(sched_setup):
+    reg, batch, watch = sched_setup
+    watch.poll()
+    assert batch.calls == 0
+    reg.rows.append({"client_id": "CL-0002", "effective_from": "2026-12-16T10:00:00.5+00:00"})
+    watch.poll()
+    watch.poll()   # the batch's own writes do not move effective_from: nothing more runs
+    assert batch.calls == 1
+
+
+def test_a_schedule_saved_while_a_run_is_busy_waits_for_it(sched_setup):
+    reg, batch, watch = sched_setup
+    batch.locked = True
+    reg.rows.append({"client_id": "CL-0002", "effective_from": "2026-12-16T10:00:00+00:00"})
+    watch.poll()
+    batch.locked = False
+    watch.poll()
+    watch.poll()
+    assert batch.calls == 2
+
+
+def test_schedule_check_down_is_logged_once(sched_setup, caplog):
+    reg, batch, watch = sched_setup
+    reg.down = True
+    watch.poll()
+    watch.poll()
+    assert batch.calls == 0
+    assert sum("Schedule check failed" in r.message for r in caplog.records) == 1
+
+
+def test_schedule_queries_ask_for_switched_on_rule_changes():
+    reg = registry({("GET", "/rest/v1/client_schedules"): [
+        Resp(200, [{"client_id": "CL-0002", "effective_from": "2026-12-16T10:00:00+00:00"}]),
+        Resp(200, [{"client_id": "CL-0003", "effective_from": "2026-12-16T11:00:00+00:00"}, {"client_id": "bad"}]),
+        Resp(404, {}),
+    ]})
+    assert reg.newest_schedule_change() == "2026-12-16T10:00:00+00:00"
+    assert reg.schedules_turned_on_after("2026-12-16T10:00:00+00:00") == [
+        {"client_id": "CL-0003", "effective_from": "2026-12-16T11:00:00+00:00"}]
+    first, second = reg._session.calls[0].params, reg._session.calls[1].params
+    assert first == {"select": "client_id,effective_from", "order": "effective_from.desc", "limit": "1"}
+    assert second["enabled"] == "eq.true" and second["effective_from"] == "gt.2026-12-16T10:00:00+00:00"
+    assert reg.newest_schedule_change() == ""   # no schedules table yet
+
+
+# -- a scheduled blog starts at its time (runner.SlotWatch) ---------------------------------
+from datetime import UTC, datetime, timedelta
+
+NOW = datetime(2026, 12, 16, 16, 57, 2, tzinfo=UTC)
+
+
+class FakeSlots:
+    def __init__(self):
+        self.slots = []          # planned slots: {"slot_id", "client_id", "planned_at"}
+        self.down = False
+        self.asked = []
+
+    def due_planned_slots(self, since, until):
+        if self.down:
+            raise RegistryError("client registry unreachable")
+        self.asked.append((since, until))
+        return [s for s in self.slots if since <= s["planned_at"] <= until]
+
+
+def _slot_watch(reg, batch):
+    return runner.SlotWatch(registry_factory=lambda: reg, run=batch, clock=lambda: NOW)
+
+
+def test_a_due_slot_starts_one_batch_at_once():
+    reg, batch = FakeSlots(), FakeBatch()
+    watch = _slot_watch(reg, batch)
+    reg.slots.append({"slot_id": 7, "client_id": "CL-0001", "planned_at": NOW + timedelta(minutes=1)})
+    watch.poll()
+    assert batch.calls == 0                       # not due yet
+    reg.slots[0]["planned_at"] = NOW - timedelta(seconds=2)
+    watch.poll()
+    assert batch.calls == 1
+    watch.poll()                                  # still planned (no topic yet): the ticks retry, not this watch
+    assert batch.calls == 1
+    since, until = reg.asked[-1]
+    assert until == NOW and NOW - since == timedelta(hours=6)   # SCHEDULER_GRACE_HOURS default
+
+
+def test_a_due_slot_waits_while_another_run_is_busy():
+    reg, batch = FakeSlots(), FakeBatch()
+    watch = _slot_watch(reg, batch)
+    reg.slots.append({"slot_id": 7, "client_id": "CL-0001", "planned_at": NOW})
+    batch.locked = True
+    watch.poll()
+    batch.locked = False
+    watch.poll()
+    watch.poll()
+    assert batch.calls == 2
+
+
+def test_a_slot_moved_to_a_later_time_is_answered_again_when_due():
+    reg, batch = FakeSlots(), FakeBatch()
+    watch = _slot_watch(reg, batch)
+    reg.slots.append({"slot_id": 7, "client_id": "CL-0001", "planned_at": NOW})
+    watch.poll()
+    reg.slots[0]["planned_at"] = NOW + timedelta(hours=1)   # the team moved it
+    watch.poll()
+    reg.slots[0]["planned_at"] = NOW
+    watch.poll()
+    assert batch.calls == 2
+
+
+def test_due_slot_check_down_is_logged_once(caplog):
+    reg, batch = FakeSlots(), FakeBatch()
+    reg.down = True
+    watch = _slot_watch(reg, batch)
+    watch.poll()
+    watch.poll()
+    assert batch.calls == 0 and sum("Due-slot check failed" in r.message for r in caplog.records) == 1
+
+
+def test_due_slot_query_asks_for_planned_slots_in_the_window():
+    reg = registry({("GET", "/rest/v1/schedule_slots"): [
+        Resp(200, [{"slot_id": 7, "client_id": "CL-0001", "planned_at": "2026-12-16T16:57:00+00:00"}, {"slot_id": 8, "client_id": "x"}]),
+    ]})
+    rows = reg.due_planned_slots(NOW - timedelta(hours=6), NOW)
+    assert [r["slot_id"] for r in rows] == [7]
+    params = reg._session.calls[0].params
+    assert params["status"] == "eq.planned"
+    assert params["and"] == "(planned_at.gte.2026-12-16T10:57:02Z,planned_at.lte.2026-12-16T16:57:02Z)"

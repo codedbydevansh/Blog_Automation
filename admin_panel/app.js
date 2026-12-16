@@ -91,11 +91,23 @@ function h(tag, props, ...children) {
     else if (k in el && typeof v !== 'string') el[k] = v;
     else el.setAttribute(k, v === true ? '' : String(v));
   }
+  return addKids(el, children);
+}
+
+// Children the way h() takes them: null, undefined and false are skipped. The DOM's own
+// replaceChildren()/append() would write them out as the text "null" / "undefined".
+function addKids(el, children) {
   for (const c of children.flat(Infinity)) {
     if (c === null || c === undefined || c === false) continue;
     el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   }
   return el;
+}
+
+// Replace an element's content, skipping empty values like h(). Use this, not fill(el, ...).
+function fill(el, ...children) {
+  el.replaceChildren();
+  return addKids(el, children);
 }
 const svg = (tag, attrs, ...children) => {
   const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -176,7 +188,7 @@ function render(view, focusOn) {
     app.querySelectorAll('dialog').forEach((d) => closeDialog(d));
     const held = document.activeElement && document.activeElement.id;
     const node = isShell ? view() : view;
-    if (node !== app.firstElementChild) app.replaceChildren(node);
+    if (node !== app.firstElementChild) fill(app, node);
     if (moved) window.scrollTo(0, 0);
     if (app.querySelector('main[aria-busy="true"]')) return;
     if (isShell && shown.arriving && !slide) {
@@ -237,8 +249,8 @@ async function busy(button, fn) {
   const label = [...button.childNodes];   // icon and text
   button.disabled = true;
   button.classList.add('is-loading');
-  button.replaceChildren(h('span', { class: 'spinner', 'aria-hidden': 'true' }), 'Working…');
-  try { return await fn(); } finally { button.disabled = false; button.classList.remove('is-loading'); button.replaceChildren(...label); }
+  fill(button, h('span', { class: 'spinner', 'aria-hidden': 'true' }), 'Working…');
+  try { return await fn(); } finally { button.disabled = false; button.classList.remove('is-loading'); fill(button, ...label); }
 }
 
 // ---------------------------------------------------------------------------
@@ -459,7 +471,7 @@ function renderLogin() {
   const email = h('input', { type: 'email', id: 'email', autocomplete: 'username', placeholder: 'you@company.com', required: true, 'aria-describedby': 'auth-msg' });
   const password = h('input', { type: 'password', id: 'password', autocomplete: 'current-password', required: true, 'aria-describedby': 'auth-msg' });
   const msg = h('div', { role: 'status', id: 'auth-msg' });
-  const show = (text, kind = 'info') => msg.replaceChildren(alertBox({ error: 'danger', ok: 'success' }[kind] || kind, text));
+  const show = (text, kind = 'info') => fill(msg, alertBox({ error: 'danger', ok: 'success' }[kind] || kind, text));
   if (state.linkError) show(`${state.linkError}. Ask for a new link.`, 'error');
   const redirectTo = `${location.origin}${location.pathname}`;
   const sent = 'If that email belongs to a team account, a link is on its way. It works once and expires soon.';
@@ -512,11 +524,11 @@ function renderSetPassword() {
     class: 'form-stack is-all-required', novalidate: true,
     onsubmit: (e) => {
       e.preventDefault();
-      if (pw.value.length < MIN_PASSWORD) return msg.replaceChildren(alertBox('danger', `Use at least ${MIN_PASSWORD} characters.`));
-      if (pw.value !== pw2.value) return msg.replaceChildren(alertBox('danger', 'The two passwords do not match.'));
+      if (pw.value.length < MIN_PASSWORD) return fill(msg, alertBox('danger', `Use at least ${MIN_PASSWORD} characters.`));
+      if (pw.value !== pw2.value) return fill(msg, alertBox('danger', 'The two passwords do not match.'));
       busy(save, async () => {
         const { error } = await sb.auth.updateUser({ password: pw.value });
-        if (error) return msg.replaceChildren(alertBox('danger', friendly(error)));
+        if (error) return fill(msg, alertBox('danger', friendly(error)));
         state.needPassword = false;
         toast('Password saved.');
         history.replaceState(null, '', `${location.pathname}#/overview`);
@@ -622,7 +634,7 @@ const shell = (active, title, content, { crumbs = [], loading = false } = {}) =>
   frame.sidebar.querySelectorAll('a.nav-item').forEach((a) => {
     if (a.getAttribute('href') === `#/${active}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
-  frame.crumbs.replaceChildren(...crumbs.map(([label, path]) => h('li', {}, h('a', { href: `#${path}` }, label), icon('chevron'))),
+  fill(frame.crumbs, ...crumbs.map(([label, path]) => h('li', {}, h('a', { href: `#${path}` }, label), icon('chevron'))),
     h('li', { 'aria-current': 'page' }, h('span', {}, title)));
   frame.body.lastElementChild.replaceWith(h('main', { class: 'page', 'aria-busy': loading ? 'true' : null }, content));
   return frame.el;
@@ -682,6 +694,97 @@ function alertsCard(list, { clientId = '', names = new Map(), reload }) {
       : h('div', { class: 'card-footer' }, 'No open alerts.'));
 }
 
+// Activity: one message for every operation (blogs written, In Review, failed, approved; Generate
+// blog; scheduled blogs; WordPress drafts and Google Sheet updates; schedules, clients, logins, team).
+// Database triggers write them (public.activity), wherever the operation was done: the panel, the
+// pipeline or the Discord buttons. Each person sees the operations their role may do (Row Level
+// Security) and marks them read for themselves only (activity_reads, mark_activity_read).
+const ACTIVITY_POLL_MS = 30 * 1000;
+const ACTIVITY_LIMIT = 100;
+
+function activityCard() {
+  const box = h('section', { class: 'card', 'aria-labelledby': 'h-activity', id: 'activity' });
+  let list = [];
+  let read = new Set();
+  let showRead = false;
+  let problem = '';
+  let shownKey = null;
+
+  async function load() {
+    const res = await sb.from('activity').select('id,client_id,client_name,blog_id,kind,tone,title,message,link,actor,created_at')
+      .order('created_at', { ascending: false }).limit(ACTIVITY_LIMIT);
+    if (res.error) { problem = friendly(res.error); return; }
+    const ids = (res.data || []).map((a) => a.id);
+    const mine = ids.length ? await sb.from('activity_reads').select('activity_id').in('activity_id', ids) : { data: [], error: null };
+    if (mine.error) { problem = friendly(mine.error); return; }
+    problem = '';
+    list = res.data || [];
+    read = new Set((mine.data || []).map((r) => r.activity_id));
+  }
+
+  async function markRead(btn, ids) {
+    await busy(btn, async () => {
+      const { error } = await sb.rpc('mark_activity_read', ids ? { p_ids: ids } : {});
+      if (error) return toast(friendly(error), 'error');
+      if (ids) ids.forEach((id) => read.add(id));
+      else { list.forEach((a) => read.add(a.id)); toast('Activity marked read.'); }
+      return undefined;
+    });
+    draw(true);
+  }
+
+  const item = (a) => {
+    const isRead = read.has(a.id);
+    const markBtn = isRead ? null : button('Mark read', { icon: 'check', kind: 'btn-ghost btn-sm is-info', 'aria-label': `Mark read: ${a.title}` });
+    if (markBtn) markBtn.addEventListener('click', () => markRead(markBtn, [a.id]));
+    const client = a.client_id
+      ? (a.kind === 'client_deleted' ? h('span', {}, a.client_name || a.client_id) : h('a', { href: `#/clients/${a.client_id}` }, a.client_name || a.client_id))
+      : null;
+    return h('li', { class: isRead ? 'is-read' : null, 'data-activity': a.id, 'data-tone': a.tone },
+      h('div', { class: 'cluster' }, h('span', { class: `pill is-${a.tone}` }, icon(ALERT_ICON[a.tone] || 'info'), a.title), client,
+        a.blog_id && !/^(client_deleted|generate_failed)$/.test(a.kind) ? h('a', { href: blogHref(a), class: 'mono text-muted' }, a.blog_id) : null),
+      a.message ? h('p', { class: 'break' }, a.message) : null,
+      h('div', { class: 'cluster text-xs text-muted' },
+        [fmtDate(a.created_at), a.actor ? `by ${a.actor}` : null, isRead ? 'Read' : null].filter(Boolean).join(' · '),
+        a.link ? h('a', { href: a.link, target: '_blank', rel: 'noopener noreferrer' }, a.kind.startsWith('sheet_') ? 'Open the sheet row' : 'Open it') : null,
+        markBtn));
+  };
+
+  function draw(force = false) {
+    const unread = list.filter((a) => !read.has(a.id));
+    const key = JSON.stringify([problem, showRead, list.map((a) => a.id), [...read].sort()]);
+    if (!force && key === shownKey) return;   // nothing new: no redraw under the pointer
+    shownKey = key;
+    const shown = showRead ? list : unread;
+    const markAll = unread.length ? button('Mark all read', { icon: 'check', kind: 'btn-sm', id: 'activity_read_all' }) : null;
+    if (markAll) markAll.addEventListener('click', () => markRead(markAll, null));
+    const toggle = button(showRead ? 'Hide read' : 'Show read', { kind: 'btn-ghost btn-sm', id: 'activity_show_read', 'aria-pressed': String(showRead) });
+    toggle.addEventListener('click', () => { showRead = !showRead; draw(true); });
+    fill(box, h('div', { class: 'card-body' }, h('div', { class: 'card-header' },
+      h('div', {}, h('h2', { class: 'card-title', id: 'h-activity' }, unread.length ? `Activity · ${unread.length} unread` : 'Activity'),
+        h('p', { class: 'card-desc' }, 'What was done in the last 30 days, by the team, the pipeline and the Discord buttons: blogs written, '
+          + 'reviewed and published, WordPress drafts, sheet updates, schedules and more. You see the operations your role can do. '
+          + 'Mark read hides a message for you only.')),
+      h('div', { class: 'cluster' }, toggle, markAll))),
+    problem ? h('div', { class: 'card-footer' }, alertBox('danger', `Could not load the activity: ${problem}`, { role: 'alert' }))
+      : shown.length ? h('ul', { class: 'list', tabindex: '0', 'aria-labelledby': 'h-activity' }, shown.map(item))
+        : h('div', { class: 'card-footer' }, list.length ? 'Nothing new. Show read to see earlier activity.' : 'No activity in the last 30 days.'));
+  }
+
+  async function poll() {
+    if (!box.isConnected) return;   // the page was left or redrawn: this card is gone
+    await load();
+    if (!box.isConnected) return;
+    draw();
+    setTimeout(poll, ACTIVITY_POLL_MS);
+  }
+
+  fill(box, h('div', { class: 'card-body' }, h('h2', { class: 'card-title', id: 'h-activity' }, 'Activity'),
+    h('div', { class: 'stack gap-1', 'aria-hidden': 'true' }, bone('is-medium'), bone(), bone('is-short'))));
+  setTimeout(poll, 0);   // once the page holding the card is drawn
+  return box;
+}
+
 async function renderOverview(inPlace = false) {
   const here = stillHere();
   if (!inPlace) renderLoading('overview', 'Overview', 'Loading the overview…');
@@ -728,6 +831,7 @@ async function renderOverview(inPlace = false) {
       actions: segmented('Counts for', 'period', [['week', 'This week'], ['month', 'This month']], period, (p) => { state.overviewPeriod = p; reload(); }),
     }),
     can('alerts.view') ? alertsCard(alertRes.data || [], { names, reload }) : null,
+    activityCard(),
     h('section', { class: 'card', 'aria-labelledby': 'h-ov' },
       h('div', { class: 'card-body' }, h('div', { class: 'card-header' }, h('h2', { class: 'card-title', id: 'h-ov' }, period === 'week' ? 'This week' : 'This month'),
         h('div', { class: 'cluster' }, h('span', { class: 'badge' }, `${rows.length} client${rows.length === 1 ? '' : 's'}`),
@@ -797,7 +901,7 @@ async function renderClientList() {
     const shown = clients.filter((c) => (f.status === 'all' || c.status === f.status)
       && (!f.platform || c.platform === f.platform)
       && (!q || [c.name, c.website_url, c.niche || foundNiche[c.client_id], c.client_id].some((v) => (v || '').toLowerCase().includes(q))));
-    tbody.replaceChildren(...shown.map((c) => {
+    fill(tbody, ...shown.map((c) => {
       const verb = c.status === 'active' ? 'Pause' : 'Reactivate';
       const toggle = h('button', { type: 'button', id: `toggle-${c.client_id}`, 'aria-label': `${verb} ${c.name}`, class: `btn btn-ghost btn-sm ${c.status === 'active' ? 'is-warning' : 'is-success'}` },
         icon(c.status === 'active' ? 'pause' : 'play'), verb);
@@ -832,7 +936,7 @@ async function renderClientList() {
     }
     count.textContent = `Showing ${shown.length} of ${clients.length} client${clients.length === 1 ? '' : 's'}`;
     const active = clients.filter((c) => c.status === 'active').length;
-    stats.replaceChildren(...[
+    fill(stats, ...[
       ['clients', 'Total clients', clients.length, 'In the registry', ''],
       ['play', 'Active', active, clients.length ? `${Math.round((active / clients.length) * 100)}% of clients` : 'None yet', 'is-success'],
       ['pause', 'Paused', clients.length - active, 'Skipped by every run', 'is-warning'],
@@ -876,9 +980,9 @@ function clientLogos(profiles, cls) {
     logos.get(c.client_id).then((src) => {
       if (!src) return;
       const img = logoImg(src, '');
-      img.addEventListener('error', () => { box.classList.remove('has-logo'); box.replaceChildren(initials(c.name) || '·'); });
+      img.addEventListener('error', () => { box.classList.remove('has-logo'); fill(box, initials(c.name) || '·'); });
       box.classList.add('has-logo');
-      box.replaceChildren(img);
+      fill(box, img);
     });
     return box;
   };
@@ -995,7 +1099,7 @@ async function renderClientForm(clientId) {
   let logoShown = '';
   const showLogo = (src) => {
     logoShown = src || '';
-    logoBox.replaceChildren(src ? logoImg(src, 'Client logo') : 'Logo');
+    fill(logoBox, src ? logoImg(src, 'Client logo') : 'Logo');
     drawSummary();
   };
   const fileInput = h('input', { type: 'file', accept: Object.keys(LOGO_TYPES).join(','), class: 'sr-only', id: 'logo-file' });
@@ -1036,28 +1140,9 @@ async function renderClientForm(clientId) {
   const maxPerDay = h('input', { type: 'number', id: 'max_per_day', min: 0, max: 100, step: 1, value: c.max_per_day ?? '', placeholder: 'Default' });
 
   // Publishing schedule (TK-1523)
-  const s0 = sched || { enabled: false, period: 'week', blogs_per_period: 2, days: [], time_of_day: '10:00', timezone: 'Asia/Kolkata', start_date: null };
-  const schedOn = h('input', { type: 'checkbox', id: 'sched_enabled', checked: Boolean(s0.enabled) });
-  const periodGroup = radios('sched_period', [['week', 'Per week'], ['month', 'Per month']], s0.period);
-  const schedCount = h('input', { type: 'number', id: 'sched_count', min: 1, max: 31, step: 1, value: s0.blogs_per_period });
-  const dayBoxes = h('div', { class: 'choices', id: 'sched_days' }, WEEKDAYS.map(([v, label]) =>
-    h('label', { class: 'choice' }, h('input', { type: 'checkbox', name: 'sched_day', value: v, checked: (s0.days || []).includes(v) }), label)));
-  const schedTime = h('input', { type: 'time', id: 'sched_time', value: String(s0.time_of_day || '10:00').slice(0, 5), required: true });
-  const schedTz = h('input', { type: 'text', id: 'sched_tz', value: s0.timezone, list: 'tz-list', maxlength: 64, autocomplete: 'off' });
-  const tzList = h('datalist', { id: 'tz-list' }, COMMON_ZONES.map((z) => h('option', { value: z })));
-  const schedStart = h('input', { type: 'date', id: 'sched_start', value: s0.start_date || '' });
-  const schedFields = h('div', { class: 'form-stack' },
-    grid2(
-      h('fieldset', { class: 'field' }, h('legend', {}, 'Frequency'), periodGroup),
-      field('sched_count', 'Blogs per period', schedCount)),
-    h('fieldset', { class: 'field', 'aria-describedby': 'sched_days-hint sched_days-err' }, h('legend', {}, 'Preferred days'), dayBoxes,
-      h('span', { class: 'field-hint', id: 'sched_days-hint' }, 'Weekly: pick as many days as blogs. Monthly: blogs are spread over the chosen weekdays. None = spread evenly.'),
-      h('span', { class: 'field-error', id: 'sched_days-err' })),
-    grid2(
-      field('sched_time', 'Time of day', schedTime),
-      field('sched_tz', 'Time zone', schedTz, 'Default Asia/Kolkata (IST).'),
-      field('sched_start', 'Start date (optional)', schedStart, 'No blogs are scheduled before this date.')),
-    tzList);
+  const schedOn = h('input', { type: 'checkbox', id: 'sched_enabled', checked: Boolean(sched && sched.enabled) });
+  const schedEd = scheduleEditor(sched || SCHEDULE_DEFAULT);
+  const schedFields = schedEd.el;
   const showSched = () => schedFields.classList.toggle('hidden', !schedOn.checked);
   schedOn.addEventListener('change', showSched);
   showSched();
@@ -1076,15 +1161,7 @@ async function renderClientForm(clientId) {
     return Number.isInteger(n) && n >= 0 && n <= max ? { value: n } : { error: `A whole number from 0 to ${max}.` };
   };
 
-  const readSchedule = () => ({
-    enabled: schedOn.checked,
-    period: form.querySelector('input[name=sched_period]:checked')?.value || 'week',
-    blogs_per_period: Number(schedCount.value),
-    days: [...form.querySelectorAll('input[name=sched_day]:checked')].map((b) => Number(b.value)),
-    time_of_day: schedTime.value || '10:00',
-    timezone: schedTz.value.trim() || 'Asia/Kolkata',
-    start_date: schedStart.value || null,
-  });
+  const readSchedule = () => ({ enabled: schedOn.checked, ...schedEd.read() });
 
   const save = button(editing ? 'Save changes' : 'Save client', { type: 'submit', kind: 'btn-primary' });
   const title = editing ? 'Edit client' : 'Add client';
@@ -1150,8 +1227,8 @@ async function renderClientForm(clientId) {
     ];
     const done = details.filter(([, value]) => value).length;
     const row = ([label, value, blank]) => h('div', { class: value ? 'is-set' : null }, h('dt', {}, value ? icon('check') : null, label), h('dd', {}, value || blank));
-    tile.replaceChildren(logoShown ? logoImg(logoShown, '') : initials(name.value) || '?');
-    summary.replaceChildren(
+    fill(tile, logoShown ? logoImg(logoShown, '') : initials(name.value) || '?');
+    fill(summary,
       h('div', { class: 'summary-client' }, tile, h('div', { class: 'cell-title' }, h('span', {}, text(name) || 'New client'),
         h('span', { class: 'text-muted text-sm break' }, normalizeSiteUrl(url.value).url || 'No website yet'))),
       h('div', { class: 'cluster' }, statusPill(picked('status')), platformBadge(picked('platform'))),
@@ -1182,13 +1259,7 @@ async function renderClientForm(clientId) {
     if (mq.error) { setErr('min_queue', mq.error); bad = bad || minQueue; }
     if (mpd.error) { setErr('max_per_day', mpd.error); bad = bad || maxPerDay; }
     const schedule = readSchedule();
-    if (schedule.enabled) {
-      const problem = scheduleProblem({ period: schedule.period, count: schedule.blogs_per_period, days: schedule.days, tz: schedule.timezone });
-      if (problem) {
-        setErr(problem[0], problem[1]);
-        bad = bad || { sched_count: schedCount, sched_days: dayBoxes.querySelector('input'), sched_tz: schedTz }[problem[0]];
-      }
-    }
+    if (schedule.enabled) bad = bad || schedEd.check();
     if (bad) { bad.focus(); return; }
     url.value = site.url;
 
@@ -1217,11 +1288,11 @@ async function renderClientForm(clientId) {
           : null;
         if (dup) {
           const text = `${dup.name} (${dup.client_id}) already uses this website.`;
-          formError.replaceChildren(alertBox('danger', [text, ' ', h('a', { href: `#/clients/${dup.client_id}` }, `Open ${dup.name}`)], { role: 'alert' }));
+          fill(formError, alertBox('danger', [text, ' ', h('a', { href: `#/clients/${dup.client_id}` }, `Open ${dup.name}`)], { role: 'alert' }));
           setErr('website_url', text);
           return;
         }
-        formError.replaceChildren(alertBox('danger', friendly(error)));
+        fill(formError, alertBox('danger', friendly(error)));
         if (error.code === '23505' || /website_url/.test(error.message || '')) setErr('website_url', friendly(error));
         return;
       }
@@ -1253,6 +1324,250 @@ async function renderClientForm(clientId) {
   }
 
   return render(shell('clients', title, form, page), name);
+}
+
+// ---------------------------------------------------------------------------
+// Publishing schedule fields (TK-1523): on the Edit client page and in the client page's
+// "Schedule blogs" box. read() gives the rules to save; check() shows the first problem
+// under its field and returns the input to focus, or null when the rules are fine.
+// ---------------------------------------------------------------------------
+const SCHEDULE_DEFAULT = { enabled: false, period: 'week', blogs_per_period: 2, days: [], time_of_day: '10:00', timezone: 'Asia/Kolkata', start_date: null };
+
+function setFieldErr(id, text) {
+  const el = document.getElementById(`${id}-err`);
+  if (el) el.textContent = text;
+  const input = document.getElementById(id);
+  if (input) input.setAttribute('aria-invalid', text ? 'true' : 'false');
+}
+
+function scheduleEditor(s0 = SCHEDULE_DEFAULT) {
+  const choice = (type, name, value, label, checked) =>
+    h('label', { class: 'choice' }, h('input', { type, name, value, checked }), label);
+  const periodGroup = h('div', { class: 'choices' }, [['week', 'Per week'], ['month', 'Per month']].map(([v, label]) =>
+    choice('radio', 'sched_period', v, label, (s0.period || 'week') === v)));
+  const schedCount = h('input', { type: 'number', id: 'sched_count', min: 1, max: 31, step: 1, value: s0.blogs_per_period });
+  const dayBoxes = h('div', { class: 'choices', id: 'sched_days' }, WEEKDAYS.map(([v, label]) =>
+    choice('checkbox', 'sched_day', v, label, (s0.days || []).includes(v))));
+  const schedTime = h('input', { type: 'time', id: 'sched_time', value: String(s0.time_of_day || '10:00').slice(0, 5), required: true });
+  const schedTz = h('input', { type: 'text', id: 'sched_tz', value: s0.timezone || 'Asia/Kolkata', list: 'tz-list', maxlength: 64, autocomplete: 'off' });
+  const schedStart = h('input', { type: 'date', id: 'sched_start', value: s0.start_date || '' });
+  const el = h('div', { class: 'form-stack' },
+    grid2(
+      h('fieldset', { class: 'field' }, h('legend', {}, 'Frequency'), periodGroup),
+      field('sched_count', 'Blogs per period', schedCount)),
+    h('fieldset', { class: 'field', 'aria-describedby': 'sched_days-hint sched_days-err' }, h('legend', {}, 'Preferred days'), dayBoxes,
+      h('span', { class: 'field-hint', id: 'sched_days-hint' }, 'Weekly: pick as many days as blogs. Monthly: blogs are spread over the chosen weekdays. None = spread evenly.'),
+      h('span', { class: 'field-error', id: 'sched_days-err' })),
+    grid2(
+      field('sched_time', 'Time of day', schedTime),
+      field('sched_tz', 'Time zone', schedTz, 'Default Asia/Kolkata (IST).'),
+      field('sched_start', 'Start date (optional)', schedStart, 'No blogs are scheduled before this date.')),
+    h('datalist', { id: 'tz-list' }, COMMON_ZONES.map((z) => h('option', { value: z }))));
+  const read = () => ({
+    period: el.querySelector('input[name=sched_period]:checked')?.value || 'week',
+    blogs_per_period: Number(schedCount.value),
+    days: [...el.querySelectorAll('input[name=sched_day]:checked')].map((b) => Number(b.value)),
+    time_of_day: schedTime.value || '10:00',
+    timezone: schedTz.value.trim() || 'Asia/Kolkata',
+    start_date: schedStart.value || null,
+  });
+  const check = () => {
+    ['sched_count', 'sched_days', 'sched_tz', 'sched_time'].forEach((id) => setFieldErr(id, ''));
+    const s = read();
+    const problem = scheduleProblem({ period: s.period, count: s.blogs_per_period, days: s.days, tz: s.timezone });
+    if (!problem) return null;
+    setFieldErr(problem[0], problem[1]);
+    return { sched_count: schedCount, sched_days: dayBoxes.querySelector('input'), sched_tz: schedTz }[problem[0]];
+  };
+  return { el, read, check };
+}
+
+// "Schedule blogs": the client's publishing schedule, set on its page (as well as in Edit settings).
+// Saving leaves the rules in Supabase (client_schedules); the pipeline notices within seconds
+// (runner.ScheduleWatch) and plans the content calendar: the coming slots, each given a topic.
+// At each slot's time one blog is written and lands In Review. Nothing is published.
+const SCHED_POLL_MS = 4000;
+const SCHED_SLOW_MS = 2 * 60 * 1000;   // not planned this long: the pipeline is probably not running
+const SCHED_STEPS = ['Schedule saved', 'Planning the content calendar', 'Blogs planned'];
+// The rules changed after the scheduler last looked at them: their blogs are not planned yet.
+const schedPending = (s) => Boolean(s && s.enabled && s.effective_from
+  && (!s.last_checked_at || new Date(s.last_checked_at) < new Date(s.effective_from)));
+
+const SLOT_SHOWN_MS = 15 * 60 * 1000;       // a scheduled blog that finished this recently is announced
+const SLOT_MISSED_SHOWN_MS = 24 * 3600e3;   // a missed slot is reported this long
+const SLOT_GRACE_MS = 6 * 3600e3;           // SCHEDULER_GRACE_HOURS: a due slot later than this is missed
+const SLOT_STEPS = ['Time reached', 'Writing the blog', 'In Review'];
+
+function scheduleBox(c, sch, reload) {
+  const box = h('div', { class: 'generate-box', id: 'schedule-box', 'aria-live': 'polite' });
+  const allowed = can('schedule.write');
+  const active = c.status === 'active';
+  let timer = 0;
+  let mode = 'idle';      // idle | edit | follow
+  let shown = null;       // the scheduled blog's progress or outcome, under the schedule
+  let running = false;    // a scheduled blog was being written when last looked at
+  const later = (ms) => { clearTimeout(timer); timer = setTimeout(refresh, ms); };
+  const intro = (text) => h('div', { class: 'generate-text' }, h('strong', {}, 'Schedule blogs for this client'), h('span', {}, text));
+
+  function idle(s) {
+    mode = 'idle';
+    const on = Boolean(s && s.enabled);
+    const text = on
+      ? [`${describeSchedule(s)}. `, s.next_slot_at ? `Next blog: ${fmtDate(s.next_slot_at)}. ` : '',
+        'Each blog is written at its planned time and lands In Review; nothing is published.']
+      : 'Set how often blogs are written. The coming blogs are planned in the content calendar, each with a topic, '
+        + 'and each one is written at its time and lands In Review. Nothing is published.';
+    let actions = null;
+    if (allowed) {
+      const open = button(on ? 'Change schedule' : 'Schedule blogs', { icon: on ? 'settings' : 'calendar', kind: on ? '' : 'btn-primary', id: 'schedule-blogs' });
+      open.addEventListener('click', () => edit(s));
+      const off = on ? button('Turn off', { kind: 'btn-ghost btn-sm', id: 'schedule-off' }) : null;
+      if (off) off.addEventListener('click', () => turnOff(off));
+      actions = h('div', { class: 'cluster' }, off, open);
+    }
+    fill(box, h('div', { class: 'generate-row' }, intro(text), actions),
+      on && !active ? alertBox('warning', 'Paused: no blogs are planned or written until the client is reactivated.') : null,
+      shown);
+  }
+
+  function edit(s) {
+    mode = 'edit';
+    const ed = scheduleEditor(s && s.client_id ? s : SCHEDULE_DEFAULT);
+    const err = h('div', { class: 'form-error', role: 'alert' });
+    const on = Boolean(s && s.enabled);
+    const save = button(on ? 'Save schedule' : 'Schedule blogs', { type: 'submit', icon: 'calendar', kind: 'btn-primary', id: 'schedule-save' });
+    const cancel = button('Cancel', { kind: 'btn-ghost', id: 'schedule-cancel', onclick: () => { idle(s); later(0); } });
+    const form = h('form', { class: 'stack', novalidate: true, onsubmit: (e) => { e.preventDefault(); submit(); } },
+      intro(on ? 'Change the rules below. Planned blogs the team has not moved are planned again under the new rules.'
+        : 'Pick how often and when. The blogs are planned within seconds of saving.'),
+      ed.el, err, h('div', { class: 'cluster' }, cancel, save));
+    function submit() {
+      return busy(save, async () => {
+        err.replaceChildren();
+        const bad = ed.check();
+        if (bad) { bad.focus(); return; }
+        const { data, error } = await sb.from('client_schedules')
+          .upsert({ client_id: c.client_id, enabled: true, ...ed.read() }, { onConflict: 'client_id' }).select('*').single();
+        if (error) { fill(err, alertBox('danger', friendly(error))); return; }
+        toast(on ? 'Schedule saved.' : 'Schedule saved: planning the blogs.');
+        follow(data);
+      });
+    }
+    fill(box, form);
+    form.querySelector('input')?.focus();
+  }
+
+  async function turnOff(btn) {
+    const ok = await ask(`Turn off the publishing schedule of ${c.name}?\n\n`
+      + 'Planned blogs that are not written yet are taken off the content calendar. Without a schedule, '
+      + 'this client\'s planned topics are written as soon as they are queued. The rules are kept, so you can turn it on again.', 'Turn off');
+    if (!ok) return;
+    await busy(btn, async () => {
+      const { error } = await sb.from('client_schedules').update({ enabled: false }).eq('client_id', c.client_id);
+      if (error) return toast(friendly(error), 'error');
+      toast('Schedule turned off.');
+      reload();
+    });
+  }
+
+  // After saving: wait for the scheduler to plan the calendar, then redraw the page.
+  function follow(s) {
+    if (!schedPending(s) || !active) { reload(); return; }
+    mode = 'follow';
+    const waited = Date.now() - new Date(s.effective_from).getTime();
+    const label = waited > SCHED_SLOW_MS
+      ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)? Another run may also be busy.'
+      : 'Planning the content calendar: the coming blogs and a topic for each…';
+    fill(box,
+      h('div', { class: 'generate-row' }, h('div', { class: 'generate-status', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), label)),
+      h('progress', { class: 'meter', max: 100, value: 50, 'aria-label': 'Schedule progress' }),
+      h('ol', { class: 'generate-steps' }, SCHED_STEPS.map((t, i) =>
+        h('li', { class: i === 0 ? 'is-done' : i === 1 ? 'is-current' : null }, `${i + 1}. ${t}`))),
+      h('span', { class: 'text-muted text-xs' }, `${describeSchedule(s)}. You can leave this page; it carries on.`));
+    later(SCHED_POLL_MS);
+  }
+
+  // The scheduled blog of the slot that is due or being written: its progress, as Generate blog shows it.
+  function progress(slot, title, writing) {
+    const when = fmtDate(slot.planned_at || slot.slot_at);
+    const waited = Date.now() - new Date(slot.planned_at || slot.slot_at).getTime();
+    const label = writing ? `Writing the scheduled blog for ${when}: “${title || 'the blog'}”: the article and its images. This takes a few minutes.`
+      : waited > SCHED_SLOW_MS ? `The blog planned for ${when} has not started yet. Is the pipeline running (runner.py --mode scheduler)? Another run may also be busy.`
+        : slot.plan_id ? `The blog planned for ${when} is due: starting it now…`
+          : `The blog planned for ${when} is due: planning its topic first…`;
+    const at = writing ? 1 : 0;
+    return h('div', { class: 'stack', id: 'schedule-progress' },
+      h('div', { class: 'generate-status', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), label),
+      h('progress', { class: 'meter', max: 100, value: writing ? 70 : 20, 'aria-label': 'Scheduled blog progress' }),
+      h('ol', { class: 'generate-steps' }, SLOT_STEPS.map((t, i) =>
+        h('li', { class: i < at ? 'is-done' : i === at ? 'is-current' : null }, `${i + 1}. ${t}`))));
+  }
+
+  // What the schedule is doing now: a blog being written or due, or one that just finished, failed or was missed.
+  async function look() {
+    const { data, error } = await sb.from('schedule_slots').select('slot_id,slot_at,planned_at,status,plan_id,blog_id,note,updated_at')
+      .eq('client_id', c.client_id).order('planned_at', { ascending: false }).limit(20);
+    if (error) return null;
+    const now = Date.now();
+    const time = (x) => new Date(x.planned_at || x.slot_at).getTime();
+    const touched = (x) => new Date(x.updated_at || x.planned_at || x.slot_at).getTime();
+    const slots = (data || []).filter((x) => !Number.isNaN(time(x)));
+    const writing = slots.find((x) => x.status === 'claimed');
+    const due = slots.filter((x) => x.status === 'planned' && time(x) <= now && now - time(x) < SLOT_GRACE_MS).sort((a, b) => time(a) - time(b))[0];
+    const done = slots.filter((x) => ['filled', 'failed'].includes(x.status) && now - touched(x) < SLOT_SHOWN_MS).sort((a, b) => touched(b) - touched(a))[0];
+    const missed = slots.filter((x) => x.status === 'missed' && now - touched(x) < SLOT_MISSED_SHOWN_MS).sort((a, b) => touched(b) - touched(a))[0];
+    const upcoming = slots.filter((x) => x.status === 'planned' && time(x) > now).map(time).sort((a, b) => a - b)[0];
+    const subject = writing || done;
+    let blog = null;
+    if (subject && subject.blog_id) {
+      const res = await sb.from('blogs').select('blog_id,title,last_error').eq('blog_id', subject.blog_id).maybeSingle();
+      blog = res.data || null;
+    }
+    return { writing, due, done, missed, upcoming, blog };
+  }
+
+  async function refresh() {
+    if (!box.isConnected) return;   // the page was left or redrawn: this box is gone
+    if (mode === 'follow') {        // just saved: wait until the scheduler has planned it
+      const { data, error } = await sb.from('client_schedules').select('*').eq('client_id', c.client_id).maybeSingle();
+      if (!box.isConnected || mode !== 'follow') return;
+      if (error) { later(SCHED_POLL_MS); return; }   // a blip: try again
+      if (schedPending(data) && active) { follow(data); return; }
+      toast('Blogs planned: see the content calendar.');
+      reload();
+      return;
+    }
+    if (mode === 'edit') { later(SCHED_POLL_MS); return; }   // never redrawn under the person's typing
+    if (!active || !(sch && sch.enabled)) return;             // nothing scheduled to follow
+    const act = await look();
+    if (!box.isConnected || mode !== 'idle') return;
+    if (!act) { later(SCHED_POLL_MS); return; }   // a blip: try again
+    const busyNow = act.writing || act.due;
+    if (running && !busyNow) {   // the scheduled blog finished: the page redraws with it in the list
+      toast(act.done && act.done.status === 'failed' ? 'The scheduled blog failed: see why on the page.' : 'The scheduled blog is ready In Review.',
+        act.done && act.done.status === 'failed' ? 'error' : 'ok');
+      reload();
+      return;
+    }
+    running = Boolean(busyNow);
+    const title = act.blog && act.blog.title;
+    const when = (x) => fmtDate(x.planned_at || x.slot_at);
+    shown = busyNow ? progress(act.writing || act.due, title, Boolean(act.writing))
+      : act.done && act.done.status === 'filled'
+        ? alertBox('success', [h('strong', {}, title || 'The scheduled blog'), ` (planned for ${when(act.done)}) is ready In Review below.`])
+        : act.done ? alertBox('danger', [`The scheduled blog for ${when(act.done)} failed: `,
+          (act.blog && act.blog.last_error) || act.done.note || 'see the blog below'], { role: 'alert' })
+          : act.missed ? alertBox('warning', [`The blog planned for ${when(act.missed)} was missed: `, act.missed.note || 'it was not started in time.'])
+            : null;
+    idle(sch);
+    // Look again while a blog is on its way, and when the next one is due (checked at least hourly).
+    if (busyNow) later(SCHED_POLL_MS);
+    else if (act.upcoming) later(Math.min(Math.max(act.upcoming - Date.now() + 2000, SCHED_POLL_MS), 3600e3));
+  }
+
+  if (schedPending(sch) && active) follow(sch);
+  else { idle(sch); setTimeout(refresh, 0); }   // once the page holding the box is drawn
+  return box;
 }
 
 // ---------------------------------------------------------------------------
@@ -1307,7 +1622,7 @@ function generateBox(c, reload) {
         : r.status === 'done' ? alertBox('success', [h('strong', {}, r.title || 'The blog'), ' is ready In Review below.'])
           : r.status === 'failed' ? alertBox('danger', ['Generate blog failed: ', r.message || 'unknown error'], { role: 'alert' })
             : null;
-      box.replaceChildren(h('div', { class: 'generate-row' },
+      fill(box, h('div', { class: 'generate-row' },
         intro(active ? null : 'Paused: reactivate the client to generate a blog.'), allowed ? startBtn() : null), note);
       return;
     }
@@ -1331,7 +1646,7 @@ function generateBox(c, reload) {
         show(data);
       }));
     }
-    box.replaceChildren(
+    fill(box,
       h('div', { class: 'generate-row' },
         h('div', { class: 'generate-status', role: 'status' }, stuck ? icon('warning') : h('span', { class: 'spinner', 'aria-hidden': 'true' }), label),
         cancel),
@@ -1356,7 +1671,7 @@ function generateBox(c, reload) {
     timer = setTimeout(poll, GEN_POLL_MS);
   }
 
-  box.replaceChildren(h('div', { class: 'generate-row' }, intro(), h('span', { class: 'spinner', 'aria-hidden': 'true' })));
+  fill(box, h('div', { class: 'generate-row' }, intro(), h('span', { class: 'spinner', 'aria-hidden': 'true' })));
   setTimeout(poll, 0);   // once the page holding the box is drawn (poll stops for a box not on the page)
   return box;
 }
@@ -1389,7 +1704,7 @@ function researchLoader(c, site, reload) {
     const label = step === 0 && waited > RESEARCH_SLOW_MS
       ? 'Still researching… If this takes long, check that the pipeline is running (runner.py --mode scheduler).'
       : `${RESEARCH_STEPS[step]}…`;
-    box.replaceChildren(
+    fill(box,
       h('div', { class: 'generate-status', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }),
         `Auto-detecting the content profile from ${hostOf(c.website_url) || 'the website'}. ${label}`),
       h('progress', { class: 'meter', max: 100, value: [20, 65, 85][step], 'aria-label': 'Site research progress' }),
@@ -1496,9 +1811,9 @@ async function renderClientDetail(clientId, inPlace = false) {
   const showLogo = (src) => {
     if (!src) return;
     const img = logoImg(src, `${c.name} logo`);
-    img.addEventListener('error', () => { logoBox.classList.remove('has-logo'); logoBox.replaceChildren(initials(c.name)); });
+    img.addEventListener('error', () => { logoBox.classList.remove('has-logo'); fill(logoBox, initials(c.name)); });
     logoBox.classList.add('has-logo');
-    logoBox.replaceChildren(img);
+    fill(logoBox, img);
   };
   logoSrc(c).then((src) => { if (here()) showLogo(src || siteLogo); });
 
@@ -1613,6 +1928,11 @@ async function renderClientDetail(clientId, inPlace = false) {
                 sheetViewUrl(c.library_view_url) ? sheetButton('Google Sheets', c.library_view_url, 'btn-sm') : null,
                 linkButton('Open in Blogs', `#/blogs/${c.client_id}`, { icon: 'blogs', kind: 'btn-sm', id: 'open-blogs' }))),
             generateBox(c, () => renderClientDetail(clientId, true)),
+            schedRes.error ? null : scheduleBox(c, sch, async () => {
+              const y = window.scrollY;
+              await renderClientDetail(clientId, true);
+              window.scrollTo(0, y);
+            }),
             failed('Could not load the status rules, so statuses cannot be changed right now', flow),
             failed('Could not load what was sent to WordPress', deliveryRes),
             blogs.error ? alertBox('danger', friendly(blogs.error)) : null),
@@ -1788,7 +2108,7 @@ function wordpressForm(c, login, done) {
     h('div', { class: 'cluster' }, save, cancel), msg);
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const fail = (text) => msg.replaceChildren(alertBox('danger', text));
+    const fail = (text) => fill(msg, alertBox('danger', text));
     const site = url.value.trim();
     const secret = pw.value.replace(/\s/g, '');
     if (!/^https:\/\//i.test(site)) return fail('The site URL must start with https:// (the password is never sent over plain http).');
@@ -1812,7 +2132,7 @@ function wordpressCard(c, wpRes, refresh) {
   const login = wpRes.data;
   const body = h('div', { class: 'stack gap-4' });
   const section = card('h-wp', 'WordPress publishing', { compact: true }, body);
-  const show = (node) => body.replaceChildren(node);
+  const show = (node) => fill(body, node);
   const edit = (current) => { show(wordpressForm(c, current, refresh)); document.getElementById('wp_url').focus(); };
   if (wpRes.error) { show(alertBox('danger', friendly(wpRes.error))); return section; }
 
@@ -1907,17 +2227,17 @@ function statusDialog(b, moves, done) {
     const args = { p_blog_id: b.blog_id, p_status: to, p_note: note.value.trim() };
     if (to === 'published') {
       const live = url.value.trim();
-      if (!/^https?:\/\/\S+$/i.test(live)) { msg.replaceChildren(alertBox('danger', 'Enter the live URL of the published blog (https://…).')); return; }
+      if (!/^https?:\/\/\S+$/i.test(live)) { fill(msg, alertBox('danger', 'Enter the live URL of the published blog (https://…).')); return; }
       args.p_live_url = live;
     }
     if (to === 'scheduled') {
       const at = when.value ? new Date(when.value) : null;
-      if (!at || Number.isNaN(at.getTime())) { msg.replaceChildren(alertBox('danger', 'Pick the date and time it goes live.')); return; }
+      if (!at || Number.isNaN(at.getTime())) { fill(msg, alertBox('danger', 'Pick the date and time it goes live.')); return; }
       args.p_scheduled_for = at.toISOString();
     }
     await busy(save, async () => {
       const { error } = await sb.rpc('move_blog_status', args);
-      if (error) { msg.replaceChildren(alertBox('danger', friendly(error))); return; }
+      if (error) { fill(msg, alertBox('danger', friendly(error))); return; }
       await done();   // redraws the page, which takes this dialog with it
       toast(`${b.blog_id}: ${BLOG_STATUS[to]}.`);
     });
@@ -1934,7 +2254,7 @@ async function historyDialog(b) {
   const res = await sb.from('blog_status_history').select('from_status,to_status,changed_at,changed_by,note')
     .eq('blog_id', b.blog_id).order('changed_at', { ascending: false }).limit(50);
   list.removeAttribute('aria-busy');
-  list.replaceChildren(historyTimeline(res));
+  fill(list, historyTimeline(res));
 }
 
 // ---------------------------------------------------------------------------
@@ -2153,7 +2473,7 @@ async function renderBlogs(clientId, inPlace = false) {
       : emptyState('blogs', 'No blogs yet.', clientId ? 'They appear here after this client\'s first planning run.'
         : 'They appear here after the first planning run. Add a client and the agent plans its topics.')) : null;
     if (state.blogView === 'cards') {
-      results.replaceChildren(empty ? h('div', { class: 'card' }, empty) : h('div', { class: 'stack gap-6' }, groups.map(([c, list, total]) =>
+      fill(results, empty ? h('div', { class: 'card' }, empty) : h('div', { class: 'stack gap-6' }, groups.map(([c, list, total]) =>
         h('section', { class: 'blog-group', 'aria-label': c.name, 'data-group': c.client_id },
           clientId ? null : groupHead(c, list.length, total, 'h2'),
           h('ul', { class: 'blog-cards' }, list.map(blogCard))))));
@@ -2165,7 +2485,7 @@ async function renderBlogs(clientId, inPlace = false) {
         rows.push(...list.map(row));
       }
       if (empty) rows.push(h('tr', { class: 'table-empty' }, h('td', { colspan: COLS }, empty)));
-      results.replaceChildren(h('div', { class: 'card table-wrap' }, h('table', { class: 'table is-top', 'aria-label': client ? client.name : 'Blogs' },
+      fill(results, h('div', { class: 'card table-wrap' }, h('table', { class: 'table is-top', 'aria-label': client ? client.name : 'Blogs' },
         h('thead', {}, h('tr', {}, ['Topic / Blog ID', 'Status', 'Last change', 'Links', 'Actions'].map((t) => h('th', { scope: 'col' }, t)))),
         h('tbody', {}, rows))));
     }
@@ -2247,9 +2567,9 @@ function copyButton(label, id, what, get) {
     if (!ok) return toast(`Could not copy the ${what}. Select it and press Ctrl+C instead.`, 'error');
     clearTimeout(timer);
     btn.classList.add('is-copied');
-    btn.replaceChildren(icon('check'), 'Copied');
+    fill(btn, icon('check'), 'Copied');
     said.textContent = `Copied the ${what}`;
-    timer = setTimeout(() => { btn.classList.remove('is-copied'); btn.replaceChildren(icon('copy'), label); said.textContent = ''; }, 2000);
+    timer = setTimeout(() => { btn.classList.remove('is-copied'); fill(btn, icon('copy'), label); said.textContent = ''; }, 2000);
   });
   return h('span', { class: 'copy-wrap' }, btn, said);
 }
@@ -2405,7 +2725,7 @@ function sendCard(b, delivery, actions, reload) {
 
   function draw() {
     const wpLabel = b.draft_url ? 'Send again with the latest text' : 'Send to WordPress as draft';
-    box.replaceChildren(
+    fill(box,
       h('p', { class: 'text-muted text-sm' }, 'Nothing goes to WordPress until you send it: always as a draft, never published. It goes to the client\'s '
         + 'own site once its WordPress login passes Test connection, otherwise to the test site.'),
       actionButton('wordpress_draft', wpLabel, 'upload', true, lock),
@@ -2584,7 +2904,7 @@ function imageEditor(b, c, actions, reload) {
   };
 
   function draw() {
-    status.replaceChildren(result() || '');
+    fill(status, result() || '');
     sync();
     if (latest && ACTION_OPEN.has(latest.status)) schedule();
   }
@@ -2950,7 +3270,7 @@ function calForm(label, fields, submitLabel, onSubmit) {
   const save = button(submitLabel, { type: 'submit', kind: 'btn-primary' });
   const form = h('form', { class: 'form-stack is-all-required', 'aria-label': label }, fields, msg,
     h('div', { class: 'dialog-actions' }, button('Cancel', { onclick: () => closeDialog(form.closest('dialog')) }), save));
-  const fail = (text) => msg.replaceChildren(alertBox('danger', text));
+  const fail = (text) => fill(msg, alertBox('danger', text));
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     busy(save, () => onSubmit(fail));
@@ -3025,7 +3345,7 @@ async function renderTeam(inPlace = false) {
   const add = button('Add to team', { type: 'submit', icon: 'plus', kind: 'btn-primary' });
   const invite = button('Invite by email and add', { icon: 'mail', id: 'invite' });
   const msg = h('div', { role: 'status', id: 'team-msg' });
-  const fail = (text) => msg.replaceChildren(alertBox('danger', text));
+  const fail = (text) => fill(msg, alertBox('danger', text));
   const target = () => {
     const v = email.value.trim();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) { fail('Enter their email.'); return ''; }

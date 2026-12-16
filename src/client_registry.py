@@ -598,6 +598,40 @@ class ClientRegistry:
         rows = _json_list(resp, "/client_schedules")
         return [r for r in rows if isinstance(r, dict) and CLIENT_ID_RE.match(str(r.get("client_id") or ""))]
 
+    # "Schedule blogs" in the admin panel (runner.ScheduleWatch). effective_from is set by the
+    # database only when a schedule's rules change (never by the pipeline's own writes), so
+    # "after the newest one seen" means "saved in the panel since", whatever this clock says.
+    def _schedule_changes(self, params: dict) -> list[dict]:
+        resp = self._request("GET", "/rest/v1/client_schedules",
+                             params={"select": "client_id,effective_from", **params}, allow=(404,))
+        if resp.status_code == 404:
+            return []
+        rows = _json_list(resp, "/client_schedules")
+        return [r for r in rows if isinstance(r, dict) and CLIENT_ID_RE.match(str(r.get("client_id") or ""))
+                and r.get("effective_from")]
+
+    def newest_schedule_change(self) -> str:
+        """When any schedule's rules last changed; '' when there are no schedules."""
+        rows = self._schedule_changes({"order": "effective_from.desc", "limit": "1"})
+        return str(rows[0]["effective_from"]) if rows else ""
+
+    def schedules_turned_on_after(self, since: str, limit: int = 20) -> list[dict]:
+        """Switched-on schedules whose rules changed after `since` (an effective_from), oldest first."""
+        return self._schedule_changes({"enabled": "eq.true", "effective_from": f"gt.{since}",
+                                       "order": "effective_from.asc", "limit": str(limit)})
+
+    def due_planned_slots(self, since: datetime, until: datetime, limit: int = 20) -> list[dict]:
+        """Planned slots whose time (planned_at: a moved slot's new time) is in [since, until]:
+        due now and not yet started (runner.SlotWatch)."""
+        resp = self._request("GET", "/rest/v1/schedule_slots", allow=(404,), params={
+            "select": "slot_id,client_id,planned_at", "status": "eq.planned",
+            "and": f"(planned_at.gte.{_utc_iso(since)},planned_at.lte.{_utc_iso(until)})",
+            "order": "planned_at.asc", "limit": str(limit)})
+        if resp.status_code == 404:
+            return []
+        return [r for r in _json_list(resp, "/schedule_slots")
+                if isinstance(r, dict) and r.get("slot_id") is not None and CLIENT_ID_RE.match(str(r.get("client_id") or ""))]
+
     def list_slots(self, client_ids: Iterable[str], since: datetime) -> list[dict]:
         """Slots of these clients made by the rules, or planned (a moved slot keeps its rule time), since `since`."""
         ids = sorted(set(client_ids))
