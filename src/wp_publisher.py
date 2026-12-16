@@ -33,7 +33,7 @@ _ALLOWED_ATTRIBUTES = {
 _ALLOWED_URL_SCHEMES = {"http", "https"}
 
 
-def _href_filter(tag: str, attr: str, value: str) -> "str | None":
+def _href_filter(tag: str, attr: str, value: str, link_site: str = "") -> "str | None":
     # Keep only links whose host Python and browsers agree on, so the
     # approval card's domain list covers every link that gets published.
     # Browsers read "/\evil.com" and "https:/\evil.com" as evil.com, but
@@ -46,11 +46,19 @@ def _href_filter(tag: str, attr: str, value: str) -> "str | None":
         # Only images from this site's own Media Library (the graphics the
         # pipeline uploaded); never hotlinked or tracking images. "This site" is
         # the client's site while sending to it (TK-1527).
+        # Also our own public blog-images bucket: graphics of a blog without a WordPress draft are
+        # kept there (TK-1572), and the draft step moves them to the site's Media Library.
         parts = urlsplit(value)
         active = _site.get()
         own = active.host if active is not None else _site_host()
         host = (parts.hostname or "").lower().removeprefix("www.")
-        if parts.scheme != "https" or not own or host != own or "\\" in value:
+        stored = _stored_image_prefix()
+        if "\\" in value or ".." in value or parts.scheme != "https":
+            return None
+        # link_site: the site the article is for (the client's site while mirroring it to the
+        # library), whose Media Library holds the graphics of a review draft made there (TK-1527).
+        mine = {h for h in (own, link_site.lower().removeprefix("www.")) if h}
+        if host not in mine and not (stored and value.startswith(stored)):
             return None
     if tag == "img" and attr in ("width", "height") and not value.isdigit():
         return None
@@ -67,6 +75,14 @@ def _site_host() -> str:
     return seo.site_host()
 
 
+def _stored_image_prefix() -> str:
+    """Public address prefix of our blog-images bucket in Supabase Storage ('' when not configured)."""
+    base = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+    if not base.startswith("https://"):
+        return ""
+    return f"{base}/storage/v1/object/public/blog-images/"
+
+
 def sanitize_post_html(html: str, site_host: "str | None" = None) -> str:
     """Allow-listed HTML. Links to other sites get rel="noopener noreferrer nofollow";
     links to the post's own site (internal links) stay followed, so they pass
@@ -76,7 +92,7 @@ def sanitize_post_html(html: str, site_host: "str | None" = None) -> str:
         tags=_ALLOWED_TAGS,
         attributes=_ALLOWED_ATTRIBUTES,
         url_schemes=_ALLOWED_URL_SCHEMES,
-        attribute_filter=_href_filter,
+        attribute_filter=lambda tag, attr, value: _href_filter(tag, attr, value, site_host or ""),
         link_rel=None,
     ).strip()
     own = (site_host if site_host is not None else _site_host()).lower().removeprefix("www.")

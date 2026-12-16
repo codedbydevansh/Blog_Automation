@@ -71,6 +71,32 @@ def test_sanitizer_keeps_tables_and_own_images_only(monkeypatch):
     assert "tracker.example.net" not in out and "onerror" not in out
 
 
+def test_sanitizer_keeps_graphics_in_our_storage_bucket(monkeypatch):
+    # A blog without a WordPress draft keeps its graphics in Supabase Storage (TK-1572): the
+    # saved article must keep their src, or the draft step has nothing to move and they show broken.
+    monkeypatch.setenv("WP_SITE_URL", SITE)
+    monkeypatch.setenv("SUPABASE_URL", "https://proj.supabase.co")
+    ok = "https://proj.supabase.co/storage/v1/object/public/blog-images/req_1/chart.png"
+    html = (
+        f'<figure><img src="{ok}" alt="chart" width="900" height="600"></figure>'
+        '<figure><img src="https://proj.supabase.co/storage/v1/object/public/other-bucket/x.png" alt="a"></figure>'
+        '<figure><img src="https://proj.supabase.co/storage/v1/object/public/blog-images/../secret/x.png" alt="b"></figure>'
+        '<figure><img src="https://evil.supabase.co/storage/v1/object/public/blog-images/x.png" alt="c"></figure>'
+    )
+    out = sanitize_post_html(html, site_host="client.example.com")
+    assert out.count("src=") == 1 and f'src="{ok}"' in out
+    monkeypatch.delenv("SUPABASE_URL")
+    assert "src=" not in sanitize_post_html(html)
+
+
+def test_sanitizer_keeps_graphics_on_the_clients_own_site(monkeypatch):
+    # A review draft made on the client's WordPress (TK-1527) has its graphics in that Media Library.
+    monkeypatch.setenv("WP_SITE_URL", SITE)
+    html = '<figure><img src="https://www.client.example.com/wp-content/uploads/a.png" alt="a"></figure>'
+    assert 'src="https://www.client.example.com/wp-content/uploads/a.png"' in sanitize_post_html(html, site_host="client.example.com")
+    assert "src=" not in sanitize_post_html(html, site_host="other.example.com")
+
+
 def test_checklist_requires_a_visual_and_table_headers(monkeypatch):
     from content_evaluator import ArticleView, ContentRequest, seo_checklist
 

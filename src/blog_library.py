@@ -129,6 +129,15 @@ def secondary_keywords(focus: str, typed: list[str], lsi: list[str]) -> list[str
     return out[:30]
 
 
+_IMG_SRC_RE = re.compile(r'<img\b[^>]*\bsrc="(https?://[^"]+)"', re.IGNORECASE)
+
+
+def lost_images(raw: str, clean: str) -> list[str]:
+    """Hosts of images that had an address in `raw` but not in the cleaned `clean` HTML."""
+    kept = set(_IMG_SRC_RE.findall(clean))
+    return [_host(unescape(src)) or "?" for src in _IMG_SRC_RE.findall(raw) if src not in kept]
+
+
 def blog_record(state: dict | None, *, client_id: str, plan_id: str, request_id: str, status: str,
                 publish_host: str = "", client_host: str = "") -> dict:
     """The `blogs` fields for one request: always status and request ID, plus the library
@@ -151,6 +160,13 @@ def blog_record(state: dict | None, *, client_id: str, plan_id: str, request_id:
     # the HTML the team pastes there. Without a client: the publishing site, as before.
     link_host = client_host or publish_host
     html = sanitize_post_html(raw, site_host=link_host)
+    lost = lost_images(raw, html)
+    if lost:
+        # Never again silently: a graphic whose address the filter refused shows as a broken image
+        # on every site the article goes to. Say which hosts, so the allow-list can be checked.
+        logger.error("Blog %s: %d image(s) lost their address when the article was cleaned (hosts: %s). "
+                     "They would show broken; check wp_publisher._href_filter.",
+                     request_id, len(lost), ", ".join(sorted(set(lost))))
     report = content.get("report")
     stats = report.get("stats") if isinstance(report, dict) else None
     words = stats.get("word_count") if isinstance(stats, dict) else None

@@ -649,3 +649,9 @@ def test_a_client_without_the_contents_box_never_gets_it_on_a_re_send(site):
     assert cw.deliver(reg.blog["blog_id"], reg, now=NOW, fetch=fetch).state == "sent"
     (post,) = site.posts.values()
     assert "In this article" not in post["content"] and "Section 5" in post["content"]
+
+
+def test_a_draft_with_an_image_without_address_is_refused():
+    blog = {"content_html": '<p>Text</p><figure><img alt="chart" width="900"></figure>', "featured_image_url": ""}
+    with pytest.raises(cw.wp.WordPressError, match="no address"):
+        cw.prepare(blog, "client.example", fetch=lambda *a, **k: None)

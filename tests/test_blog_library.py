@@ -125,6 +125,30 @@ def test_blog_record_prefers_the_html_with_graphics_in_place(monkeypatch):
     assert "plan_id" not in rec
 
 
+def test_blog_record_keeps_graphics_from_storage_and_the_clients_site(monkeypatch, caplog):
+    # Regression (2026-12-16): graphics kept in our blog-images bucket (no draft yet, TK-1572) and
+    # graphics of a review draft on the client's own site (TK-1527) lost their src and showed broken.
+    monkeypatch.setenv("WP_SITE_URL", "https://pub.example")
+    monkeypatch.setenv("SUPABASE_URL", "https://proj.supabase.co")
+    stored = "https://proj.supabase.co/storage/v1/object/public/blog-images/req_abcdef123456/chart.png"
+    on_client = "https://client.example/wp-content/uploads/flow.png"
+    state = _state(article_html=f'<figure><img src="{stored}" alt="a"></figure><figure><img src="{on_client}" alt="b"></figure>')
+    with caplog.at_level("ERROR", logger="blog-library"):
+        rec = bl.blog_record(state, client_id="CL-0001", plan_id="", request_id="req_abcdef123456", status="COMPLETED",
+                             publish_host="pub.example", client_host="client.example")
+    assert f'src="{stored}"' in rec["content_html"] and f'src="{on_client}"' in rec["content_html"]
+    assert not caplog.records
+
+
+def test_an_image_that_loses_its_address_is_reported(monkeypatch, caplog):
+    monkeypatch.setenv("WP_SITE_URL", "https://pub.example")
+    state = _state(article_html='<figure><img src="https://elsewhere.example/x.png" alt="x"></figure>')
+    with caplog.at_level("ERROR", logger="blog-library"):
+        bl.blog_record(state, client_id="CL-0001", plan_id="", request_id="req_abcdef123456", status="COMPLETED",
+                       publish_host="pub.example")
+    assert any("lost their address" in r.getMessage() and "elsewhere.example" in r.getMessage() for r in caplog.records)
+
+
 def test_blog_record_without_content_is_status_only():
     rec = bl.blog_record({"content": None}, client_id="CL-0001", plan_id="tp_0123456789",
                          request_id="req_abcdef123456", status="FAILED")

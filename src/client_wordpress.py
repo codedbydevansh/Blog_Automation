@@ -275,10 +275,14 @@ def prepare(blog: dict, host: str, fetch=None) -> tuple[str, int | None]:
     tags = _IMG_RE.findall(html)
     if len(tags) > MAX_IMAGES:
         raise wp.WordPressError(f"the article has {len(tags)} images (at most {MAX_IMAGES})", retryable=False)
+    blank = sum(1 for tag in tags if not _SRC_RE.search(tag))
+    if blank:
+        # An <img> without an address shows as a broken picture on the site: never send one.
+        raise wp.WordPressError(
+            f"{blank} image(s) in the article have no address and would show broken. Nothing was sent; "
+            "the article needs its images restored first", retryable=False, kind="content")
     for tag in tags:
         m = _SRC_RE.search(tag)
-        if not m:
-            continue
         src = unescape(m.group(1))
         if _host(src) == host or src in moved:
             continue
