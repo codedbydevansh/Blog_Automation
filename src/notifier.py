@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import discord
 from discord.utils import escape_markdown
@@ -25,6 +27,26 @@ from discord.utils import escape_markdown
 from reliability import ErrorInfo, redact, retry_call
 
 logger = logging.getLogger("notifier")
+
+# The client whose request is running: its Discord switch in the admin panel
+# (clients.discord_notifications). Off = no approval card and no failure alert about it.
+_client_discord: ContextVar[bool] = ContextVar("client_discord", default=True)
+
+
+@contextmanager
+def discord_for_client(client) -> Iterator[bool]:
+    """Inside it, Discord messages about this request follow the client's switch (None = on)."""
+    on = getattr(client, "discord_notifications", True) is not False if client is not None else True
+    token = _client_discord.set(on)
+    try:
+        yield on
+    finally:
+        _client_discord.reset(token)
+
+
+def discord_on() -> bool:
+    """False while a request of a client with Discord notifications switched off runs."""
+    return _client_discord.get()
 
 _GUIDANCE = {
     "validation": "Fix the fields listed above in the sheet row, then set Status (column D) to RETRY.",
@@ -189,6 +211,13 @@ class Notifier:
         return self.enabled and (alert.kind != "retry_scheduled" or self.notify_retries)
 
     def send(self, alert: Alert) -> bool:
+        if not discord_on():
+            # The client's Discord notifications are off: the failure stays in the sheet and the panel.
+            logger.info("Not posting %s alert for %s: Discord notifications are off for its client",
+                        alert.kind, alert.request_id)
+            if alert.request_id:
+                self.handled_requests.add(alert.request_id)
+            return False
         if not self.wants(alert):
             if alert.request_id:
                 self.handled_requests.add(alert.request_id)

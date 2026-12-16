@@ -1023,5 +1023,199 @@ console.log('article layout per client');
   await as('service_role', '', `delete from public.clients where client_id = '${cid}'`);
 }
 
+console.log('blog text edits, the WordPress draft and sheet buttons, Discord per client');
+{
+  // Here MEMBER is the only admin, OUTSIDER a manager and CONTRIB a contributor.
+  const MANAGER = OUTSIDER;
+  const CONTRIB = '00000000-0000-0000-0000-0000000000c1';
+  const cid = (await as('service_role', '', `insert into public.clients (name, website_url) values ('Edit Co', 'https://edit.example') returning client_id`)).rows[0].client_id;
+  const B = `${cid}-tp_eeeeeeeeee`;
+  await as('service_role', '', `insert into public.blogs (blog_id, client_id, plan_id, title, request_id, meta_description, content_html)
+    values ('${B}', '${cid}', 'tp_eeeeeeeeee', 'Old title', 'req_edit123456', 'Old meta', '<h2>A</h2><p>one two</p>')`);
+  const save = (sub, title, meta, html) => as('authenticated', sub,
+    `select public.save_blog_text('${B}', $1, $2, $3) as r`, [title, meta, html]).then((x) => x.rows[0].r);
+  const askAction = (sub, kind) => as('authenticated', sub, `select public.request_blog_action('${B}', '${kind}') as r`).then((x) => x.rows[0].r);
+
+  await expectError('an unwritten blog cannot be edited', 'authenticated', MANAGER,
+    `select public.save_blog_text('${B}', 'T', '', '<p>x</p>')`, /not written yet/);
+  for (const to of ['generating', 'draft', 'in_review']) await as('service_role', '', `select public.move_blog_status('${B}', '${to}')`);
+
+  const saved = await save(MANAGER, '  New   title ', 'New meta', '<h2>Intro</h2><p>Three words here</p><ul><li>four</li></ul>');
+  saved.changed && saved.blog.title === 'New title' && saved.blog.meta_description === 'New meta' && saved.blog.word_count === 5
+    && saved.blog.edited_by === 'outsider@gmail.test' && saved.blog.edited_at
+    ? ok('a manager saves the title, description and article (words counted, who and when kept)') : bad('save', JSON.stringify(saved));
+  const row = (await db.query(`select status, sheet_dirty from public.blogs where blog_id = '${B}'`)).rows[0];
+  row.status === 'in_review' && row.sheet_dirty ? ok('the status stays and the sheet row is marked behind') : bad('after save', JSON.stringify(row));
+  const hist = (await db.query(`select from_status, to_status, changed_by, note from public.blog_status_history
+    where blog_id = '${B}' order by id desc limit 1`)).rows[0];
+  hist.from_status === 'in_review' && hist.to_status === 'in_review' && hist.changed_by === 'panel:outsider@gmail.test'
+    && /title, description, article/.test(hist.note) ? ok('the edit is in the blog history') : bad('history', JSON.stringify(hist));
+  const same = await save(MANAGER, 'New title', 'New meta', '<h2>Intro</h2><p>Three words here</p><ul><li>four</li></ul>');
+  same.changed === false ? ok('saving unchanged text changes nothing') : bad('unchanged', JSON.stringify(same));
+
+  await expectDenied('a contributor cannot edit', CONTRIB, `select public.save_blog_text('${B}', 'T', '', '<p>x</p>')`);
+  await expectError('anon cannot edit', 'anon', '', `select public.save_blog_text('${B}', 'T', '', '<p>x</p>')`, /permission denied/);
+  await expectError('the panel cannot update the text directly', 'authenticated', MEMBER,
+    `update public.blogs set title = 'x' where blog_id = '${B}'`, /permission denied/);
+  for (const [label, html] of [['a script', '<p>x</p><script>alert(1)</script>'], ['an event handler', '<p onclick="x()">x</p>'],
+    ['a javascript: link', '<a href="javascript:alert(1)">x</a>'], ['an iframe', '<iframe src="https://x.example"></iframe>']]) {
+    await expectError(`an article with ${label} is refused`, 'authenticated', MANAGER,
+      `select public.save_blog_text('${B}', 'T', '', '${html.replace(/'/g, "''")}')`, /not allowed/);
+  }
+  const prose = await save(MANAGER, 'New title', 'New meta', '<p>Key data: one = two, only = three</p>');
+  prose.changed ? ok('ordinary text that looks like code (data:, " on =") is allowed') : bad('prose', JSON.stringify(prose));
+  await expectError('an empty title is refused', 'authenticated', MANAGER, `select public.save_blog_text('${B}', '  ', '', '<p>x</p>')`, /title cannot be empty/);
+  await expectError('an empty article is refused', 'authenticated', MANAGER, `select public.save_blog_text('${B}', 'T', '', '<p> </p>')`, /article cannot be empty/);
+
+  // The buttons
+  const draft = await askAction(MANAGER, 'wordpress_draft');
+  draft.status === 'queued' && draft.kind === 'wordpress_draft' && draft.requested_by_email === 'outsider@gmail.test'
+    ? ok('a manager asks for a WordPress draft: queued') : bad('draft request', JSON.stringify(draft));
+  (await askAction(MEMBER, 'wordpress_draft')).id === draft.id ? ok('a second click returns the open request') : bad('second click', '');
+  const sheet = await askAction(MEMBER, 'sheet_sync');
+  sheet.id !== draft.id && sheet.kind === 'sheet_sync' ? ok('the sheet update is its own request') : bad('sheet request', JSON.stringify(sheet));
+  await expectDenied('a contributor cannot send a draft', CONTRIB, `select public.request_blog_action('${B}', 'wordpress_draft')`);
+  await expectError('an unknown action is refused', 'authenticated', MEMBER, `select public.request_blog_action('${B}', 'publish')`, /Unknown action/);
+  await expectError('the panel cannot write actions directly', 'authenticated', MEMBER,
+    `insert into public.blog_actions (blog_id, kind) values ('${B}', 'sheet_sync')`, /permission denied|row-level security/);
+  await expectError('the panel cannot take an action', 'authenticated', MEMBER, `select * from public.claim_blog_action()`, /permission denied/);
+  await expectRows('the team sees the actions', 'authenticated', CONTRIB, `select * from public.blog_actions where blog_id = '${B}'`, 2);
+
+  const took = (await as('service_role', '', `select * from public.claim_blog_action('vps-1')`)).rows;
+  took.length === 1 && took[0].id === draft.id && took[0].status === 'working' && took[0].worker === 'vps-1'
+    ? ok('the pipeline takes the oldest (queued -> working)') : bad('claim', JSON.stringify(took));
+  const freed = (await as('service_role', '', `select public.release_blog_actions('vps-1') as n`)).rows[0].n;
+  const fr = (await db.query(`select status, message from public.blog_actions where id = ${draft.id}`)).rows[0];
+  freed === 1 && fr.status === 'failed' && /restarted/.test(fr.message) ? ok('a restarted pipeline frees what it had taken') : bad('release', JSON.stringify(fr));
+  await as('service_role', '', `select * from public.claim_blog_action('vps-1')`);   // the sheet request
+  await as('service_role', '', `update public.blog_actions set updated_at = now() - interval '20 minutes' where id = ${sheet.id}`);
+  await as('service_role', '', `select * from public.claim_blog_action('vps-1')`);
+  const st = (await db.query(`select status from public.blog_actions where id = ${sheet.id}`)).rows[0].status;
+  st === 'failed' ? ok('a request left working by a dead process is closed') : bad('stale', st);
+
+  // Locks: approved and sent to the client's site, scheduled, published
+  await as('service_role', '', `select public.move_blog_status('${B}', 'approved')`);
+  const approvedNoSite = await askAction(MANAGER, 'wordpress_draft');
+  approvedNoSite.status === 'queued' ? ok('an approved blog with no client site can still get a draft') : bad('approved draft', JSON.stringify(approvedNoSite));
+  await as('service_role', '', `update public.blog_actions set status = 'done' where id = ${approvedNoSite.id}`);
+  await as('service_role', '', `insert into public.wordpress_deliveries (blog_id, client_id, state) values ('${B}', '${cid}', 'sent')
+    on conflict (blog_id) do update set state = 'sent'`);
+  await expectError('after it went to the client site on approval, edits are refused', 'authenticated', MANAGER,
+    `select public.save_blog_text('${B}', 'T', '', '<p>x</p>')`, /client''s site|client's site/);
+  await expectError('and so is a draft', 'authenticated', MANAGER, `select public.request_blog_action('${B}', 'wordpress_draft')`, /client's site/);
+  (await askAction(MANAGER, 'sheet_sync')).status === 'queued' ? ok('the sheet can always be updated') : bad('sheet any status', '');
+  await as('service_role', '', `select public.move_blog_status('${B}', 'published', '', 'https://edit.example/p')`);
+  await expectError('a published blog cannot be edited', 'authenticated', MANAGER,
+    `select public.save_blog_text('${B}', 'T', '', '<p>x</p>')`, /published/);
+
+  // Discord notifications per client
+  const d0 = (await db.query(`select discord_notifications, discord_changed_at from public.clients where client_id = '${cid}'`)).rows[0];
+  d0.discord_notifications === true && d0.discord_changed_at === null ? ok('Discord notifications are on for a new client') : bad('discord default', JSON.stringify(d0));
+  await expectAffected('a manager turns them off', 'authenticated', MANAGER, `update public.clients set discord_notifications = false where client_id = '${cid}'`, 1);
+  const d1 = (await db.query(`select discord_notifications, discord_changed_at, discord_changed_by from public.clients where client_id = '${cid}'`)).rows[0];
+  d1.discord_notifications === false && d1.discord_changed_at && d1.discord_changed_by === 'outsider@gmail.test'
+    ? ok('who turned them off, and when, is kept') : bad('discord stamp', JSON.stringify(d1));
+  await as('authenticated', MANAGER, `update public.clients set notes = 'x', discord_changed_by = 'someone else' where client_id = '${cid}'`);
+  const d2 = (await db.query(`select discord_changed_by from public.clients where client_id = '${cid}'`)).rows[0];
+  d2.discord_changed_by === 'outsider@gmail.test' ? ok('the stamp cannot be forged by another edit') : bad('forge', JSON.stringify(d2));
+  await expectAffected('a contributor cannot change it', 'authenticated', CONTRIB, `update public.clients set discord_notifications = true where client_id = '${cid}'`, 0);
+
+  const bucket = (await db.query(`select public from storage.buckets where id = 'blog-images'`)).rows[0];
+  bucket && bucket.public === true ? ok('the blog-images bucket is public') : bad('bucket', JSON.stringify(bucket));
+  await as('service_role', '', `delete from public.wordpress_deliveries where blog_id = '${B}'`);
+  await as('service_role', '', `delete from public.blogs where blog_id = '${B}'`);
+  const gone = (await db.query(`select count(*)::int n from public.blog_actions where blog_id = '${B}'`)).rows[0].n;
+  gone === 0 ? ok('deleting the blog removes its actions') : bad('cascade', String(gone));
+  await as('service_role', '', `delete from public.clients where client_id = '${cid}'`);
+}
+
+console.log('featured image edits: replace, remove, logo, headline, alt text, preview');
+{
+  const MANAGER = OUTSIDER;
+  const CONTRIB = '00000000-0000-0000-0000-0000000000c1';
+  const cid = (await as('service_role', '', `insert into public.clients (name, website_url) values ('Image Co', 'https://image.example') returning client_id`)).rows[0].client_id;
+  const B = `${cid}-tp_aaaaaaaaaa`;
+  const OLD = 'https://x.supabase.co/storage/v1/object/public/blog-images/req_img1234567/featured-1.webp';
+  await as('service_role', '', `insert into public.blogs (blog_id, client_id, plan_id, title, request_id, content_html, featured_image_url)
+    values ('${B}', '${cid}', 'tp_aaaaaaaaaa', 'Image title', 'req_img1234567', '<p>one</p>', '${OLD}')`);
+  for (const to of ['generating', 'draft']) await as('service_role', '', `select public.move_blog_status('${B}', '${to}')`);
+  const S = { logo: true, position: 'top-left', size: 'large', headline: false };
+  const preview = (sub, settings, upload = '') => as('authenticated', sub,
+    `select public.request_image_preview('${B}', $1::jsonb, $2) as r`, [JSON.stringify(settings), upload]).then((x) => x.rows[0].r);
+  const UP = 'uploads/0b6f3c1e-4a8d-4c2b-9e7f-1a2b3c4d5e6f.png';
+
+  await expectError('an image made before editing needs a replacement for logo changes', 'authenticated', MANAGER,
+    `select public.request_image_preview('${B}', '${JSON.stringify(S)}'::jsonb, '')`, /made before image editing/);
+  await expectError('an upload that is not there is refused', 'authenticated', MANAGER,
+    `select public.request_image_preview('${B}', '${JSON.stringify(S)}'::jsonb, '${UP}')`, /was not found/);
+  await expectAffected('a manager uploads a replacement', 'authenticated', MANAGER,
+    `insert into storage.objects (bucket_id, name) values ('blog-images', '${UP}')`, 1);
+  await expectError('an upload outside uploads/ is refused', 'authenticated', MANAGER,
+    `insert into storage.objects (bucket_id, name) values ('blog-images', 'req_img1234567/featured-1.webp')`, /row-level security/);
+  await expectError('a contributor cannot upload', 'authenticated', CONTRIB,
+    `insert into storage.objects (bucket_id, name) values ('blog-images', 'uploads/1b6f3c1e-4a8d-4c2b-9e7f-1a2b3c4d5e6f.png')`, /row-level security/);
+  for (const [label, bad_] of [['a made-up corner', { ...S, position: 'middle' }], ['a made-up size', { ...S, size: 'huge' }],
+    ['a logo that is not on or off', { ...S, logo: 'yes' }]]) {
+    await expectError(`${label} is refused`, 'authenticated', MANAGER,
+      `select public.request_image_preview('${B}', '${JSON.stringify(bad_)}'::jsonb, '${UP}')`, /must be/);
+  }
+  await expectError('a path that is not an upload is refused', 'authenticated', MANAGER,
+    `select public.request_image_preview('${B}', '${JSON.stringify(S)}'::jsonb, '../client-logos/x.png')`, /not an uploaded image/);
+  await expectDenied('a contributor cannot ask for a preview', CONTRIB, `select public.request_image_preview('${B}', '${JSON.stringify(S)}'::jsonb, '${UP}')`);
+
+  const p1 = await preview(MANAGER, { ...S, extra: 'dropped' }, UP);
+  p1.kind === 'image_preview' && p1.status === 'queued' && p1.payload.upload === UP && p1.payload.from === OLD
+    && Object.keys(S).every((k) => p1.payload.settings[k] === S[k]) && !('extra' in p1.payload.settings) ? ok('a preview is queued with clean settings') : bad('preview', JSON.stringify(p1));
+  const p2 = await preview(MANAGER, { ...S, position: 'bottom-right' }, UP);
+  p2.id === p1.id && p2.payload.settings.position === 'bottom-right' ? ok('a second preview while waiting changes the queued one') : bad('second preview', JSON.stringify(p2));
+  await expectError('a preview that is not ready cannot be used', 'authenticated', MANAGER, `select public.apply_image_preview(${p1.id})`, /not ready/);
+
+  await as('service_role', '', `select * from public.claim_blog_action('vps-1')`);
+  await expectError('while it is being made another preview waits', 'authenticated', MANAGER,
+    `select public.request_image_preview('${B}', '${JSON.stringify(S)}'::jsonb, '${UP}')`, /being made/);
+  const NEW = 'https://x.supabase.co/storage/v1/object/public/blog-images/req_img1234567/featured-2.webp';
+  const BASE = 'https://x.supabase.co/storage/v1/object/public/blog-images/req_img1234567/base-2.webp';
+  await as('service_role', '', `update public.blog_actions set status = 'done', result_url = '${NEW}',
+    result = '{"base_url": "${BASE}", "settings": {"logo": true, "position": "bottom-right", "size": "large", "headline": false}}'
+    where id = ${p1.id}`);
+  await expectDenied('a contributor cannot use a preview', CONTRIB, `select public.apply_image_preview(${p1.id})`);
+  const used = (await as('authenticated', MANAGER, `select public.apply_image_preview(${p1.id}) as r`)).rows[0].r;
+  used.changed && used.blog.featured_image_url === NEW && used.blog.image_base_url === BASE && used.blog.image_settings.position === 'bottom-right'
+    && used.blog.featured_image_alt === 'Image title' && used.blog.image_edited_by === 'outsider@gmail.test'
+    ? ok('"Use this image" makes the preview the featured image (clean copy and settings kept)') : bad('apply', JSON.stringify(used));
+  const h1 = (await db.query(`select note, sheet_dirty from public.blog_status_history h join public.blogs b using (blog_id)
+    where blog_id = '${B}' order by h.id desc limit 1`)).rows[0];
+  /Featured image replaced/.test(h1.note) && h1.sheet_dirty ? ok('the change is in the history and the sheet row is behind') : bad('image history', JSON.stringify(h1));
+  await expectError('the same preview cannot be used twice over a newer image', 'authenticated', MANAGER,
+    `select public.apply_image_preview(${p1.id})`, /changed after this preview/);
+
+  const p3 = await preview(MANAGER, { ...S, logo: false });
+  p3.payload.upload === '' && p3.payload.from === NEW ? ok('with a clean copy, the logo changes without an upload') : bad('no-upload preview', JSON.stringify(p3));
+
+  const alt = (await as('authenticated', MANAGER, `select public.save_image_alt('${B}', '  A <b>chart</b>  of rates ') as r`)).rows[0].r;
+  alt.changed && alt.blog.featured_image_alt === 'A chart of rates' ? ok('alt text is saved (tags and spaces cleaned)') : bad('alt', JSON.stringify(alt));
+  await expectError('alt text over 500 characters is refused', 'authenticated', MANAGER,
+    `select public.save_image_alt('${B}', '${'x'.repeat(501)}')`, /longer than 500/);
+  await expectDenied('a contributor cannot change the alt text', CONTRIB, `select public.save_image_alt('${B}', 'x')`);
+
+  const rm = (await as('authenticated', MANAGER, `select public.remove_featured_image('${B}') as r`)).rows[0].r;
+  rm.changed && rm.blog.featured_image_url === '' && rm.blog.image_base_url === BASE
+    ? ok('remove: no featured image, the clean copy stays to bring it back') : bad('remove', JSON.stringify(rm));
+  (await as('authenticated', MANAGER, `select public.remove_featured_image('${B}') as r`)).rows[0].r.changed === false
+    ? ok('removing again changes nothing') : bad('remove twice', '');
+  await expectDenied('a contributor cannot remove it', CONTRIB, `select public.remove_featured_image('${B}')`);
+  await expectError('the panel cannot write the image columns directly', 'authenticated', MANAGER,
+    `update public.blogs set featured_image_url = '' where blog_id = '${B}'`, /permission denied/);
+
+  for (const to of ['in_review', 'approved']) await as('service_role', '', `select public.move_blog_status('${B}', '${to}')`);
+  await as('service_role', '', `select public.move_blog_status('${B}', 'published', '', 'https://image.example/p')`);
+  await expectError('a published blog\'s image cannot be changed', 'authenticated', MANAGER,
+    `select public.remove_featured_image('${B}')`, /published/);
+  await expectError('nor previewed', 'authenticated', MANAGER,
+    `select public.request_image_preview('${B}', '${JSON.stringify(S)}'::jsonb, '')`, /published/);
+  await as('service_role', '', `delete from public.blogs where blog_id = '${B}'`);
+  await as('service_role', '', `delete from public.clients where client_id = '${cid}'`);
+}
+
 console.log(failures ? `\n${failures} FAILED` : '\nall checks passed');
 process.exit(failures ? 1 : 0);

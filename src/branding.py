@@ -19,6 +19,8 @@ Then these settings (.env):
                       Appearance > Customize > Site Identity, else its site icon.
   LOGO_POSITION    bottom-right (default), bottom-left, top-right or top-left.
   LOGO_WIDTH_PCT   logo width as a percentage of the image width (default 12).
+On a blog's page in the admin panel the team can move the logo to another corner, make it
+small, medium or large, or hide it (blog_actions.make_preview draws it again).
 
 A transparent PNG works best. The logo sits on a soft rounded plate that
 contrasts with the logo itself, so it stays legible on any background. The
@@ -617,13 +619,21 @@ def safe_box(w: int, h: int) -> tuple[int, int, int, int]:
     return left, top, w - left, h - top
 
 
-def apply_watermark(img, logo=None, where: str | None = None):
+# Logo sizes chosen on the blog's page in the admin panel, relative to LOGO_WIDTH_PCT (medium).
+SIZES = {"small": 0.65, "medium": 1.0, "large": 1.5}
+
+
+def apply_watermark(img, logo=None, where: str | None = None, size: str = "medium"):
     """img with the logo in a corner on a contrasting rounded plate. Returns an RGB image.
 
     The corner is the corner of safe_box(), so a theme that crops the image never
     cuts the logo off.
     logo: an RGBA image (load_logo() when None); with no logo the image is returned unchanged.
+    where: one of POSITIONS (LOGO_POSITION when None). size: small, medium or large.
     """
+    factor = SIZES.get(size, 1.0)
+    if where not in POSITIONS:
+        where = None
     from PIL import Image, ImageDraw
 
     logo = load_logo() if logo is None else logo
@@ -632,10 +642,10 @@ def apply_watermark(img, logo=None, where: str | None = None):
     base = img.convert("RGBA")
     w, h = base.size
     s_left, s_top, s_right, s_bottom = safe_box(w, h)
-    target_w = max(96, round(w * _width_fraction()))
+    target_w = max(round(96 * factor), round(w * min(_width_fraction() * factor, 0.40)))
     scale = target_w / logo.width
-    # Wide wordmarks are capped by width, tall marks by height (at most 9% of the image).
-    max_h = max(48, round(h * 0.09))
+    # Wide wordmarks are capped by width, tall marks by height (at most 9% of the image at medium).
+    max_h = max(round(48 * factor), round(h * 0.09 * factor))
     if logo.height * scale > max_h:
         scale = max_h / logo.height
     mark = logo.resize((max(1, round(logo.width * scale)), max(1, round(logo.height * scale))), Image.Resampling.LANCZOS)

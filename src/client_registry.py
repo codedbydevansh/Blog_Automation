@@ -30,7 +30,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 
@@ -40,6 +40,12 @@ CLIENT_ID_RE = re.compile(r"^CL-\d{4,}$")
 PLAN_ID_RE = re.compile(r"^tp_[0-9a-f]{10}$")
 REQUEST_ID_RE = re.compile(r"^req_[A-Za-z0-9]{6,40}$")
 LOGO_BUCKET = "client-logos"
+# Images of blogs written without a WordPress draft: public, uploaded by the pipeline only.
+BLOG_IMAGE_BUCKET = "blog-images"
+_BLOG_IMAGE_PATH_RE = re.compile(r"^req_[A-Za-z0-9]{6,40}/[a-z0-9][a-z0-9._-]{0,150}\.(?:png|jpe?g|webp)$")
+# A replacement the team uploaded on the blog's page (storage policy in 20270102000000_featured_image_edits).
+_UPLOAD_PATH_RE = re.compile(r"^uploads/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(?:png|jpg|webp)$")
+_MAX_BLOG_IMAGE_BYTES = 10 * 1024 * 1024
 _LOGO_PATH_RE = re.compile(r"^CL-\d+/[A-Za-z0-9._-]+$")
 _MAX_LOGO_BYTES = 5 * 1024 * 1024
 PLATFORMS = ("wordpress", "webflow", "shopify", "custom", "other")
@@ -143,6 +149,8 @@ class Client:
     # never used for this client (visuals.py kinds).
     show_toc: bool = True
     hidden_graphics: tuple[str, ...] = ()
+    # Approval cards and failure alerts about this client in Discord (admin panel switch).
+    discord_notifications: bool = True
     extra: dict = field(default_factory=dict, compare=False, repr=False)
 
     @property
@@ -192,6 +200,7 @@ class Client:
             image_text=image_text if image_text in ("on", "off") else "auto",
             show_toc=row.get("show_toc") is not False,
             hidden_graphics=tuple(k for k in _strings(row, "hidden_graphics", 9) if k in GRAPHIC_KINDS),
+            discord_notifications=row.get("discord_notifications") is not False,
         )
 
 
@@ -794,6 +803,92 @@ class ClientRegistry:
             self._planner_request("PATCH", "topic_plans",
                                   params={"plan_id": f"in.({','.join(ids)})", "status": f"eq.{only_status}"},
                                   json={"status": "dropped"}, headers={"Prefer": "return=minimal"})
+
+    # -- blog images and the blog page's buttons (manual WordPress drafts) --------------
+    def upload_blog_image(self, path: str, data: bytes, mime: str) -> str:
+        """Put one of a blog's images in the public blog-images bucket (replacing the file at
+        that path). Returns its public address."""
+        if not _BLOG_IMAGE_PATH_RE.match(path or ""):
+            raise RegistryError(f"not a blog image path: {path!r}")
+        if mime not in ("image/png", "image/jpeg", "image/webp"):
+            raise RegistryError(f"blog images are PNG, JPEG or WebP, not {mime!r}")
+        url = f"{self.url}/storage/v1/object/{BLOG_IMAGE_BUCKET}/{quote(path)}"
+        last: Exception | None = None
+        for attempt in range(1, self._attempts + 1):
+            try:
+                resp = self._session.post(url, data=data, timeout=max(self._timeout, 60), allow_redirects=False,
+                                          headers=self._headers({"Content-Type": mime, "x-upsert": "true",
+                                                                 "Cache-Control": "max-age=31536000"}))
+            except requests.RequestException as exc:
+                last = exc
+            else:
+                if resp.status_code < 300:
+                    return f"{self.url}/storage/v1/object/public/{BLOG_IMAGE_BUCKET}/{quote(path)}"
+                last = RegistryError(f"image upload failed ({resp.status_code}): {_error_detail(resp)}")
+                if resp.status_code < 500 and resp.status_code != 429:
+                    raise last
+            if attempt < self._attempts:
+                time.sleep(0.8 * 2 ** (attempt - 1))
+        raise RegistryError(f"image upload failed: {type(last).__name__}: {str(last)[:200]}")
+
+    def update_blog(self, blog_id: str, fields: dict) -> None:
+        """Write a few fields of one blog (not its status: move_blog_status does that)."""
+        if "status" in fields:
+            raise RegistryError("change a blog's status with move_blog_status")
+        self._request("PATCH", "/rest/v1/blogs", params={"blog_id": f"eq.{blog_id}"}, json=dict(fields),
+                      headers={"Prefer": "return=minimal"})
+
+    def has_queued_blog_action(self) -> bool:
+        """Is a "Send to WordPress as draft" or "Update Google Sheet" click waiting? (cheap read)"""
+        resp = self._request("GET", "/rest/v1/blog_actions", params={"select": "id", "status": "eq.queued", "limit": "1"})
+        return bool([r for r in _json_list(resp, "/blog_actions") if isinstance(r, dict)])
+
+    def claim_blog_action(self, worker: str = "") -> dict | None:
+        """Take the oldest queued click (queued -> working), atomically; None when none waits."""
+        resp = self._request("POST", "/rest/v1/rpc/claim_blog_action", json={"p_worker": str(worker)[:200]})
+        rows = [r for r in _json_list(resp, "claim_blog_action") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def release_blog_actions(self, worker: str) -> int:
+        """Close as failed the clicks this pipeline had taken when it was stopped."""
+        resp = self._request("POST", "/rest/v1/rpc/release_blog_actions", json={"p_worker": str(worker)[:200]})
+        try:
+            return int(resp.json() or 0)
+        except (ValueError, TypeError):
+            return 0
+
+    def finish_blog_action(self, action_id: int, status: str, message: str, *, result_url: str = "",
+                           site_host: str = "", result: dict | None = None) -> None:
+        if status not in ("done", "failed"):
+            raise RegistryError(f"not a finished state: {status!r}")
+        now = _utc_iso(datetime.now(UTC))
+        body = {"status": status, "message": str(message or "")[:500], "finished_at": now, "updated_at": now,
+                "result_url": result_url if re.match(r"^https?://\S+$", result_url or "") else "",
+                "site_host": str(site_host or "")[:255]}
+        if result:
+            body["result"] = result
+        self._request("PATCH", "/rest/v1/blog_actions", params={"id": f"eq.{int(action_id)}"}, json=body,
+                      headers={"Prefer": "return=minimal"})
+
+    def blog_image_path(self, url: str) -> str:
+        """The path in the blog-images bucket of one of its public addresses, else ''."""
+        prefix = f"{self.url}/storage/v1/object/public/{BLOG_IMAGE_BUCKET}/"
+        if not (url or "").startswith(prefix):
+            return ""
+        path = unquote(url[len(prefix):])
+        return path if _BLOG_IMAGE_PATH_RE.match(path) or _UPLOAD_PATH_RE.match(path) else ""
+
+    def download_blog_image(self, path: str) -> bytes:
+        """A file of the blog-images bucket: a clean copy or the team's upload (10 MB cap)."""
+        if not (_BLOG_IMAGE_PATH_RE.match(path or "") or _UPLOAD_PATH_RE.match(path or "")):
+            raise RegistryError(f"not a blog image path: {path!r}")
+        resp = self._request("GET", f"/storage/v1/object/public/{BLOG_IMAGE_BUCKET}/{quote(path)}", stream=True)
+        data = bytearray()
+        for chunk in resp.iter_content(64 * 1024):
+            data.extend(chunk)
+            if len(data) > _MAX_BLOG_IMAGE_BYTES:
+                raise RegistryError("image file is larger than 10 MB")
+        return bytes(data)
 
     # -- logos ------------------------------------------------------------------
     def download_logo(self, logo_path: str) -> bytes:

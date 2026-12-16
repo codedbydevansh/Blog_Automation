@@ -803,6 +803,21 @@ def get_audit_record(approval_id: str) -> tuple[int, dict[str, str]] | None:
     return None
 
 
+def set_audit_draft(approval_id: str, wp_post_id: int, preview_url: str) -> bool:
+    """Point a still-PENDING Audit_Log row at the WordPress draft sent later from the admin
+    panel (columns C and F), so Discord's Approve finds it. True = updated."""
+    found = get_audit_record(approval_id)
+    if not found:
+        return False
+    row_idx, rec = found
+    if rec.get("status", "").upper() != "PENDING":
+        return False
+    ws = get_audit_worksheet()
+    _set_cell_raw(ws, f"C{row_idx}", str(int(wp_post_id)))
+    _set_cell_raw(ws, f"F{row_idx}", preview_url)
+    return True
+
+
 def list_audit_records() -> list[dict[str, str]]:
     ws = get_audit_worksheet()
     rows = _retry_sheets(lambda: ws.get_all_values())

@@ -35,7 +35,7 @@ import logging
 import os
 import re
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 import requests
@@ -82,6 +82,11 @@ class GeneratedImage:
     prompt: str
     model: str
     cost_usd: float = 0.0
+    # The picture before its headline and logo, kept so the admin panel can change them
+    # without a new generation (b"" = none), and how it was drawn.
+    base_data: bytes = b""
+    base_mime: str = ""
+    settings: dict = field(default_factory=dict)
 
     @property
     def extension(self) -> str:
@@ -303,6 +308,56 @@ def to_jpeg(data: bytes) -> bytes:
     return _encode_within_budget(img, "JPEG")
 
 
+def _web_image(data: bytes):
+    """The picture as an RGB PIL image resized for the web: within IMAGE_MAX_WIDTH and MAX_SIDE,
+    lightly sharpened after a downscale. Raises ImageGenerationError for an unreadable image."""
+    from PIL import Image, ImageFilter
+
+    raw = os.environ.get("IMAGE_MAX_WIDTH", "").strip()
+    max_width = max(320, min(int(raw), MAX_SIDE)) if raw.isdigit() else MAX_SIDE
+    try:
+        with Image.open(io.BytesIO(data)) as src:
+            # open() only reads the header, so the size is known before decoding.
+            if src.width * src.height > _MAX_PIXELS:
+                raise ImageGenerationError(
+                    f"Image is {src.width}x{src.height} pixels; refusing to decode it", retryable=False,
+                )
+            src.load()
+            logger.info("Image is %dx%d", src.width, src.height)
+            img = src.convert("RGB") if src.mode != "RGB" else src.copy()
+    except ImageGenerationError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a corrupt image is a bad generation
+        raise ImageGenerationError(f"Image could not be read: {exc}") from exc
+    # Within max_width, and no side over MAX_SIDE (a tall or square image too).
+    scale = min(max_width / img.width, MAX_SIDE / img.height)
+    if scale < 1:
+        img = img.resize((round(img.width * scale), round(img.height * scale)), Image.Resampling.LANCZOS)
+        # Downscaling softens fine detail; a light unsharp mask restores crisp edges
+        # without halos (threshold 3 leaves smooth skin and sky alone).
+        img = img.filter(ImageFilter.UnsharpMask(radius=1.2, percent=60, threshold=3))
+    return img
+
+
+def _compose(img, logo=None, headline: str = "", style: image_style.ClientStyle | None = None,
+             where: str | None = None, size: str = "medium"):
+    """img with the headline set and the logo stamped (either may be left out)."""
+    if headline:
+        img = image_style.draw_headline(img, headline, style or image_style.ClientStyle())
+    if logo is not None:
+        img = branding.apply_watermark(img, logo, where, size=size)
+    return img
+
+
+# The clean copy (no headline, no logo) is the source of later edits, so it is kept at a high
+# quality, not squeezed into IMAGE_MAX_KB: each edit encodes it once more.
+_BASE_QUALITY = 90
+
+
+def _encode_base(img) -> tuple[bytes, str]:
+    return _encode(img, "WEBP", _BASE_QUALITY), "image/webp"
+
+
 def optimise_for_web(data: bytes, mime: str, logo=None, headline: str = "",
                      style: image_style.ClientStyle | None = None) -> tuple[bytes, str]:
     """Resize to IMAGE_MAX_WIDTH, sharpen, set the headline, stamp the logo, and re-encode as
@@ -312,48 +367,46 @@ def optimise_for_web(data: bytes, mime: str, logo=None, headline: str = "",
     headline: the blog title to set on the image in the client's brand colours ('' = none).
     Without Pillow the original is kept.
     """
+    out = optimise_with_base(data, mime, logo, headline, style)
+    return out[0], out[1]
+
+
+def optimise_with_base(data: bytes, mime: str, logo=None, headline: str = "",
+                       style: image_style.ClientStyle | None = None) -> tuple[bytes, str, bytes, str]:
+    """optimise_for_web(), and the clean copy before the headline and logo: (image, mime, clean, clean mime).
+
+    The clean copy lets the admin panel move or remove the logo later without a new
+    generation. Without Pillow: the original, and no clean copy (b"").
+    """
     try:
-        from PIL import Image
+        import PIL  # noqa: F401
     except ImportError:
         logger.warning("Pillow is not installed; uploading the image without resizing")
-        return data, mime
-    raw = os.environ.get("IMAGE_MAX_WIDTH", "").strip()
-    max_width = max(320, min(int(raw), MAX_SIDE)) if raw.isdigit() else MAX_SIDE
+        return data, mime, b"", ""
     fmt = _output_format()
+    img = _web_image(data)
     try:
-        from PIL import ImageFilter
-
-        with Image.open(io.BytesIO(data)) as src:
-            # open() only reads the header, so the size is known before decoding.
-            if src.width * src.height > _MAX_PIXELS:
-                raise ImageGenerationError(
-                    f"Generated image is {src.width}x{src.height} pixels; refusing to decode it",
-                    retryable=False,
-                )
-            src.load()
-            logger.info("Image model returned %dx%d", src.width, src.height)
-            img: Image.Image = src
-            if img.mode != "RGB":
-                img = img.convert("RGB")
-            # Within max_width, and no side over MAX_SIDE (a tall or square image too).
-            scale = min(max_width / img.width, MAX_SIDE / img.height)
-            if scale < 1:
-                img = img.resize(
-                    (round(img.width * scale), round(img.height * scale)), Image.Resampling.LANCZOS
-                )
-                # Downscaling softens fine detail; a light unsharp mask restores crisp edges
-                # without halos (threshold 3 leaves smooth skin and sky alone).
-                img = img.filter(ImageFilter.UnsharpMask(radius=1.2, percent=60, threshold=3))
-            if headline:
-                img = image_style.draw_headline(img, headline, style or image_style.ClientStyle())
-            if logo is not None:
-                img = branding.apply_watermark(img, logo)
-            out = _encode_within_budget(img, fmt)
+        base, base_mime = _encode_base(img)
+        out = _encode_within_budget(_compose(img, logo, headline, style), fmt)
     except ImageGenerationError:
         raise
     except Exception as exc:  # noqa: BLE001 - a corrupt image is a bad generation
         raise ImageGenerationError(f"Generated image could not be read: {exc}") from exc
-    return out, _FORMAT_MIME[fmt]
+    return out, _FORMAT_MIME[fmt], base, base_mime
+
+
+def clean_copy(data: bytes) -> tuple[bytes, str]:
+    """An uploaded replacement, resized for the web, as a clean copy (no headline, no logo)."""
+    return _encode_base(_web_image(data))
+
+
+def render_featured(base: bytes, logo=None, headline: str = "", style: image_style.ClientStyle | None = None,
+                    *, where: str | None = None, size: str = "medium") -> tuple[bytes, str]:
+    """The featured image drawn again from its clean copy, with the logo at `where` in `size`
+    and the headline (no AI call). Encoded as optimise_for_web() does."""
+    fmt = _output_format()
+    img = _compose(_web_image(base), logo, headline, style, where, size)
+    return _encode_within_budget(img, fmt), _FORMAT_MIME[fmt]
 
 
 def generate_featured_image(
@@ -440,8 +493,12 @@ def generate_featured_image(
         raise ImageGenerationError("Image model returned data that is not a PNG, JPEG or WebP image")
     client = image_style.current()
     headline = image_style.headline_for(title) if client.text_on_image else ""
-    out, mime = optimise_for_web(raw, mime, branding.load_logo(), headline, client)
+    logo = branding.load_logo()
+    out, mime, base, base_mime = optimise_with_base(raw, mime, logo, headline, client)
+    settings = {"logo": logo is not None, "position": branding.position(), "size": "medium",
+                "headline": bool(headline)}
     logger.info("Featured image generated by %s (%d KB, $%.4f)", served_model, len(out) // 1024, cost)
     return GeneratedImage(
         data=out, mime=mime, alt_text=alt_text_for(title, scene), prompt=prompt, model=served_model, cost_usd=cost,
+        base_data=base, base_mime=base_mime, settings=settings,
     )

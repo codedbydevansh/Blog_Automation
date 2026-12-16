@@ -43,6 +43,7 @@ const db = {
   ],
   client_wordpress: [],
   generate_requests: [],
+  blog_actions: [],
   wordpress_deliveries: [{ blog_id: 'CL-0001-tp_bbbbbbbbbb', client_id: 'CL-0001', state: 'sent', wp_status: 'future',
     wp_link: 'https://bakshiandassociates.com/?p=812', wp_date: '2026-12-20T04:30:00Z', last_error: '', attempts: 1 },
   { blog_id: 'CL-0001-tp_aaaaaaaaaa', client_id: 'CL-0001', state: 'failed', wp_status: '', wp_link: '', wp_date: null,
@@ -198,6 +199,44 @@ window.supabase = {
         Object.assign(r, { status: 'cancelled', message: 'Cancelled in the admin panel', finished_at: new Date().toISOString() });
         return { data: r, error: null };
       }
+      if (name === 'save_blog_text') {
+        const b = db.blogs.find((x) => x.blog_id === args.p_blog_id);
+        Object.assign(b, { title: args.p_title.trim(), meta_description: args.p_meta_description, content_html: args.p_content_html,
+          edited_at: '2026-12-16T10:00:00Z', edited_by: 'me@team.test' });
+        return { data: { changed: true, blog: b }, error: null };
+      }
+      if (name === 'request_blog_action') {
+        const row = { id: db.blog_actions.length + 1, blog_id: args.p_blog_id, kind: args.p_kind, status: 'queued', message: '', result_url: '',
+          site_host: '', requested_by_email: 'me@team.test', created_at: new Date().toISOString(), finished_at: null };
+        db.blog_actions.unshift(row);
+        return { data: row, error: null };
+      }
+      if (name === 'request_image_preview') {
+        const b = db.blogs.find((x) => x.blog_id === args.p_blog_id);
+        if (!args.p_upload && !b.image_base_url) return { data: null, error: { code: '55000', message: 'This image was made before image editing' } };
+        const row = { id: db.blog_actions.length + 100, blog_id: args.p_blog_id, kind: 'image_preview', status: 'queued', message: '', result_url: '',
+          payload: { settings: args.p_settings, upload: args.p_upload, from: b.featured_image_url || '' }, result: {},
+          requested_by_email: 'me@team.test', created_at: new Date().toISOString(), finished_at: null };
+        db.blog_actions.unshift(row);
+        return { data: row, error: null };
+      }
+      if (name === 'apply_image_preview') {
+        const a = db.blog_actions.find((x) => x.id === args.p_action_id);
+        const b = db.blogs.find((x) => x.blog_id === a.blog_id);
+        Object.assign(b, { featured_image_url: a.result_url, image_base_url: a.result.base_url, image_settings: a.result.settings,
+          image_edited_at: '2026-12-16T11:00:00Z', image_edited_by: 'me@team.test' });
+        return { data: { changed: true, blog: b }, error: null };
+      }
+      if (name === 'remove_featured_image') {
+        const b = db.blogs.find((x) => x.blog_id === args.p_blog_id);
+        Object.assign(b, { featured_image_url: '', image_edited_at: '2026-12-16T11:05:00Z', image_edited_by: 'me@team.test' });
+        return { data: { changed: true, blog: b }, error: null };
+      }
+      if (name === 'save_image_alt') {
+        const b = db.blogs.find((x) => x.blog_id === args.p_blog_id);
+        b.featured_image_alt = args.p_alt.trim();
+        return { data: { changed: true, blog: b }, error: null };
+      }
       if (name === 'client_has_wordpress_login') return { data: db.client_wordpress.some((r) => r.client_id === args.p_client_id), error: null };
       if (name === 'team_member_list') return { data: db.team_members, error: null };
       if (name === 'set_team_member_role') {
@@ -272,6 +311,13 @@ window.addEventListener('error', (e) => errors.push(e.message));
 process.on('unhandledRejection', (e) => errors.push(String(e && e.stack || e)));
 
 const tick = () => new Promise((r) => setTimeout(r, 30));
+// The clipboard: what Copy wrote (text and formatted HTML).
+const clip = [];
+window.ClipboardItem = class { constructor(items) { this.items = items; } };
+Object.defineProperty(window.navigator, 'clipboard', { configurable: true, value: {
+  writeText: async (t) => { clip.push({ text: t }); },
+  write: async ([item]) => { clip.push({ text: await item.items['text/plain'].text(), html: await item.items['text/html'].text() }); },
+} });
 const $ = (s) => document.querySelector(s);
 const text = () => document.getElementById('app').textContent.replace(/\s+/g, ' ');
 let failures = 0;
@@ -353,6 +399,177 @@ async function blogsScenario() {
   check(`${role}: unknown client on the blogs page`, /Client not found/.test(text()));
   await nav('#/clients/CL-0001');
   check(`${role}: client page links to its blogs`, $('#open-blogs') && $('#open-blogs').getAttribute('href') === '#/blogs/CL-0001');
+  await editScenario();
+  await imageScenario();
+  await discordScenario();
+}
+
+// The featured image box: replace, remove, logo on/off, corner and size, alt text, preview.
+// Admins and managers only; nothing changes until "Use this image".
+async function imageScenario() {
+  const reviewer = PERMS[role].includes('blogs.review');
+  const B = 'CL-0001-tp_8888888888';
+  const STORE = 'https://proj.supabase.co/storage/v1/object/public/blog-images/req_img1234567/';
+  const OLD = 'CL-0001-tp_7777777777';
+  const base = { client_id: 'CL-0001', status: 'in_review', review_flag: '', last_error: '', meta_description: 'm', content_html: '<p>x</p>',
+    slug: 's', seo_title: 'S', word_count: 1, created_at: '2026-12-15T10:00:00Z', status_changed_at: '2026-12-15T10:00:00Z', status_changed_by: 'pipeline' };
+  db.blogs.push({ ...base, blog_id: B, title: 'Image blog', request_id: 'req_img1234567', featured_image_url: `${STORE}featured-1.webp`,
+    featured_image_alt: 'A desk', image_base_url: `${STORE}base-1.webp`, image_settings: { logo: true, position: 'bottom-right', size: 'medium', headline: false } },
+  { ...base, blog_id: OLD, title: 'Old image blog', request_id: 'req_old1234567', featured_image_url: `${STORE}featured-0.webp`, image_base_url: '', image_settings: {} });
+  await nav(`#/blog/${B}`);
+  await tick();
+  check(`${role}: Edit image only for admins and managers`, Boolean($('#image-edit')) === reviewer && !$('#image-box'));
+  if (reviewer) {
+    $('#image-edit').click();
+    await tick(); await tick();
+    check(`${role}: the image box opens with the saved settings`, Boolean($('#image-box')) && $('#image-logo').checked
+      && $('#image-position').value === 'bottom-right' && $('#image-size').value === 'medium' && $('#image-alt').value === 'A desk'
+      && !$('#image-preview').disabled && Boolean($('#image-remove')) && $('#image-edit').getAttribute('aria-expanded') === 'true');
+    $('#image-logo').checked = false;
+    $('#image-logo').dispatchEvent(new window.Event('change'));
+    check(`${role}: corner and size are off while the logo is hidden`, $('#image-position').disabled && $('#image-size').disabled);
+    $('#image-logo').checked = true;
+    $('#image-logo').dispatchEvent(new window.Event('change'));
+    $('#image-position').value = 'top-left';
+    $('#image-size').value = 'large';
+    $('#image-preview').click();
+    await tick(); await tick();
+    const ask_ = log.filter((l) => l.rpc === 'request_image_preview').pop();
+    check(`${role}: Preview asks the pipeline with the chosen corner and size`, ask_ && ask_.args.p_blog_id === B && ask_.args.p_upload === ''
+      && ask_.args.p_settings.position === 'top-left' && ask_.args.p_settings.size === 'large' && ask_.args.p_settings.logo === true
+      && /Waiting for the pipeline/.test($('#image-status').textContent) && $('#image-preview').disabled);
+    Object.assign(db.blog_actions[0], { status: 'done', message: 'Preview ready. Check it, then click Use this image.',
+      result_url: `${STORE}featured-2.webp`, result: { base_url: `${STORE}base-1.webp`, settings: ask_.args.p_settings }, finished_at: '2026-12-16T11:00:00Z' });
+    await new Promise((r) => setTimeout(r, 2700));
+    await tick();
+    check(`${role}: the preview shows with Use this image`, Boolean($('#image-use'))
+      && Boolean(document.querySelector(`#image-result img[src="${STORE}featured-2.webp"]`)));
+    check(`${role}: the featured image is unchanged until then`, document.querySelector('.blog-cover.is-big').getAttribute('src') === `${STORE}featured-1.webp`);
+    $('#image-use').click();
+    await tick(); await tick(); await tick();
+    check(`${role}: Use this image makes it the featured image`, log.some((l) => l.rpc === 'apply_image_preview')
+      && document.querySelector('.blog-cover.is-big').getAttribute('src') === `${STORE}featured-2.webp`
+      && $('#image-position').value === 'top-left' && /Changed .* by me@team.test/.test($('#image-box').textContent));
+
+    // Replace with an upload
+    const f = new window.File([new Uint8Array([137, 80, 78, 71])], 'team.png', { type: 'image/png' });
+    Object.defineProperty($('#image-file'), 'files', { value: [f], configurable: true });
+    $('#image-file').dispatchEvent(new window.Event('change'));
+    $('#image-preview').click();
+    await tick(); await tick(); await tick();
+    const up = log.filter((l) => l.upload).pop();
+    const ask2 = log.filter((l) => l.rpc === 'request_image_preview').pop();
+    check(`${role}: a replacement is uploaded under uploads/ and previewed`, up && /^uploads\/[0-9a-f-]{36}\.png$/.test(up.upload)
+      && ask2.args.p_upload === up.upload && /team\.png/.test($('#image-chosen').textContent));
+    db.blog_actions.forEach((a) => Object.assign(a, { status: 'failed', message: 'x' }));
+    const bad = new window.File(['x'], 'doc.pdf', { type: 'application/pdf' });
+    Object.defineProperty($('#image-file'), 'files', { value: [bad], configurable: true });
+    $('#image-file').dispatchEvent(new window.Event('change'));
+    check(`${role}: a file that is not an image is refused in the browser`, !/doc\.pdf/.test($('#image-chosen').textContent));
+
+    $('#image-alt').value = '  A chart of rates ';
+    $('#image-alt-save').click();
+    await tick(); await tick(); await tick();
+    check(`${role}: alt text is saved`, log.some((l) => l.rpc === 'save_image_alt' && l.args.p_alt === '  A chart of rates ')
+      && db.blogs.find((x) => x.blog_id === B).featured_image_alt === 'A chart of rates');
+
+    $('#image-remove').click();
+    await tick(); await tick(); await tick();
+    check(`${role}: Remove image leaves the blog without one`, log.some((l) => l.rpc === 'remove_featured_image')
+      && Boolean(document.querySelector('.blog-cover.is-big.is-empty')) && !$('#image-remove'));
+
+    // An image made before editing: the logo is part of it.
+    await nav(`#/blog/${OLD}`);
+    await tick();
+    $('#image-edit').click();
+    await tick(); await tick();
+    check(`${role}: an old image says the logo is part of it and asks for a replacement`, /made before image editing/.test($('#image-box').textContent)
+      && $('#image-logo').disabled && $('#image-preview').disabled && !$('#image-alt').disabled);
+  }
+  db.blogs = db.blogs.filter((x) => x.blog_id !== B && x.blog_id !== OLD);
+  db.blog_actions.length = 0;
+}
+
+// TK-1572: copy with formatting for everyone; edit in place, send to WordPress and update the
+// sheet for admins and managers only (blogs.review).
+async function editScenario() {
+  const reviewer = PERMS[role].includes('blogs.review');
+  const B = 'CL-0001-tp_9999999999';
+  db.blogs.push({ blog_id: B, client_id: 'CL-0001', title: 'GST returns', status: 'in_review', review_flag: '', last_error: '',
+    meta_description: 'How to file GST returns.', content_html: '<h2>Filing</h2><p>File on time, see <a href="https://www.gst.gov.in/">the portal</a>.</p><ul><li>GSTR-1</li></ul>',
+    request_id: 'req_edit123456', slug: 'gst-returns', seo_title: 'GST returns', word_count: 8, created_at: '2026-12-15T10:00:00Z',
+    status_changed_at: '2026-12-15T10:00:00Z', status_changed_by: 'pipeline' });
+  await nav(`#/blog/${B}`);
+  await tick();
+  check(`${role}: copy buttons for the title, description and article`, Boolean($('#copy-title') && $('#copy-meta') && $('#copy-article')));
+  $('#copy-article').click();
+  await tick();
+  const copied = clip[clip.length - 1] || {};
+  check(`${role}: Copy article keeps the formatting and says Copied`, /<h2>Filing<\/h2>/.test(copied.html || '') && /<ul><li>GSTR-1<\/li><\/ul>/.test(copied.html)
+    && /rel="noopener noreferrer nofollow"/.test(copied.html) && /^Filing\n\nFile on time/.test(copied.text) && /Copied/.test($('#copy-article').textContent));
+  $('#copy-title').click();
+  await tick();
+  check(`${role}: Copy title copies plain text`, clip[clip.length - 1].text === 'GST returns' && clip[clip.length - 1].html === undefined);
+  check(`${role}: Edit and the WordPress / sheet buttons only for admins and managers`,
+    Boolean($('#article-edit')) === reviewer && Boolean($('#send-wordpress-draft')) === reviewer && Boolean($('#send-sheet-sync')) === reviewer);
+  if (reviewer) {
+    $('#article-edit').click();
+    await tick(); await tick();
+    check(`${role}: the editor opens with the title, description and article`, $('#edit-title').value === 'GST returns'
+      && $('#edit-meta').value === 'How to file GST returns.' && /File on time/.test($('#edit-article').textContent)
+      && Boolean(document.querySelector('[role="toolbar"]')) && document.activeElement === $('#edit-title'));
+    $('#edit-title').value = '  GST returns, step by step ';
+    $('#edit-article').append(Object.assign(document.createElement('div'), { textContent: 'A new line <b>here</b>' }));
+    const sc = document.createElement('script'); sc.textContent = 'window.hacked = 3'; $('#edit-article').append(sc);
+    $('#edit-form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+    await tick(); await tick(); await tick();
+    const call = log.filter((l) => l.rpc === 'save_blog_text').pop();
+    check(`${role}: save sends clean HTML (a new line is a paragraph, scripts dropped)`, call && call.args.p_blog_id === B
+      && /<p>A new line &lt;b&gt;here&lt;\/b&gt;<\/p>$/.test(call.args.p_content_html) && !/script/.test(call.args.p_content_html)
+      && /<h2>Filing<\/h2>/.test(call.args.p_content_html) && !window.hacked);
+    check(`${role}: after saving the page shows the new text, who edited and when`, !$('#edit-form') && $('h1').textContent === 'GST returns, step by step'
+      && /A new line <b>here<\/b>/.test($('#article-body').textContent) && /Edited .* by me@team.test/.test(text()));
+    $('#send-wordpress-draft').click();
+    await tick(); await tick();
+    check(`${role}: Send to WordPress asks the pipeline and shows it is waiting`,
+      log.some((l) => l.rpc === 'request_blog_action' && l.args.p_kind === 'wordpress_draft' && l.args.p_blog_id === B)
+      && /Waiting for the pipeline/.test($('#send-box').textContent) && $('#send-wordpress-draft').disabled);
+    Object.assign(db.blog_actions[0], { status: 'done', message: 'Draft created on test.example (post #301). Nothing was published.',
+      result_url: 'https://test.example/wp-admin/post.php?post=301&action=edit', finished_at: '2026-12-16T10:01:00Z' });
+    db.blogs.find((x) => x.blog_id === B).draft_url = 'https://test.example/?p=301';
+    await new Promise((r) => setTimeout(r, 2700));
+    await tick(); await tick();
+    check(`${role}: when the draft is made the page links to it`, /Draft created on test.example/.test(text())
+      && Boolean(document.querySelector('#send-box a[href="https://test.example/wp-admin/post.php?post=301&action=edit"]'))
+      && /Send again with the latest text/.test($('#send-wordpress-draft').textContent));
+    $('#send-sheet-sync').click();
+    await tick(); await tick();
+    check(`${role}: Update Google Sheet asks the pipeline`, log.some((l) => l.rpc === 'request_blog_action' && l.args.p_kind === 'sheet_sync'));
+    db.blog_actions.forEach((a) => Object.assign(a, { status: 'done', finished_at: '2026-12-16T10:02:00Z' }));
+    // A published blog is not editable and cannot be sent.
+    await nav('#/blog/CL-0002-tp_eeeeeeeeee');
+    await tick();
+    check(`${role}: a published blog is locked`, !$('#article-edit') && $('#send-wordpress-draft').disabled && /The blog is published/.test(text()));
+  }
+  db.blogs = db.blogs.filter((x) => x.blog_id !== B);
+  db.blog_actions.length = 0;
+}
+
+// Discord notifications per client: the switch on the client page.
+async function discordScenario() {
+  await nav('#/clients/CL-0001');
+  const box = $('#discord-on');
+  check(`${role}: Discord notifications switch on the client page`, Boolean(box) && box.checked && box.disabled === !PERMS[role].includes('clients.write'));
+  if (!PERMS[role].includes('clients.write')) return;
+  box.checked = false;
+  box.dispatchEvent(new window.Event('change'));
+  await tick(); await tick(); await tick();
+  check(`${role}: turning it off saves it`, log.some((l) => l.table === 'clients' && l.op === 'update' && l.payload.discord_notifications === false)
+    && $('#discord-on') && !$('#discord-on').checked && /Nothing about this client is posted in Discord/.test(text()));
+  $('#discord-on').checked = true;
+  $('#discord-on').dispatchEvent(new window.Event('change'));
+  await tick(); await tick(); await tick();
+  check(`${role}: and back on`, db.clients[0].discord_notifications === true);
 }
 
 // Contributors and viewers (TK-1530): they see everything they may read, and none of the

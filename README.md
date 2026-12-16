@@ -492,6 +492,9 @@ How the providers behave:
 | `LINK_POOL_ENABLED` | `true` | A registry client's articles link to the client's own website, from its link pool (TK-1526). Needs the client registry |
 | `LINK_POOL_HOURS` | `24` | Rebuild a client's link pool before an article when it is older than this (1-720) |
 | `WP_CLIENT_PUBLISHING` | `true` | Approved blogs of clients on WordPress with a saved login go to their own site as a draft or scheduled post (TK-1527). Needs the client registry. `false`: every client stays copy-paste |
+| `WP_AUTO_DRAFT` | `false` | A blog of an admin-panel client is written **without** a WordPress draft: its images are kept in Supabase Storage (public `blog-images` bucket) and an admin or manager sends it with **Send to WordPress as draft** on the blog's page (and **Update Google Sheet** writes its Blog_Library row). `true`: every run makes the draft itself, as before. Rows for sites that are not clients always get their draft |
+| `ADMIN_PANEL_URL` | blank | Where the admin panel is served (`https://…`). The Discord card of a blog with no draft yet links to the blog's page there |
+| `BLOG_ACTION_POLL_SECONDS` | `5` | How often `--mode scheduler` answers the blog page's buttons (Send to WordPress as draft, Update Google Sheet), in a thread of its own so a running batch does not hold them up. `0` turns them off |
 | `WP_CLIENT_DRAFTS` | `true` | Once a client's WordPress login passes **Test connection** in the admin panel, its review drafts (images, graphics, the draft) are made on its own site instead of `WP_SITE_URL`. Drafts only: nothing is published without a person. `false`: review drafts stay on the test site until approval |
 | `WP_SYNC_MINUTES` | `15` | How often the Discord bot sends due posts and syncs post status back from client sites (5-1440) |
 | `LINK_POOL_VERIFY` | `true` | Fetch each link candidate first; only pages answering 200 on the client's site are offered |

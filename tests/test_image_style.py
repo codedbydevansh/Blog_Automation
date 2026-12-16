@@ -122,7 +122,7 @@ def test_optimise_sets_the_headline_before_the_logo(monkeypatch):
 
     calls = []
     monkeypatch.setattr(image_style, "draw_headline", lambda img, text, style: calls.append(("headline", text)) or img)
-    monkeypatch.setattr(ig.branding, "apply_watermark", lambda img, logo: calls.append(("logo",)) or img)
+    monkeypatch.setattr(ig.branding, "apply_watermark", lambda img, logo, *_a, **_k: calls.append(("logo",)) or img)
     buf = io.BytesIO()
     Image.new("RGB", (1600, 900), (90, 90, 90)).save(buf, "PNG")
     ig.optimise_for_web(buf.getvalue(), "image/png", object(), "Exact Title", image_style.ClientStyle())

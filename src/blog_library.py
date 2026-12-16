@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from html import unescape
 from typing import Any
@@ -170,8 +171,15 @@ def blog_record(state: dict | None, *, client_id: str, plan_id: str, request_id:
         # Kept so the image keeps its alt text when the post is sent to the client's site (TK-1527).
         "featured_image_alt": str((state.get("image") or {}).get("alt_text") or "") if media.get("source_url") else "",
         "internal_links": internal_links(html, {link_host}),
-        "draft_url": str(wp.get("preview_url") or ""),
     })
+    image = state.get("image") or {}
+    if media.get("source_url") and str(image.get("base_url") or "").startswith("https://"):
+        # The clean copy and how the logo and headline were drawn: edited on the blog's page.
+        rec["image_base_url"] = str(image["base_url"])
+        rec["image_settings"] = dict(image.get("settings") or {})
+    if wp.get("preview_url"):
+        # Only a draft made by the run: one sent later from the admin panel is not wiped.
+        rec["draft_url"] = str(wp["preview_url"])
     if content.get("generated_at"):
         rec["generated_at"] = str(content["generated_at"])
     if isinstance(wp.get("post_id"), int):
@@ -489,12 +497,22 @@ def _status_dropdown(sid: int, rows: int) -> dict:
                  "inputMessage": "Change a blog's status in the admin panel: edits here are overwritten by the next sync."}}}
 
 
+# One sync at a time in this process: a batch and the admin panel's "Update Google Sheet"
+# button (blog_actions, another thread) would otherwise both append the same new blog.
+_SYNC_LOCK = threading.Lock()
+
+
 def sync(registry, sheet: LibrarySheet | None = None, *, full: bool = False, limit: int = 200) -> SyncResult:
     """Mirror changed blogs (all of them with full=True) from Supabase into the Blog_Library tab.
 
     Sheet first, then each blog is marked as mirrored at the revision that was written,
     so a blog changed meanwhile stays due and a failed sheet write loses nothing.
     """
+    with _SYNC_LOCK:
+        return _sync(registry, sheet, full=full, limit=limit)
+
+
+def _sync(registry, sheet: LibrarySheet | None, *, full: bool, limit: int) -> SyncResult:
     sheet = sheet or LibrarySheet()
     try:
         full = sheet.ensure_layout() or full

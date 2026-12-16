@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime as datetime_cls
 from typing import Any
@@ -36,6 +37,7 @@ import blog_library
 import blog_status
 import link_pool
 import branding
+import client_look
 import image_style
 import client_registry
 import client_wordpress
@@ -47,7 +49,7 @@ from content_reviser import run_quality_gate
 from discord_approval_bot import send_discord_approval_request
 from execution_log import ExecutionLogger, ExecutionRecord
 from llm_client import provider_chain, reset_usage, usage_snapshot
-from notifier import Notifier
+from notifier import Notifier, discord_for_client, discord_on
 from pipeline import Generated, GspreadSheet, PipelineConfig, RequestProcessor, Services
 from reliability import (
     ConfigError,
@@ -283,7 +285,57 @@ def build_services() -> Services:
         render_visual=_render_visual if visuals_enabled() else None,
         upload_visual=upload_featured_image if visuals_enabled() else None,
         site_key=_draft_site_key,
+        auto_draft=_auto_draft,
+        store_image=_store_blog_image,
+        discord_on=discord_on,
+        panel_link=_panel_link,
     )
+
+
+# The blog-library blog the running request belongs to: (client_id, plan_id); ("", "") = none
+# (a row for a site that is not a client). Set around each request in run_batch.
+_filed_blog: ContextVar[tuple[str, str]] = ContextVar("filed_blog", default=("", ""))
+
+
+@contextmanager
+def _filing(client, plan):
+    plan_id = str(getattr(plan, "plan_id", "") or "") if plan is not None else ""
+    client_id = (str(getattr(plan, "client_id", "") or "") if plan is not None else "") or (
+        client.client_id if client is not None else "")
+    token = _filed_blog.set((client_id, plan_id))
+    try:
+        yield
+    finally:
+        _filed_blog.reset(token)
+
+
+def _auto_draft() -> bool:
+    """Make the WordPress draft in the run? Only for a blog that is not in the blog library
+    (the admin panel's button cannot reach it), or with WP_AUTO_DRAFT=true. Otherwise the team
+    sends it from the blog's page ("Send to WordPress as draft")."""
+    if env_flag("WP_AUTO_DRAFT", False):
+        return True
+    return not (_filed_blog.get()[0] and client_registry.configured() and blog_library.enabled())
+
+
+def _store_blog_image(path: str, data: bytes, mime: str) -> str:
+    return ClientRegistry().upload_blog_image(path, data, mime)
+
+
+def admin_panel_url() -> str:
+    """ADMIN_PANEL_URL: where the admin panel is served (for links in Discord), '' = unknown."""
+    url = os.environ.get("ADMIN_PANEL_URL", "").strip().rstrip("/")
+    return url if url.startswith(("https://", "http://localhost", "http://127.0.0.1")) else ""
+
+
+def _panel_link(request_id: str) -> str:
+    """The running blog's page in the admin panel ('' without ADMIN_PANEL_URL or a library blog)."""
+    base = admin_panel_url()
+    client_id, plan_id = _filed_blog.get()
+    if not base or not client_id:
+        return ""
+    key = plan_id or (request_id if client_registry.REQUEST_ID_RE.match(request_id or "") else "")
+    return f"{base}/#/blog/{client_registry.blog_id_for(client_id, key)}" if key else ""
 
 
 @contextmanager
@@ -471,7 +523,9 @@ def run_batch(
                           image_style.for_client(_client_image_style(registry, client)),
                           link_pool.for_client(registry, client),
                           client_wordpress.drafts_on_client_site(registry, client),
-                          _article_layout(client)):
+                          _article_layout(client),
+                          discord_for_client(client),
+                          _filing(client, plan)):
                         record = processor.process(req, trigger, index, note=_library_note(registry, client, req, plan))
                         records.append(record)
                     _record_blog(registry, plan, client, req, record, store, sheet)
@@ -599,7 +653,7 @@ def _start_generate_job(registry, registry_error: str, real_sheet: bool, sites: 
     plan = result.plans[0]
     job.row = int(result.queued_rows[0])
     job.blog_id = str(getattr(plan, "blog_id", "") or "")
-    job.update("writing", "Writing the article, its images and the WordPress draft",
+    job.update("writing", "Writing the article and its images",
                blog_id=job.blog_id, title=str(plan.title or "")[:300])
     return job
 
@@ -1068,34 +1122,10 @@ class ClientGate:
         return ""
 
 
-def _client_logo(registry: ClientRegistry | None, client) -> tuple[str, Any] | None:
-    """(cache key, loader) for the client's logo from the registry, or None (the usual lookup)."""
-    if client is None or not client.has_logo:
-        return None
-    if client.logo_path and registry is not None:
-        return client.logo_key, lambda: registry.download_logo(client.logo_path)
-    if client.logo_url:
-        return client.logo_key, lambda: branding.download_logo_url(client.logo_url)
-    return None
-
-
-def _client_image_style(registry: ClientRegistry | None, client) -> image_style.ClientStyle | None:
-    """The look of the client's featured images: its admin panel setting, else the style
-    research learned from its blog. None (the default style, no text) without a client."""
-    if client is None or not featured_image_enabled():
-        return None
-    found: dict = {}
-    if registry is not None:
-        try:
-            found = (registry.get_site_profile(client.client_id) or {}).get("image_style") or {}
-        except Exception as exc:  # noqa: BLE001 - best effort: never holds back the article
-            logger.warning("Image style of %s not read (%s); its panel setting or the default is used",
-                           client.client_id, str(exc)[:200])
-    chosen = image_style.resolve(client.image_style, client.image_text, found)
-    if chosen.source or chosen.text_on_image:
-        logger.info("Featured image for %s: %s style, %s", client.client_id, chosen.source or "default",
-                    "title drawn on the image" if chosen.text_on_image else "no text")
-    return chosen
+# A client's logo and image style, as its featured images use them (shared with the
+# blog page's image preview in blog_actions).
+_client_logo = client_look.client_logo
+_client_image_style = client_look.client_image_style
 
 
 def _record_blogs(registry: ClientRegistry | None, plans: list) -> None:
@@ -1156,6 +1186,7 @@ def _record_blog(registry: ClientRegistry | None, plan, client, req, record, sto
         except Exception as exc:  # noqa: BLE001 - suggestions are a convenience
             logger.warning("Could not suggest back-links for %s: %s", request_id, exc)
     blog_id = client_registry.blog_id_for(client_id, plan_id or request_id)
+    _keep_panel_edits(registry, blog_id, blog, state)
     try:
         registry.upsert_blogs([blog])
         target, extra = blog_status.pipeline_target(record, state)
@@ -1172,6 +1203,49 @@ def _record_blog(registry: ClientRegistry | None, plan, client, req, record, sto
             sheet.update(getattr(req, "row", 0), {"blog_id": blog_id})
         except Exception as exc:  # noqa: BLE001 - the library record is what counts
             logger.warning("Could not write Blog ID %s to row %s: %s", blog_id, getattr(req, "row", "?"), exc)
+
+
+# Text the team edits on the blog's page (save_blog_text). A run that did not write a new
+# article since then leaves it as the team saved it.
+_EDITABLE_FIELDS = ("title", "meta_description", "content_html", "word_count", "internal_links")
+# The featured image the team changed on the blog's page (replace, remove, logo, alt text):
+# kept unless the run made a new image since.
+_IMAGE_FIELDS = ("featured_image_url", "featured_image_alt", "image_base_url", "image_settings")
+
+
+def _keep_panel_edits(registry: ClientRegistry, blog_id: str, blog: dict, state: dict | None) -> None:
+    if "content_html" not in blog:
+        return
+    try:
+        current = registry.get_blog(blog_id, "edited_at,image_edited_at")
+    except Exception as exc:  # noqa: BLE001 - unknown: keep what the run wrote, as before
+        logger.warning("Could not check blog %s for edits made in the admin panel: %s", blog_id, exc)
+        return
+    edited = _parse_when((current or {}).get("edited_at"))
+    written = _parse_when(((state or {}).get("content") or {}).get("generated_at"))
+    if edited and (written is None or written <= edited):
+        for key in _EDITABLE_FIELDS:
+            blog.pop(key, None)
+        logger.info("Blog %s keeps the text edited in the admin panel (%s)", blog_id, edited.isoformat())
+    image_edited = _parse_when((current or {}).get("image_edited_at"))
+    drawn = _parse_when(((state or {}).get("image") or {}).get("generated_at"))
+    if image_edited and (drawn is None or drawn <= image_edited):
+        for key in _IMAGE_FIELDS:
+            blog.pop(key, None)
+        logger.info("Blog %s keeps the featured image changed in the admin panel (%s)", blog_id, image_edited.isoformat())
+
+
+def _parse_when(value: Any) -> "datetime_cls | None":
+    from datetime import UTC
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        when = datetime_cls.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
 
 
 def _blog_id_of(plan, client, req) -> str:
@@ -1746,6 +1820,10 @@ def start_scheduler(mode: str, daily_time: str, interval_minutes: int, run_on_st
                         "(NEW_CLIENT_POLL_SECONDS).", poll)
             schedule.every(poll).seconds.do(GenerateWatch().poll)
             logger.info("Generate blog: a click in the admin panel is answered within %d seconds.", poll)
+        if client_registry.configured():
+            import blog_actions
+
+            blog_actions.start_thread(worker_name())
     elif mode == "interval":
         logger.info("Starting interval scheduler every %d minutes.", interval_minutes)
         schedule.every(interval_minutes).minutes.do(run_batch)

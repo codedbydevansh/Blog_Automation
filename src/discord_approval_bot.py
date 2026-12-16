@@ -223,6 +223,7 @@ def build_approval_embed(
     request_id: str = "",
     featured_image: dict | None = None,
     image_attachment_name: str | None = None,
+    has_draft: bool = True,
 ) -> discord.Embed:
     needs_review = quality_report is not None and not quality_report.passed
     embed = discord.Embed(
@@ -236,7 +237,14 @@ def build_approval_embed(
     )
     embed.add_field(name="Blog Title", value=_md(blog_title)[:1024] or "N/A", inline=False)
     embed.add_field(name="Source Social Post URL", value=_safe_url(source_url)[:1024], inline=False)
-    embed.add_field(name="WordPress Preview URL", value=_safe_url(preview_url)[:1024], inline=False)
+    if has_draft:
+        embed.add_field(name="WordPress Preview URL", value=_safe_url(preview_url)[:1024], inline=False)
+    else:
+        # No WordPress draft yet: the team sends it from the blog's page in the admin panel.
+        embed.add_field(name="Blog in the Admin Panel",
+                        value=(_safe_url(preview_url) if preview_url else "Open Blogs in the admin panel")[:1024]
+                        + "\nNo WordPress draft yet: use **Send to WordPress as draft** on the blog's page.",
+                        inline=False)
     if content_sheet_url:
         embed.add_field(
             name="Social Posts & Request Row (Google Sheet)",
@@ -369,8 +377,9 @@ class ApprovalView(discord.ui.View):
         self.wp_post_id = wp_post_id
         suffix = f":{wp_post_id}" if wp_post_id is not None else ""
 
+        # Post 0: no WordPress draft when the card was posted (sent later from the admin panel).
         approve_btn: discord.ui.Button[ApprovalView] = discord.ui.Button(
-            label="Approve & Publish",
+            label="Approve" if wp_post_id == 0 else "Approve & Publish",
             style=discord.ButtonStyle.success,
             custom_id=f"approve:{approval_id}{suffix}",
         )
@@ -437,7 +446,9 @@ class ApprovalView(discord.ui.View):
 
         _, rec = found
         sheet_post_id = rec.get("wp_post_id", "").strip()
-        if self.wp_post_id is None or sheet_post_id != str(self.wp_post_id):
+        # A card posted before its draft existed (post 0) follows the Audit_Log, which the
+        # admin panel's "Send to WordPress as draft" points at the draft.
+        if self.wp_post_id is None or (self.wp_post_id != 0 and sheet_post_id != str(self.wp_post_id)):
             logger.error(
                 "Post ID mismatch for %s: card has %s, Audit_Log has %r. Refusing action.",
                 self.approval_id, self.wp_post_id, sheet_post_id,
@@ -484,7 +495,10 @@ class ApprovalView(discord.ui.View):
         wp_post_id = self.wp_post_id
         if wp_post_id is None:  # already refused by _validate_and_lock; narrows the type
             return
-        blog_title = rec.get("blog_title") or f"Post #{wp_post_id}"
+        if wp_post_id == 0:
+            sheet_post = rec.get("wp_post_id", "").strip()
+            wp_post_id = int(sheet_post) if sheet_post.isdigit() else 0
+        blog_title = rec.get("blog_title") or (f"Post #{wp_post_id}" if wp_post_id else self.approval_id)
         actor = f"{interaction.user} ({interaction.user.id})"
 
         # A WordPress client with a saved login (TK-1527): the blog goes to the client's own
@@ -500,6 +514,9 @@ class ApprovalView(discord.ui.View):
             return
         if target is not None:
             await self._approve_for_client_site(interaction, rec, target, blog_title, actor)
+            return
+        if wp_post_id == 0:
+            await self._approve_without_draft(interaction, rec, blog_title, actor)
             return
         # Publishing below is for drafts on the test site only. A draft made on a client's
         # own site (its login was removed since) must never be published from here: its post
@@ -586,6 +603,42 @@ class ApprovalView(discord.ui.View):
                 f"Failed to publish: {exc}",
                 ephemeral=True,
             )
+
+    async def _approve_without_draft(
+        self, interaction: discord.Interaction, rec: dict[str, str], blog_title: str, actor: str,
+    ) -> None:
+        """Approve a blog that has no WordPress draft yet: record the decision only. Nothing is
+        published; the team sends the draft from the blog's page and publishes it in WordPress."""
+        try:
+            updated = await asyncio.to_thread(finalize_audit_status, self.approval_id, "APPROVED", actor, "", "APPROVED")
+        except Exception:
+            logger.exception("Audit_Log update failed for %s", self.approval_id)
+            updated = False
+        if not updated:
+            await _safe_followup_send(interaction, "Could not record the approval in the Audit_Log (already decided, "
+                                      "or Sheets error). Nothing was changed.", ephemeral=True)
+            return
+        await asyncio.to_thread(_ledger_record, self.approval_id, "APPROVED", actor)
+        await asyncio.to_thread(record_decision, rec.get("request_id", ""), "APPROVED_NO_DRAFT", actor)
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+        if interaction.message and interaction.message.embeds:
+            emb = interaction.message.embeds[0].copy()
+            emb.color = discord.Color.green()
+            emb.add_field(name="Approval Decision", value=f"✅ APPROVED by {actor} (no WordPress draft yet)", inline=False)
+            await interaction.message.edit(embed=emb, view=self)
+        line = (f"✅ **Approved:** **{_md(blog_title)}**. Nothing was published: it has no WordPress draft yet. "
+                "Send it with **Send to WordPress as draft** on the blog's page in the admin panel.")
+        announced = False
+        if isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
+            try:
+                await interaction.channel.send(line, suppress_embeds=True)
+                announced = True
+            except discord.HTTPException:
+                logger.warning("Could not post the approval message for %s", self.approval_id)
+        if not announced:
+            await _safe_followup_send(interaction, line, ephemeral=True)
 
     async def _approve_for_client_site(
         self, interaction: discord.Interaction, rec: dict[str, str], target: "client_wordpress.Target",
@@ -975,8 +1028,9 @@ def send_discord_approval_request(
         request_id=request_id,
         featured_image=featured_image,
         image_attachment_name=image_name,
+        has_draft=bool(int(wp_post_id or 0)),
     )
-    view = ApprovalView(approval_id=approval_id, wp_post_id=int(wp_post_id))
+    view = ApprovalView(approval_id=approval_id, wp_post_id=int(wp_post_id or 0))
     return asyncio.run(
         _send_channel_message(
             embed=embed,

@@ -259,14 +259,15 @@ def _download_image(url: str, fetch=None) -> tuple[bytes, str]:
         resp.close()
 
 
-def _rehost(url: str, alt: str, blog: dict, site: wp.WPSite, fetch=None) -> dict:
+def _rehost(url: str, alt: str, blog: dict, fetch=None) -> dict:
     data, mime = _download_image(url, fetch)
     return wp.upload_featured_image(data, mime, alt or str(blog.get("title") or ""), str(blog.get("title") or ""),
                                     str(blog.get("request_id") or "") or None, str(blog.get("slug") or ""))
 
 
-def _prepare(blog: dict, site: wp.WPSite, fetch=None) -> tuple[str, int | None]:
-    """The article HTML with its images on the client's site, and the featured image's media ID."""
+def prepare(blog: dict, host: str, fetch=None) -> tuple[str, int | None]:
+    """The article HTML with its images on the active WordPress site (`host`), and the featured
+    image's media ID. Images kept elsewhere (Supabase Storage, the test site) are uploaded there."""
     html = str(blog.get("content_html") or "")
     if not html.strip():
         raise wp.WordPressError("the blog has no article content in Supabase", retryable=False, kind="content")
@@ -279,18 +280,18 @@ def _prepare(blog: dict, site: wp.WPSite, fetch=None) -> tuple[str, int | None]:
         if not m:
             continue
         src = unescape(m.group(1))
-        if _host(src) == site.host or src in moved:
+        if _host(src) == host or src in moved:
             continue
         alt = unescape(_ALT_RE.search(tag).group(1)) if _ALT_RE.search(tag) else ""
-        moved[src] = str(_rehost(src, alt, blog, site, fetch).get("source_url") or "")
+        moved[src] = str(_rehost(src, alt, blog, fetch).get("source_url") or "")
     for old, new in moved.items():
         if new:
             html = html.replace(f'src="{old}"', f'src="{new}"').replace(f'src="{old.replace("&", "&amp;")}"', f'src="{new}"')
     featured = None
     image = str(blog.get("featured_image_url") or "")
     # Already on this site (the review draft was made here): the post keeps its featured image.
-    if image and _host(image) != site.host:
-        featured = int(_rehost(image, str(blog.get("featured_image_alt") or ""), blog, site, fetch)["media_id"])
+    if image and _host(image) != host:
+        featured = int(_rehost(image, str(blog.get("featured_image_alt") or ""), blog, fetch)["media_id"])
     return html, featured
 
 
@@ -406,7 +407,7 @@ def _send_claimed(reg, blog_id: str, row: dict, attempts: int, settle, now: date
 
         # The client's layout holds on a re-send too: no contents box when it is switched off.
         with wp.using_site(site), wp_blocks.toc_for(getattr(client, "show_toc", True)):
-            html, featured = _prepare(blog, site, fetch)
+            html, featured = prepare(blog, site.host, fetch)
             sent = wp.send_post(
                 str(blog.get("title") or ""), html, request_id=request_id, status=status, publish_at=when,
                 post_id=previous, featured_media=featured, slug=str(blog.get("slug") or ""),

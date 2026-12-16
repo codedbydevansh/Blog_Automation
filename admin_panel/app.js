@@ -13,6 +13,7 @@ import { ALERT_KIND, COUNT_COLUMNS, frequency, libraryLink, sortAlerts, total, t
 import { ATTEMPT_LABEL, AUDIT_LABEL, ROLES, ROLE_HELP, ROLE_LABEL, can as hasPerm, teamMoves } from './roles.js';
 import { BLOG_ID_RE, SORTS, STAGES, firstRows, groupByClient, inStage, lastChange, matches, readingMinutes, safeUrl, seoChecks, sheetViewUrl,
   sortBlogs, stageCounts } from './blogs.js';
+import { META_BEST, META_MAX, TITLE_MAX, cleanArticle, plainText, textLock, wordCount } from './article.js';
 
 const cfg = window.ADMIN_CONFIG || {};
 const PLATFORMS = [
@@ -1317,7 +1318,7 @@ function generateBox(c, reload) {
       ? (waited > GEN_SLOW_QUEUE_MS ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)? Another run may also be busy.'
         : 'Waiting for the pipeline to start…')
       : r.status === 'planning' ? 'Researching the site and planning a new topic…'
-        : `Writing “${r.title || 'the blog'}”: article, images and WordPress draft. This takes a few minutes.`;
+        : `Writing “${r.title || 'the blog'}”: the article and its images. This takes a few minutes.`;
     const pct = { queued: 10, planning: 35, writing: 70 }[r.status];
     let cancel = null;
     if ((r.status === 'queued' || stuck) && allowed) {
@@ -1628,6 +1629,7 @@ async function renderClientDetail(clientId, inPlace = false) {
               : 'Copy-paste from the Blog Library tab'],
           ['Planning queue', `${c.min_queue ?? 'default'} waiting · ${c.max_per_day ?? 'default'} a day at most`],
         ])),
+        discordCard(c, () => renderClientDetail(clientId, true)),
         can('credentials.manage') ? wordpressCard(c, wpRes, () => renderClientDetail(clientId, true)) : null,
         card('h-sch', 'Publishing schedule', side, schedRes.error ? alertBox('danger', friendly(schedRes.error)) : [
           h('p', { class: sch && sch.enabled ? null : 'text-muted' }, describeSchedule(sch)),
@@ -1651,6 +1653,31 @@ async function renderClientDetail(clientId, inPlace = false) {
           : h('p', { class: 'text-muted' }, 'Not planned yet.')),
         card('h-notes', 'Notes', side, h('p', { class: `prewrap${c.notes ? '' : ' text-muted'}` }, c.notes || 'No notes.')))),
   ], page));
+}
+
+// Discord notifications for this client: its approval cards and failure alerts (clients.discord_notifications).
+function discordCard(c, reload) {
+  const on = c.discord_notifications !== false;
+  const allowed = can('clients.write');
+  const box = h('input', { type: 'checkbox', id: 'discord-on', checked: on, disabled: !allowed, 'aria-describedby': 'discord-help' });
+  box.addEventListener('change', async () => {
+    const next = box.checked;
+    box.disabled = true;
+    const { error } = await sb.from('clients').update({ discord_notifications: next }).eq('client_id', c.client_id);
+    if (error) { box.checked = !next; box.disabled = false; return toast(friendly(error), 'error'); }
+    toast(next ? `Discord notifications are on for ${c.name}.` : `Discord notifications are off for ${c.name}.`);
+    await reload();
+    document.getElementById('discord-on')?.focus({ preventScroll: true });
+  });
+  const who = c.discord_changed_at ? `Turned ${on ? 'on' : 'off'} ${c.discord_changed_by ? `by ${c.discord_changed_by} ` : ''}on ${fmtDate(c.discord_changed_at)}` : '';
+  return card('h-discord', 'Discord notifications', { compact: true },
+    h('label', { class: 'choice', for: 'discord-on' }, box, on ? 'On' : 'Off'),
+    h('p', { class: 'cell-note', id: 'discord-help' }, on
+      ? 'New blogs post an approval card, and failures post an alert, in Discord.'
+      : 'Nothing about this client is posted in Discord. Its blogs are reviewed and approved here in the panel; failures show under Alerts. '
+        + 'Turning it back on applies from the next blog.'),
+    who ? h('p', { class: 'text-muted text-xs', id: 'discord-changed' }, who) : null,
+    allowed ? null : h('p', { class: 'text-muted text-xs' }, 'Only admins and managers can change this.'));
 }
 
 // The pipeline records one line per planning run (src/runner.py _site_note):
@@ -1922,7 +1949,8 @@ const BLOG_COLUMNS = 'blog_id,client_id,title,focus_keyword,secondary_keywords,s
   + 'legacy_sheet_row,published_url,library_row_url,draft_url,featured_image_url,slug,seo_title,meta_description,word_count,'
   + 'generated_at,created_at,status_changed_at,status_changed_by,scheduled_for,published_at';
 // A blog's own page also reads its article, image alt text, internal links and WordPress post.
-const BLOG_PAGE_COLUMNS = `${BLOG_COLUMNS},content_html,featured_image_alt,internal_links,wp_post_id`;
+const BLOG_PAGE_COLUMNS = `${BLOG_COLUMNS},content_html,featured_image_alt,internal_links,wp_post_id,edited_at,edited_by,`
+  + 'image_base_url,image_settings,image_edited_at,image_edited_by';
 const changedBy = (who) => String(who || '').replace(/^panel:/, '').replace(/^wordpress:/, 'WordPress: ');
 const newTab = { target: '_blank', rel: 'noopener noreferrer' };
 const blogHref = (b) => `#/blog/${b.blog_id}`;
@@ -2179,19 +2207,435 @@ async function renderBlogs(clientId, inPlace = false) {
   ], page));
 }
 
+// ---------------------------------------------------------------------------
+// The blog page's tools (TK-1572): copy with formatting, edit in place, and the buttons that
+// send the blog to WordPress as a draft or write its Google Sheet row (blog_actions: the
+// pipeline answers within seconds). The rules are in article.js.
+// ---------------------------------------------------------------------------
+// Copy text, and formatted HTML when given (pastes into WordPress and Google Docs as headings,
+// lists and links). Falls back to the copy event where the Clipboard API is missing or refused.
+async function copyToClipboard(text, html = '') {
+  try {
+    if (html && window.ClipboardItem && navigator.clipboard && navigator.clipboard.write) {
+      await navigator.clipboard.write([new window.ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }), 'text/plain': new Blob([text], { type: 'text/plain' }) })]);
+      return true;
+    }
+    if (!html && navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); return true; }
+  } catch { /* refused (no focus, no permission): try the copy event */ }
+  let done = false;
+  const onCopy = (e) => {
+    e.clipboardData.setData('text/plain', text);
+    if (html) e.clipboardData.setData('text/html', html);
+    e.preventDefault();
+    done = true;
+  };
+  document.addEventListener('copy', onCopy);
+  try { document.execCommand('copy'); } catch { /* not supported */ }
+  document.removeEventListener('copy', onCopy);
+  return done;
+}
+
+// A Copy button that says "Copied" for a moment. `get` gives { text, html }.
+function copyButton(label, id, what, get) {
+  const btn = button(label, { icon: 'copy', kind: 'btn-sm', id, 'aria-label': `${label} to the clipboard` });
+  const said = h('span', { class: 'sr-only', role: 'status' });
+  let timer = 0;
+  btn.addEventListener('click', async () => {
+    const { text, html } = get();
+    const ok = await copyToClipboard(text, html);
+    if (!ok) return toast(`Could not copy the ${what}. Select it and press Ctrl+C instead.`, 'error');
+    clearTimeout(timer);
+    btn.classList.add('is-copied');
+    btn.replaceChildren(icon('check'), 'Copied');
+    said.textContent = `Copied the ${what}`;
+    timer = setTimeout(() => { btn.classList.remove('is-copied'); btn.replaceChildren(icon('copy'), label); said.textContent = ''; }, 2000);
+  });
+  return h('span', { class: 'copy-wrap' }, btn, said);
+}
+
+// The article as the editor shows it: plain elements from parseArticle, editable.
+function articleEditor(b, c, { onSaved, onCancel }) {
+  const ownHost = hostOf(c.website_url || '');
+  const title = h('input', { id: 'edit-title', type: 'text', maxlength: TITLE_MAX, required: true, autocomplete: 'off', spellcheck: 'true' });
+  title.value = b.title || '';
+  const meta = h('textarea', { id: 'edit-meta', rows: 3, maxlength: META_MAX, spellcheck: 'true' });
+  meta.value = b.meta_description || '';
+  const metaCount = h('span', { class: 'field-count', id: 'edit-meta-count', 'aria-live': 'polite' });
+  const countMeta = () => {
+    const n = meta.value.trim().length;
+    const [lo, hi] = META_BEST;
+    metaCount.textContent = `${n} characters${n && (n < lo || n > hi) ? ` · Google usually shows ${lo}–${hi}` : ''}`;
+    metaCount.classList.toggle('is-warn', Boolean(n) && (n < lo || n > hi));
+  };
+  meta.addEventListener('input', countMeta);
+  countMeta();
+
+  const editor = h('div', { class: 'article article-editor', id: 'edit-article', contenteditable: 'true', role: 'textbox',
+    'aria-multiline': 'true', 'aria-labelledby': 'edit-article-label', 'aria-describedby': 'edit-article-hint', spellcheck: 'true' },
+  parseArticle(b.content_html).nodes);
+  const words = h('span', { class: 'field-count', id: 'edit-words' });
+  const countWords = () => { words.textContent = `${wordCount(plainText(editor)).toLocaleString()} words`; };
+  editor.addEventListener('input', countWords);
+  countWords();
+
+  // Toolbar: the formats the pipeline writes. mousedown keeps the selection in the article.
+  let saved = null;   // the selection while the link field has focus
+  const keep = () => { const sel = window.getSelection(); if (sel && sel.rangeCount && editor.contains(sel.anchorNode)) saved = sel.getRangeAt(0).cloneRange(); };
+  const restore = () => { if (!saved) return; const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(saved); };
+  const exec = (cmd, value) => { editor.focus(); restore(); try { document.execCommand(cmd, false, value); } catch { /* unsupported */ } editor.dispatchEvent(new Event('input')); };
+  const tool = (label, title, onPick, cls = '') => {
+    const t = h('button', { type: 'button', class: `btn btn-ghost btn-sm tool${cls}`, title, 'aria-label': title }, label);
+    t.addEventListener('mousedown', (e) => { e.preventDefault(); keep(); });
+    t.addEventListener('click', onPick);
+    return t;
+  };
+  const linkUrl = h('input', { type: 'url', id: 'edit-link-url', class: 'input', placeholder: 'https://…', 'aria-label': 'Link address' });
+  const linkBar = h('div', { class: 'link-bar', hidden: true },
+    linkUrl,
+    button('Add link', { kind: 'btn-sm btn-primary', id: 'edit-link-add', onclick: () => {
+      const url = linkUrl.value.trim();
+      if (!/^https?:\/\/[^\s"'<>]+$/i.test(url)) { toast('Use a full address starting with https://', 'error'); linkUrl.focus(); return; }
+      linkBar.hidden = true;
+      exec('createLink', url);
+    } }),
+    button('Cancel', { kind: 'btn-sm btn-ghost', onclick: () => { linkBar.hidden = true; editor.focus(); restore(); } }));
+  linkUrl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); linkBar.querySelector('#edit-link-add').click(); } });
+  const toolbar = h('div', { class: 'toolbar', role: 'toolbar', 'aria-label': 'Article formatting', 'aria-controls': 'edit-article' },
+    tool('H2', 'Heading', () => exec('formatBlock', '<h2>')),
+    tool('H3', 'Subheading', () => exec('formatBlock', '<h3>')),
+    tool('¶', 'Paragraph', () => exec('formatBlock', '<p>')),
+    h('span', { class: 'toolbar-sep', 'aria-hidden': 'true' }),
+    tool('B', 'Bold', () => exec('bold'), ' is-bold'),
+    tool('I', 'Italic', () => exec('italic'), ' is-italic'),
+    h('span', { class: 'toolbar-sep', 'aria-hidden': 'true' }),
+    tool('• List', 'Bulleted list', () => exec('insertUnorderedList')),
+    tool('1. List', 'Numbered list', () => exec('insertOrderedList')),
+    h('span', { class: 'toolbar-sep', 'aria-hidden': 'true' }),
+    tool(icon('link'), 'Add a link to the selected text', () => { linkBar.hidden = false; linkUrl.value = ''; linkUrl.focus(); }),
+    tool('Unlink', 'Remove the link', () => exec('unlink')));
+  editor.addEventListener('focus', () => { try { document.execCommand('defaultParagraphSeparator', false, 'p'); } catch { /* old browser */ } });
+  // Pasted text keeps its structure but not its styling: cleaned like a save.
+  editor.addEventListener('paste', (e) => {
+    const html = e.clipboardData && e.clipboardData.getData('text/html');
+    if (!html) return;
+    e.preventDefault();
+    const doc = new window.DOMParser().parseFromString(html, 'text/html');
+    exec('insertHTML', cleanArticle(doc.body, ownHost));
+  });
+
+  const start = { title: title.value, meta: meta.value, html: cleanArticle(editor, ownHost) };
+  const dirty = () => title.value !== start.title || meta.value !== start.meta || cleanArticle(editor, ownHost) !== start.html;
+  const warn = (e) => { if (form.isConnected && dirty()) { e.preventDefault(); e.returnValue = ''; } };
+  window.addEventListener('beforeunload', warn);
+  const leave = () => window.removeEventListener('beforeunload', warn);
+
+  const save = button('Save changes', { icon: 'check', kind: 'btn-primary', type: 'submit', id: 'edit-save' });
+  const cancel = button('Cancel', { kind: 'btn-ghost', id: 'edit-cancel' });
+  cancel.addEventListener('click', async () => {
+    if (dirty() && !(await ask('Discard your changes?\nThe article stays as it was saved.', 'Discard', true))) return;
+    leave();
+    onCancel();
+  });
+  const form = h('form', { class: 'stack edit-form', id: 'edit-form', novalidate: true },
+    field('edit-title', 'Title', title, `The blog's headline (H1 in WordPress). At most ${TITLE_MAX} characters.`),
+    h('div', { class: 'field' }, h('label', { for: 'edit-meta' }, 'Description'), meta,
+      h('span', { class: 'field-hint', id: 'edit-meta-hint' }, 'The meta description: shown under the title in Google, and the WordPress excerpt. ', metaCount)),
+    h('div', { class: 'field' }, h('span', { class: 'field-label', id: 'edit-article-label' }, 'Article'), toolbar, linkBar, editor,
+      h('span', { class: 'field-hint', id: 'edit-article-hint' }, 'Headings, lists, bold, italic and links are kept. Images and tables stay where they are. ', words)),
+    h('div', { class: 'form-actions' }, save, cancel));
+  meta.classList.add('input');
+  title.classList.add('input');
+  meta.setAttribute('aria-describedby', 'edit-meta-hint');
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    busy(save, async () => {
+      if (!title.value.trim()) { toast('The title cannot be empty.', 'error'); title.focus(); return; }
+      const html = cleanArticle(editor, ownHost);
+      if (!plainText(editor).trim()) { toast('The article cannot be empty.', 'error'); editor.focus(); return; }
+      const { data, error } = await sb.rpc('save_blog_text', { p_blog_id: b.blog_id, p_title: title.value, p_meta_description: meta.value, p_content_html: html });
+      if (error) return toast(friendly(error), 'error');
+      if (data && data.code) return toast(friendly(data), 'error');
+      leave();
+      toast(data && data.changed ? 'Saved. Send it to WordPress or update the sheet when you are ready.' : 'Nothing had changed.');
+      onSaved();
+    });
+  });
+  return form;
+}
+
+// The buttons that hand the blog to the pipeline: a WordPress draft, its Google Sheet row.
+const ACTION_POLL_MS = 2500;
+const ACTION_SLOW_MS = 60 * 1000;
+const ACTION_OPEN = new Set(['queued', 'working']);
+function sendCard(b, delivery, actions, reload) {
+  const box = h('div', { class: 'stack', id: 'send-box' });
+  const latest = { wordpress_draft: actions.find((a) => a.kind === 'wordpress_draft'), sheet_sync: actions.find((a) => a.kind === 'sheet_sync') };
+  const lock = textLock(b, delivery, true);
+  let timer = 0;
+
+  const line = (a, what) => {
+    if (!a) return null;
+    if (ACTION_OPEN.has(a.status)) {
+      const slow = Date.now() - new Date(a.created_at).getTime() > ACTION_SLOW_MS && a.status === 'queued';
+      return h('div', { class: 'generate-status', role: 'status' }, slow ? icon('warning') : h('span', { class: 'spinner', 'aria-hidden': 'true' }),
+        slow ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)?'
+          : a.status === 'queued' ? 'Waiting for the pipeline…' : (what === 'wordpress_draft' ? 'Sending to WordPress…' : 'Writing the sheet row…'));
+    }
+    const when = a.finished_at ? ` · ${fmtDate(a.finished_at)}${a.requested_by_email ? ` · ${a.requested_by_email}` : ''}` : '';
+    if (a.status === 'failed') return alertBox('danger', [a.message || 'It failed.', h('span', { class: 'text-muted text-xs' }, when)]);
+    const link = /^https:\/\//.test(a.result_url || '') ? h('a', { href: a.result_url, ...newTab },
+      what === 'wordpress_draft' ? 'Open the draft in WordPress' : 'Open the row') : null;
+    return h('div', { class: 'cell-note' }, icon('check'), ' ', a.message, link ? [' ', link] : null, h('span', { class: 'text-muted' }, when));
+  };
+
+  const actionButton = (kind, label, iconName, primary, disabledWhy) => {
+    const open = latest[kind] && ACTION_OPEN.has(latest[kind].status);
+    const btn = button(label, { icon: iconName, kind: `${primary ? 'btn-primary' : ''} btn-block`, id: `send-${kind.replace('_', '-')}`,
+      disabled: Boolean(disabledWhy) || open, title: disabledWhy || null });
+    btn.addEventListener('click', () => busy(btn, async () => {
+      const { data, error } = await sb.rpc('request_blog_action', { p_blog_id: b.blog_id, p_kind: kind });
+      if (error) return toast(friendly(error), 'error');
+      if (data && data.code) return toast(friendly(data), 'error');
+      latest[kind] = data;
+      draw();
+    }));
+    return btn;
+  };
+
+  function draw() {
+    const wpLabel = b.draft_url ? 'Send again with the latest text' : 'Send to WordPress as draft';
+    box.replaceChildren(
+      h('p', { class: 'text-muted text-sm' }, 'Nothing goes to WordPress until you send it: always as a draft, never published. It goes to the client\'s '
+        + 'own site once its WordPress login passes Test connection, otherwise to the test site.'),
+      actionButton('wordpress_draft', wpLabel, 'upload', true, lock),
+      lock ? h('div', { class: 'cell-note' }, lock) : null,
+      line(latest.wordpress_draft, 'wordpress_draft'),
+      h('hr', { class: 'divider' }),
+      actionButton('sheet_sync', 'Update Google Sheet', 'sheet', false, ''),
+      h('p', { class: 'cell-note' }, 'Writes this blog\'s row in the Blog_Library tab now, with your latest edits.'),
+      line(latest.sheet_sync, 'sheet_sync'));
+    if (Object.values(latest).some((a) => a && ACTION_OPEN.has(a.status))) schedule();
+  }
+  async function poll() {
+    if (!box.isConnected) return;
+    const { data, error } = await sb.from('blog_actions').select('*').eq('blog_id', b.blog_id).in('kind', ['wordpress_draft', 'sheet_sync'])
+      .order('created_at', { ascending: false }).limit(10);
+    if (!box.isConnected) return;
+    if (error) { schedule(); return; }
+    const before = { ...latest };
+    latest.wordpress_draft = data.find((a) => a.kind === 'wordpress_draft');
+    latest.sheet_sync = data.find((a) => a.kind === 'sheet_sync');
+    const finished = Object.keys(latest).some((k) => before[k] && ACTION_OPEN.has(before[k].status) && latest[k] && latest[k].status === 'done');
+    if (finished) {
+      const which = Object.keys(latest).find((k) => before[k] && ACTION_OPEN.has(before[k].status) && latest[k] && latest[k].status === 'done');
+      toast(latest[which].message || 'Done.');
+      await reload();   // the draft link and the sheet row link appear on the page
+      return;
+    }
+    draw();
+  }
+  function schedule() { clearTimeout(timer); timer = setTimeout(poll, ACTION_POLL_MS); }
+  draw();
+  return box;
+}
+
+// ---------------------------------------------------------------------------
+// The featured image, edited on the blog's page (admins and managers). No AI is called:
+// the pipeline draws the logo and headline again on the image's clean copy (or the team's
+// upload) and stores the result as a preview; "Use this image" makes it the featured image.
+// Migration 20270102000000_featured_image_edits, src/blog_actions.py make_preview.
+// ---------------------------------------------------------------------------
+const IMAGE_BUCKET = 'blog-images';
+const IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
+const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+const LOGO_CORNERS = [['top-left', 'Top left'], ['top-right', 'Top right'], ['bottom-left', 'Bottom left'], ['bottom-right', 'Bottom right']];
+const LOGO_SIZES = [['small', 'Small'], ['medium', 'Medium'], ['large', 'Large']];
+
+function imageSettings(b, c) {
+  const s = b.image_settings && typeof b.image_settings === 'object' ? b.image_settings : {};
+  return {
+    logo: typeof s.logo === 'boolean' ? s.logo : true,
+    position: LOGO_CORNERS.some(([v]) => v === s.position) ? s.position : 'bottom-right',
+    size: LOGO_SIZES.some(([v]) => v === s.size) ? s.size : 'medium',
+    headline: typeof s.headline === 'boolean' ? s.headline : c.image_text === 'on',
+  };
+}
+
+function imageEditor(b, c, actions, reload) {
+  const box = h('div', { class: 'stack image-editor', id: 'image-box' });
+  const settings = imageSettings(b, c);
+  const hasBase = /^https:\/\//.test(b.image_base_url || '');
+  const showHeadline = c.image_text !== 'off' || settings.headline;
+  let latest = actions.find((a) => a.kind === 'image_preview') || null;
+  let file = null;
+  let fileUrl = '';
+  let timer = 0;
+  let dismissed = false;
+
+  const fileInput = h('input', { type: 'file', id: 'image-file', accept: Object.keys(IMAGE_TYPES).join(','), class: 'input' });
+  const logo = h('input', { type: 'checkbox', id: 'image-logo', checked: settings.logo });
+  const position = h('select', { id: 'image-position' }, LOGO_CORNERS.map(([v, t]) => h('option', { value: v, selected: v === settings.position }, t)));
+  const size = h('select', { id: 'image-size' }, LOGO_SIZES.map(([v, t]) => h('option', { value: v, selected: v === settings.size }, t)));
+  const headline = h('input', { type: 'checkbox', id: 'image-headline', checked: settings.headline });
+  const alt = h('input', { type: 'text', id: 'image-alt', maxlength: '500', value: b.featured_image_alt || '' });
+  const previewBtn = button('Preview', { icon: 'image', kind: 'btn-primary', id: 'image-preview' });
+  const altBtn = button('Save alt text', { kind: 'btn-sm', id: 'image-alt-save' });
+  const removeBtn = b.featured_image_url ? button('Remove image', { icon: 'trash', kind: 'btn-sm btn-danger-ghost', id: 'image-remove' }) : null;
+  const chosen = h('div', { class: 'cell-note', id: 'image-chosen', 'aria-live': 'polite' });
+  const status = h('div', { id: 'image-status' });
+
+  // Without a clean copy (an image made before editing) only a replacement can change the logo.
+  const canDraw = () => hasBase || Boolean(file);
+  const sync = () => {
+    const off = !canDraw();
+    for (const el of [logo, headline]) el.disabled = off;
+    position.disabled = off || !logo.checked;
+    size.disabled = off || !logo.checked;
+    previewBtn.disabled = off || Boolean(latest && ACTION_OPEN.has(latest.status));
+  };
+  fileInput.addEventListener('change', () => {
+    const f = fileInput.files && fileInput.files[0];
+    if (fileUrl) { URL.revokeObjectURL(fileUrl); fileUrl = ''; }
+    file = null;
+    chosen.replaceChildren();
+    if (f) {
+      if (!IMAGE_TYPES[f.type]) { fileInput.value = ''; toast('Choose a PNG, JPG or WebP image.', 'error'); }
+      else if (f.size > IMAGE_MAX_BYTES) { fileInput.value = ''; toast('The image is larger than 10 MB.', 'error'); }
+      else {
+        file = f;
+        if (window.URL && URL.createObjectURL) fileUrl = URL.createObjectURL(f);
+        chosen.append(fileUrl ? h('img', { class: 'image-thumb', src: fileUrl, alt: '' }) : null,
+          `${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB): click Preview to see it with the logo.`);
+      }
+    }
+    sync();
+  });
+  logo.addEventListener('change', sync);
+
+  // busy() turns the button back on when it ends: sync() then turns it off while the preview is made.
+  previewBtn.addEventListener('click', () => busy(previewBtn, requestPreview).then(sync));
+  async function requestPreview() {
+    let upload = '';
+    if (file) {
+      const id = window.crypto && crypto.randomUUID ? crypto.randomUUID() : '';
+      if (!id) return toast('This browser cannot upload here. Use a current browser.', 'error');
+      upload = `uploads/${id}.${IMAGE_TYPES[file.type]}`;
+      const up = await sb.storage.from(IMAGE_BUCKET).upload(upload, file, { contentType: file.type, upsert: false });
+      if (up.error) return toast(friendly(up.error), 'error');
+    }
+    const want = { logo: logo.checked, position: position.value, size: size.value, headline: showHeadline && headline.checked };
+    const { data, error } = await sb.rpc('request_image_preview', { p_blog_id: b.blog_id, p_settings: want, p_upload: upload });
+    if (error) return toast(friendly(error), 'error');
+    if (data && data.code) return toast(friendly(data), 'error');
+    latest = data;
+    dismissed = false;
+    draw();
+  }
+
+  altBtn.addEventListener('click', () => busy(altBtn, async () => {
+    const { data, error } = await sb.rpc('save_image_alt', { p_blog_id: b.blog_id, p_alt: alt.value });
+    if (error) return toast(friendly(error), 'error');
+    if (data && data.code) return toast(friendly(data), 'error');
+    toast(data && data.changed ? 'Alt text saved.' : 'The alt text has not changed.');
+    if (data && data.changed) await reload('image-alt');
+  }));
+
+  if (removeBtn) {
+    removeBtn.addEventListener('click', async () => {
+      const yes = await ask('Remove the featured image?\n\nThe blog will have no featured image, and the next WordPress draft is sent without one. '
+        + (hasBase ? 'You can bring it back here with Preview.' : 'To add one again, upload an image.'), 'Remove image', true);
+      if (!yes) return;
+      await busy(removeBtn, async () => {
+        const { data, error } = await sb.rpc('remove_featured_image', { p_blog_id: b.blog_id });
+        if (error) return toast(friendly(error), 'error');
+        if (data && data.code) return toast(friendly(data), 'error');
+        toast('Featured image removed.');
+        await reload('image-edit');
+      });
+    });
+  }
+
+  const result = () => {
+    if (!latest || dismissed) return null;
+    if (ACTION_OPEN.has(latest.status)) {
+      const slow = Date.now() - new Date(latest.created_at).getTime() > ACTION_SLOW_MS && latest.status === 'queued';
+      return h('div', { class: 'generate-status', role: 'status' }, slow ? icon('warning') : h('span', { class: 'spinner', 'aria-hidden': 'true' }),
+        slow ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)?'
+          : latest.status === 'queued' ? 'Waiting for the pipeline…' : 'Making the preview…');
+    }
+    if (latest.status === 'failed') return alertBox('danger', latest.message || 'The preview could not be made.');
+    // A finished preview counts only while the blog still has the image it was made from.
+    const current = ((latest.payload || {}).from || '') === (b.featured_image_url || '');
+    if (!current || !/^https:\/\//.test(latest.result_url || '')) return null;
+    const use = button('Use this image', { icon: 'check', kind: 'btn-primary', id: 'image-use' });
+    const discard = button('Discard', { kind: 'btn-ghost', id: 'image-discard', onclick: () => { dismissed = true; draw(); } });
+    use.addEventListener('click', () => busy(use, async () => {
+      const { data, error } = await sb.rpc('apply_image_preview', { p_action_id: latest.id });
+      if (error) return toast(friendly(error), 'error');
+      if (data && data.code) return toast(friendly(data), 'error');
+      toast('Featured image updated. Send the WordPress draft again or update the Google Sheet to use it there.');
+      await reload('image-edit');
+    }));
+    return h('div', { class: 'stack', id: 'image-result' },
+      h('figure', { class: 'image-preview' }, h('img', { src: safeUrl(latest.result_url), alt: 'Preview of the new featured image', referrerpolicy: 'no-referrer' }),
+        h('figcaption', { class: 'cell-note' }, latest.message || 'Preview ready.')),
+      h('div', { class: 'cluster' }, use, discard));
+  };
+
+  function draw() {
+    status.replaceChildren(result() || '');
+    sync();
+    if (latest && ACTION_OPEN.has(latest.status)) schedule();
+  }
+  async function poll() {
+    if (!box.isConnected || !latest) return;
+    const { data, error } = await sb.from('blog_actions').select('*').eq('id', latest.id).maybeSingle();
+    if (!box.isConnected) return;
+    if (error || !data) { schedule(); return; }
+    latest = data;
+    draw();
+  }
+  function schedule() { clearTimeout(timer); timer = setTimeout(poll, ACTION_POLL_MS); }
+
+  const edited = b.image_edited_at ? `Changed ${fmtDate(b.image_edited_at)}${b.image_edited_by ? ` by ${b.image_edited_by}` : ''}` : '';
+  box.append(
+    hasBase ? null : alertBox('info', 'This image was made before image editing, so its logo is part of the picture. '
+      + 'Upload a replacement to change the logo or headline. Alt text and Remove work as usual.'),
+    field('image-file', 'Replace with your own image', fileInput, 'PNG, JPG or WebP, up to 10 MB. It is resized for the web.'),
+    chosen,
+    h('fieldset', { class: 'image-options' },
+      h('legend', {}, 'Logo and headline'),
+      h('label', { class: 'choice', for: 'image-logo' }, logo, 'Show the logo'),
+      h('div', { class: 'form-row' }, field('image-position', 'Logo position', position), field('image-size', 'Logo size', size)),
+      showHeadline ? h('label', { class: 'choice', for: 'image-headline' }, headline, 'Show the blog title on the image') : null),
+    h('div', { class: 'cluster' }, previewBtn,
+      h('span', { class: 'cell-note' }, 'Nothing changes until you click Use this image. No AI is used.')),
+    status,
+    h('hr', { class: 'divider' }),
+    field('image-alt', 'Alt text', alt, 'Describes the image for screen readers and search engines.'),
+    h('div', { class: 'cluster' }, altBtn, removeBtn),
+    edited ? h('p', { class: 'text-muted text-xs', id: 'image-changed' }, edited) : null);
+  draw();
+  return box;
+}
+
 // One blog: its picture, Google Sheets row, Google search preview with SEO checks, the article, links and history.
-async function renderBlog(blogId, inPlace = false) {
+async function renderBlog(blogId, inPlace = false, editing = false) {
   const here = stillHere();
   const clientId = blogId.replace(/^(CL-\d{4,})-.*$/, '$1');
   const page = { crumbs: [['Blogs', '/blogs'], [clientId, `/blogs/${clientId}`]] };
   if (!inPlace) renderLoading('blogs', 'Blog', 'Loading the blog…', page);
-  const [blogRes, clientRes, flowRes, deliveryRes, historyRes] = await Promise.all([
+  const [blogRes, clientRes, flowRes, deliveryRes, historyRes, actionRes] = await Promise.all([
     sb.from('blogs').select(BLOG_PAGE_COLUMNS).eq('blog_id', blogId).maybeSingle(),
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('blog_status_transitions').select('from_status,to_status,by_team,permission'),
     sb.from('wordpress_deliveries').select('blog_id,state,wp_status,wp_link,wp_date,last_error,attempts').eq('blog_id', blogId).maybeSingle(),
     sb.from('blog_status_history').select('from_status,to_status,changed_at,changed_by,note').eq('blog_id', blogId)
       .order('changed_at', { ascending: false }).limit(50),
+    can('blogs.review')
+      ? sb.from('blog_actions').select('*').eq('blog_id', blogId).order('created_at', { ascending: false }).limit(30)
+      : Promise.resolve({ data: [], error: null }),
   ]);
   if (!here()) return undefined;
   if (blogRes.error) return renderProblem('blogs', 'Blog', friendly(blogRes.error), page);
@@ -2267,10 +2711,48 @@ async function renderBlog(blogId, inPlace = false) {
   const facts = [b.word_count ? `${b.word_count.toLocaleString()} words` : null, minutes ? `${minutes} min read` : null,
     article.sections.length ? `${article.sections.length} sections` : null].filter(Boolean).join(' · ');
   const stageHelp = (STAGES.find((s) => s.statuses && s.statuses.includes(b.status)) || {}).help || null;
+  const editLock = textLock(b, delivery);
+  const editingText = editing === true;   // 'image' opens the featured image box instead
+  const canEdit = can('blogs.review') && !editLock;
+  const redraw = async (edit = false, focusId = '') => {
+    const y = window.scrollY;
+    await renderBlog(blogId, true, edit);
+    window.scrollTo(0, y);
+    if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
+  };
+  const editBtn = canEdit ? button('Edit', { icon: 'edit', kind: 'btn-sm is-info', id: 'article-edit', onclick: () => redraw(true, 'edit-title') }) : null;
+  const copies = written ? h('div', { class: 'cluster copy-bar', role: 'group', 'aria-label': 'Copy' },
+    copyButton('Copy title', 'copy-title', 'title', () => ({ text: b.title || '' })),
+    copyButton('Copy description', 'copy-meta', 'description', () => ({ text: b.meta_description || '' })),
+    copyButton('Copy article', 'copy-article', 'article', () => {
+      const doc = new window.DOMParser().parseFromString(String(b.content_html || ''), 'text/html');
+      return { text: plainText(doc.body), html: cleanArticle(doc.body, hostOf(c.website_url || '')) };
+    })) : null;
+  const edited = b.edited_at ? `Edited ${fmtDate(b.edited_at)}${b.edited_by ? ` by ${b.edited_by}` : ''}` : '';
   const articleCard = h('section', { class: 'card', 'aria-labelledby': 'h-article' }, h('div', { class: 'card-body' },
-    h('div', {}, h('h2', { class: 'card-title', id: 'h-article' }, 'Article'),
-      h('p', { class: 'card-desc' }, written ? facts || 'As saved for the Blog_Library tab.' : 'Not written yet.')),
-    written ? [body, h('div', {}, unfold)] : emptyState('blogs', 'Not written yet.', stageHelp)));
+    h('div', { class: 'card-header' },
+      h('div', {}, h('h2', { class: 'card-title', id: 'h-article' }, editingText ? 'Edit the blog' : 'Article'),
+        h('p', { class: 'card-desc' }, editingText ? 'Saved text is what Copy, the Google Sheet and the WordPress draft use.'
+          : written ? [facts || 'As saved for the Blog_Library tab.', edited ? ` · ${edited}` : ''] : 'Not written yet.')),
+      editingText ? null : editBtn),
+    editingText ? articleEditor(b, c, { onSaved: () => redraw(false, 'article-edit'), onCancel: () => redraw(false, 'article-edit') })
+      : written ? [copies, can('blogs.review') && editLock && written ? h('p', { class: 'cell-note' }, `Not editable here: ${editLock}`) : null,
+        body, h('div', {}, unfold)] : emptyState('blogs', 'Not written yet.', stageHelp)));
+
+  // The featured image box, folded until "Edit image" is clicked (open again after a change).
+  let imageCard = null;
+  if (can('blogs.review') && written) {
+    const imageOpen = editing === 'image';
+    const imageToggle = editLock ? null : button(imageOpen ? 'Close' : 'Edit image', { icon: imageOpen ? null : 'image', kind: 'btn-sm is-info', id: 'image-edit',
+      'aria-expanded': String(imageOpen), 'aria-controls': 'image-box', onclick: () => redraw(imageOpen ? false : 'image', imageOpen ? 'image-edit' : 'image-file') });
+    imageCard = h('section', { class: 'card', 'aria-labelledby': 'h-image' }, h('div', { class: 'card-body' },
+      h('div', { class: 'card-header' },
+        h('div', {}, h('h2', { class: 'card-title', id: 'h-image' }, 'Featured image'),
+          h('p', { class: 'card-desc' }, editLock ? `Not editable here: ${editLock}`
+            : 'Replace or remove the image, move or hide the logo, and set the headline and alt text.')),
+        imageToggle),
+      imageOpen && !editLock ? imageEditor(b, c, actionRes.data || [], (focusId) => redraw('image', focusId)) : null));
+  }
 
   const internal = Array.isArray(b.internal_links) ? b.internal_links.filter((l) => l && safeUrl(l.url)) : [];
   const keywords = b.secondary_keywords || [];
@@ -2290,6 +2772,7 @@ async function renderBlog(blogId, inPlace = false) {
       h('div', { class: 'detail-main' }, written ? [
         h('figure', { class: 'card blog-figure' }, blogCover(b, c.name, true),
           b.featured_image_alt && safeUrl(b.featured_image_url) ? h('figcaption', {}, h('strong', {}, 'Alt text: '), b.featured_image_alt) : null),
+        imageCard,
         seoCard,
         articleCard,
         card('h-links', 'Internal links in the article', { desc: 'Links to the client\'s own pages and posts, as found in the article.' },
@@ -2301,6 +2784,9 @@ async function renderBlog(blogId, inPlace = false) {
           h('h2', { id: 'h-waiting' }, b.status === 'generating' ? 'Being written now' : 'Not written yet'),
           stageHelp ? h('p', {}, stageHelp) : null))),
       h('aside', { class: 'detail-side', 'aria-label': 'Blog details' },
+        can('blogs.review') && written ? card('h-send', 'WordPress & Google Sheet', side,
+          actionRes.error ? alertBox('danger', friendly(actionRes.error)) : null,
+          sendCard(b, delivery, actionRes.data || [], () => redraw(false, 'send-wordpress-draft'))) : null,
         sheetCard,
         card('h-status', 'Status', side, blogStatus(b, delivery), links.length ? h('div', { class: 'cluster' }, links) : null),
         card('h-glance', 'At a glance', side, kv([

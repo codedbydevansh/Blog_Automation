@@ -185,6 +185,9 @@ def record_decision(request_id: str, decision: str, actor: str, live_url: str = 
     if d == "APPROVED_FOR_SITE":
         # A WordPress client with a login (TK-1527): Approved, which queues it for its site.
         return move(reg, blog["blog_id"], "approved", by=by, note="Approved in Discord: sent to the client's WordPress site")
+    if d == "APPROVED_NO_DRAFT":
+        # Approved in Discord before any WordPress draft existed: nothing was published.
+        return move(reg, blog["blog_id"], "approved", by=by, note="Approved in Discord (no WordPress draft yet)")
     if d == "REJECTED":
         return move(reg, blog["blog_id"], "rejected", by=by, note="Rejected in Discord")
     if d == "EXPIRED":

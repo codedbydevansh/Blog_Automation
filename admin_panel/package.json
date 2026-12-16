@@ -4,11 +4,12 @@
   "description": "Static admin panel for the client registry; these packages are for its tests only.",
   "type": "module",
   "scripts": {
-    "test": "npm run test:urls && npm run test:calendar && npm run test:overview && npm run test:blogs && npm run test:roles && npm run test:db && npm run test:wp && npm run test:ui",
+    "test": "npm run test:urls && npm run test:calendar && npm run test:overview && npm run test:blogs && npm run test:article && npm run test:roles && npm run test:db && npm run test:wp && npm run test:ui",
     "test:urls": "node --test tests/urls.test.mjs",
     "test:calendar": "node --test tests/calendar.test.mjs",
     "test:overview": "node --test tests/overview.test.mjs",
     "test:blogs": "node --test tests/blogs.test.mjs",
+    "test:article": "node --test tests/article.test.mjs",
     "test:roles": "node --test tests/roles.test.mjs",
     "test:db": "node tests/database.test.mjs",
     "test:wp": "node --test tests/wp-check.test.mjs",

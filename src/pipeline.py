@@ -150,6 +150,16 @@ class Services:
     # else the client's own host (client_wordpress.draft_site). Media IDs and post IDs
     # only mean something on the site they were made on.
     site_key: Callable[[], str] = lambda: ""
+    # Make the WordPress draft as part of the run (True), or leave it to the "Send to
+    # WordPress as draft" button on the blog's page in the admin panel (False: the runner,
+    # for a blog filed in the blog library, unless WP_AUTO_DRAFT=true). Without a draft the
+    # images go to store_image instead of the WordPress Media Library.
+    auto_draft: Callable[[], bool] = lambda: True
+    store_image: Callable[[str, bytes, str], str] | None = None   # path, data, mime -> public URL
+    # The client's Discord switch (admin panel): off = no Audit_Log approval row and no card.
+    discord_on: Callable[[], bool] = lambda: True
+    # Where the card links when there is no draft yet: the blog's page in the admin panel ('' = none).
+    panel_link: Callable[[str], str] = lambda request_id: ""   # request_id -> URL
 
 
 def _now_iso() -> str:
@@ -294,8 +304,10 @@ class RequestProcessor:
             # The draft site changed since this request uploaded anything (a client's tested
             # WordPress login was added, removed or changed): before it reached review, redo
             # the uploads and the draft on the new site. After that it stays where it is.
+            # Drafting now: by default only when the run makes the draft, or one exists already.
+            drafting = bool(self.s.auto_draft()) or bool(state.get("wp"))
             site = self.s.site_key() or ""
-            if state.get("wp_site", "") != site:
+            if drafting and state.get("wp_site", "") != site:
                 if state.get("audit"):
                     logger.info("[%s] draft stays on %s (already sent for review)",
                                 rec.execution_id, state.get("wp_site") or "the test site")
@@ -377,113 +389,39 @@ class RequestProcessor:
             self._sheet(req.row, content_fields)
 
             # -- featured image --------------------------------------------------
-            image_path, media_id = self._featured_image(req, rec, state, pkg, enter)
+            image_path, media_id = self._featured_image(req, rec, state, pkg, enter, drafting)
             ai_cost = _combined_cost_label(state, pkg.estimated_ai_cost)
 
             # -- in-article graphics ------------------------------------------------
-            article_html = self._visuals(rec, state, pkg, enter)
+            article_html = self._visuals(rec, state, pkg, enter, drafting)
             if state.get("article_html") != article_html:
                 state["article_html"] = article_html   # what the blog library copies (TK-1524)
                 self.store.save(state)
 
             # -- WordPress draft ------------------------------------------------
-            enter("wordpress_draft")
-            if state.get("wp"):
-                rec.reused_checkpoints.append("wordpress_draft")
+            # Without auto drafts the team sends the draft from the blog's page (admin panel).
+            wp: dict[str, Any] | None = None
+            if drafting:
+                wp = self._draft(req, rec, state, pkg, article_html, media_id, request_id, enter)
             else:
-                draft = self.s.create_draft(
-                    pkg.blog_title, article_html, request_id, media_id,
-                    slug=pkg.slug, excerpt=pkg.meta_description,
-                    table_style=pkg.design.get("table_style", ""),
-                )
-                if draft.get("reused"):
-                    rec.reused_checkpoints.append("wordpress_draft(found by marker)")
-                state["wp"] = {
-                    "post_id": int(draft["post_id"]),
-                    "preview_url": draft["preview_url"],
-                    "featured_media": int(draft.get("featured_media") or 0) or None,
-                }
-                state["status"] = Status.WP_DRAFT_CREATED.value
-                self.store.save(state)
-            wp = state["wp"]
-            rec.wp_post_id = wp["post_id"]
-            if media_id and wp.get("featured_media") != media_id and self.s.set_featured_media is not None:
-                # A draft found by its marker, or created before featured
-                # images existed, does not carry the image yet.
-                self.s.set_featured_media(wp["post_id"], media_id)
-                wp["featured_media"] = media_id
-                self.store.save(state)
-            self._sheet(req.row, {
-                "status": Status.WP_DRAFT_CREATED.value,
-                "wp_url": wp["preview_url"],
-                "wp_post_id": str(wp["post_id"]),
-                "updated_at": _now_iso(),
-            })
+                rec.reused_checkpoints.append("wordpress_draft(left to the admin panel button)")
 
-            # -- Audit_Log ------------------------------------------------------
-            enter("audit_log")
-            approval_id = approval_id_for(request_id)
-            rec.approval_id = approval_id
-            if state.get("audit"):
-                rec.reused_checkpoints.append("audit_log")
-            else:
-                if retry_call(lambda: self.s.get_audit(approval_id), attempts=self.cfg.step_attempts, label="audit lookup"):
-                    rec.reused_checkpoints.append("audit_log(found)")
-                else:
-                    retry_call(
-                        lambda: self.s.create_audit(
-                            approval_id=approval_id,
-                            sheet_row=req.row,
-                            wp_post_id=wp["post_id"],
-                            blog_title=pkg.blog_title,
-                            source_url=req.source_url,
-                            preview_url=wp["preview_url"],
-                            seo_title=pkg.seo_title,
-                            meta_description=pkg.meta_description,
-                            ai_cost=ai_cost,
-                            quality_score=report.overall_score,
-                            quality_status=report.status,
-                            revision_count=report.revision_count,
-                            quality_report=report.compact_json(),
-                            request_id=request_id,
-                            execution_id=rec.execution_id,
-                        ),
-                        attempts=self.cfg.step_attempts,
-                        label="audit append",
-                    )
-                state["audit"] = {"approval_id": approval_id}
-                self.store.save(state)
-
-            # -- Discord approval card ("draft created" notification) -----------
-            enter("discord_approval_card")
             # Only the first completion sets the approval status: a request run
             # again after COMPLETED must not overwrite PUBLISHED / REJECTED.
-            first_completion = not state.get("card_sent")
-            if state.get("card_sent"):
-                rec.reused_checkpoints.append("approval_card")
-            else:
-                result = retry_call(
-                    lambda: self.s.send_card(
-                        approval_id=approval_id,
-                        wp_post_id=wp["post_id"],
-                        blog_title=pkg.blog_title,
-                        source_url=req.source_url,
-                        preview_url=wp["preview_url"],
-                        seo_title=pkg.seo_title,
-                        meta_description=pkg.meta_description,
-                        ai_cost=ai_cost,
-                        link_domains=self.s.link_domains(pkg.blog_html),
-                        quality_report=report,
-                        content_sheet_url=self.sheet.row_url(req.row),
-                        request_id=request_id,
-                        featured_image=self._card_image(state, image_path),
-                    ),
-                    attempts=self.cfg.step_attempts,
-                    label="Discord approval card",
-                )
-                rec.notifications.append("approval_card" if result != "already_sent" else "approval_card(already posted)")
-                state["card_sent"] = True
-                self.store.save(state)
+            first_completion = not (state.get("completed_once") or state.get("card_sent"))
+
+            # -- Audit_Log ------------------------------------------------------
+            discord = bool(self.s.discord_on())
+            approval_id = approval_id_for(request_id)
+            rec.approval_id = approval_id
+            post_id = int(wp["post_id"]) if wp else 0
+            preview_url = wp["preview_url"] if wp else (self.s.panel_link(request_id) or "")
+            if not discord:
+                # The client's Discord notifications are off: approval is in the admin panel.
+                rec.notifications.append("approval_card(Discord off for this client)")
+            if discord:
+                self._audit_and_card(req, rec, state, pkg, report, approval_id, post_id, preview_url,
+                                     ai_cost, image_path, enter)
 
             # -- complete -------------------------------------------------------
             enter("complete")
@@ -497,6 +435,7 @@ class RequestProcessor:
             if first_completion:
                 done_fields["approval_status"] = "PENDING_APPROVAL" if report.passed else "NEEDS_REVIEW"
             self._sheet(req.row, done_fields)
+            state["completed_once"] = True
             state["status"] = Status.COMPLETED.value
             state["last_error"] = None
             self.store.save(state)
@@ -515,11 +454,122 @@ class RequestProcessor:
         return rec
 
     # ------------------------------------------------------------------
-    def _featured_image(self, req, rec, state, pkg, enter) -> tuple[str | None, int | None]:
+    def _draft(self, req, rec, state, pkg, article_html, media_id, request_id, enter) -> dict[str, Any]:
+        """Create the WordPress draft once (checkpoint), attach the featured image, record it in the row."""
+        enter("wordpress_draft")
+        if state.get("wp"):
+            rec.reused_checkpoints.append("wordpress_draft")
+        else:
+            draft = self.s.create_draft(
+                pkg.blog_title, article_html, request_id, media_id,
+                slug=pkg.slug, excerpt=pkg.meta_description,
+                table_style=pkg.design.get("table_style", ""),
+            )
+            if draft.get("reused"):
+                rec.reused_checkpoints.append("wordpress_draft(found by marker)")
+            state["wp"] = {
+                "post_id": int(draft["post_id"]),
+                "preview_url": draft["preview_url"],
+                "featured_media": int(draft.get("featured_media") or 0) or None,
+            }
+            state["status"] = Status.WP_DRAFT_CREATED.value
+            self.store.save(state)
+        wp = state["wp"]
+        rec.wp_post_id = wp["post_id"]
+        if media_id and wp.get("featured_media") != media_id and self.s.set_featured_media is not None:
+            # A draft found by its marker, or created before featured
+            # images existed, does not carry the image yet.
+            self.s.set_featured_media(wp["post_id"], media_id)
+            wp["featured_media"] = media_id
+            self.store.save(state)
+        self._sheet(req.row, {
+            "status": Status.WP_DRAFT_CREATED.value,
+            "wp_url": wp["preview_url"],
+            "wp_post_id": str(wp["post_id"]),
+            "updated_at": _now_iso(),
+        })
+        return wp
+
+    def _audit_and_card(self, req, rec, state, pkg, report, approval_id, post_id, preview_url,
+                        ai_cost, image_path, enter) -> None:
+        """The Audit_Log approval row (appended once) and the Discord approval card (posted once).
+        post_id 0: no WordPress draft yet; the card links to the blog's page in the admin panel."""
+        request_id = state["request_id"]
+        enter("audit_log")
+        if state.get("audit"):
+            rec.reused_checkpoints.append("audit_log")
+        else:
+            if retry_call(lambda: self.s.get_audit(approval_id), attempts=self.cfg.step_attempts, label="audit lookup"):
+                rec.reused_checkpoints.append("audit_log(found)")
+            else:
+                retry_call(
+                    lambda: self.s.create_audit(
+                        approval_id=approval_id,
+                        sheet_row=req.row,
+                        wp_post_id=post_id,
+                        blog_title=pkg.blog_title,
+                        source_url=req.source_url,
+                        preview_url=preview_url,
+                        seo_title=pkg.seo_title,
+                        meta_description=pkg.meta_description,
+                        ai_cost=ai_cost,
+                        quality_score=report.overall_score,
+                        quality_status=report.status,
+                        revision_count=report.revision_count,
+                        quality_report=report.compact_json(),
+                        request_id=request_id,
+                        execution_id=rec.execution_id,
+                    ),
+                    attempts=self.cfg.step_attempts,
+                    label="audit append",
+                )
+            state["audit"] = {"approval_id": approval_id}
+            self.store.save(state)
+
+        # -- Discord approval card ("draft created" notification) -----------
+        enter("discord_approval_card")
+        if state.get("card_sent"):
+            rec.reused_checkpoints.append("approval_card")
+        else:
+            result = retry_call(
+                lambda: self.s.send_card(
+                    approval_id=approval_id,
+                    wp_post_id=post_id,
+                    blog_title=pkg.blog_title,
+                    source_url=req.source_url,
+                    preview_url=preview_url,
+                    seo_title=pkg.seo_title,
+                    meta_description=pkg.meta_description,
+                    ai_cost=ai_cost,
+                    link_domains=self.s.link_domains(pkg.blog_html),
+                    quality_report=report,
+                    content_sheet_url=self.sheet.row_url(req.row),
+                    request_id=request_id,
+                    featured_image=self._card_image(state, image_path),
+                ),
+                attempts=self.cfg.step_attempts,
+                label="Discord approval card",
+            )
+            rec.notifications.append("approval_card" if result != "already_sent" else "approval_card(already posted)")
+            state["card_sent"] = True
+            self.store.save(state)
+
+    # ------------------------------------------------------------------
+    def _stored_image(self, request_id: str, data: bytes, mime: str, name: str) -> str:
+        """Keep an image of a blog that has no WordPress draft yet (Supabase Storage): its public URL."""
+        ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}.get(mime, "")
+        if not ext or self.s.store_image is None:
+            raise RuntimeError(f"cannot keep a {mime or 'typeless'} image without WordPress")
+        digest = hashlib.sha256(data).hexdigest()[:12]
+        stem = re.sub(r"[^a-z0-9]+", "-", (name or "image").lower()).strip("-")[:60] or "image"
+        return self.s.store_image(f"{request_id}/{stem}-{digest}.{ext}", data, mime)
+
+    def _featured_image(self, req, rec, state, pkg, enter, drafting: bool = True) -> tuple[str | None, int | None]:
         """Generate (once) and upload (once) the featured image.
 
         Returns (local image path or None, Media Library id or None). Skipped
-        entirely when no image generator is configured.
+        entirely when no image generator is configured. Without a draft (drafting False)
+        the image is kept in Supabase Storage instead: no Media Library id.
         """
         if self.s.generate_image is None or self.s.upload_image is None:
             return None, None
@@ -549,13 +599,33 @@ class RequestProcessor:
                 "model": generated.model,
                 "cost_usd": round(float(generated.cost_usd or 0.0), 6),
                 "prompt": generated.prompt,
+                "generated_at": _now_iso(),
             }
+            base = getattr(generated, "base_data", b"")
+            if base and getattr(generated, "base_mime", "") == "image/webp":
+                # The picture before its headline and logo: the admin panel edits those from it.
+                self.store.save_asset(request_id, "featured-base.webp", base)
+                state["image"]["base_file"] = "featured-base.webp"
+                state["image"]["settings"] = dict(getattr(generated, "settings", None) or {})
             state["media"] = None  # a new image needs a new upload
             self.store.save(state)
             img = state["image"]
 
+        self._keep_clean_copy(request_id, state, img, pkg)
+        media_ok = bool(state.get("media")) and (not drafting or bool(state["media"].get("media_id")))
+        if not drafting:
+            enter("image_storage")
+            if media_ok:
+                rec.reused_checkpoints.append("image_storage")
+            else:
+                url = self._stored_image(request_id, path.read_bytes(), img["mime"],  # type: ignore[union-attr]
+                                         f"{pkg.slug or pkg.blog_title}-featured")
+                state["media"] = {"media_id": None, "source_url": url, "stored": True}
+                self.store.save(state)
+            return (str(path) if path is not None and path.exists() else None), None
+
         enter("wordpress_media")
-        if state.get("media"):
+        if media_ok:
             rec.reused_checkpoints.append("wordpress_media")
         else:
             media = self.s.upload_image(
@@ -568,7 +638,23 @@ class RequestProcessor:
             self.store.save(state)
         return (str(path) if path is not None and path.exists() else None), int(state["media"]["media_id"])
 
-    def _visuals(self, rec, state, pkg, enter) -> str:
+    def _keep_clean_copy(self, request_id: str, state: dict, img: dict, pkg) -> None:
+        """Store the image's clean copy (no headline, no logo) once, so the admin panel can
+        move or remove the logo later without a new generation. Best effort: without it the
+        image is still used, only its logo cannot be changed."""
+        if img.get("base_url") or not img.get("base_file") or self.s.store_image is None:
+            return
+        path = self.store.asset_path(request_id, img["base_file"])
+        if path is None or not path.exists():
+            return
+        try:
+            img["base_url"] = self._stored_image(request_id, path.read_bytes(), "image/webp",
+                                                 f"{pkg.slug or pkg.blog_title}-clean")
+            self.store.save(state)
+        except Exception as exc:  # noqa: BLE001 - never holds back the article
+            logger.warning("[%s] clean copy of the featured image not stored: %s", request_id, str(exc)[:200])
+
+    def _visuals(self, rec, state, pkg, enter, drafting: bool = True) -> str:
         """Render and upload each graphic once (checkpointed per graphic), then place them.
 
         Returns the article HTML with <figure> elements in place of the
@@ -588,8 +674,24 @@ class RequestProcessor:
             t0 = time.monotonic()
             # Keyed by content, so a regenerated article never reuses a stale graphic with the same id.
             key = f"{spec.id}-{hashlib.sha256(spec.model_dump_json().encode()).hexdigest()[:10]}"
-            if key in done:
+            # A graphic kept in Storage (no draft then) is uploaded to WordPress once drafting.
+            if key in done and (not drafting or done[key].get("media_id")):
                 rec.reused_checkpoints.append(f"visual:{spec.id}")
+            elif not drafting:
+                try:
+                    data, mime, width, height = self.s.render_visual(spec.model_dump())
+                    url = retry_call(
+                        lambda data=data, mime=mime, spec=spec: self._stored_image(
+                            request_id, data, mime, vis.file_slug(spec, pkg.focus_keyword)),
+                        attempts=self.cfg.step_attempts,
+                        label=f"store graphic {spec.id}",
+                    )
+                except Exception as exc:  # noqa: BLE001 - one graphic never sinks the article
+                    logger.warning("[%s] graphic %r skipped: %s", rec.execution_id, spec.id, str(exc)[:200])
+                    rec.stages.append({"stage": f"visual:{spec.id}", "seconds": round(time.monotonic() - t0, 3), "result": "skipped"})
+                    continue
+                done[key] = {"media_id": None, "url": url, "width": width, "height": height, "stored": True}
+                self.store.save(state)
             else:
                 try:
                     data, mime, width, height = self.s.render_visual(spec.model_dump())

@@ -258,6 +258,15 @@ def collect(registry: Any, settings: Settings, now: datetime) -> tuple[list[Find
 # ---------------------------------------------------------------------------
 # Notify once, repeat after an interval, resolve when gone
 # ---------------------------------------------------------------------------
+def _discord_off_clients(registry: Any) -> set[str]:
+    """Clients whose Discord notifications are switched off in the admin panel."""
+    try:
+        return {c.client_id for c in registry.list_clients() if getattr(c, "discord_notifications", True) is False}
+    except Exception as exc:  # noqa: BLE001 - unknown means on: an alert is never lost by mistake
+        logger.warning("Could not read the clients' Discord switches: %s", str(exc)[:200])
+        return set()
+
+
 def run(registry: Any, notifier: Any, *, settings: Settings | None = None, now: datetime | None = None,
         handled_requests: set[str] | frozenset[str] = frozenset()) -> Result:
     settings = settings or Settings.from_env()
@@ -271,6 +280,7 @@ def run(registry: Any, notifier: Any, *, settings: Settings | None = None, now: 
     result.found = len(findings)
     by_key = {str(r.get("dedupe_key")): r for r in open_rows}
     stamp = now.isoformat()
+    quiet = _discord_off_clients(registry)
     for f in findings:
         row = by_key.get(f.key)
         if row is None:
@@ -294,6 +304,11 @@ def run(registry: Any, notifier: Any, *, settings: Settings | None = None, now: 
         mark = {"sent_at": stamp, "times_sent": times + 1}
         if times and sent_at is not None:
             mark["read_at"] = None       # posted again: unread again in the panel
+        if f.client_id and f.client_id in quiet:
+            # Discord notifications are off for this client: the alert stays in the panel only.
+            registry.update_notification(row["id"], mark)
+            result.recorded += 1
+            continue
         if sent_at is None and f.request_id and f.request_id in handled_requests:
             registry.update_notification(row["id"], mark)     # the run's own alert covered it
             result.recorded += 1
