@@ -14,14 +14,19 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 from collections.abc import Callable
+from typing import Literal
 
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 import humanizer
+import seo
 import seo_autofix
 import style
+import visuals as vis
+from reliability import env_flag
 
 from content_evaluator import (
     MAX_REVISIONS_HARD_CAP,
@@ -29,6 +34,7 @@ from content_evaluator import (
     ContentRequest,
     QualityReport,
     QualitySettings,
+    _section_fails,
     _split_keywords,
     evaluate_content,
     load_settings,
@@ -41,6 +47,8 @@ from content_generator import (
     ContentPackage,
     SocialPosts,
     _ask_ollama,
+    _cut,
+    normalize_model_text,
     ask_social_fields,
     blog_seo_rules,
     clean_lsi,
@@ -150,6 +158,213 @@ def revise_blog(pkg: ContentPackage, report: QualityReport, request: ContentRequ
     )
 
 
+# ---------------------------------------------------------------------------
+# Targeted revision: change only the blocks the review points at.
+#
+# A full rewrite sends the whole article back (8-11k tokens, 18-40 s) and then every paragraph
+# is humanized again, so a round that only had to add one source link took ~50 s and often
+# brought new problems into text that was fine. When the article itself is good and only
+# SEO-standard rules fail (nearly every flagged blog), the model returns just the blocks it
+# changes; the rest of the article stays exactly as it was.
+# ---------------------------------------------------------------------------
+
+MAX_TARGETED_EDITS = 15
+_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)\b[^>]*?(/?)>")
+_VOID_TAGS = {"br", "hr", "img", "input", "meta", "link", "source", "wbr"}
+_UNSAFE_BLOCK_RE = re.compile(r"<\s*(h1|script|style|iframe|object|embed|form)\b|```", re.IGNORECASE)
+
+
+class BlockEdit(BaseModel):
+    action: Literal["replace", "insert_after", "delete"] = Field(
+        ..., description="replace block N, insert a new block after block N, or delete block N")
+    block: int = Field(..., description="The block number N from the article (insert_after -1 = at the very start)")
+    html: str = Field(default="", description="The new block's complete HTML (empty for delete)")
+
+
+class ArticleEdits(BaseModel):
+    edits: list[BlockEdit] = Field(default_factory=list, description="Only the blocks that change")
+    blog_title: str = Field(default="", description="New title, only if a problem is about the title; else empty")
+    seo_title: str = Field(default="", description="New SEO title, only if a problem is about it; else empty")
+    meta_description: str = Field(default="", description="New meta description, only if a problem is about it; else empty")
+    lsi_keywords: list[str] = Field(default_factory=list, description="The full LSI list if it changes; else empty")
+
+
+def split_blocks(html: str) -> list[str]:
+    """The article's top-level blocks (<p>, <h2>, <ul>, <table>...), in order; nested tags stay inside."""
+    blocks: list[str] = []
+    depth, start, pos = 0, 0, 0
+    for m in _TAG_RE.finditer(html):
+        closing, tag, self_closing = m.group(1), m.group(2).lower(), m.group(3)
+        if depth == 0:
+            text = html[pos:m.start()].strip()
+            if text:
+                blocks.append(text)   # loose text between blocks keeps its place
+            if closing:
+                pos = m.end()          # a stray closing tag: drop it
+                continue
+            if tag in _VOID_TAGS or self_closing:
+                blocks.append(m.group(0))
+                pos = m.end()
+                continue
+            start, depth = m.start(), 1
+            continue
+        if tag in _VOID_TAGS or self_closing:
+            continue
+        depth += -1 if closing else 1
+        if depth == 0:
+            blocks.append(html[start:m.end()])
+            pos = m.end()
+    tail = html[start:] if depth else html[pos:]
+    if tail.strip():
+        blocks.append(tail.strip())
+    return blocks
+
+
+def _style_faults(block_html: str) -> int:
+    """Repeated phrases, machine-cadence sentences and stock phrases in one block (the gate's own checks)."""
+    texts = humanizer._body_paragraphs(block_html) if block_html else []
+    return (sum(len(style.repeated_phrases(t)) for t in texts) + len(style.ai_patterns(texts))
+            + sum(len(style.find_stock_phrases(t)) for t in texts))
+
+
+def apply_block_edits(blocks: list[str], edits: list[BlockEdit]) -> tuple[list[str], int]:
+    """Blocks with the edits applied, and how many were applied. Graphic placeholders are never touched,
+    and an edit that brings in more repeated phrases or AI patterns than the block had is dropped."""
+    replace: dict[int, str] = {}
+    delete: set[int] = set()
+    after: dict[int, list[str]] = {}
+    for edit in edits[:MAX_TARGETED_EDITS]:
+        n, new = edit.block, edit.html.strip()
+        if edit.action == "insert_after":
+            if (-1 <= n < len(blocks) and new and not _UNSAFE_BLOCK_RE.search(new)
+                    and not vis.PLACEHOLDER_RE.search(new) and not _style_faults(new)):
+                after.setdefault(n, []).append(new)
+            continue
+        if not 0 <= n < len(blocks) or vis.PLACEHOLDER_RE.search(blocks[n]):
+            continue
+        if edit.action == "delete":
+            delete.add(n)
+        elif (new and not _UNSAFE_BLOCK_RE.search(new) and new != blocks[n]
+              and _style_faults(new) <= _style_faults(blocks[n])):
+            replace[n] = new
+    out = list(after.get(-1, []))
+    for i, block in enumerate(blocks):
+        if i not in delete:
+            out.append(replace.get(i, block))
+        out += after.get(i, [])
+    return out, len(replace) + len(delete) + sum(len(v) for v in after.values())
+
+
+def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: ContentRequest) -> ContentPackage:
+    """Fix the listed problems by changing only the blocks they concern. Raises when nothing usable comes back."""
+    cfg = ollama_settings()
+    blocks = split_blocks(pkg.blog_html)
+    if not blocks:
+        raise RuntimeError("Article has no blocks to edit")
+    numbered = "\n".join(f"[{i}] {b}" for i, b in enumerate(blocks))
+    # Only the unmet rules: the article itself already scores well, and the judge's general
+    # suggestions ("add a next-steps section") lead a small fix to restructure what was fine.
+    problems = [f"Not met: {f}" for f in report.seo_failures()]
+    text = " ".join(humanizer._body_paragraphs(pkg.blog_html)).lower()
+    missing_lsi = [k for k in pkg.lsi_keywords if k.lower() not in text]
+    if any(f.startswith("LSI variations") for f in report.seo_failures()) and missing_lsi:
+        problems.append("LSI phrases not yet in the text word for word: " + "; ".join(missing_lsi))
+    system = (
+        "You are a senior editor making small, precise fixes to a blog article that failed quality review. "
+        "The article is good; only the listed problems need fixing.\n"
+        "The article is given as numbered blocks. Return ONLY the blocks you change, as edits:\n"
+        "- replace: block N becomes your html (one complete block, e.g. <p>...</p> or <ul>...</ul>).\n"
+        "- insert_after: a new block after block N (-1 = before the first block).\n"
+        "- delete: remove block N.\n"
+        "Rules:\n"
+        "- Change as little as possible: fix each problem in the block where it occurs. Leave every other block out.\n"
+        "- Do not add new sections, headings or a second conclusion or call to action; the structure stays.\n"
+        "- Never make a block longer by restating what it already says.\n"
+        "- Keep each changed block's existing links, numbers, bold text and meaning unless the problem names them.\n"
+        "- Never touch [[visual:...]] placeholder blocks. No <h1>, no ```.\n"
+        "- Do NOT invent statistics, studies or quotes.\n"
+        "- A missing trusted source: add one <a href> to an official or authoritative page you are certain exists, "
+        "on descriptive anchor words inside an existing sentence where the article relies on it.\n"
+        "- Repeated phrases or AI patterns: rewrite only the sentences named.\n"
+        "- LSI variations: work the missing related phrases word-for-word into existing sentences, and return the "
+        "full lsi_keywords list.\n"
+        f"- {NO_EM_DASH_RULE}\n"
+        f"{style.voice_rules()}\n"
+        f"{blog_seo_rules(request.keywords or pkg.focus_keyword, request.topic, request.internal_link_dicts(), pkg.plan.get('long_tail_keyword', ''))}\n"
+        "Leave blog_title, seo_title and meta_description empty unless a problem is about them."
+    )
+    user = (
+        f"Topic: {request.topic}\nAudience: {request.audience}\nTone: {request.tone}\n"
+        f"Focus keyword: {pkg.focus_keyword or request.keywords or request.topic}\n"
+        f"Current LSI keywords: {', '.join(pkg.lsi_keywords) or 'none'}\n\n"
+        f"PROBLEMS TO FIX (SEO standard rules the article does not meet yet):\n"
+        f"{_feedback_block(problems)}\n\n"
+        f"CURRENT TITLE: {pkg.blog_title}\nCURRENT SEO TITLE: {pkg.seo_title}\n"
+        f"CURRENT META DESCRIPTION: {pkg.meta_description}\n\n"
+        f"ARTICLE BLOCKS:\n{numbered}"
+    )
+    raw = _ask_ollama(
+        model=cfg["model"],
+        system=system,
+        user=user,
+        schema=ArticleEdits.model_json_schema(),
+        opts={
+            "num_ctx": max(cfg["num_ctx"], 8192),
+            "num_predict": 4096,
+            "temperature": max(cfg["blog_temperature"] - 0.1, 0.2),
+        },
+    )
+    if not raw:
+        raise RuntimeError("Targeted revision returned empty output")
+    try:
+        edits = ArticleEdits.model_validate_json(raw)
+    except ValidationError as exc:
+        raise RuntimeError(f"Targeted revision returned invalid JSON: {str(exc)[:200]}") from exc
+    for edit in edits.edits:
+        edit.html = normalize_model_text(edit.html)
+    new_blocks, applied = apply_block_edits(blocks, edits.edits)
+    title = " ".join(normalize_model_text(edits.blog_title).split())
+    seo_title = " ".join(normalize_model_text(edits.seo_title).split())
+    meta = " ".join(normalize_model_text(edits.meta_description).split())
+    lsi = clean_lsi(edits.lsi_keywords)
+    if not applied and not (title or seo_title or meta or lsi):
+        raise RuntimeError("Targeted revision changed nothing")
+    html = finalize_links("\n".join(new_blocks), request.internal_link_dicts())
+    words = count_words(html)
+    if words < cfg["min_words"]:
+        raise RuntimeError(f"Targeted revision left the article too short ({words} words)")
+    html, visual_specs = settle_visuals(html, pkg.visuals)
+    logger.info("Targeted revision: %d block(s) changed of %d%s", applied, len(blocks),
+                "; title/SEO fields updated" if (title or seo_title or meta) else "")
+    update: dict = {"blog_html": html, "visuals": visual_specs}
+    if title and title != pkg.blog_title:
+        update.update(blog_title=title, slug=post_slug(title))
+    if seo_title:
+        update["seo_title"] = _cut(seo_title, seo.TITLE_MAX_CHARS)
+    if meta:
+        update["meta_description"] = _cut(meta, seo.META_MAX_CHARS)
+    if lsi:
+        update["lsi_keywords"] = lsi
+    return pkg.model_copy(update=update)
+
+
+def targeted_enabled() -> bool:
+    """QUALITY_TARGETED_REVISIONS (default on): fix only the flagged blocks when the article itself is good."""
+    return env_flag("QUALITY_TARGETED_REVISIONS", True)
+
+
+def revise_blog_auto(pkg: ContentPackage, report: QualityReport, request: ContentRequest) -> ContentPackage:
+    """Targeted edits when only SEO-standard rules fail; a full rewrite when the article itself is weak,
+    or when the targeted edit fails."""
+    article_ok = not _section_fails(report.blog, report.threshold, report.criterion_floor)
+    if targeted_enabled() and article_ok and report.seo_failures():
+        try:
+            return revise_blog_targeted(pkg, report, request)
+        except Exception as exc:  # noqa: BLE001 - the full rewrite is the fallback
+            logger.warning("Targeted revision failed (%s); rewriting the whole article instead", str(exc)[:200])
+    return revise_blog(pkg, report, request)
+
+
 def revise_social(pkg: ContentPackage, report: QualityReport, request: ContentRequest) -> ContentPackage:
     cfg = ollama_settings()
     feedback = report.feedback_for("social")
@@ -205,11 +420,16 @@ def _summary(attempt: int, revised: list[str], report: QualityReport | None, err
     )
 
 
-def _autofixed(pkg: ContentPackage, request: ContentRequest, attempt: int, humanize: bool = True) -> ContentPackage:
-    """Humanize machine-cadence sentences (when the blog text is new), then SEO placement fixes. Never raises."""
+def _autofixed(pkg: ContentPackage, request: ContentRequest, attempt: int, humanize: bool = True,
+               changed_from: str = "") -> ContentPackage:
+    """Humanize machine-cadence sentences (when the blog text is new), then SEO placement fixes. Never raises.
+
+    changed_from: the article before this revision. Paragraphs it already had were humanized then,
+    so only new or changed ones get the (slow) whole-paragraph voice rewrite again.
+    """
     if humanize:
         try:
-            pkg, rewritten = humanizer.humanize(pkg, _split_keywords(request, pkg)[0])
+            pkg, rewritten = humanizer.humanize(pkg, _split_keywords(request, pkg)[0], changed_from=changed_from)
             logger.info("Humanizer (attempt %d): %d sentence(s) rewritten", attempt, len(rewritten))
             for change in rewritten:
                 logger.debug("Humanizer: %s", change)
@@ -236,7 +456,7 @@ def run_quality_gate(
     request: ContentRequest,
     settings: QualitySettings | None = None,
     evaluate: EvaluateFn = evaluate_content,
-    blog_reviser: ReviseFn = revise_blog,
+    blog_reviser: ReviseFn = revise_blog_auto,
     social_reviser: ReviseFn = revise_social,
 ) -> QualityOutcome:
     """Evaluate a package and run the bounded revision cycle if it fails."""
@@ -269,7 +489,8 @@ def run_quality_gate(
             continue
 
         # A social-only revision leaves the already-humanized blog as it was: don't rewrite it again.
-        candidate = _autofixed(candidate, request, revisions, humanize="blog" in targets)
+        candidate = _autofixed(candidate, request, revisions, humanize="blog" in targets,
+                               changed_from=getattr(best_pkg, "blog_html", ""))
         new_report = evaluate(candidate, request, settings)
         note = ""
         if _is_better(new_report, best_report):

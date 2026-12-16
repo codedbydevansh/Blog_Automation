@@ -344,16 +344,18 @@ def min_sentence_cv() -> float:
     return env_float("HUMANIZER_MIN_SENTENCE_CV", 0.45, 0.0, 2.0)
 
 
-def voice_html(html: str, keyword: str = "", ask=None) -> tuple[str, list[str]]:
+def voice_html(html: str, keyword: str = "", ask=None, changed_from: str = "") -> tuple[str, list[str]]:
     """Rewrite whole body paragraphs for uneven, less predictable human rhythm. Returns (html, changes).
 
     Only plain <p> paragraphs of VOICE_MIN_WORDS+ words and <li> items of VOICE_MIN_ITEM_WORDS+; links/bold are passed as tokens and put
     back unchanged. Each rewrite must keep every number, link and keyword use, or the original stays.
+    changed_from: an earlier, already humanized version; paragraphs it has word for word are left alone.
     """
+    already = {m.group(3).strip() for m in _P_RE.finditer(changed_from)} if changed_from else set()
     candidates: dict[int, tuple[str, list[str], bool]] = {}   # match start -> (plain text, inline elements, is list item)
     for m in _P_RE.finditer(html):
         inner, is_item = m.group(3), m.group(2).lower() == "li"
-        if vis.PLACEHOLDER_RE.search(inner):
+        if vis.PLACEHOLDER_RE.search(inner) or inner.strip() in already:
             continue
         tokenised, kept = _tokenise(inner)
         if "<" in tokenised:
@@ -428,8 +430,12 @@ def contract_html(html: str) -> str:
     return _P_RE.sub(block, html)
 
 
-def humanize(pkg, keyword: str = "", rounds: int = 2):
-    """Package with machine-cadence sentences rewritten (up to `rounds` passes). Returns (pkg, changes)."""
+def humanize(pkg, keyword: str = "", rounds: int = 2, changed_from: str = ""):
+    """Package with machine-cadence sentences rewritten (up to `rounds` passes). Returns (pkg, changes).
+
+    changed_from: the already humanized article this one was revised from; its unchanged paragraphs
+    skip the voice rewrite (flagged sentences anywhere are still fixed).
+    """
     if not enabled():
         return pkg, []
     changes: list[str] = []
@@ -437,7 +443,8 @@ def humanize(pkg, keyword: str = "", rounds: int = 2):
     if html != pkg.blog_html:
         changes.append("contractions applied")
     if voice_enabled():
-        html, done = voice_html(html, keyword)
+        # Compare against the same contraction pass, so an untouched paragraph matches word for word.
+        html, done = voice_html(html, keyword, changed_from=contract_html(changed_from) if changed_from else "")
         if done:
             html = contract_html(html)
             changes += done

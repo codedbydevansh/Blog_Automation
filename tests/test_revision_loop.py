@@ -18,7 +18,7 @@ def _report(score, seo_fails=()):
 
 
 def _run(monkeypatch, scores, max_revisions=3):
-    monkeypatch.setattr(content_reviser, "_autofixed", lambda pkg, request, attempt, humanize=True: pkg)
+    monkeypatch.setattr(content_reviser, "_autofixed", lambda pkg, request, attempt, humanize=True, changed_from="": pkg)
     reports = iter(scores)
     revised = []
 
