@@ -1261,6 +1261,10 @@ async function renderClientForm(clientId) {
     const schedule = readSchedule();
     if (schedule.enabled) bad = bad || schedEd.check();
     if (bad) { bad.focus(); return; }
+    // Switching a schedule off empties the client's topic queue (the database does it).
+    if (sched && sched.enabled && !schedule.enabled && !(await ask('Switch the publishing schedule off?\n\n'
+      + 'Every queued topic of this client that has not started is removed from the queue, and its waiting rows in the sheet are cancelled, so nothing is generated straight away. '
+      + 'Blogs already being written or done, and backlog ideas, are kept.', 'Switch off and empty the queue', true))) return;
     url.value = site.url;
 
     const payload = {

@@ -62,6 +62,8 @@ class Status(str, Enum):
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     RETRY_REQUIRED = "RETRY_REQUIRED"
+    # Its topic left the queue before it started (the client's schedule was switched off).
+    CANCELLED = "CANCELLED"
 
 
 # Typed by a person to request a manual retry with a fresh attempt budget.

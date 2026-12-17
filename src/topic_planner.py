@@ -594,7 +594,13 @@ def _plan_from_row(row: dict) -> TopicPlan | None:
         return None
     if isinstance(row.get("sheet_row"), int):
         plan.sheet_row = row["sheet_row"]
+    if row.get("status") == "dropped":
+        # Taken out of the queue (e.g. its client's schedule was switched off): never generated.
+        plan.status = DROPPED
     return plan
+
+
+DROPPED = "DROPPED"
 
 
 def topic_store(client: Any = None, registry: Any = None, site_url: str = "") -> TopicRegistry | SupabaseTopicStore:

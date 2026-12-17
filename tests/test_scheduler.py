@@ -571,3 +571,94 @@ def test_batch_generates_only_the_slots_topic(monkeypatch):
     assert claim.params == {"slot_id": "eq.1", "status": "eq.planned", "plan_id": "eq.tp_aaaaaaaaaa"}
     [done] = [p for p in patches if p.json.get("status") == "filled"]
     assert done.params["plan_id"] == "eq.tp_aaaaaaaaaa" and done.params["status"] == "eq.claimed"
+
+
+def test_a_dropped_topic_is_cancelled_not_generated(monkeypatch):
+    """Schedule switched off: the database drops the queued topics, and their waiting rows are
+    marked CANCELLED instead of being generated straight away (seen live 2026-12-17)."""
+    import runner
+    import topic_planner as tp
+    from pipeline import GspreadSheet
+    from sheets_client import COLUMNS, MAIN_COLUMNS
+    from test_client_registry import Resp, registry, row
+
+    reg = registry({("GET", "/rest/v1/clients"): Resp(200, [row("CL-0001")]),
+                    ("GET", "/rest/v1/client_schedules"): Resp(200, []),     # no schedule on
+                    ("GET", "/rest/v1/schedule_slots"): Resp(200, []),
+                    ("GET", "/rest/v1/topic_plans"): Resp(200, []),
+                    ("PATCH", "/rest/v1/topic_plans"): Resp(200, []),
+                    ("POST", "/rest/v1/blogs"): Resp(201),
+                    ("POST", "/rest/v1/rpc/move_blog_status"): Resp(200, {"steps": []})})
+    updates = []
+
+    class Sheet(GspreadSheet):
+        def __init__(self, rows):
+            self._rows = rows
+
+        def rows(self):
+            return self._rows
+
+        def ensure_headers(self, rows):
+            pass
+
+        def update(self, row_idx, fields):
+            updates.append((row_idx, fields))
+
+    class N:
+        def system_alert(self, title, msg):
+            pytest.fail(msg)
+
+        def flush_suppressed(self):
+            pass
+
+    def sheet_row(plan_id, topic):
+        r = [""] * len(MAIN_COLUMNS)
+        r[COLUMNS["topic"]], r[COLUMNS["audience"]], r[COLUMNS["tone"]] = topic, "a", "t"
+        r[COLUMNS["status"]], r[COLUMNS["keywords"]], r[COLUMNS["website"]] = "NEW", "k", "https://pub.example"
+        r[COLUMNS["topic_plan_id"]] = plan_id
+        return r
+
+    plans = {}
+    for pid, status in (("tp_aaaaaaaaaa", "DROPPED"), ("tp_bbbbbbbbbb", "QUEUED")):
+        plans[pid] = tp.TopicPlan(plan_id=pid, website="https://pub.example", title="T", audience="", tone="",
+                                  focus_keyword="k", secondary_keywords=[], client_id="CL-0001",
+                                  blog_id=f"CL-0001-{pid}", status=status)
+    monkeypatch.setattr(runner, "_open_registry", lambda notifier: (reg, ""))
+    monkeypatch.setattr(runner, "research_sites", lambda **k: [])
+    monkeypatch.setattr(runner, "_plan_of", lambda req: plans.get(req.plan_id))
+    monkeypatch.setenv("TOPIC_PLANNER_ENABLED", "false")
+    processed = []
+
+    class Processor:
+        def __init__(self, **k):
+            pass
+
+        def process(self, req, trigger, index, note=""):
+            processed.append(req.plan_id)
+            return SimpleNamespace(status="COMPLETED", request_id="req_000000000001")
+
+    monkeypatch.setattr(runner, "RequestProcessor", Processor)
+    monkeypatch.setattr(runner, "_log_summary", lambda records: None)
+    rows = [[h for _, h in MAIN_COLUMNS], sheet_row("tp_aaaaaaaaaa", "Dropped"), sheet_row("tp_bbbbbbbbbb", "Kept")]
+    runner.run_batch(services=object(), sheet=Sheet(rows), store=object(), exec_log=object(), notifier=N(),
+                     config=object(), use_lock=False, load_env=False)
+
+    assert processed == ["tp_bbbbbbbbbb"]
+    [(row_idx, fields)] = [u for u in updates if u[1].get("status") == "CANCELLED"]
+    assert row_idx == 2 and "schedule was switched off" in fields["error"]
+
+
+def test_a_dropped_plan_row_reads_as_dropped():
+    import topic_planner as tp
+
+    data = {"plan_id": "tp_aaaaaaaaaa", "website": "https://pub.example", "title": "T", "audience": "", "tone": "",
+            "focus_keyword": "k", "secondary_keywords": []}
+    assert tp._plan_from_row({"plan_id": "tp_aaaaaaaaaa", "status": "dropped", "plan": data}).status == "DROPPED"
+    assert tp._plan_from_row({"plan_id": "tp_aaaaaaaaaa", "status": "queued", "plan": data}).status != "DROPPED"
+
+
+def test_cancelled_rows_are_skipped_and_retry_still_works():
+    from reliability import Trigger, trigger_for_status
+
+    assert trigger_for_status("CANCELLED") is None
+    assert trigger_for_status("RETRY") is Trigger.MANUAL_RETRY

@@ -496,6 +496,10 @@ def run_batch(
                 except PlanLookupError as exc:
                     plan, plan_error = None, str(exc)
                 client = gate.client_for(req, plan) if gate else None
+                if trigger is Trigger.NEW and plan is not None and getattr(plan, "status", "") == "DROPPED":
+                    # Its topic left the queue (the client's schedule was switched off): never generated.
+                    _cancel_row(sheet, row_idx, req)
+                    continue
                 if gate:
                     reason = gate.blocked(req, plan, plan_error)
                     if reason:
@@ -1049,6 +1053,19 @@ def _plan_of(req):
         raise
     except Exception as exc:  # noqa: BLE001 - any other lookup crash is a failed lookup too
         raise PlanLookupError(f"topic plan {req.plan_id} could not be loaded ({type(exc).__name__}: {str(exc)[:150]})") from exc
+
+
+CANCEL_NOTE = "Not generated: its topic was removed from the queue when the client's publishing schedule was switched off."
+
+
+def _cancel_row(sheet, row_idx: int, req) -> None:
+    """Mark a waiting row whose topic was dropped: CANCELLED, never generated. The row stays
+    (other rows keep their numbers); a person can type RETRY in Status to generate it anyway."""
+    logger.info("Row %d cancelled: topic %s was dropped from the queue (schedule switched off)", row_idx, req.plan_id)
+    try:
+        sheet.update(row_idx, {"status": Status.CANCELLED.value, "error": CANCEL_NOTE, "updated_at": _now_utc_iso()})
+    except Exception as exc:  # noqa: BLE001 - still skipped this run; the next run tries the note again
+        logger.warning("Could not mark row %d as cancelled: %s", row_idx, exc)
 
 
 def _open_registry(notifier: Notifier | None = None) -> tuple[ClientRegistry | None, str]:
