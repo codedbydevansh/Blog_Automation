@@ -7,8 +7,10 @@ default). An admin or manager sends it from the blog's page when they want it th
     (`blog_actions`, migration 20270101000000_manual_wordpress_drafts) and the pipeline
     (`runner.py --mode scheduler`) answers it within seconds, in its own thread so a batch
     that is writing blogs does not hold it up;
-  * the draft goes to the client's own WordPress site when its login passed "Test
-    connection", otherwise to the test site (WP_SITE_URL). Always a draft, never published.
+  * the draft goes to the client's own WordPress site, once its login passed "Test
+    connection" (set up on the client's page or under WordPress on the blog's page). There is
+    no test site: without a tested login nothing is sent, and the panel's preview is the
+    review copy. Always a draft, never published.
     Its images are copied there from Supabase Storage. A second click updates the same post
     (found by the request's marker) with the latest text instead of making another one;
     a post that is already published or scheduled is never touched;
@@ -29,7 +31,6 @@ import logging
 import os
 import threading
 import time
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -76,13 +77,8 @@ def _refusal(reg, blog: dict) -> str:
     return ""
 
 
-def _test_site_url() -> str:
-    return os.environ.get("WP_SITE_URL", "").strip().rstrip("/")
-
-
 def send_draft(reg, blog_id: str, *, fetch=None) -> Outcome:
     import client_wordpress
-    import seo
     import wp_blocks
 
     blog = reg.get_blog(blog_id)
@@ -94,16 +90,18 @@ def send_draft(reg, blog_id: str, *, fetch=None) -> Outcome:
     client = reg.get_client(str(blog.get("client_id") or ""))
     if client is None:
         return Outcome(False, "The blog's client no longer exists.")
+    if getattr(client, "platform", "") != "wordpress":
+        return Outcome(False, "This client's site is not on WordPress: copy the article from this page instead.")
     site = client_wordpress.draft_site(reg, client)
-    if site is None and not _test_site_url():
-        return Outcome(False, "No WordPress site to send it to: the client has no tested login and WP_SITE_URL is not set.")
+    if site is None:
+        return Outcome(False, "WordPress is not set up for this client yet: add its site, user name and application "
+                              "password under WordPress on this page, pass Test connection, then send again.")
     request_id = str(blog["request_id"])
-    host = site.host if site is not None else seo.site_host()
-    base = site.site_url.rstrip("/") if site is not None else _test_site_url()
-    login = reg.wordpress_login(client.client_id) if site is not None else None
+    host = site.host
+    base = site.site_url.rstrip("/")
+    login = reg.wordpress_login(client.client_id)
     try:
-        with (wp.using_site(site) if site is not None else nullcontext(),
-              wp_blocks.toc_for(getattr(client, "show_toc", True))):
+        with wp.using_site(site), wp_blocks.toc_for(getattr(client, "show_toc", True)):
             existing = wp.find_post_by_request_id(request_id, wp._ANY_OWN_STATUS)
             if existing and existing.get("status") in _LIVE:
                 return Outcome(False, f"Its post on {host} is already {existing['status']}: change it in WordPress. "

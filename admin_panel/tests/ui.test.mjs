@@ -572,6 +572,30 @@ async function editScenario() {
       && /<h2>Filing<\/h2>/.test(call.args.p_content_html) && !window.hacked);
     check(`${role}: after saving the page shows the new text, who edited and when`, !$('#edit-form') && $('h1').textContent === 'GST returns, step by step'
       && /A new line <b>here<\/b>/.test($('#article-body').textContent) && /Edited .* by me@team.test/.test(text()));
+    // No test site: until the client's WordPress is set up and tested, Send waits and the box offers the setup.
+    check(`${role}: without a WordPress login nothing can be sent, and no test site is offered`, $('#send-wordpress-draft').disabled
+      && !/test site/i.test($('#send-box').textContent)
+      && (role === 'admin' ? Boolean(document.querySelector('#send-setup #wp-setup')) && /not set up for this client yet/.test($('#send-box').textContent)
+        : /Ask an admin/.test($('#send-box').textContent) && !$('#send-setup')));
+    if (role === 'admin') {
+      [...document.querySelectorAll('#send-setup button')].find((x) => /Set up WordPress publishing/.test(x.textContent)).click();
+      await tick();
+      $('#wp_url').value = 'https://bakshiandassociates.com';
+      $('#wp_user').value = 'editor';
+      $('#wp_pw').value = 'abcd efgh ijkl mnop qrst uvwx';
+      document.querySelector('#send-setup form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await tick(); await tick(); await tick(); await tick();
+      check('the login is saved from the blog page, then it asks for Test connection', log.some((l) => l.rpc === 'set_client_wordpress'
+        && l.args.p_client_id === 'CL-0001') && /Run Test connection below/.test($('#send-box').textContent) && $('#send-wordpress-draft').disabled
+        && Boolean($('#wp-test')));
+    }
+    db.client_wordpress = db.client_wordpress.filter((r) => r.client_id !== 'CL-0001').concat([{ client_id: 'CL-0001',
+      site_url: 'https://bakshiandassociates.com', username: 'editor', set_at: '2026-12-14T09:00:00Z', set_by: 'panel:me@team.test',
+      tested_at: '2026-12-14T09:01:00Z', test_ok: true, test_message: 'Connected as editor' }]);
+    await nav('#/blogs');
+    await nav(`#/blog/${B}`);
+    await tick();
+    check(`${role}: once the login passed its test, Send works and the setup is gone`, !$('#send-wordpress-draft').disabled && !$('#send-setup'));
     $('#send-wordpress-draft').click();
     await tick(); await tick();
     check(`${role}: Send to WordPress asks the pipeline and shows it is waiting`,
@@ -590,8 +614,10 @@ async function editScenario() {
     // A published blog is not editable and cannot be sent.
     await nav('#/blog/CL-0002-tp_eeeeeeeeee');
     await tick();
-    check(`${role}: a published blog is locked`, !$('#article-edit') && $('#send-wordpress-draft').disabled && /The blog is published/.test(text()));
+    check(`${role}: a published blog is locked; a client not on WordPress gets no Send button`, !$('#article-edit')
+      && !$('#send-wordpress-draft') && /not WordPress: preview the blog here and copy the article/.test(text()));
   }
+  db.client_wordpress = db.client_wordpress.filter((r) => r.client_id !== 'CL-0001');
   db.blogs = db.blogs.filter((x) => x.blog_id !== B);
   db.blog_actions.length = 0;
 }
@@ -1099,9 +1125,11 @@ if (role === 'none') {
       && !log.some((l) => l.table === 'client_wordpress') && log.some((l) => l.rpc === 'client_has_wordpress_login'));
   } else {
     // WordPress publishing (TK-1527)
+    const mark = log.length;   // calls from here on (the blog page may have saved a login before)
     const btn = (label) => [...document.querySelectorAll('button')].find((b) => b.textContent === label);
-    check('WordPress client without a login: test site, and a set-up button', /Not set up: approved blogs are published on the test site/.test(text())
-      && /The test site, until a WordPress login is saved/.test(text()) && Boolean(btn('Set up WordPress publishing')));
+    check('WordPress client without a login: previewed in the panel, no test site, and a set-up button',
+      /Not set up: blogs stay in this panel, where you preview them/.test(text()) && /Nowhere yet: preview them here/.test(text())
+      && !/test site/i.test(text()) && Boolean(btn('Set up WordPress publishing')));
     check('a sent blog shows its post on the client\'s site', Boolean(document.querySelector('a[href="https://bakshiandassociates.com/?p=812"]'))
       && /On the client's site: scheduled for/.test(text()));
     check('a failed send shows its error as text', /Sending to WordPress failed \(attempt 2\): WordPress refused <i>login<\/i> \(401\)/.test(text())
@@ -1120,11 +1148,11 @@ if (role === 'none') {
     $('#wp_url').value = 'http://bakshiandassociates.com'; $('#wp_user').value = 'agent'; $('#wp_pw').value = 'abcd EFGH 1234 ijkl MNOP 5678';
     wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
     await tick();
-    check('http:// refused before saving', /must start with https:\/\//.test(text()) && !log.some((l) => l.rpc === 'set_client_wordpress'));
+    check('http:// refused before saving', /must start with https:\/\//.test(text()) && !log.slice(mark).some((l) => l.rpc === 'set_client_wordpress'));
     $('#wp_url').value = 'https://bakshiandassociates.com'; $('#wp_pw').value = 'hunter2';
     wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
     await tick();
-    check('a value that is not an application password is refused', /not an application password/.test(text()) && !log.some((l) => l.rpc === 'set_client_wordpress'));
+    check('a value that is not an application password is refused', /not an application password/.test(text()) && !log.slice(mark).some((l) => l.rpc === 'set_client_wordpress'));
     $('#wp_pw').value = 'abcd EFGH 1234 ijkl MNOP 5678';
     wpForm().dispatchEvent(new window.Event('submit', { cancelable: true }));
     await tick(); await tick(); await tick();

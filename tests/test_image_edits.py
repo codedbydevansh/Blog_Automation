@@ -282,18 +282,24 @@ def test_a_removed_image_is_taken_off_the_draft_too(monkeypatch):
     import client_wordpress
 
     cleared = []
-    monkeypatch.setenv("WP_SITE_URL", "https://test.example")
-    monkeypatch.setattr(client_wordpress, "draft_site", lambda reg, client: None)
+    import contextlib
+
+    monkeypatch.setattr(client_wordpress, "draft_site",
+                        lambda reg, client: SimpleNamespace(host="client.example", site_url="https://client.example"))
+    monkeypatch.setattr(wp, "using_site", lambda s: contextlib.nullcontext())
     monkeypatch.setattr(wp, "find_post_by_request_id",
                         lambda rid, statuses=("draft",): {"post_id": 301, "status": "draft", "featured_media": 88})
     monkeypatch.setattr(client_wordpress, "prepare", lambda blog, host, fetch=None: (blog["content_html"], None))
-    monkeypatch.setattr(wp, "send_post", lambda title, html, **kw: {"post_id": 301, "link": "https://test.example/?p=301"})
+    monkeypatch.setattr(wp, "send_post", lambda title, html, **kw: {"post_id": 301, "link": "https://client.example/?p=301"})
     monkeypatch.setattr(wp, "set_post_featured_media", lambda pid, mid: cleared.append((pid, mid)))
     monkeypatch.setattr(blog_actions, "_record_in_sheets", lambda *a: None)
 
     class R(Reg):
         def get_client(self, client_id):
-            return SimpleNamespace(client_id=client_id, show_toc=True)
+            return SimpleNamespace(client_id=client_id, platform="wordpress", show_toc=True)
+
+        def wordpress_login(self, client_id):
+            return None
 
         def wordpress_deliveries(self, states, blog_id=""):
             return []

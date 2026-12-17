@@ -181,7 +181,10 @@ def preflight_errors() -> list[str]:
     instead of burning every request's retry budget.
     """
     errors: list[str] = []
-    for name in ("GOOGLE_SHEET_ID", "GOOGLE_CREDS_FILE", "WP_SITE_URL", "WP_USERNAME", "WP_APP_PASSWORD", "DISCORD_BOT_TOKEN"):
+    # With the client registry there is no shared WordPress site: each client's drafts go to
+    # its own tested login. WP_SITE_URL and its login are only needed without the registry.
+    wp_names = () if client_registry.configured() else ("WP_SITE_URL", "WP_USERNAME", "WP_APP_PASSWORD")
+    for name in ("GOOGLE_SHEET_ID", "GOOGLE_CREDS_FILE", *wp_names, "DISCORD_BOT_TOKEN"):
         if not os.environ.get(name, "").strip():
             errors.append(f"{name} is not set")
     site = os.environ.get("WP_SITE_URL", "").strip()
@@ -315,12 +318,15 @@ def _filing(client, plan):
 
 
 def _auto_draft() -> bool:
-    """Make the WordPress draft in the run? Only for a blog that is not in the blog library
-    (the admin panel's button cannot reach it), or with WP_AUTO_DRAFT=true. Otherwise the team
-    sends it from the blog's page ("Send to WordPress as draft")."""
-    if env_flag("WP_AUTO_DRAFT", False):
+    """Make the WordPress draft in the run? Always for a blog that is not in the blog library
+    (the admin panel's button cannot reach it). A library blog is previewed in the panel and
+    sent from its page ("Send to WordPress as draft"); with WP_AUTO_DRAFT=true it is drafted
+    in the run, but only on the client's own tested WordPress site, never on a test site."""
+    import wp_publisher
+
+    if not (_filed_blog.get()[0] and client_registry.configured() and blog_library.enabled()):
         return True
-    return not (_filed_blog.get()[0] and client_registry.configured() and blog_library.enabled())
+    return env_flag("WP_AUTO_DRAFT", False) and wp_publisher.active_site() is not None
 
 
 def _store_blog_image(path: str, data: bytes, mime: str) -> str:
@@ -635,7 +641,7 @@ def _start_generate_job(registry, registry_error: str, real_sheet: bool, sites: 
     if site is None:
         job.fail("The client is paused or no longer active, so no blog was generated.")
         return None
-    publish_url = publish_site_url()
+    publish_url = publish_site_url(site)
     problem = _plan_site_problem(site.url, publish_url)
     if problem:
         job.fail(problem)
@@ -875,7 +881,8 @@ def _waiting_rows(rows: list[list[str]], host: str, plan_ids: set[str] | None = 
         req = parse_row(row_idx, row)
         if trigger_for_status(req.status) is None:
             continue
-        if req.website and site_host(req.website) != host:
+        # A client's rows are found by their plan IDs: older ones still name the retired test site.
+        if plan_ids is None and req.website and site_host(req.website) != host:
             continue
         if plan_ids is not None and req.plan_id not in plan_ids:
             continue
@@ -934,11 +941,11 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
         else:
             logger.info("Topic planner: no active client or site to research, nothing to plan")
         return False
-    publish_url = publish_site_url()
     target_queue = _env_int("TOPIC_PLANNER_TARGET_QUEUE", 10, 1, 50)
     added = False
     for site in sites:
         host = site.host
+        publish_url = publish_site_url(site)
         problem = _plan_site_problem(site.url, publish_url)
         if problem:
             logger.error("Topic planner skipped %s: %s", site.url, problem)
@@ -1510,8 +1517,12 @@ def _cli_migrate_statuses(dry_run: bool) -> int:
     return 1 if result["problems"] else 0
 
 
-def publish_site_url() -> str:
-    """Where planned articles are published: always the configured WordPress site."""
+def publish_site_url(site: "ResearchSite | None" = None) -> str:
+    """Where planned articles are published: a registry client's own website (its blogs are
+    previewed in the admin panel and sent to its own WordPress), else the configured
+    WordPress site (WP_SITE_URL) for a site in the sheet's Sites tab."""
+    if site is not None and site.client is not None:
+        return site.url
     return os.environ.get("WP_SITE_URL", "").strip().strip('"').strip("'")
 
 
@@ -1561,10 +1572,10 @@ def _cli_plan_topics(url: str, count: int, dry_run: bool, refresh_profile: bool,
               if registry else
               "error: no website to research; add one with --add-site URL (the Sites tab of the sheet), or pass a URL")
         return 1
-    publish_url = publish_site_url()
     queued: list[int] = []
     planned = 0
     for site in sites:
+        publish_url = publish_site_url(site)
         if site.client is not None:
             print(f"Client           : {site.client.client_id}  {site.client.name}")
         print(f"Research website : {site.url}")

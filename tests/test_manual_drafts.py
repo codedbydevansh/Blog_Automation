@@ -3,6 +3,7 @@ sheet); Discord notifications switched off per client; panel edits are kept."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import sys
 from pathlib import Path
@@ -138,6 +139,8 @@ def test_only_blogs_in_the_library_wait_for_the_button(monkeypatch):
     with runner._filing(client, SimpleNamespace(client_id="CL-0001", plan_id="tp_0123456789")):
         assert runner._auto_draft() is False
         monkeypatch.setenv("WP_AUTO_DRAFT", "true")
+        assert runner._auto_draft() is False, "never on a test site: only with the client's own WordPress"
+        monkeypatch.setattr(wp, "active_site", lambda: SimpleNamespace(host="client.example"))
         assert runner._auto_draft() is True
 
 
@@ -224,13 +227,16 @@ class Reg:
 def fake_wp(monkeypatch):
     calls = {"sent": [], "existing": None, "recorded": []}
     monkeypatch.setenv("WP_SITE_URL", "https://test.example")
-    monkeypatch.setattr(client_wordpress, "draft_site", lambda reg, client: None)
+    site = SimpleNamespace(host="client.example", site_url="https://client.example")
+    monkeypatch.setattr(client_wordpress, "draft_site", lambda reg, client: calls["site"])
+    monkeypatch.setattr(wp, "using_site", lambda s: contextlib.nullcontext())
+    calls["site"] = site
     monkeypatch.setattr(wp, "find_post_by_request_id", lambda rid, statuses=("draft",): calls["existing"])
     monkeypatch.setattr(client_wordpress, "prepare", lambda blog, host, fetch=None: (blog["content_html"], 55))
 
     def send_post(title, html, **kw):
         calls["sent"].append((title, html, kw))
-        return {"post_id": kw.get("post_id") or 301, "status": "draft", "link": "https://test.example/?p=301",
+        return {"post_id": kw.get("post_id") or 301, "status": "draft", "link": "https://client.example/?p=301",
                 "created": not kw.get("post_id")}
 
     monkeypatch.setattr(wp, "send_post", send_post)
@@ -238,15 +244,15 @@ def fake_wp(monkeypatch):
     return calls
 
 
-def test_the_button_sends_a_draft_to_the_test_site(fake_wp):
+def test_the_button_sends_a_draft_to_the_clients_own_site(fake_wp):
     reg = Reg()
     out = blog_actions.send_draft(reg, BLOG["blog_id"])
     assert out.ok and "Draft created" in out.message and "Nothing was published" in out.message
     [(title, html, kw)] = fake_wp["sent"]
     assert kw["status"] == "draft" and kw["featured_media"] == 55 and kw["request_id"] == BLOG["request_id"]
     assert kw["excerpt"] == "About GST" and title == "GST guide"
-    assert reg.updates == [{"draft_url": "https://test.example/?p=301", "wp_post_id": 301}]
-    assert out.url == "https://test.example/wp-admin/post.php?post=301&action=edit"
+    assert reg.updates == [{"draft_url": "https://client.example/?p=301", "wp_post_id": 301}]
+    assert out.url == "https://client.example/wp-admin/post.php?post=301&action=edit" and out.host == "client.example"
     assert fake_wp["recorded"] == [(BLOG["request_id"], 301)], "Sheet1 and the Audit_Log follow"
 
 
@@ -274,8 +280,22 @@ def test_blogs_that_cannot_be_sent(fake_wp, blog, deliveries, why):
     assert not out.ok and why in out.message and fake_wp["sent"] == []
 
 
-def test_an_approved_blog_without_a_client_site_can_be_sent(fake_wp):
+def test_an_approved_blog_not_yet_delivered_can_be_sent(fake_wp):
     assert blog_actions.send_draft(Reg({"status": "approved"}), BLOG["blog_id"]).ok
+
+
+def test_without_a_tested_client_login_nothing_goes_to_the_test_site(fake_wp):
+    fake_wp["site"] = None
+    out = blog_actions.send_draft(Reg(), BLOG["blog_id"])
+    assert not out.ok and "not set up" in out.message and "Test connection" in out.message
+    assert fake_wp["sent"] == [], "WP_SITE_URL is set, but no draft goes there"
+
+
+def test_a_client_not_on_wordpress_is_told_to_copy_the_article(fake_wp):
+    reg = Reg()
+    reg.get_client = lambda client_id: SimpleNamespace(client_id=client_id, platform="webflow", show_toc=True)
+    out = blog_actions.send_draft(reg, BLOG["blog_id"])
+    assert not out.ok and "not on WordPress" in out.message and fake_wp["sent"] == []
 
 
 def test_a_wordpress_error_is_reported_not_raised(fake_wp, monkeypatch):
@@ -344,7 +364,7 @@ def test_approving_without_a_draft_publishes_nothing(monkeypatch):
     assert "Nothing was published" in messages[0]
 
 
-def test_approving_after_the_button_sent_a_test_site_draft_publishes_it(monkeypatch):
+def test_a_test_site_draft_is_published_only_without_the_client_registry(monkeypatch):
     published = []
     monkeypatch.setattr(client_wordpress, "target_for_request", lambda rid, registry=None: None)
     monkeypatch.setattr(bot, "publish_wordpress_post_by_id", lambda pid: published.append(pid) or "https://test.example/p")
@@ -368,8 +388,16 @@ def test_approving_after_the_button_sent_a_test_site_draft_publishes_it(monkeypa
         view._interlink = noop
         await view._on_approve(SimpleNamespace(message=None, channel=None, user=USER))
 
+    import client_registry
+    monkeypatch.setattr(client_registry, "configured", lambda: False)
     asyncio.run(run())
-    assert published == [301]
+    assert published == [301], "only without the client registry (the old sheet-only setup)"
+
+    # With the client registry there is no test site: an old test-site draft is not published.
+    monkeypatch.setattr(client_registry, "configured", lambda: True)
+    published.clear()
+    asyncio.run(run())
+    assert published == []
 
 
 def test_approved_no_draft_moves_the_blog_to_approved():
@@ -394,3 +422,26 @@ def test_discord_is_off_for_a_client_that_never_switched_it_on():
         assert on is False
     with notifier.discord_for_client(None) as on:                                      # the shared site stays on
         assert on is True
+
+
+# ---------------------------------------------------------------------------
+# No test site for clients: planning and row checks use the client's own website
+# ---------------------------------------------------------------------------
+def test_a_clients_blogs_are_planned_for_its_own_site(monkeypatch):
+    monkeypatch.setenv("WP_SITE_URL", "https://test.example")
+    client_site = runner.ResearchSite("https://client.example", 0, 0, client=SimpleNamespace(client_id="CL-0001"))
+    sheet_site = runner.ResearchSite("https://other.example", 0, 0)
+    assert runner.publish_site_url(client_site) == "https://client.example"
+    assert runner.publish_site_url(sheet_site) == "https://test.example"
+    assert runner.publish_site_url() == "https://test.example"
+
+
+def test_a_planned_row_may_name_the_clients_site():
+    import validation
+    from validation import parse_row
+
+    settings = validation.ValidationSettings(wp_site_host="test.example")
+    typed = parse_row(2, h.make_row(website="https://client.example"))
+    planned = dataclasses.replace(typed, plan_id="tp_0123456789")
+    assert not any("does not match" in e for e in validation.validate_request(planned, settings))
+    assert any("does not match" in e for e in validation.validate_request(typed, settings)), "a typed-in row is still checked"

@@ -136,6 +136,14 @@ def _safe_url(url: str) -> str:
     return _md(url) or "N/A"
 
 
+def _no_test_site() -> bool:
+    """With the client registry (the admin panel) nothing is published on the WordPress test
+    site: each client's blogs are previewed in the panel and go to its own WordPress."""
+    import client_registry
+
+    return client_registry.configured()
+
+
 def _draft_on_test_site(preview_url: str) -> bool:
     """Is the draft behind this preview link on the test site (WP_SITE_URL)? A record
     without a link (made before links were stored) counts as the test site, as before."""
@@ -517,7 +525,9 @@ class ApprovalView(discord.ui.View):
         if target is not None:
             await self._approve_for_client_site(interaction, rec, target, blog_title, actor)
             return
-        if wp_post_id == 0:
+        if wp_post_id == 0 or _no_test_site():
+            # With the client registry there is no test site: a blog without the client's own
+            # tested WordPress is approved in the record only, and sent from the admin panel.
             await self._approve_without_draft(interaction, rec, blog_title, actor)
             return
         # Publishing below is for drafts on the test site only. A draft made on a client's

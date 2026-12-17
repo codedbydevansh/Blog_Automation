@@ -59,7 +59,7 @@ def planner(monkeypatch):
     monkeypatch.setattr(topic_planner, "topic_store", lambda client, registry, url: "store")
     monkeypatch.setattr(runner, "_record_blogs", lambda registry, plans: calls.setdefault("recorded", plans))
     monkeypatch.setattr(runner, "_plan_site_problem", lambda url, publish: "")
-    monkeypatch.setattr(runner, "publish_site_url", lambda: "https://test-site.example")
+    monkeypatch.setattr(runner, "publish_site_url", lambda *a: "https://test-site.example")
     return calls
 
 

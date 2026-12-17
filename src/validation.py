@@ -211,7 +211,8 @@ def validate_request(req: RequestInput, settings: ValidationSettings) -> list[st
         host = site_host(req.website)
         if len(req.website) > _MAX_URL or not host or "." not in host:
             errors.append(f"Website {req.website!r} is not a valid URL or domain.")
-        elif settings.wp_site_host and host != settings.wp_site_host:
+        elif settings.wp_site_host and not req.plan_id and host != settings.wp_site_host:
+            # A typed-in row only: a planned row names its client's own site (no test site).
             errors.append(
                 f"Website {host} does not match the configured WordPress site {settings.wp_site_host}."
             )

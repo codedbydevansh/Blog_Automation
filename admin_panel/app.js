@@ -2171,7 +2171,7 @@ async function renderClientDetail(clientId, inPlace = false) {
           ['Platform', PLATFORM_LABEL[c.platform] || c.platform],
           ['Approved blogs go to', c.platform === 'wordpress' && wpLogin ? (safeUrl(wpLogin.site_url)
             ? h('div', { class: 'stack-xs' }, 'The client\'s WordPress site', sitePill(wpLogin.site_url)) : 'The client\'s WordPress site')
-            : c.platform === 'wordpress' ? 'The test site, until a WordPress login is saved below'
+            : c.platform === 'wordpress' ? 'Nowhere yet: preview them here, and set up WordPress below (or on a blog\'s page) to send them'
               : 'Copy-paste from the blog\'s page here'],
           ['Planning queue', `${c.min_queue ?? 'default'} waiting · ${c.max_per_day ?? 'default'} a day at most`],
         ])),
@@ -2354,9 +2354,15 @@ function wordpressForm(c, login, done) {
 }
 
 function wordpressCard(c, wpRes, refresh) {
+  return card('h-wp', 'WordPress publishing', { compact: true }, wordpressSetup(c, wpRes, refresh));
+}
+
+// The login, its test and the buttons to set it up: on the client's page, and under WordPress
+// on a blog's page while the client is not set up yet (then the blog can be sent).
+function wordpressSetup(c, wpRes, refresh) {
   const login = wpRes.data;
-  const body = h('div', { class: 'stack gap-4' });
-  const section = card('h-wp', 'WordPress publishing', { compact: true }, body);
+  const body = h('div', { class: 'stack gap-4', id: 'wp-setup' });
+  const section = body;
   const show = (node) => fill(body, node);
   const edit = (current) => { show(wordpressForm(c, current, refresh)); document.getElementById('wp_url').focus(); };
   if (wpRes.error) { show(alertBox('danger', friendly(wpRes.error))); return section; }
@@ -2382,7 +2388,7 @@ function wordpressCard(c, wpRes, refresh) {
     const setup = button('Set up WordPress publishing', { icon: 'key' });
     setup.addEventListener('click', () => edit(null));
     show(h('div', { class: 'stack' }, h('p', { class: 'text-muted' },
-      'Not set up: approved blogs are published on the test site. With a login, they go to the client\'s own site as drafts (or scheduled posts), never published without approval.'), setup));
+      'Not set up: blogs stay in this panel, where you preview them. With a tested login they go to the client\'s own site as drafts (or scheduled posts), never published without approval.'), setup));
     return section;
   }
   const result = login.tested_at
@@ -2934,10 +2940,21 @@ function articleEditor(b, c, { onSaved, onCancel }) {
 const ACTION_POLL_MS = 2500;
 const ACTION_SLOW_MS = 60 * 1000;
 const ACTION_OPEN = new Set(['queued', 'working']);
-function sendCard(b, delivery, actions, reload) {
+// No test site: a blog goes only to its client's own WordPress, once its login passed Test
+// connection. Until then the WordPress box offers the setup right here (admins), and Send
+// works as soon as the test passes.
+function wordpressReady(c, wpRes) {
+  if (!c || c.platform !== 'wordpress' || !wpRes || wpRes.error) return false;
+  if (wpRes.data === true) return true;   // not an admin: the login exists (its test is checked when sent)
+  return Boolean(wpRes.data && typeof wpRes.data === 'object' && wpRes.data.test_ok === true);
+}
+function sendCard(b, delivery, actions, reload, c = null, wpRes = null) {
   const box = h('div', { class: 'stack', id: 'send-box' });
   const latest = { wordpress_draft: actions.find((a) => a.kind === 'wordpress_draft') };
-  const lock = textLock(b, delivery, true);
+  const onWordpress = !c || !c.platform || c.platform === 'wordpress';
+  const ready = !c || wordpressReady(c, wpRes);
+  const setupWhy = ready ? '' : 'Set up WordPress for this client first';
+  const lock = textLock(b, delivery, true) || setupWhy;
   let timer = 0;
 
   const line = (a, what) => {
@@ -2971,13 +2988,30 @@ function sendCard(b, delivery, actions, reload) {
   };
 
   function draw() {
+    if (!onWordpress) {
+      fill(box, h('p', { class: 'text-muted text-sm', id: 'send-not-wp' }, `This client's site is on ${PLATFORM_LABEL[c.platform] || c.platform}, `
+        + 'not WordPress: preview the blog here and copy the article from this page.'));
+      return;
+    }
     const wpLabel = b.draft_url ? 'Send again with the latest text' : 'Send to WordPress as draft';
+    const login = wpRes && wpRes.data && typeof wpRes.data === 'object' ? wpRes.data : null;
+    const setup = ready ? null
+      : wpRes && wpRes.error ? alertBox('danger', friendly(wpRes.error))
+        : can('credentials.manage')
+          ? h('div', { class: 'stack', id: 'send-setup' },
+            alertBox('warning', login
+              ? (login.tested_at ? 'The WordPress login did not pass its test. Fix it below and run Test connection, then send.'
+                : 'The WordPress login is saved. Run Test connection below, then send.')
+              : 'WordPress is not set up for this client yet. Set it up below, run Test connection, then send.'),
+            wordpressSetup(c, wpRes, reload))
+          : alertBox('warning', 'WordPress is not set up for this client yet. Ask an admin to add its login and run Test connection.');
     fill(box,
-      h('p', { class: 'text-muted text-sm' }, 'Nothing goes to WordPress until you send it: always as a draft, never published. It goes to the client\'s '
-        + 'own site once its WordPress login passes Test connection, otherwise to the test site.'),
+      h('p', { class: 'text-muted text-sm' }, 'Preview the blog on this page. Nothing goes to WordPress until you send it: always as a draft, '
+        + 'never published, to the client\'s own site.'),
       actionButton('wordpress_draft', wpLabel, 'upload', true, lock),
-      lock ? h('div', { class: 'cell-note' }, lock) : null,
-      line(latest.wordpress_draft, 'wordpress_draft'));
+      lock && lock !== setupWhy ? h('div', { class: 'cell-note' }, lock) : null,
+      line(latest.wordpress_draft, 'wordpress_draft'),
+      setup);
     if (Object.values(latest).some((a) => a && ACTION_OPEN.has(a.status))) schedule();
   }
   async function poll() {
@@ -3204,7 +3238,7 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
   const clientId = blogId.replace(/^(CL-\d{4,})-.*$/, '$1');
   const page = { crumbs: [['Blogs', '/blogs'], [clientId, `/blogs/${clientId}`]] };
   if (!inPlace) renderLoading('blogs', 'Blog', 'Loading the blog…', page);
-  const [blogRes, clientRes, flowRes, deliveryRes, historyRes, actionRes] = await Promise.all([
+  const [blogRes, clientRes, flowRes, deliveryRes, historyRes, actionRes, wpRes] = await Promise.all([
     sb.from('blogs').select(BLOG_PAGE_COLUMNS).eq('blog_id', blogId).maybeSingle(),
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('blog_status_transitions').select('from_status,to_status,by_team,permission'),
@@ -3214,6 +3248,12 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
     can('blogs.review')
       ? sb.from('blog_actions').select('*').eq('blog_id', blogId).order('created_at', { ascending: false }).limit(30)
       : Promise.resolve({ data: [], error: null }),
+    // Is the client's WordPress ready for "Send to WordPress as draft"? Admins see the login.
+    !can('blogs.review') ? Promise.resolve({ data: null, error: null })
+      : can('credentials.manage')
+        ? sb.from('client_wordpress').select('site_url,username,set_at,set_by,tested_at,test_ok,test_message')
+          .eq('client_id', clientId).maybeSingle()
+        : sb.rpc('client_has_wordpress_login', { p_client_id: clientId }),
   ]);
   if (!here()) return undefined;
   if (blogRes.error) return renderProblem('blogs', 'Blog', friendly(blogRes.error), page);
@@ -3362,7 +3402,7 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
       h('aside', { class: 'detail-side', 'aria-label': 'Blog details' },
         can('blogs.review') && written ? card('h-send', 'WordPress', side,
           actionRes.error ? alertBox('danger', friendly(actionRes.error)) : null,
-          sendCard(b, delivery, actionRes.data || [], () => redraw(false, 'send-wordpress-draft'))) : null,
+          sendCard(b, delivery, actionRes.data || [], () => redraw(false, 'send-wordpress-draft'), c, wpRes)) : null,
         card('h-status', 'Status', side, blogStatus(b, delivery), links.length ? h('div', { class: 'cluster' }, links) : null),
         card('h-glance', 'At a glance', side, kv([
           b.focus_keyword ? ['Focus keyword', h('span', { class: 'chip is-accent' }, b.focus_keyword)] : null,

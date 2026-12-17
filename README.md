@@ -327,7 +327,7 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 #### WordPress
 | Variable | Required | Default | Notes |
 |----------|:-------:|---------|-------|
-| `WP_SITE_URL` | ✅ | — | Must be `https://` (added if no scheme given); `http://` is refused. The current value, `apt-coral-goat-21.hostingersite.com`, is a **test site only**: a general blog whose posts are unrelated to the researched client sites, so expect the topic planner's "shares almost no topics" warning and few internal links until it points at the client's real WordPress site |
+| `WP_SITE_URL` | only without the admin panel | — | Must be `https://` (added if no scheme given); `http://` is refused. **Not used for admin-panel clients**: there is no test site. Their blogs are planned for their own website, previewed in the panel and sent only to their own WordPress once its login passes Test connection (set up on the client's page or under WordPress on a blog's page). It is still used, with `WP_USERNAME` / `WP_APP_PASSWORD`, by the older sheet-only setup (sites in the `Sites` tab) |
 | `WP_USERNAME` | ✅ | — | A dedicated user with the **Author** role — **not** an Administrator or Editor (see Prerequisites) |
 | `WP_APP_PASSWORD` | ✅ | — | Application Password; spaces removed automatically |
  
@@ -494,10 +494,10 @@ How the providers behave:
 | `LINK_POOL_ENABLED` | `true` | A registry client's articles link to the client's own website, from its link pool (TK-1526). Needs the client registry |
 | `LINK_POOL_HOURS` | `24` | Rebuild a client's link pool before an article when it is older than this (1-720) |
 | `WP_CLIENT_PUBLISHING` | `true` | Approved blogs of clients on WordPress with a saved login go to their own site as a draft or scheduled post (TK-1527). Needs the client registry. `false`: every client stays copy-paste |
-| `WP_AUTO_DRAFT` | `false` | A blog of an admin-panel client is written **without** a WordPress draft: its images are kept in Supabase Storage (public `blog-images` bucket) and an admin or manager sends it with **Send to WordPress as draft** on the blog's page. `true`: every run makes the draft itself, as before. Rows for sites that are not clients always get their draft |
+| `WP_AUTO_DRAFT` | `false` | A blog of an admin-panel client is written **without** a WordPress draft: its images are kept in Supabase Storage (public `blog-images` bucket) and an admin or manager sends it with **Send to WordPress as draft** on the blog's page. `true`: the run makes the draft itself, but only on the client's own tested WordPress site (never a test site). Rows for sites that are not clients always get their draft |
 | `ADMIN_PANEL_URL` | blank | Where the admin panel is served (`https://…`). The Discord card of a blog with no draft yet links to the blog's page there |
 | `BLOG_ACTION_POLL_SECONDS` | `5` | How often `--mode scheduler` answers the blog page's buttons (Send to WordPress as draft, featured image preview), in a thread of its own so a running batch does not hold them up. `0` turns them off |
-| `WP_CLIENT_DRAFTS` | `true` | Once a client's WordPress login passes **Test connection** in the admin panel, its review drafts (images, graphics, the draft) are made on its own site instead of `WP_SITE_URL`. Drafts only: nothing is published without a person. `false`: review drafts stay on the test site until approval |
+| `WP_CLIENT_DRAFTS` | `true` | Once a client's WordPress login passes **Test connection** in the admin panel, its review drafts (images, graphics, the draft) are made on its own site. Drafts only: nothing is published without a person. `false`: no review drafts are made; blogs stay in the panel |
 | `WP_SYNC_MINUTES` | `15` | How often the Discord bot sends due posts and syncs post status back from client sites (5-1440) |
 | `LINK_POOL_VERIFY` | `true` | Fetch each link candidate first; only pages answering 200 on the client's site are offered |
 | `TOPIC_PLAN_DIR` | `logs/topic_plans` | Local registry of site profiles and plans, for sites that are not registry clients (clients use Supabase `site_profiles` / `topic_plans`; see [docs/topic-planner.md](docs/topic-planner.md#where-the-planner-keeps-its-state)) |
