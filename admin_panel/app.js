@@ -116,7 +116,8 @@ const svg = (tag, attrs, ...children) => {
   return el;
 };
 // Always decorative: the control it sits in has the name.
-const icon = (name) => svg('svg', { class: 'icon', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, ...ICONS[name].map(([tag, attrs]) => svg(tag, attrs)));
+// An unknown name (say, a browser still holding an older icons.js) draws an empty icon rather than breaking the page.
+const icon = (name) => svg('svg', { class: 'icon', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, ...(ICONS[name] || []).map(([tag, attrs]) => svg(tag, attrs)));
 
 // The Synapse mark, as drawn on synapsetechsolution.com (its header's #i-logo symbol):
 // a blue core ringed by an arc of dots, and a small violet planet trailed by dots.
@@ -403,10 +404,10 @@ async function boot() {
     // the saved session). Only a different person signing in redraws the page; otherwise
     // switching tabs would reload the page and lose whatever was being typed.
     if (event === 'SIGNED_IN' && session && session.user && session.user.id === state.userId) return;
-    if (event === 'SIGNED_IN' || event === 'SIGNED_OUT' || event === 'PASSWORD_RECOVERY') setTimeout(route, 0);
+    if (event === 'SIGNED_IN' || event === 'SIGNED_OUT' || event === 'PASSWORD_RECOVERY') setTimeout(safeRoute, 0);
   });
-  window.addEventListener('hashchange', route);
-  await route();
+  window.addEventListener('hashchange', safeRoute);
+  await safeRoute();
 }
 
 // For pages that wait for data: are we still where we were when it was asked for?
@@ -561,6 +562,19 @@ function renderNotOnTeam() {
   ]));
 }
 
+// A page that fails while it is drawn says so, with a reload, instead of showing its loading skeleton for ever.
+async function safeRoute() {
+  try {
+    return await route();
+  } catch (err) {
+    console.error(err);
+    const message = 'Something on this page failed to load. Reload the page; if it happens again, press Ctrl+F5 to load the panel\'s latest files.';
+    if (!state.role) return renderFatal(message);
+    return render(shell('', 'Page not shown', [pageHeader('This page could not be shown'), alertBox('danger', message, { role: 'alert' }),
+      button('Reload the page', { icon: 'history', kind: 'btn-primary', onclick: () => location.reload() })]));
+  }
+}
+
 function renderFatal(message) {
   render(authCard('Something went wrong', [alertBox('danger', message),
     button('Try again', { onclick: () => location.reload() })]));
@@ -659,7 +673,7 @@ const renderLoading = (active, title, text, opts) => render(shell(active, title,
   h('div', { class: 'card', 'aria-hidden': 'true' }, h('div', { class: 'card-body' }, ['is-medium', '', 'is-short', '', 'is-medium', '', 'is-short', 'is-medium'].map(bone)))],
 { ...opts, loading: true }));
 const renderProblem = (active, title, message, opts, retry = true) => render(shell(active, title, [pageHeader(title), alertBox('danger', message, { role: 'alert' }),
-  retry ? button('Try again', { onclick: route }) : linkButton('Back to clients', '#/clients')], opts));
+  retry ? button('Try again', { onclick: safeRoute }) : linkButton('Back to clients', '#/clients')], opts));
 
 // ---------------------------------------------------------------------------
 // Overview and alerts (TK-1529). The counts and on track / behind come from client_overview()

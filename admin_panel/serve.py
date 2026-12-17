@@ -5,6 +5,10 @@ browser checks each file before using its copy. Without it, a browser can keep r
 an older app.js after an update (a reload shows the old screens). Unchanged files still
 come from the cache (the server answers 304), so loading stays fast.
 
+It serves only this folder, never the rest of the repository (.env holds secrets). The panel
+answers at both http://127.0.0.1:8788/ and http://127.0.0.1:8788/admin_panel/, so a bookmark
+or a Supabase redirect made for either address keeps working.
+
 On a real host, send the same header for the panel's .html, .js and .css files.
 """
 from __future__ import annotations
@@ -15,7 +19,17 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
+PREFIX = "/admin_panel"
+
+
 class NoCacheHandler(SimpleHTTPRequestHandler):
+    def translate_path(self, path: str) -> str:
+        # /admin_panel/... is the same file as /...: the address the panel had when the whole
+        # repository was served.
+        if path == PREFIX or path.startswith(PREFIX + "/") or path.startswith(PREFIX + "?"):
+            path = path[len(PREFIX):] or "/"
+        return super().translate_path(path)
+
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-cache")
         super().end_headers()
