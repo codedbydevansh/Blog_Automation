@@ -387,6 +387,7 @@ How the providers behave:
 | `OLLAMA_BLOG_NUM_PREDICT` | `8192` |
 | `OLLAMA_SOCIAL_NUM_PREDICT` | `2048` |
 | `OLLAMA_TEMPERATURE` | `0.45` |
+| `OUTLINE_NUM_PREDICT` | `6144` (most tokens the article outline may use; it was cut off at 2048) |
 | `OLLAMA_MIN_BLOG_WORDS` | `400` |
 | `ESTIMATED_AI_COST` | `$0.00 (Local Ollama)` |
  

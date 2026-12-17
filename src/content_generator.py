@@ -205,6 +205,8 @@ def ollama_settings() -> dict:
         "num_ctx": int(os.environ.get("OLLAMA_NUM_CTX", "8192")),
         "blog_predict": int(os.environ.get("OLLAMA_BLOG_NUM_PREDICT", "8192")),
         "social_predict": int(os.environ.get("OLLAMA_SOCIAL_NUM_PREDICT", "2048")),
+        # The outline is a long JSON plan (sections, visuals, FAQs): 2048 tokens cut it off mid-string.
+        "outline_predict": int(os.environ.get("OUTLINE_NUM_PREDICT", "6144")),
         "temperature": float(os.environ.get("OLLAMA_TEMPERATURE", "0.45")),
         "blog_temperature": float(os.environ.get("BLOG_TEMPERATURE", "0.85")),
         # Off by default: the draft is JSON wrapping HTML, and a penalty on repeated tokens also hits
@@ -701,7 +703,7 @@ def generate_content_package(
     # -- stage: outline (search intent, keyword, audience/tone defaults, sections, visuals) ----------
     plan = plan_article(
         topic, audience, tone, keywords, model,
-        {"num_ctx": num_ctx, "num_predict": 2048, "temperature": max(temp - 0.15, 0.2)},
+        {"num_ctx": num_ctx, "num_predict": ollama_settings()["outline_predict"], "temperature": max(temp - 0.15, 0.2)},
         variety,
         brief,
         experience,
