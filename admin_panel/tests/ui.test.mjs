@@ -254,6 +254,11 @@ window.supabase = {
           image_edited_at: '2026-12-16T11:00:00Z', image_edited_by: 'me@team.test' });
         return { data: { changed: true, blog: b }, error: null };
       }
+      if (name === 'delete_blog') {
+        const i = db.blogs.findIndex((x) => x.blog_id === args.p_blog_id);
+        const [gone] = db.blogs.splice(i, 1);
+        return { data: { blog_id: gone.blog_id, client_id: gone.client_id, title: gone.title, wordpress_kept: true }, error: null };
+      }
       if (name === 'remove_featured_image') {
         const b = db.blogs.find((x) => x.blog_id === args.p_blog_id);
         Object.assign(b, { featured_image_url: '', image_edited_at: '2026-12-16T11:05:00Z', image_edited_by: 'me@team.test' });
@@ -414,7 +419,10 @@ async function blogsScenario() {
   $('#article-toggle').click();
   check(`${role}: the whole article unfolds`, !art.classList.contains('is-folded') && $('#article-toggle').getAttribute('aria-expanded') === 'true');
   check(`${role}: internal links, keywords and history`, $('#h-links').closest('section').querySelectorAll('.link-table > li').length === 1
-    && /internal committee/.test(text()) && /req_abcdef123456/.test(text()) && /#812/.test(text()) && /7 min read/.test(text()));
+    && /internal committee/.test(text()) && /#812/.test(text()) && /7 min read/.test(text()));
+  check(`${role}: At a glance hides the slug, request ID and old sheet row`,
+    !/URL slug|Request ID|req_abcdef123456|Old Sheet1 row/.test($('#h-glance').closest('section').textContent)
+    && Boolean($('#h-glance').closest('section').querySelector('.site-pill')));
   await nav('#/blog/CL-0001-tp_c000000001');
   check(`${role}: a queued blog shows only what is known, with no empty placeholders`, /Not written yet/.test(text())
     && Boolean(document.querySelector('[data-waiting]')) && /Topics planned from the client's website/.test(text())
@@ -611,23 +619,26 @@ async function discordScenario() {
 
 // Contributors and viewers (TK-1530): they see everything they may read, and none of the
 // controls they may not use. (The database refuses those calls anyway: database.test.mjs.)
-// Activity on the Overview: each role sees its own operations, and marks them read for itself.
+// Activity in the top bar: each role sees its own operations, and marks them read for itself.
 async function activityScenario() {
   db.activity_reads = [];
   await nav('#/overview');
-  await tick(); await tick();
+  check(`${role}: no activity or alerts cards on the Overview`, !$('main #activity') && !$('.card #h-activity') && !$('#h-alerts'));
+  $('#activity-bell').click();   // jsdom has no popovers: the click opens the dropdown, which loads the list
+  await tick(); await tick(); await tick();
   const seen = () => [...document.querySelectorAll('[data-activity]')].map((li) => Number(li.dataset.activity));
   const want = { admin: [1, 2, 3, 4, 5], manager: [1, 2, 3, 5], contributor: [1, 5], viewer: [1, 5] }[role];
   check(`${role}: activity shows the operations this role may do`, JSON.stringify(seen()) === JSON.stringify(want)
-    && new RegExp(`Activity · ${want.length} unread`).test($('#activity').textContent));
-  check(`${role}: activity is text, with who did it, the client and the blog`, /“GST <b>guide<\/b>” is In Review/.test($('#activity').textContent)
-    && !$('#activity b') && /by pipeline/.test($('[data-activity="1"]').textContent)
+    && new RegExp(`${want.length} unread`).test($('#activity-menu').textContent)
+    && $('#activity-bell .bell-badge').textContent === String(want.length));
+  check(`${role}: activity is text, with who did it, the client and the blog`, /“GST <b>guide<\/b>” is In Review/.test($('#activity-menu').textContent)
+    && !$('#activity-menu b') && /by pipeline/.test($('[data-activity="1"]').textContent)
     && $('[data-activity="1"] a[href="#/clients/CL-0001"]') && $('[data-activity="1"] a[href="#/blog/CL-0001-tp_0123456789"]'));
   if (want.includes(2)) check(`${role}: a WordPress draft message links to the draft`, Boolean($('[data-activity="2"] a[href="https://example.com/?p=1"]')));
-  [...$('[data-activity="1"]').querySelectorAll('button')].find((b) => b.textContent === 'Mark read').click();
+  $('[data-activity="1"] .bell-read').click();
   await tick(); await tick();
   check(`${role}: mark one activity read (for me) hides it`, log.some((l) => l.rpc === 'mark_activity_read' && JSON.stringify(l.args.p_ids) === '[1]')
-    && !seen().includes(1) && new RegExp(`Activity · ${want.length - 1} unread`).test($('#activity').textContent));
+    && !seen().includes(1) && new RegExp(`${want.length - 1} unread`).test($('#activity-menu').textContent));
   $('#activity_show_read').click();
   await tick();
   check(`${role}: show read brings it back, marked Read`, seen().includes(1) && $('[data-activity="1"]').classList.contains('is-read')
@@ -635,10 +646,12 @@ async function activityScenario() {
   $('#activity_read_all').click();
   await tick(); await tick();
   check(`${role}: mark all activity read`, log.some((l) => l.rpc === 'mark_activity_read' && !l.args.p_ids)
-    && /^Activity$/.test($('#h-activity').textContent) && !$('#activity_read_all'));
+    && /nothing new/.test($('#activity-menu').textContent) && !$('#activity_read_all') && $('#activity-bell .bell-badge').hidden);
   $('#activity_show_read').click();
   await tick();
-  check(`${role}: nothing new after mark all`, seen().length === 0 && /Nothing new/.test($('#activity').textContent));
+  check(`${role}: nothing new after mark all`, seen().length === 0 && /Nothing new/.test($('#activity-menu').textContent));
+  $('#activity-bell').click();
+  check(`${role}: activity closed again`, !$('#activity-menu .bell-head'));
   db.activity_reads = [];
 }
 
@@ -663,7 +676,7 @@ async function readOnlyScenario() {
     && /2 a week on Tue, Thu/.test($('#schedule-box').textContent));
   check(`${role}: no WordPress login card, login never read`, !/WordPress publishing/.test(text())
     && !log.some((l) => l.table === 'client_wordpress') && /Approved blogs go to/.test(text()));
-  const rowOf = (id) => [...document.querySelectorAll('tbody tr')].find((r) => r.textContent.includes(id));
+  const rowOf = (id) => [...document.querySelectorAll('tbody tr')].find((r) => r.querySelector(`a[href="#/blog/${id}"]`));
   const change = (id) => [...rowOf(id).querySelectorAll('button')].find((b) => b.textContent === 'Change status');
   check(`${role}: cannot approve or publish from review`, !change('CL-0001-tp_0123456789') && !change('CL-0001-tp_bbbbbbbbbb'));
   if (role === 'contributor') {
@@ -696,8 +709,7 @@ async function readOnlyScenario() {
     && !links('Schedule settings').length);
   await nav('#/overview');
   check(`${role}: overview readable`, Boolean(document.querySelector('tr[data-client="CL-0001"]')));
-  check(`${role}: alerts on the overview only with alerts.view`, Boolean(document.querySelector('[data-alert]')) === (role === 'viewer')
-    && !document.querySelector('#alerts_read_all'));
+  check(`${role}: the alerts bell only with alerts.view`, Boolean($('#alerts-bell')) === (role === 'viewer') && Boolean($('#activity-bell')));
   await nav('#/team');
   check(`${role}: sent back from the team page`, location.hash === '#/clients');
   check(`${role}: never called a write`, !log.some((l) => ['insert', 'update', 'delete', 'upsert'].includes(l.op))
@@ -719,7 +731,7 @@ if (role === 'none') {
   await readOnlyScenario();
 } else {
   check('client list after sign-in', /Clients/.test(text()) && /Bakshi & Associates/.test(text()) && /POSH Workplace/.test(text()));
-  check('IDs and status pills', /CL-0001/.test(text()) && /Paused/.test(text()));
+  check('status pills, client IDs never shown', !/CL-\d{4}/.test(text()) && /Paused/.test(text()));
   check('team link only for admins', Boolean([...document.querySelectorAll('nav a')].find((a) => a.textContent === 'Team members')) === (role === 'admin'));
   check('role shown in the navigation', document.querySelector('[data-role]').dataset.role === role);
   const search = $('#q'); search.value = 'posh'; search.dispatchEvent(new window.Event('input'));
@@ -846,24 +858,23 @@ if (role === 'none') {
   check('totals line', /All clients/.test($('tfoot').textContent));
   const alertItems = () => [...document.querySelectorAll('[data-alert]')].map((li) => Number(li.dataset.alert));
   const bellItems = () => [...document.querySelectorAll('[data-bell-alert]')].map((li) => Number(li.dataset.bellAlert));
-  check('open alerts: unread only, as text', JSON.stringify(alertItems()) === '[1]' && /Alerts · 1 unread/.test(text())
-    && /<b>TDS guide<\/b>/.test(text()) && !document.querySelector('[data-alert] b') && !/Read by me@team.test/.test(text()));
-  $('#alerts_show_read').click();
-  check('show read: read alerts too, unread first', JSON.stringify(alertItems()) === '[1,2]' && /Posted to Discord 2 times/.test(text())
-    && /Read by me@team.test/.test(text()) && $('#alerts_show_read').getAttribute('aria-pressed') === 'true');
-  $('#alerts_show_read').click();
-  check('an alert links to its client', Boolean(document.querySelector('[data-alert="1"] a[href="#/clients/CL-0001"]')));
+  check('overview: no alerts card', !$('#h-alerts') && !alertItems().length);
   check('bell: unread count for every client, list only when open', $('#alerts-bell .bell-badge').textContent === '1'
     && /1 unread/.test($('#alerts-bell').getAttribute('aria-label')) && !bellItems().length);
   $('#alerts-bell').click();
   await tick(); await tick();
-  check('bell: open lists the unread alerts of every client', JSON.stringify(bellItems()) === '[1]' && /All clients · 1 unread/.test(text())
+  check('bell: open lists the unread alerts of every client, as text', JSON.stringify(bellItems()) === '[1]' && /All clients · 1 unread/.test(text())
+    && /<b>TDS guide<\/b>/.test(text()) && !document.querySelector('[data-bell-alert] b') && !/Read by me@team.test/.test(text())
     && Boolean(document.querySelector('[data-bell-alert="1"] a[href="#/clients/CL-0001"]')) && Boolean($('#bell_read_all')));
-  [...document.querySelectorAll('[data-alert="1"] button')].find((b) => b.textContent === 'Mark read').click();
+  $('#bell_show_read').click();
+  check('bell show read: read alerts too, unread first', JSON.stringify(bellItems()) === '[1,2]' && /Posted to Discord 2 times/.test(text())
+    && /Read by me@team.test/.test(text()) && $('#bell_show_read').getAttribute('aria-pressed') === 'true');
+  $('#bell_show_read').click();
+  $('[data-bell-alert="1"] .bell-read').click();
   await tick(); await tick();
-  check('mark one read: it leaves the card and the bell', log.some((l) => l.rpc === 'mark_notifications_read' && JSON.stringify(l.args.p_ids) === '[1]')
-    && db.notifications[0].read_at && !alertItems().length && !document.querySelector('#alerts_read_all') && /Nothing unread/.test(text())
-    && !bellItems().length && $('#alerts-bell .bell-badge').hidden && /all caught up/.test(text()));
+  check('mark one read: it leaves the bell', log.some((l) => l.rpc === 'mark_notifications_read' && JSON.stringify(l.args.p_ids) === '[1]')
+    && db.notifications[0].read_at && !bellItems().length && !$('#bell_read_all') && /Nothing unread/.test(text())
+    && $('#alerts-bell .bell-badge').hidden && /all caught up/.test(text()));
   $('#alerts-bell').click();
   check('bell: closed again', !document.querySelector('.bell-head'));
   [...document.querySelectorAll('.seg button')].find((b) => b.textContent === 'This month').click();
@@ -898,14 +909,15 @@ if (role === 'none') {
       && Boolean(document.querySelector('.create-grid #generate-box')) && Boolean(document.querySelector('.create-grid #schedule-box')));
     check('client page: website, WordPress and the schedule head the side column', JSON.stringify(side.filter((x) => x !== 'h-wp').slice(0, 3)) === '["h-site","h-sch","h-discord"]'
       && (!side.includes('h-wp') || side.indexOf('h-wp') === 1));
-    check('bell comes before the theme switch', $('.topbar-actions').firstElementChild === $('#alerts-bell'));
+    check('activity, then the bell, then the theme switch', $('.topbar-actions').firstElementChild === $('#activity-bell')
+      && $('#alerts-bell').previousElementSibling === $('#activity-menu') && $('#alerts-menu').nextElementSibling.matches('.theme-toggle, button'));
   }
-  check('blogs link to their live page or their own page, never the sheet', !document.querySelector('a[href*="docs.google.com/spreadsheets"]')
-    && Boolean(document.querySelector('a[href="https://bakshiandassociates.com/itr-guide/"]'))
-    && Boolean(document.querySelector('.link-list a[href="#/blog/CL-0001-tp_0123456789"]'))
-    && !document.querySelector('a[href^="javascript:"]') && /Old Sheet1 row 32/.test(text()));
+  check('client blogs table: titles open the blog, no Links column, never the sheet', !document.querySelector('a[href*="docs.google.com/spreadsheets"]')
+    && Boolean(document.querySelector('tbody a[href="#/blog/CL-0001-tp_0123456789"]'))
+    && ![...document.querySelectorAll('th')].some((th) => th.textContent === 'Links')
+    && !document.querySelector('a[href^="javascript:"]') && !/Old Sheet1 row/.test(text()));
   check('calendar linked from the client page', Boolean(document.querySelector('a[href="#/calendar/CL-0001"]')));
-  check('detail page', /Content profile/.test(text()) && /CL-0001-tp_0123456789/.test(text()) && !/--plan-topics/.test(text()));
+  check('detail page, no IDs shown', /Content profile/.test(text()) && !/CL-\d{4}/.test(text()) && !/--plan-topics/.test(text()));
   {
     // "Generate blog": a request for the pipeline, then its progress in place of the button.
     await tick();
@@ -1036,12 +1048,11 @@ if (role === 'none') {
     && /Site research has not run for this client yet/.test(text()) && /Not researched yet/.test(text()));
   check('notes rendered as text, not HTML', !document.querySelector('#app img[src="x"]') && /<img src=x onerror/.test(text()));
   check('uploaded logo shown via signed URL', Boolean(document.querySelector('.avatar img[src^="https://proj.supabase.co/sign/"]')));
-  check('legacy sheet row shown for reference', /32/.test($('tbody').textContent));
   check('schedule and recent slots on the detail page', /2 a week on Tue, Thu at 10:00 Asia\/Kolkata/.test(text())
     && /Next slot/.test(text()) && /Missed/.test(text()) && /not filled within/.test(text()));
   check('blog status, flag and error shown as text', /In Review/.test(text()) && /Needs review \(quality gate\)/.test(text())
     && /401 <b>Unauthorized<\/b>/.test(text()) && !document.querySelector('#app b'));
-  const rowOf = (id) => [...document.querySelectorAll('tbody tr')].find((r) => r.textContent.includes(id));
+  const rowOf = (id) => [...document.querySelectorAll('tbody tr')].find((r) => r.querySelector(`a[href="#/blog/${id}"]`));
   check('no status change offered for a failed blog (the pipeline retries it)',
     ![...rowOf('CL-0001-tp_aaaaaaaaaa').querySelectorAll('button')].some((b) => b.textContent === 'Change status'));
   [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'History').click();
@@ -1074,8 +1085,7 @@ if (role === 'none') {
   check('mark published sends the live URL and note', call.args.p_status === 'published'
     && call.args.p_live_url === 'https://bakshiandassociates.com/blog/gst' && call.args.p_note === 'posted on Webflow');
   check('saving closes the dialog, focus back on that blog', !$('dialog') && document.activeElement.id === 'change-CL-0001-tp_0123456789');
-  check('published blog shows its status and live link', /Published/.test(rowOf('CL-0001-tp_0123456789').textContent)
-    && Boolean(document.querySelector('a[href="https://bakshiandassociates.com/blog/gst"]')));
+  check('published blog shows its status', /Published/.test(rowOf('CL-0001-tp_0123456789').textContent));
   [...rowOf('CL-0001-tp_0123456789').querySelectorAll('button')].find((b) => b.textContent === 'Change status').click();
   await tick();
   check('published: only the live URL can be corrected', JSON.stringify([...$('#mv_status').options].map((o) => o.value)) === '["published"]');
@@ -1123,7 +1133,8 @@ if (role === 'none') {
       && setCall.args.p_site_url === 'https://bakshiandassociates.com' && setCall.args.p_username === 'agent');
     check('the password is never shown', !document.body.innerHTML.includes('abcdEFGH1234') && !document.body.innerHTML.includes('abcd EFGH 1234'));
     check('the card shows the login without its password', /Application password/.test(text()) && /Set .* by me@team.test/.test(text())
-      && /Not tested yet/.test(text()) && /The client's WordPress site \(bakshiandassociates.com\)/.test(text()));
+      && /Not tested yet/.test(text()) && /The client's WordPress site/.test(text())
+      && Boolean(document.querySelector('#h-site ~ * a.site-pill[href="https://bakshiandassociates.com"], .detail-side a.site-pill[href="https://bakshiandassociates.com"]')));
     btn('Test connection').click();
     await tick(); await tick(); await tick();
     check('test connection runs the edge function and shows the result', log.some((l) => l.fn === 'wp-connection-test' && l.body.client_id === 'CL-0001')
@@ -1250,7 +1261,7 @@ if (role === 'none') {
   $('#name').value = 'Dup'; $('#website_url').value = 'https://bakshiandassociates.com';
   $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
   await tick(); await tick(); await tick();
-  check('duplicate website names the client that has it', /Bakshi.*\(CL-0001\) already uses this website/.test(text())
+  check('duplicate website names the client that has it', /Bakshi & Associates already uses this website/.test(text())
     && document.querySelector('.alert a[href="#/clients/CL-0001"]'));
   $('#website_url').value = 'http://10.0.0.5';
   $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
@@ -1298,6 +1309,25 @@ if (role === 'none') {
   $('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
   await tick(); await tick(); await tick();
   check('switching off keeps the rules', saved.enabled === false && saved.timezone === 'Europe/London');
+
+  // Delete a blog: admins only; the database copy goes, the WordPress post is left alone.
+  await nav('#/blogs');
+  await tick();
+  const delId = 'CL-0001-tp_aaaaaaaaaa';
+  const delBtn = $(`#delete-${delId}`);
+  check(`${role}: delete blog button only for admins`, Boolean(delBtn) === (role === 'admin'));
+  if (delBtn) {
+    const before = db.blogs.length;
+    window.confirm = () => false;
+    delBtn.click();
+    await tick(); await tick();
+    check('a blog delete that is not confirmed does nothing', db.blogs.length === before && !log.some((l) => l.rpc === 'delete_blog'));
+    window.confirm = () => true;
+    $(`#delete-${delId}`).click();
+    await tick(); await tick(); await tick();
+    check('delete a blog: only that blog, row gone from the list', log.some((l) => l.rpc === 'delete_blog' && l.args.p_blog_id === delId)
+      && db.blogs.length === before - 1 && !document.querySelector(`tr[data-blog="${delId}"]`));
+  }
 
   await nav('#/team');
   if (role === 'admin') {

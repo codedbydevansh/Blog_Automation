@@ -63,8 +63,10 @@ logger = logging.getLogger("image_style")
 
 DEFAULT_MODEL = "google/gemini-3.5-flash-lite"
 # Saved image styles older than this are researched again (3: brand colours and font, read by a
-# stronger vision model; 2.5-flash-lite gave generic named colours and the wrong type).
-STYLE_VERSION = 3
+# stronger vision model; 2.5-flash-lite gave generic named colours and the wrong type; 4: the
+# storytelling recipe, how the client's images explain a title, which the art direction follows).
+STYLE_VERSION = 4
+STORY_MAX = 500
 MAX_SAMPLES = 5             # images sent to the vision model
 MAX_CANDIDATES = 12         # image URLs tried before giving up
 STYLE_MAX = 700             # characters saved for the style paragraph
@@ -148,12 +150,19 @@ class ClientStyle:
     colors: tuple[str, ...] = ()   # brand colours (#rrggbb) for the headline panel
     font: str = "sans"
     look: Look = Look()      # this image's look (brand_look() unless the runner chose a fresh one)
+    # Alt texts (= scenes) of the client's latest images, oldest first: a new image's idea must
+    # differ from them (image_concept.direct).
+    recent_scenes: tuple[str, ...] = ()
+    # How the client's own images explain a title (learned by research): the art direction follows it.
+    storytelling: str = ""
 
 
-_HIGHLIGHT_RE = re.compile(r"\bhighlight(?:ed|ing)?\b[^.]{0,40}\b(?:banner|block|background|box|bar|strip)", re.I)
+_HIGHLIGHT_RE = re.compile(
+    r"\bhighlight(?:ed|ing)?\b[^.]{0,40}\b(?:banner|block|background|box|bar|strip)|\b(?:marker|highlighter)\b", re.I)
 _LIGHT_RE = re.compile(
     r"\b(?:off-white|cream|ivory|pale|light(?: neutral| grey| gray| beige)?|white|bright(?:,)? clean)\s+"
-    r"(?:neutral\s+)?(?:background|backdrop|canvas|panel)", re.I)
+    r"(?:neutral\s+)?(?:background|backdrop|canvas|panel)"
+    r"|\bbright\b[^.]{0,30}\b(?:graphic|image|photo|scene|setting|background|composition)s?\b", re.I)
 _DARK_RE = re.compile(r"\b(?:dark|navy|black|charcoal|deep)\b[^.]{0,25}?\b(?:panel|background|backdrop|gradient)", re.I)
 
 
@@ -240,6 +249,7 @@ def resolve(panel_style: str, panel_text: str, found: dict | None) -> ClientStyl
         source="panel" if style else ("research" if researched else ""),
         colors=clean_colors(found.get("colors")),
         font=font if font in FONTS else "sans",
+        storytelling=_clean(found.get("storytelling"), STORY_MAX),
     )
     return replace(chosen, look=brand_look(chosen))
 
@@ -403,12 +413,20 @@ SYSTEM = (
     "people (generic, e.g. 'an Indian lawyer in a dark suit'), materials and textures, composition and "
     "framing. Never describe one article's topic, never copy any text you see, and never include brand "
     "names, people's names, phone numbers or web addresses. Leave text, headlines and typography out of "
-    "the style paragraph: report them only in text_on_image, layout and font. Answer with JSON only."
+    "the style paragraph: report them only in text_on_image, layout and font. Also work out HOW the "
+    "images make their article's topic clear at a glance (storytelling): what kind of hero carries the "
+    "meaning (a product screen or dashboard, option cards side by side, a step-by-step flow, a person "
+    "in a situation, a real place, props), written as a reusable recipe, not as one article's topic. "
+    "Answer with JSON only."
 )
 SCHEMA_HINT = (
     '{"style": "one paragraph, 50-100 words, written as an instruction for an image model, e.g. '
     "'Premium editorial photo, deep navy and gold palette, ...'\", "
     '"mode": "photo | illustration | mixed", '
+    '"storytelling": "1-3 sentences: the recipe these images use to explain a title at a glance, e.g. '
+    "'the topic's software shown as a clean dashboard on a laptop, placed in the real-world setting it "
+    "serves (an EV charger, a school campus); costs add a calculator and coins; comparisons show the "
+    "options as cards side by side; how-to guides show a left-to-right flow of icon stages'\", "
     '"text_on_image": true if most images carry a large headline or title, else false, '
     '"layout": "where the headline and the main subject sit, e.g. \'headline on a dark panel on the left '
     "third, subject on the right'; empty when there is no headline\", "
@@ -456,6 +474,7 @@ def describe(samples: list[str], *, timeout: float = 90) -> dict:
         "mode": mode if mode in MODES else "mixed",
         "text_on_image": text is True or str(text).strip().lower() == "true",
         "layout": _clean(found.get("layout"), LAYOUT_MAX),
+        "storytelling": _clean(found.get("storytelling"), STORY_MAX),
         "colors": list(clean_colors(found.get("colors"))),
         "font": font if font in FONTS else "sans",
         "model": str(data.get("model") or model)[:100],

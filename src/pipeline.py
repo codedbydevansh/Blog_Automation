@@ -608,7 +608,9 @@ class RequestProcessor:
             state["image"] = {
                 "file": name,
                 "mime": generated.mime,
-                "alt_text": pkg.image_alt or generated.alt_text,
+                # Art direction (image_concept) drew a new scene: its alt text describes that picture.
+                "alt_text": generated.alt_text if getattr(generated, "art_directed", False)
+                else (pkg.image_alt or generated.alt_text),
                 "model": generated.model,
                 "cost_usd": round(float(generated.cost_usd or 0.0), 6),
                 "prompt": generated.prompt,

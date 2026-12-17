@@ -339,7 +339,7 @@ The top bar's bell, before the theme switch, for anyone with `alerts.view`. The 
       <div class="bell-item-text"><div class="bell-item-head"><strong>Waiting for review</strong><a href="#/clients/CL-0001">Bakshi</a></div><p>Message</p><span class="bell-item-meta">17 Dec 2026, 10:04 · CL-0001-tp_…</span></div>
       <button type="button" class="btn btn-ghost btn-icon btn-sm bell-read" aria-label="Mark read: Waiting for review" data-tip="Mark read">✓</button></li>
   </ul>
-  <div class="bell-foot"><a href="#/overview">All alerts on the Overview</a><button type="button" class="btn btn-sm">Mark all read</button></div>
+  <div class="bell-foot"><button type="button" class="btn btn-ghost btn-sm" aria-pressed="false">Show read</button><button type="button" class="btn btn-sm">Mark all read</button></div>
 </div>
 <button type="button" class="alert-chip" popovertarget="alerts-menu"><svg class="icon">…</svg>3 unread alerts</button>
 ```
@@ -353,6 +353,23 @@ The client page opens with a `client-hero`: the page header (logo tile, name, st
 ```html
 <section class="client-hero" aria-label="Bakshi at a glance"><header class="page-header">…</header></section>
 <div class="create-grid"><div class="generate-box" id="generate-box">…</div><div class="generate-box" id="schedule-box">…</div></div>
+```
+
+### Run in progress (`tracker()`)
+
+Every loader for a run the pipeline does (site research, Generate blog, the schedule, a scheduled blog, sending a WordPress draft, an image preview) uses `tracker()`. A gradient orb with a turning ring, the status with a hint that changes every few seconds, a clock since the run started, a bar whose filled part carries a moving sheen, and a stepper of small cards (done: green check, current: pulsing gradient dot). `warn` swaps the orb for a warning icon and stops the motion; `compact` makes a smaller orb for a side card. A `generate-box` holding a tracker gets a soft accent border and gradient. Reduced motion stops every animation. One page-wide timer updates all clocks and hints, so a redraw never starts its own.
+
+```html
+<div class="tracker">
+  <div class="tracker-head">
+    <span class="tracker-orb" aria-hidden="true"><span class="spinner"></span></span>
+    <div class="tracker-text"><div class="generate-status" role="status">Auto-detecting the content profile</div>
+      <span class="tracker-tip" aria-hidden="true" data-tips='["…","…"]'>Reading the home page…</span></div>
+    <span class="tracker-clock" data-since="1734450000000">0:42</span>
+  </div>
+  <div class="tracker-bar"><progress class="meter" max="100" value="20"></progress></div>
+  <ol class="generate-steps tracker-steps"><li class="is-current"><span class="step-dot" aria-hidden="true">1</span><span class="sr-only">1. </span>Reading the website</li>…</ol>
+</div>
 ```
 
 ### Content profile groups and site pill (`sitePill`)

@@ -90,12 +90,18 @@ def image_style_for_new_image(registry: Any, client) -> image_style.ClientStyle 
             logger.warning("Recent image looks of %s not read (%s); using the brand look",
                            client.client_id, str(exc)[:200])
             return chosen
+    scenes: list[str] = []
+    if registry is not None:
+        try:
+            scenes = registry.recent_image_scenes(client.client_id)
+        except Exception as exc:  # noqa: BLE001 - best effort: the new idea is just not checked against them
+            logger.warning("Recent image scenes of %s not read (%s)", client.client_id, str(exc)[:200])
     look = image_style.choose_look(chosen, history)
     logger.info("Featured image look for %s: %s (%s, headline %s on %s; %d of the last %d fresh)",
                 client.client_id, look.mode, look.art or "brand style", look.layout, look.tone,
                 sum(1 for h in history[-(image_style.FRESH_WINDOW - 1):] if h.mode == "fresh"),
                 len(history[-(image_style.FRESH_WINDOW - 1):]))
-    return replace(chosen, look=look)
+    return replace(chosen, look=look, recent_scenes=tuple(scenes))
 
 
 def logo_and_style(registry: Any, client) -> tuple[Any, image_style.ClientStyle | None]:

@@ -672,7 +672,9 @@ PROFILE_SYSTEM = (
     f"{_DATA_RULE}\n"
     "From the pages, work out what the business sells, who it sells to, how the brand sounds, and which "
     "3-6 content pillars its blog should own to attract those buyers through search. Be specific; never "
-    "generic ('businesses of all sizes'). If something is not shown on the site, leave it empty rather than guess. "
+    "generic ('businesses of all sizes'). If something is not shown on the site, leave it empty rather than guess, "
+    "except `niche`: it is always filled, as the industry in 3-8 words worked out from what the business sells "
+    "(e.g. 'Digital product engineering and AI development agency'). "
     f"Write each content pillar as a short name, then what it covers in brackets, under {PILLAR_MAX_CHARS - 10} "
     "characters. In `evidence`, note which page showed each key fact (e.g. 'Services page: lists office cleaning'), "
     f"each note under {EVIDENCE_MAX_CHARS - 50} characters. "
@@ -774,8 +776,40 @@ def _parse_json(raw: str | None) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+NICHE_SYSTEM = (
+    "You name a business's industry / niche. "
+    f"{_DATA_RULE}\n"
+    'Return JSON only: {"niche": "the industry in 3-8 words, specific, from what the business sells"}.'
+)
+
+
+def _fill_niche(p: SiteProfile, ask: Ask) -> str:
+    """The profile's niche; when the reply left it out, one small follow-up call names it from what
+    research found, else it is built from the offerings. Never blank when anything was found."""
+    if p.niche.strip():
+        return p.niche
+    about = "\n".join(x for x in (
+        f"Business: {p.business_purpose}", f"Offerings: {', '.join(p.offerings)}" if p.offerings else "",
+        f"Audience: {p.target_audience}") if x)
+    try:
+        found = _parse_json(ask(NICHE_SYSTEM, f"<site_content>\n{about}\n</site_content>",
+                                {"type": "object", "properties": {"niche": {"type": "string"}}, "required": ["niche"]},
+                                {"temperature": 0.2, "num_predict": 200}))
+        niche = _clean(str(found.get("niche") or ""), 100)
+    except Exception as exc:  # noqa: BLE001 - the offerings fallback below still names it
+        _trace("step", "Niche follow-up call failed; using the offerings", {"error": str(exc)[:200]}, level="warning")
+        niche = ""
+    if niche:
+        _trace("step", "Site profile reply had no niche; named it with a follow-up call", {"niche": niche})
+        return niche
+    return _clean(", ".join(p.offerings[:3]), 100)
+
+
 def build_profile(snap: SiteSnapshot, ask: Ask) -> SiteProfile:
     schema = SiteProfile.model_json_schema()
+    # Asked for as required, so the model does not drop it (the model keeps a default, so an
+    # old reply without it still validates and _fill_niche names it).
+    schema["required"] = sorted(set(schema.get("required", [])) | {"niche"})
     last_err = ""
     for temperature in (0.3, 0.15):
         data = _parse_json(ask(PROFILE_SYSTEM, _profile_user(snap), schema, {"temperature": temperature, "num_predict": 2048}))
@@ -793,7 +827,7 @@ def build_profile(snap: SiteSnapshot, ask: Ask) -> SiteProfile:
             target_audience=_clean(p.target_audience, 300),
             audience_segments=[_clean(o, 120) for o in p.audience_segments if _clean(o, 120)][:5],
             brand_tone=_clean(p.brand_tone, 200),
-            niche=_clean(p.niche, 100),
+            niche=_clean(_fill_niche(p, ask), 100),
             geography=_clean(p.geography, 100),
             conversion_goal=_clean(p.conversion_goal, 160),
             content_pillars=[_clean(o, PILLAR_MAX_CHARS) for o in p.content_pillars if _clean(o, PILLAR_MAX_CHARS)][:6],

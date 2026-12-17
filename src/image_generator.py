@@ -41,6 +41,7 @@ from urllib.parse import urlsplit
 import requests
 
 import branding
+import image_concept
 import image_style
 import safe_http
 from llm_client import OPENROUTER_URL, _headers, record_usage
@@ -87,6 +88,9 @@ class GeneratedImage:
     base_data: bytes = b""
     base_mime: str = ""
     settings: dict = field(default_factory=dict)
+    # True when the scene came from art direction (image_concept): alt_text then describes
+    # that scene, not the article's image_alt, and is the alt text to use.
+    art_directed: bool = False
 
     @property
     def extension(self) -> str:
@@ -149,46 +153,29 @@ def logo_corner(look: image_style.Look, headline: bool = True) -> str:
     return corner
 
 
-def build_prompt(title: str, summary: str = "", scene: str = "", keyword: str = "") -> str:
-    """scene: the exact scene to draw, which is also the image's alt text, so the two match.
-    keyword: the article's focus keyword. The picture must show its meaning through what it
-    shows, so a reader who sees only the image can tell what the article is about.
-
-    The client's style (image_style.for_client, set by the runner) decides the look. The
-    model never draws text: for a client with text on images it leaves the left side calm,
-    and generate_featured_image sets the title there itself (image_style.draw_headline).
-    """
-    client = image_style.current()
-    headline = client.text_on_image
-    title = _plain(title)[:200]
-    summary = _plain(summary)[:300]
-    scene = _plain(scene)[:300]
-    keyword = _plain(keyword)[:80]
+def style_sentence(client: image_style.ClientStyle) -> str:
+    """The look of this image: a fresh art direction, the client's own vibe, or the default."""
     look = client.look
     if look.mode == "fresh" and look.art in image_style.FRESH_ART:
         # A fresh look (image_style.choose_look): a different art direction from the client's usual one.
         style = image_style.FRESH_ART[look.art] + " A new, original image."
         if client.colors:
             style += f" Use {', '.join(client.colors[:3])} as accent colours so it still fits the brand."
-    elif client.style:
-        # Same look as the client's own blog images; the picture itself is new.
-        style = (f"Style, matching the rest of this blog: {client.style} Create a new, original image "
-                 "in this style; do not copy any existing picture.")
-    else:
-        style = os.environ.get("IMAGE_STYLE", "").strip() or DEFAULT_STYLE
-    parts = [
-        f'A featured header image for a blog article titled "{title}".',
-    ]
-    if keyword:
-        parts.append(
-            f'The topic is "{keyword}". Someone who sees only this picture, without reading the article, '
-            "must understand that topic at a glance: show the specific product, task, problem or outcome it "
-            "names through objects, actions and setting, not a generic office or stock scene."
-        )
-    if summary:
-        parts.append(f"The article's main point: {summary}")
-    if scene:
-        parts.append(f"Depict exactly this scene: {scene}")
+        return style
+    vibe = image_concept.vibe_only(client.style)
+    if vibe:
+        # The look of the client's own blog images (colours, light, mood, finish); never its usual
+        # props, or every image shows the same gavel and scales.
+        return (f"Look and feel, matching the rest of this blog: {vibe} Take only the colours, light, mood "
+                "and finish from this; the subject and objects are only those of the scene above. "
+                "Create a new, original image; do not copy any existing picture.")
+    return os.environ.get("IMAGE_STYLE", "").strip() or DEFAULT_STYLE
+
+
+def composition_sentence(client: image_style.ClientStyle) -> str:
+    """Where the subject goes and which areas stay calm for the headline and the logo."""
+    look = client.look
+    headline = client.text_on_image
     if headline:
         tones = "the darker tones of the scene" if look.tone == "dark" else "bright, light, airy tones"
         if look.layout == "bottom":
@@ -213,14 +200,47 @@ def build_prompt(title: str, summary: str = "", scene: str = "", keyword: str = 
             f" Keep the {corner} corner calm, plain background with no faces, hands or important objects, "
             "because a small logo is placed there."
         )
-    parts.append(composition)
+    return composition
+
+
+def build_prompt(title: str, summary: str = "", scene: str = "", keyword: str = "") -> str:
+    """scene: the exact scene to draw, which is also the image's alt text, so the two match.
+    keyword: the article's focus keyword. The picture must show its meaning through what it
+    shows, so a reader who sees only the image can tell what the article is about.
+
+    The client's style (image_style.for_client, set by the runner) decides the look. The
+    model never draws text: for a client with text on images it leaves the left side calm,
+    and generate_featured_image sets the title there itself (image_style.draw_headline).
+    """
+    client = image_style.current()
+    title = _plain(title)[:200]
+    summary = _plain(summary)[:300]
+    scene = _plain(scene)[:700]
+    keyword = _plain(keyword)[:80]
+    style = style_sentence(client)
+    parts = [
+        f'A featured header image for a blog article titled "{title}".',
+    ]
+    if keyword:
+        parts.append(
+            f'The topic is "{keyword}". Someone who sees only this picture, without reading the article, '
+            "must understand that topic at a glance: show the specific product, task, problem or outcome it "
+            "names through objects, actions and setting, not a generic office or stock scene."
+        )
+    if summary:
+        parts.append(f"The article's main point: {summary}")
+    if scene:
+        parts.append(f"Depict exactly this scene: {scene}")
+    parts.append(composition_sentence(client))
     parts.append(
         "Quality: sharp focus on the subject, natural proportions, realistic hands with five fingers, natural "
         "faces and eyes, clean edges, no distortion, no motion blur."
     )
     parts.append(
-        "Strictly no text: no letters, words, numbers, captions, signs or labels, no readable writing on "
-        "papers, documents or screens (keep them blank or out of focus), and no logos or watermarks."
+        "Strictly no text: no letters, words, numbers, captions, signs or labels, and no logos or "
+        "watermarks. Screens and dashboards may show the topic through charts, graphs, icons, cards, map "
+        "pins and progress bars, but with no readable words or numbers; papers and signs stay blank or out "
+        "of focus."
     )
     parts.append(style)
     return " ".join(parts)
@@ -457,7 +477,16 @@ def generate_featured_image(
             retryable=False, kind="config",
         )
     model = image_model()
-    prompt = build_prompt(title, summary, scene, keyword)
+    client = image_style.current()
+    # A new idea for this image (image_concept.py), unlike the client's recent ones; the
+    # article's own scene when art direction is off or fails.
+    concept = image_concept.direct(
+        _plain(title), keyword=keyword, summary=summary, scene=scene, medium=style_sentence(client),
+        vibe=image_concept.vibe_only(client.style), composition=composition_sentence(client),
+        recent=list(client.recent_scenes), story=client.storytelling,
+    )
+    prompt = build_prompt(title, summary, concept.scene if concept else scene, keyword)
+    alt_text = concept.alt if concept else alt_text_for(title, scene)
     body: dict = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -520,7 +549,6 @@ def generate_featured_image(
     mime = _sniff_mime(raw)
     if mime is None:
         raise ImageGenerationError("Image model returned data that is not a PNG, JPEG or WebP image")
-    client = image_style.current()
     headline = image_style.headline_for(title) if client.text_on_image else ""
     logo = branding.load_logo()
     corner = logo_corner(client.look, bool(headline))
@@ -535,6 +563,6 @@ def generate_featured_image(
                 int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0), cost, look.mode, f"{look.art} art, " if look.art else "", f"headline {look.layout} on {look.tone}"
                 if headline else "no headline")
     return GeneratedImage(
-        data=out, mime=mime, alt_text=alt_text_for(title, scene), prompt=prompt, model=served_model, cost_usd=cost,
-        base_data=base, base_mime=base_mime, settings=settings,
+        data=out, mime=mime, alt_text=alt_text, prompt=prompt, model=served_model, cost_usd=cost,
+        base_data=base, base_mime=base_mime, settings=settings, art_directed=concept is not None,
     )

@@ -615,16 +615,17 @@ function buildFrame(key) {
   const crumbs = h('ol');
   const page = h('div');
   const bell = can('alerts.view') ? alertsBell() : null;
+  const activity = activityBell();
   const body = h('div', { class: 'app-body' },
     h('header', { class: 'topbar' },
       h('button', { type: 'button', class: 'btn btn-ghost btn-icon topbar-menu', popovertarget: 'sidebar', 'aria-label': 'Menu' }, icon('menu')),
       h('nav', { class: 'breadcrumb', 'aria-label': 'Breadcrumb' }, crumbs),
-      h('div', { class: 'topbar-actions' }, bell ? [bell.btn, bell.panel] : null, themeButton())),
+      h('div', { class: 'topbar-actions' }, activity.btn, activity.panel, bell ? [bell.btn, bell.panel] : null, themeButton())),
     page);
   // While the drawer is open the page behind it is inert, which keeps the focus inside.
   sidebar.addEventListener('beforetoggle', (e) => { body.inert = e.newState === 'open'; });
   sidebar.addEventListener('toggle', (e) => { if (e.newState === 'open') (sidebar.querySelector('[aria-current]') || sidebar.querySelector('a')).focus(); });
-  return { key, el: h('div', { class: 'app' }, sidebar, body), sidebar, toggle, crumbs, body, bell };
+  return { key, el: h('div', { class: 'app' }, sidebar, body), sidebar, toggle, crumbs, body, bell, activity };
 }
 
 function drawToggle() {
@@ -656,6 +657,7 @@ const shell = (active, title, content, { crumbs = [], loading = false } = {}) =>
   const key = [state.email, state.role, ...state.perms].join(' ');
   if (!frame || frame.key !== key) { frame = buildFrame(key); drawToggle(); }
   if (frame.bell) frame.bell.refresh();   // a new page may be another client's: the bell follows it
+  frame.activity.refresh();
   frame.sidebar.querySelectorAll('a.nav-item').forEach((a) => {
     if (a.getAttribute('href') === `#/${active}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
@@ -664,6 +666,55 @@ const shell = (active, title, content, { crumbs = [], loading = false } = {}) =>
   frame.body.lastElementChild.replaceWith(h('main', { class: 'page', 'aria-busy': loading ? 'true' : null }, content));
   return frame.el;
 };
+
+// A run in progress (site research, Generate blog, the schedule, sending a draft, an image preview):
+// a glowing orb, what is happening with a rotating hint and the time taken so far, a live bar and a
+// stepper. label: the status line; steps: labels, at: the current one; pct: the bar (null: none);
+// tips: hints cycled under the label; since: when the run started (drives the clock); warn: something
+// looks stuck (a warning icon, no motion); side: an element at the right (a Cancel button);
+// compact: a smaller orb, for a side card.
+const elapsed = (since) => {
+  const s = Math.max(0, Math.round((Date.now() - since) / 1000));
+  return s < 3600 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+};
+let tipTick = 0;
+function tracker({ label, steps = [], at = 0, pct = null, tips = [], since = null, warn = false, side = null,
+  compact = false, barLabel = 'Progress' }) {
+  const start = since ? new Date(since).getTime() : NaN;
+  const orb = warn ? h('span', { class: 'tracker-orb is-warn', 'aria-hidden': 'true' }, icon('warning'))
+    : h('span', { class: 'tracker-orb', 'aria-hidden': 'true' }, h('span', { class: 'spinner' }));
+  const tip = tips.length && !warn ? tips[tipTick % tips.length] : null;
+  return h('div', { class: `tracker${compact ? ' is-compact' : ''}${warn ? ' is-warn' : ''}` },
+    h('div', { class: 'tracker-head' }, orb,
+      h('div', { class: 'tracker-text' },
+        h('div', { class: 'generate-status', role: 'status' }, label),
+        // Hidden from screen readers: in an aria-live box, a hint changing every few seconds would be read out each time.
+        tip ? h('span', { class: 'tracker-tip', 'aria-hidden': tips.length > 1 ? 'true' : null, 'data-tips': JSON.stringify(tips) }, tip) : null),
+      Number.isNaN(start) ? null : h('span', { class: 'tracker-clock', 'data-since': String(start), title: 'Time so far' }, elapsed(start)),
+      side),
+    pct === null ? null : h('div', { class: 'tracker-bar' },
+      h('progress', { class: 'meter', max: 100, value: pct, 'aria-label': barLabel })),
+    steps.length ? h('ol', { class: 'generate-steps tracker-steps' }, steps.map((s, i) =>
+      h('li', { class: i < at ? 'is-done' : i === at ? 'is-current' : null },
+        h('span', { class: 'step-dot', 'aria-hidden': 'true' }, i < at ? icon('check') : String(i + 1)),
+        h('span', { class: 'sr-only' }, `${i + 1}. `), s))) : null);
+}
+// One clock for every tracker on the page, and the hints moving on every few seconds.
+setInterval(() => {
+  for (const el of document.querySelectorAll('.tracker-clock[data-since]')) el.textContent = elapsed(Number(el.dataset.since));
+}, 1000);
+setInterval(() => {
+  tipTick += 1;
+  for (const el of document.querySelectorAll('.tracker-tip[data-tips]')) {
+    let tips = [];
+    try { tips = JSON.parse(el.dataset.tips); } catch { /* not ours */ }
+    if (tips.length < 2) continue;
+    el.textContent = tips[tipTick % tips.length];
+    el.classList.remove('is-in');
+    void el.offsetWidth;   // restart the fade-in
+    el.classList.add('is-in');
+  }
+}, 3500);
 
 // A page whose data is on its way, and one whose data did not come.
 const bone = (kind = '') => h('span', { class: `skeleton ${kind}`.trim() });
@@ -683,6 +734,8 @@ const renderProblem = (active, title, message, opts, retry = true) => render(she
 const ALERT_COLUMNS = 'id,client_id,blog_id,kind,title,message,created_at,sent_at,times_sent,read_at,read_by';
 const ALERT_TONE = { review_waiting: 'is-warning', low_queue: 'is-warning' };   // the rest are problems
 const TRACK_TONE = { ok: 'is-success', bad: 'is-danger', wait: 'is-warning' };
+// Client and blog IDs (CL-0001, CL-0001-tp_…) stay internal: drop them from messages the server wrote.
+const hideIds = (text) => String(text || '').replace(/\s*\(CL-\d{4,}\)/g, '').replace(/\s*\bCL-\d{4,}(?:-[\w…]+)?\b/g, '').replace(/\s+([:,.])/g, '$1').trim();
 const note = (tone, ...kids) => h('div', { class: `cell-note ${tone}`.trim() }, ...kids);
 
 // Alert read state is shared by the whole team: once anyone marks an alert read, it is read for everyone.
@@ -707,56 +760,9 @@ function onAlertsRead(el, fn) {
   document.addEventListener(ALERTS_READ, listener);
 }
 
-// Overview: every client's open alerts. Like Activity, a read alert is hidden until "Show read".
-function alertsCard(list, { names = new Map() } = {}) {
-  const box = h('section', { class: 'card', 'aria-labelledby': 'h-alerts', id: 'alerts' });
-  const alerts = sortAlerts(list);
-  let showRead = false;
-  onAlertsRead(box, (d) => {
-    const now = new Date().toISOString();
-    alerts.forEach((a) => { if (!a.read_at && readMatches(a, d)) Object.assign(a, { read_at: now, read_by: `panel:${d.by}` }); });
-    draw();
-  });
-
-  const item = (a) => {
-    const label = ALERT_KIND[a.kind] || a.kind;
-    const read = a.read_at || !can('clients.write') ? null
-      : button('Mark read', { icon: 'check', kind: 'btn-ghost btn-sm is-info',
-        'aria-label': `Mark read: ${label}${a.client_id ? `, ${names.get(a.client_id) || a.client_id}` : ''}` });
-    if (read) read.addEventListener('click', () => markAlertsRead(read, { ids: [a.id] }));
-    return h('li', { class: a.read_at ? 'is-read' : null, 'data-alert': a.id },
-      h('div', { class: 'cluster' }, h('span', { class: `pill ${ALERT_TONE[a.kind] || 'is-danger'}` }, label),
-        a.client_id ? h('a', { href: `#/clients/${a.client_id}` }, names.get(a.client_id) || a.client_id) : null,
-        a.blog_id ? h('span', { class: 'mono text-muted' }, a.blog_id) : null),
-      h('p', { class: 'break' }, a.message),
-      h('div', { class: 'cluster text-xs text-muted' }, [`Raised ${fmtDate(a.created_at)}`,
-        a.times_sent ? `Posted to Discord ${a.times_sent === 1 ? 'once' : `${a.times_sent} times`}` : 'Not posted to Discord yet',
-        a.read_at ? `Read by ${(a.read_by || '').replace(/^panel:/, '')}` : read ? null : 'Unread'].filter(Boolean).join(' · '), read));
-  };
-
-  function draw() {
-    const unread = alerts.filter((a) => !a.read_at);
-    const shown = showRead ? alerts : unread;
-    const markAll = unread.length && can('clients.write') ? button('Mark all read', { icon: 'check', kind: 'btn-sm', id: 'alerts_read_all' }) : null;
-    if (markAll) markAll.addEventListener('click', async () => { if (await markAlertsRead(markAll)) toast('Alerts marked read.'); });
-    const toggle = alerts.length > unread.length || showRead
-      ? button(showRead ? 'Hide read' : 'Show read', { kind: 'btn-ghost btn-sm', id: 'alerts_show_read', 'aria-pressed': String(showRead) }) : null;
-    if (toggle) toggle.addEventListener('click', () => { showRead = !showRead; draw(); });
-    fill(box, h('div', { class: 'card-body' }, h('div', { class: 'card-header' },
-      h('div', {}, h('h2', { class: 'card-title', id: 'h-alerts' }, unread.length ? `Alerts · ${unread.length} unread` : 'Alerts'),
-        h('p', { class: 'card-desc' }, 'Open issues the pipeline found and posted to Discord. Mark read hides an alert for the whole team; '
-          + 'it disappears for good when the issue is fixed.')),
-      h('div', { class: 'cluster' }, toggle, markAll))),
-    shown.length ? h('ul', { class: 'list', tabindex: '0', 'aria-labelledby': 'h-alerts' }, shown.map(item))
-      : h('div', { class: 'card-footer' }, alerts.length ? 'Nothing unread. Show read to see the alerts already read.' : 'No open alerts.'));
-  }
-  draw();
-  return box;
-}
-
-// The alerts bell in the top bar, after the theme switch: a count of unread alerts and, on a click, a
-// dropdown listing them. On a client's own pages it lists that client's alerts, elsewhere every client's.
-// The list is drawn only while the dropdown is open.
+// The alerts bell in the top bar, before the theme switch: a count of unread alerts and, on a click, a
+// dropdown listing them (Show read adds the ones already read). On a client's own pages it lists that
+// client's alerts, elsewhere every client's. The list is drawn only while the dropdown is open.
 const BELL_POLL_MS = 60 * 1000;
 const BELL_FRESH_MS = 15 * 1000;
 function alertsBell() {
@@ -764,16 +770,18 @@ function alertsBell() {
   const btn = h('button', { type: 'button', class: 'btn btn-ghost btn-icon bell-button', id: 'alerts-bell', popovertarget: 'alerts-menu',
     'aria-haspopup': 'dialog' }, icon('bell'), badge);
   const panel = h('div', { class: 'menu alerts-menu', id: 'alerts-menu', popover: 'auto', role: 'dialog', 'aria-labelledby': 'h-bell' });
-  let list = [];
+  let list = [];        // open alerts, read or not
   let names = new Map();
   let problem = '';
+  let showRead = false;
   let scope = null;     // the client the list is for, '' for all of them; null before the first load
   let loadedAt = 0;
   let open = false;
   const wanted = () => { const m = currentPath().match(/^\/(?:clients|blogs|calendar)\/(CL-\d{4,})(?:\/|$)/); return m ? m[1] : ''; };
 
+  const unread = () => list.filter((a) => !a.read_at);
   function drawButton() {
-    const n = list.length;
+    const n = unread().length;
     badge.hidden = !n;
     badge.textContent = n > 99 ? '99+' : String(n);
     const label = n ? `Alerts, ${n} unread` : 'Alerts, none unread';
@@ -784,7 +792,7 @@ function alertsBell() {
 
   async function load() {
     const want = wanted();
-    let q = sb.from('notifications').select(ALERT_COLUMNS).is('resolved_at', null).is('read_at', null);
+    let q = sb.from('notifications').select(ALERT_COLUMNS).is('resolved_at', null);
     if (want) q = q.eq('client_id', want);
     const [res, who] = await Promise.all([q.order('created_at', { ascending: false }).limit(100),
       names.size ? Promise.resolve({ data: null }) : sb.from('clients').select('client_id,name')]);
@@ -807,39 +815,54 @@ function alertsBell() {
   function item(a) {
     const label = ALERT_KIND[a.kind] || a.kind;
     const tone = ALERT_TONE[a.kind] ? 'warning' : 'danger';
-    const read = can('clients.write') ? h('button', { type: 'button', class: 'btn btn-ghost btn-icon btn-sm bell-read',
+    const read = !a.read_at && can('clients.write') ? h('button', { type: 'button', class: 'btn btn-ghost btn-icon btn-sm bell-read',
       'aria-label': `Mark read: ${label}${!scope && a.client_id ? `, ${names.get(a.client_id) || a.client_id}` : ''}`, 'data-tip': 'Mark read' }, icon('check')) : null;
     if (read) read.addEventListener('click', () => markAlertsRead(read, { ids: [a.id] }));
-    return h('li', { 'data-bell-alert': a.id, 'data-tone': tone },
+    return h('li', { 'data-bell-alert': a.id, 'data-tone': tone, class: a.read_at ? 'is-read' : null },
       h('span', { class: 'bell-item-icon', 'aria-hidden': 'true' }, icon(ALERT_ICON[tone])),
       h('div', { class: 'bell-item-text' },
         h('div', { class: 'bell-item-head' }, h('strong', {}, label),
-          !scope && a.client_id ? h('a', { href: `#/clients/${a.client_id}`, onclick: close }, names.get(a.client_id) || a.client_id) : null),
-        h('p', {}, a.message),
-        h('span', { class: 'bell-item-meta' }, [fmtDate(a.created_at), a.blog_id].filter(Boolean).join(' · '))),
+          !scope && a.client_id ? h('a', { href: `#/clients/${a.client_id}`, onclick: close }, names.get(a.client_id) || 'Client') : null),
+        h('p', {}, hideIds(a.message)),
+        h('span', { class: 'bell-item-meta' }, [fmtDate(a.created_at),
+          a.times_sent ? `Posted to Discord${a.times_sent === 1 ? '' : ` ${a.times_sent} times`}` : null,
+          a.read_at ? `Read by ${(a.read_by || '').replace(/^panel:/, '')}` : null].filter(Boolean).join(' · '))),
       read);
   }
 
   function draw() {
     const where = scope ? names.get(scope) || scope : 'All clients';
-    const markAll = list.length && can('clients.write') ? button('Mark all read', { icon: 'check', kind: 'btn-sm', id: 'bell_read_all' }) : null;
+    const fresh = unread();
+    const shown = showRead ? list : fresh;
+    const toggle = list.length > fresh.length || showRead
+      ? h('button', { type: 'button', class: 'btn btn-ghost btn-sm', id: 'bell_show_read', 'aria-pressed': String(showRead) }, showRead ? 'Hide read' : 'Show read') : null;
+    if (toggle) toggle.addEventListener('click', () => { showRead = !showRead; draw(); });
+    const markAll = fresh.length && can('clients.write') ? button('Mark all read', { icon: 'check', kind: 'btn-sm', id: 'bell_read_all' }) : null;
     if (markAll) markAll.addEventListener('click', async () => { if (await markAlertsRead(markAll, scope ? { clientId: scope } : {})) toast('Alerts marked read.'); });
     fill(panel,
       h('div', { class: 'bell-head' },
         h('span', { class: 'bell-head-icon', 'aria-hidden': 'true' }, icon('bell')),
         h('div', { class: 'bell-head-text' }, h('h2', { id: 'h-bell' }, 'Alerts'),
-          h('span', {}, `${where} · ${list.length ? `${list.length} unread` : 'nothing unread'}`)),
+          h('span', {}, `${where} · ${fresh.length ? `${fresh.length} unread` : 'nothing unread'}`)),
         h('button', { type: 'button', class: 'btn btn-ghost btn-icon btn-sm', 'aria-label': 'Close alerts', onclick: close }, icon('close'))),
+      h('p', { class: 'bell-intro' }, 'Issues the pipeline found and posted to Discord. Mark read hides one for the whole team; '
+        + 'it goes for good once the issue is fixed.'),
       problem ? h('div', { class: 'bell-empty' }, alertBox('danger', `Could not load the alerts: ${problem}`, { role: 'alert' }))
-        : list.length ? h('ul', { class: 'bell-list', tabindex: '0', 'aria-labelledby': 'h-bell' }, list.map(item))
+        : shown.length ? h('ul', { class: 'bell-list', tabindex: '0', 'aria-labelledby': 'h-bell' }, shown.map(item))
           : h('div', { class: 'bell-empty' }, h('span', { class: 'bell-empty-icon', 'aria-hidden': 'true' }, icon('test')),
-            h('strong', {}, 'You\'re all caught up'), h('span', {}, scope ? 'No unread alerts for this client.' : 'No unread alerts.')),
-      h('div', { class: 'bell-foot' }, h('a', { href: '#/overview', onclick: close }, 'All alerts on the Overview'), markAll));
+            h('strong', {}, 'You\'re all caught up'), h('span', {}, list.length ? 'Nothing unread. Show read to see the alerts already read.'
+              : scope ? 'No open alerts for this client.' : 'No open alerts.')),
+      toggle || markAll ? h('div', { class: 'bell-foot' }, toggle || h('span'), markAll) : null);
   }
 
   panel.addEventListener('toggle', (e) => setOpen(e.newState === 'open'));
   btn.addEventListener('click', () => { if (!panel.showPopover) setOpen(!open); });   // jsdom (tests): no popovers
-  onAlertsRead(btn, (d) => { list = list.filter((a) => !readMatches(a, d)); drawButton(); if (open) draw(); });
+  onAlertsRead(btn, (d) => {
+    const now = new Date().toISOString();
+    list.forEach((a) => { if (!a.read_at && readMatches(a, d)) Object.assign(a, { read_at: now, read_by: `panel:${d.by}` }); });
+    drawButton();
+    if (open) draw();
+  });
   const self = { btn, panel, refresh };
   // shell() loads it with each page; this keeps the count fresh while someone stays on one page.
   const poll = () => {
@@ -857,107 +880,131 @@ function alertsBell() {
 // Database triggers write them (public.activity), wherever the operation was done: the panel, the
 // pipeline or the Discord buttons. Each person sees the operations their role may do (Row Level
 // Security) and marks them read for themselves only (activity_reads, mark_activity_read).
-const ACTIVITY_POLL_MS = 30 * 1000;
 const ACTIVITY_LIMIT = 100;
 
-function activityCard() {
-  const box = h('section', { class: 'card', 'aria-labelledby': 'h-activity', id: 'activity' });
+// The activity button in the top bar, beside the bell: a count of unread messages and, on a click, a
+// dropdown listing them, with Show read for the ones already read.
+function activityBell() {
+  const badge = h('span', { class: 'bell-badge is-info', 'aria-hidden': 'true', hidden: true });
+  const btn = h('button', { type: 'button', class: 'btn btn-ghost btn-icon bell-button activity-button', id: 'activity-bell',
+    popovertarget: 'activity-menu', 'aria-haspopup': 'dialog' }, icon('activity'), badge);
+  const panel = h('div', { class: 'menu alerts-menu activity-menu', id: 'activity-menu', popover: 'auto', role: 'dialog', 'aria-labelledby': 'h-activity' });
   let list = [];
   let read = new Set();
   let showRead = false;
   let problem = '';
-  let shownKey = null;
+  let loadedAt = 0;
+  let open = false;
+  const unread = () => list.filter((a) => !read.has(a.id));
+
+  function drawButton() {
+    const n = unread().length;
+    badge.hidden = !n;
+    badge.textContent = n > 99 ? '99+' : String(n);
+    const label = n ? `Activity, ${n} unread` : 'Activity, nothing new';
+    btn.setAttribute('aria-label', label);
+    btn.dataset.tip = label;
+  }
 
   async function load() {
+    loadedAt = Date.now();
     const res = await sb.from('activity').select('id,client_id,client_name,blog_id,kind,tone,title,message,link,actor,created_at')
       .order('created_at', { ascending: false }).limit(ACTIVITY_LIMIT);
-    if (res.error) { problem = friendly(res.error); return; }
-    const ids = (res.data || []).map((a) => a.id);
-    const mine = ids.length ? await sb.from('activity_reads').select('activity_id').in('activity_id', ids) : { data: [], error: null };
-    if (mine.error) { problem = friendly(mine.error); return; }
-    problem = '';
-    list = res.data || [];
-    read = new Set((mine.data || []).map((r) => r.activity_id));
+    if (res.error) problem = friendly(res.error);
+    else {
+      const ids = (res.data || []).map((a) => a.id);
+      const mine = ids.length ? await sb.from('activity_reads').select('activity_id').in('activity_id', ids) : { data: [], error: null };
+      problem = mine.error ? friendly(mine.error) : '';
+      if (!mine.error) { list = res.data || []; read = new Set((mine.data || []).map((r) => r.activity_id)); }
+    }
+    drawButton();
+    if (open) draw();
+  }
+  const refresh = (force = false) => { if (force || Date.now() - loadedAt > BELL_FRESH_MS) load(); };
+
+  function close() { if (panel.hidePopover) panel.hidePopover(); else setOpen(false); }
+  function setOpen(next) {
+    open = next;
+    if (open) { draw(); refresh(); } else fill(panel);
   }
 
-  async function markRead(btn, ids) {
-    await busy(btn, async () => {
+  async function markRead(el, ids) {
+    await busy(el, async () => {
       const { error } = await sb.rpc('mark_activity_read', ids ? { p_ids: ids } : {});
       if (error) return toast(friendly(error), 'error');
-      if (ids) ids.forEach((id) => read.add(id));
-      else { list.forEach((a) => read.add(a.id)); toast('Activity marked read.'); }
+      (ids || list.map((a) => a.id)).forEach((id) => read.add(id));
+      if (!ids) toast('Activity marked read.');
       return undefined;
     });
-    draw(true);
+    drawButton();
+    if (open) draw();
   }
 
-  const item = (a) => {
+  function item(a) {
     const isRead = read.has(a.id);
-    const markBtn = isRead ? null : button('Mark read', { icon: 'check', kind: 'btn-ghost btn-sm is-info', 'aria-label': `Mark read: ${a.title}` });
-    if (markBtn) markBtn.addEventListener('click', () => markRead(markBtn, [a.id]));
+    const mark = isRead ? null : h('button', { type: 'button', class: 'btn btn-ghost btn-icon btn-sm bell-read',
+      'aria-label': `Mark read: ${a.title}`, 'data-tip': 'Mark read' }, icon('check'));
+    if (mark) mark.addEventListener('click', () => markRead(mark, [a.id]));
     const client = a.client_id
-      ? (a.kind === 'client_deleted' ? h('span', {}, a.client_name || a.client_id) : h('a', { href: `#/clients/${a.client_id}` }, a.client_name || a.client_id))
+      ? (a.kind === 'client_deleted' ? h('span', {}, a.client_name || 'Deleted client')
+        : h('a', { href: `#/clients/${a.client_id}`, onclick: close }, a.client_name || 'Client'))
       : null;
-    return h('li', { class: isRead ? 'is-read' : null, 'data-activity': a.id, 'data-tone': a.tone },
-      h('div', { class: 'cluster' }, h('span', { class: `pill is-${a.tone}` }, icon(ALERT_ICON[a.tone] || 'info'), a.title), client,
-        a.blog_id && !/^(client_deleted|generate_failed)$/.test(a.kind) ? h('a', { href: blogHref(a), class: 'mono text-muted' }, a.blog_id) : null),
-      a.message ? h('p', { class: 'break' }, a.message) : null,
-      h('div', { class: 'cluster text-xs text-muted' },
-        [fmtDate(a.created_at), a.actor ? `by ${a.actor}` : null, isRead ? 'Read' : null].filter(Boolean).join(' · '),
-        a.link ? h('a', { href: a.link, target: '_blank', rel: 'noopener noreferrer' }, 'Open it') : null,
-        markBtn));
-  };
+    return h('li', { 'data-activity': a.id, 'data-tone': a.tone, class: isRead ? 'is-read' : null },
+      h('span', { class: 'bell-item-icon', 'aria-hidden': 'true' }, icon(ALERT_ICON[a.tone] || 'info')),
+      h('div', { class: 'bell-item-text' },
+        h('div', { class: 'bell-item-head' }, h('strong', {}, a.title), client),
+        a.message ? h('p', {}, hideIds(a.message)) : null,
+        h('span', { class: 'bell-item-meta' }, [fmtDate(a.created_at), a.actor ? `by ${a.actor}` : null, isRead ? 'Read' : null].filter(Boolean).join(' · ')),
+        a.blog_id && !/^(client_deleted|generate_failed)$/.test(a.kind) || a.link ? h('span', { class: 'bell-item-links' },
+          a.blog_id && !/^(client_deleted|generate_failed)$/.test(a.kind) ? h('a', { href: blogHref(a), onclick: close }, 'Open the blog') : null,
+          a.link ? h('a', { href: a.link, target: '_blank', rel: 'noopener noreferrer' }, 'Open it') : null) : null),
+      mark);
+  }
 
-  function draw(force = false) {
-    const unread = list.filter((a) => !read.has(a.id));
-    const key = JSON.stringify([problem, showRead, list.map((a) => a.id), [...read].sort()]);
-    if (!force && key === shownKey) return;   // nothing new: no redraw under the pointer
-    shownKey = key;
-    const shown = showRead ? list : unread;
-    const markAll = unread.length ? button('Mark all read', { icon: 'check', kind: 'btn-sm', id: 'activity_read_all' }) : null;
+  function draw() {
+    const fresh = unread();
+    const shown = showRead ? list : fresh;
+    const toggle = list.length > fresh.length || showRead
+      ? h('button', { type: 'button', class: 'btn btn-ghost btn-sm', id: 'activity_show_read', 'aria-pressed': String(showRead) }, showRead ? 'Hide read' : 'Show read') : null;
+    if (toggle) toggle.addEventListener('click', () => { showRead = !showRead; draw(); });
+    const markAll = fresh.length ? button('Mark all read', { icon: 'check', kind: 'btn-sm', id: 'activity_read_all' }) : null;
     if (markAll) markAll.addEventListener('click', () => markRead(markAll, null));
-    const toggle = button(showRead ? 'Hide read' : 'Show read', { kind: 'btn-ghost btn-sm', id: 'activity_show_read', 'aria-pressed': String(showRead) });
-    toggle.addEventListener('click', () => { showRead = !showRead; draw(true); });
-    fill(box, h('div', { class: 'card-body' }, h('div', { class: 'card-header' },
-      h('div', {}, h('h2', { class: 'card-title', id: 'h-activity' }, unread.length ? `Activity · ${unread.length} unread` : 'Activity'),
-        h('p', { class: 'card-desc' }, 'What was done in the last 30 days, by the team, the pipeline and the Discord buttons: blogs written, '
-          + 'reviewed and published, WordPress drafts, schedules and more. You see the operations your role can do. '
-          + 'Mark read hides a message for you only.')),
-      h('div', { class: 'cluster' }, toggle, markAll))),
-    problem ? h('div', { class: 'card-footer' }, alertBox('danger', `Could not load the activity: ${problem}`, { role: 'alert' }))
-      : shown.length ? h('ul', { class: 'list', tabindex: '0', 'aria-labelledby': 'h-activity' }, shown.map(item))
-        : h('div', { class: 'card-footer' }, list.length ? 'Nothing new. Show read to see earlier activity.' : 'No activity in the last 30 days.'));
+    fill(panel,
+      h('div', { class: 'bell-head' },
+        h('span', { class: 'bell-head-icon', 'aria-hidden': 'true' }, icon('activity')),
+        h('div', { class: 'bell-head-text' }, h('h2', { id: 'h-activity' }, 'Activity'),
+          h('span', {}, `Last 30 days · ${fresh.length ? `${fresh.length} unread` : 'nothing new'}`)),
+        h('button', { type: 'button', class: 'btn btn-ghost btn-icon btn-sm', 'aria-label': 'Close activity', onclick: close }, icon('close'))),
+      h('p', { class: 'bell-intro' }, 'Blogs written, reviewed and published, WordPress drafts, schedules and more, by the team, '
+        + 'the pipeline and the Discord buttons. Mark read hides a message for you only.'),
+      problem ? h('div', { class: 'bell-empty' }, alertBox('danger', `Could not load the activity: ${problem}`, { role: 'alert' }))
+        : shown.length ? h('ul', { class: 'bell-list', tabindex: '0', 'aria-labelledby': 'h-activity' }, shown.map(item))
+          : h('div', { class: 'bell-empty' }, h('span', { class: 'bell-empty-icon', 'aria-hidden': 'true' }, icon('test')),
+            h('strong', {}, 'Nothing new'), h('span', {}, list.length ? 'Show read to see earlier activity.' : 'No activity in the last 30 days.')),
+      toggle || markAll ? h('div', { class: 'bell-foot' }, toggle || h('span'), markAll) : null);
   }
 
-  async function poll() {
-    if (!box.isConnected) return;   // the page was left or redrawn: this card is gone
-    await load();
-    if (!box.isConnected) return;
-    draw();
-    setTimeout(poll, ACTIVITY_POLL_MS);
-  }
-
-  fill(box, h('div', { class: 'card-body' }, h('h2', { class: 'card-title', id: 'h-activity' }, 'Activity'),
-    h('div', { class: 'stack gap-1', 'aria-hidden': 'true' }, bone('is-medium'), bone(), bone('is-short'))));
-  setTimeout(poll, 0);   // once the page holding the card is drawn
-  return box;
+  panel.addEventListener('toggle', (e) => setOpen(e.newState === 'open'));
+  btn.addEventListener('click', () => { if (!panel.showPopover) setOpen(!open); });   // jsdom (tests): no popovers
+  const self = { btn, panel, refresh };
+  const poll = () => {
+    if (frame && frame.activity !== self) return;   // the frame was rebuilt: this button is gone
+    if (document.visibilityState !== 'hidden') refresh(true);
+    setTimeout(poll, BELL_POLL_MS);
+  };
+  setTimeout(poll, BELL_POLL_MS);
+  drawButton();
+  return self;
 }
 
 async function renderOverview(inPlace = false) {
   const here = stillHere();
   if (!inPlace) renderLoading('overview', 'Overview', 'Loading the overview…');
   const period = state.overviewPeriod;
-  const [ovRes, alertRes] = await Promise.all([
-    sb.rpc('client_overview', { p_period: period }),
-    can('alerts.view')
-      ? sb.from('notifications').select(ALERT_COLUMNS).is('resolved_at', null).order('created_at', { ascending: false }).limit(100)
-      : Promise.resolve({ data: null, error: null }),
-  ]);
+  const ovRes = await sb.rpc('client_overview', { p_period: period });
   if (!here() || period !== state.overviewPeriod) return undefined;
-  const failed = [ovRes, alertRes].find((r) => r.error);
-  if (failed) return renderProblem('overview', 'Overview', friendly(failed.error));
+  if (ovRes.error) return renderProblem('overview', 'Overview', friendly(ovRes.error));
   const rows = ovRes.data || [];
-  const names = new Map(rows.map((r) => [r.client_id, r.name]));
   const reload = () => renderOverview(true);
   const behind = rows.filter((r) => r.on_track === 'behind').length;
 
@@ -966,14 +1013,14 @@ async function renderOverview(inPlace = false) {
     const missing = r.slots_soon_without_topic;
     return h('tr', { 'data-client': r.client_id },
       h('th', { scope: 'row' }, h('div', { class: 'cell-title' }, h('a', { href: `#/clients/${r.client_id}` }, r.name),
-        h('span', { class: 'mono text-muted' }, r.client_id), statusPill(r.client_status === 'active' ? 'active' : 'paused'))),
+        statusPill(r.client_status === 'active' ? 'active' : 'paused'))),
       h('td', { 'data-label': 'On track', 'data-track': t.cls }, h('div', {}, h('span', { class: `pill ${TRACK_TONE[t.cls] || ''}`.trim() }, t.label),
         r.behind_reason ? note('is-danger', r.behind_reason) : null,
         frequency(r) === t.label ? null : note('', frequency(r), r.schedule_enabled ? [h('br'), r.timezone] : null),
         r.unread_alerts ? note('', `${r.unread_alerts} unread alert${r.unread_alerts === 1 ? '' : 's'}`) : null)),
       COUNT_COLUMNS.map(([key, label]) => h('td', { class: `is-num${Number(r[key]) ? '' : ' is-zero'}`, 'data-count': key, 'data-label': label }, String(r[key] ?? 0))),
       h('td', { 'data-label': 'Last generated' }, r.last_generated_at ? h('div', {}, fmtDate(r.last_generated_at),
-        note('', r.last_generated_title || r.last_generated_blog_id)) : h('span', { class: 'text-muted' }, 'None yet')),
+        note('', r.last_generated_title || 'Untitled blog')) : h('span', { class: 'text-muted' }, 'None yet')),
       h('td', { 'data-label': 'Next planned' }, r.next_planned_at ? h('div', {}, fmtDate(r.next_planned_at), note('', r.next_planned_title || 'No topic yet'))
         : h('span', { class: 'text-muted' }, r.schedule_enabled ? 'None planned' : '—')),
       h('td', { class: 'is-num', 'data-label': 'Queued topics' }, h('div', {}, String(r.queued_topics ?? 0),
@@ -988,8 +1035,6 @@ async function renderOverview(inPlace = false) {
         + 'come. On track compares the client\'s schedule this week or month with its missed, failed and overdue slots.',
       actions: segmented('Counts for', 'period', [['week', 'This week'], ['month', 'This month']], period, (p) => { state.overviewPeriod = p; reload(); }),
     }),
-    can('alerts.view') ? alertsCard(alertRes.data || [], { names }) : null,
-    activityCard(),
     h('section', { class: 'card', 'aria-labelledby': 'h-ov' },
       h('div', { class: 'card-body' }, h('div', { class: 'card-header' }, h('h2', { class: 'card-title', id: 'h-ov' }, period === 'week' ? 'This week' : 'This month'),
         h('div', { class: 'cluster' }, h('span', { class: 'badge' }, `${rows.length} client${rows.length === 1 ? '' : 's'}`),
@@ -1012,7 +1057,7 @@ async function setStatus(client, status) {
   const note = status === 'paused'
     ? 'Research, topic planning and generation skip it until it is reactivated. Its queued rows wait.'
     : 'It is researched and generated again from the next run.';
-  if (!await ask(`${verb} ${client.name} (${client.client_id})?\n\n${note}`, verb)) return false;
+  if (!await ask(`${verb} ${client.name}?\n\n${note}`, verb)) return false;
   const { error } = await sb.from('clients').update({ status }).eq('client_id', client.client_id);
   if (error) { toast(friendly(error), 'error'); return false; }
   toast(`${client.name} is ${status === 'paused' ? 'paused' : 'active again'}.`);
@@ -1075,10 +1120,8 @@ async function renderClientList() {
       const site = httpsUrl(c.website_url) || (/^http:\/\//.test(c.website_url || '') ? c.website_url : '');
       return h('tr', { class: c.status === 'paused' ? 'is-paused' : null },
         h('th', { scope: 'row' }, h('div', { class: 'cell-client' }, rowLogo(c), h('div', { class: 'cell-title' },
-          h('a', { href: `#/clients/${c.client_id}` }, c.name), h('span', { class: 'id-chip' }, c.client_id)))),
-        h('td', { 'data-label': 'Website' }, site
-          ? h('a', { class: 'site-link', href: site, ...newTab, 'aria-label': `${hostOf(site)} (opens in a new tab)` }, h('span', {}, hostOf(site)), icon('external'))
-          : h('span', { class: 'text-muted break' }, c.website_url || '—')),
+          h('a', { href: `#/clients/${c.client_id}` }, c.name)))),
+        h('td', { 'data-label': 'Website' }, site ? sitePill(site) : h('span', { class: 'text-muted break' }, c.website_url || '—')),
         h('td', { 'data-label': 'Platform' }, platformBadge(c.platform)),
         h('td', { 'data-label': 'Niche' }, niche ? h('span', { class: 'cell-niche', title: niche }, niche) : h('span', { class: 'text-muted' }, 'Auto-detected')),
         h('td', { 'data-label': 'Status' }, statusPill(c.status)),
@@ -1446,7 +1489,7 @@ async function renderClientForm(clientId) {
           ? (await sb.from('clients').select('client_id,name').eq('website_host', hostOf(site.url)).neq('client_id', clientId || '').maybeSingle()).data
           : null;
         if (dup) {
-          const text = `${dup.name} (${dup.client_id}) already uses this website.`;
+          const text = `${dup.name} already uses this website.`;
           fill(formError, alertBox('danger', [text, ' ', h('a', { href: `#/clients/${dup.client_id}` }, `Open ${dup.name}`)], { role: 'alert' }));
           setErr('website_url', text);
           return;
@@ -1638,10 +1681,9 @@ function scheduleBox(c, sch, reload) {
       ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)? Another run may also be busy.'
       : 'Planning the content calendar: the coming blogs and a topic for each…';
     fill(box,
-      h('div', { class: 'generate-row' }, h('div', { class: 'generate-status', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), label)),
-      h('progress', { class: 'meter', max: 100, value: 50, 'aria-label': 'Schedule progress' }),
-      h('ol', { class: 'generate-steps' }, SCHED_STEPS.map((t, i) =>
-        h('li', { class: i === 0 ? 'is-done' : i === 1 ? 'is-current' : null }, `${i + 1}. ${t}`))),
+      tracker({ label, warn: waited > SCHED_SLOW_MS, pct: 50, since: s.effective_from, barLabel: 'Schedule progress',
+        steps: SCHED_STEPS, at: 1,
+        tips: ['Laying out the coming publishing days…', 'Finding a fresh topic for each blog…', 'Checking it against what is already planned…'] }),
       h('span', { class: 'text-muted text-xs' }, `${describeSchedule(s)}. You can leave this page; it carries on.`));
     later(SCHED_POLL_MS);
   }
@@ -1654,12 +1696,10 @@ function scheduleBox(c, sch, reload) {
       : waited > SCHED_SLOW_MS ? `The blog planned for ${when} has not started yet. Is the pipeline running (runner.py --mode scheduler)? Another run may also be busy.`
         : slot.plan_id ? `The blog planned for ${when} is due: starting it now…`
           : `The blog planned for ${when} is due: planning its topic first…`;
-    const at = writing ? 1 : 0;
     return h('div', { class: 'stack', id: 'schedule-progress' },
-      h('div', { class: 'generate-status', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), label),
-      h('progress', { class: 'meter', max: 100, value: writing ? 70 : 20, 'aria-label': 'Scheduled blog progress' }),
-      h('ol', { class: 'generate-steps' }, SLOT_STEPS.map((t, i) =>
-        h('li', { class: i < at ? 'is-done' : i === at ? 'is-current' : null }, `${i + 1}. ${t}`))));
+      tracker({ label, warn: !writing && waited > SCHED_SLOW_MS, pct: writing ? 70 : 20, since: slot.planned_at || slot.slot_at,
+        barLabel: 'Scheduled blog progress', steps: SLOT_STEPS, at: writing ? 1 : 0,
+        tips: writing ? GEN_TIPS.writing : GEN_TIPS.planning }));
   }
 
   // What the schedule is doing now: a blog being written or due, or one that just finished, failed or was missed.
@@ -1738,6 +1778,13 @@ function scheduleBox(c, sch, reload) {
 // until the blog is In Review. Nothing is published.
 const GEN_STEPS = [['queued', 'Waiting for the pipeline'], ['planning', 'Planning a topic'], ['writing', 'Writing the blog'], ['done', 'In Review']];
 const GEN_OPEN = new Set(['queued', 'planning', 'writing']);
+const GEN_TIPS = {
+  queued: ['The pipeline picks this up within seconds…'],
+  planning: ['Checking what the blog already covers…', 'Finding a topic people search for…', 'Choosing the focus keyword…',
+    'Picking internal links from the site…'],
+  writing: ['Drafting the article…', 'Adding sources and internal links…', 'Running the quality checks…',
+    'Designing the featured image…', 'Polishing the wording…'],
+};
 const GEN_POLL_MS = 4000;
 const GEN_SLOW_QUEUE_MS = 2 * 60 * 1000;   // queued this long: the pipeline is probably not running
 const GEN_STUCK_MS = 10 * 60 * 1000;       // taken but unchanged this long: it may be stopped (the database agrees at 10 min)
@@ -1767,12 +1814,6 @@ function generateBox(c, reload) {
     return btn;
   };
 
-  const steps = (status) => {
-    const at = GEN_STEPS.findIndex(([s]) => s === status);
-    return h('ol', { class: 'generate-steps' }, GEN_STEPS.map(([s, label], i) =>
-      h('li', { class: i < at || status === 'done' ? 'is-done' : i === at ? 'is-current' : null }, `${i + 1}. ${label}`)));
-  };
-
   function show(r) {
     seen = r;
     if (!r || !GEN_OPEN.has(r.status)) {
@@ -1787,9 +1828,10 @@ function generateBox(c, reload) {
     }
     const waited = Date.now() - new Date(r.created_at).getTime();
     const stuck = r.status !== 'queued' && Date.now() - new Date(r.updated_at || r.started_at || r.created_at).getTime() > GEN_STUCK_MS;
+    const slowQueue = r.status === 'queued' && waited > GEN_SLOW_QUEUE_MS;
     const label = stuck ? 'No progress for over 10 minutes: the pipeline may have been stopped. Stop this request to try again.'
       : r.status === 'queued'
-      ? (waited > GEN_SLOW_QUEUE_MS ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)? Another run may also be busy.'
+      ? (slowQueue ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)? Another run may also be busy.'
         : 'Waiting for the pipeline to start…')
       : r.status === 'planning' ? 'Researching the site and planning a new topic…'
         : `Writing “${r.title || 'the blog'}”: the article and its images. This takes a few minutes.`;
@@ -1806,11 +1848,8 @@ function generateBox(c, reload) {
       }));
     }
     fill(box,
-      h('div', { class: 'generate-row' },
-        h('div', { class: 'generate-status', role: 'status' }, stuck ? icon('warning') : h('span', { class: 'spinner', 'aria-hidden': 'true' }), label),
-        cancel),
-      h('progress', { class: 'meter', max: 100, value: pct, 'aria-label': 'Generate blog progress' }),
-      steps(r.status),
+      tracker({ label, warn: stuck || slowQueue, side: cancel, pct, since: r.created_at, barLabel: 'Generate blog progress',
+        tips: GEN_TIPS[r.status] || [], steps: GEN_STEPS.map(([, s]) => s), at: GEN_STEPS.findIndex(([s]) => s === r.status) }),
       r.requested_by_email ? h('span', { class: 'text-muted text-xs' }, `Asked by ${r.requested_by_email} · ${fmtDate(r.created_at)}`) : null);
   }
 
@@ -1842,6 +1881,12 @@ const RESEARCH_WINDOW_MS = 30 * 60 * 1000;      // a client older than this with
 const RESEARCH_SLOW_MS = 2 * 60 * 1000;         // nothing saved this long: the pipeline is probably not running
 const RESEARCH_STEP_WAIT_MS = 10 * 60 * 1000;   // logo / image style not saved this long after the profile: show what there is
 const RESEARCH_STEPS = ['Reading the website and building the profile', 'Finding the logo', 'Learning the featured image style'];
+const RESEARCH_TIPS = [
+  ['Reading the home page and the main pages…', 'Working out what the business sells…', 'Spotting the niche and who it is for…',
+    'Listening for the brand’s tone of voice…', 'Choosing the content pillars the blog should own…'],
+  ['Looking for the logo in the site header…', 'Checking the site icon and brand marks…'],
+  ['Finding the featured images on the blog…', 'Reading their colours, light and layout…', 'Noting the headline type and brand colours…'],
+];
 
 // Which research step is still running for this client, or -1 when there is nothing to wait for.
 function researchStep(c, site) {
@@ -1860,16 +1905,14 @@ function researchLoader(c, site, reload) {
   const box = h('div', { class: 'generate-box', id: 'research-progress', 'aria-live': 'polite' });
   const draw = (step) => {
     const waited = Date.now() - new Date(c.created_at).getTime();
-    const label = step === 0 && waited > RESEARCH_SLOW_MS
-      ? 'Still researching… If this takes long, check that the pipeline is running (runner.py --mode scheduler).'
-      : `${RESEARCH_STEPS[step]}…`;
+    const slow = step === 0 && waited > RESEARCH_SLOW_MS;
     fill(box,
-      h('div', { class: 'generate-status', role: 'status' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }),
-        `Auto-detecting the content profile from ${hostOf(c.website_url) || 'the website'}. ${label}`),
-      h('progress', { class: 'meter', max: 100, value: [20, 65, 85][step], 'aria-label': 'Site research progress' }),
-      h('ol', { class: 'generate-steps' }, RESEARCH_STEPS.map((s, i) =>
-        h('li', { class: i < step ? 'is-done' : i === step ? 'is-current' : null }, `${i + 1}. ${s}`))),
-      h('div', { class: 'stack gap-1', 'aria-hidden': 'true' }, bone('is-medium'), bone(), bone('is-short'), bone('is-medium')),
+      tracker({
+        label: `Auto-detecting the content profile from ${hostOf(c.website_url) || 'the website'}`,
+        tips: slow ? ['Still researching… If this takes long, check that the pipeline is running (runner.py --mode scheduler).']
+          : RESEARCH_TIPS[step],
+        steps: RESEARCH_STEPS, at: step, pct: [20, 65, 85][step], since: c.created_at, barLabel: 'Site research progress',
+      }),
       h('span', { class: 'text-muted text-xs' }, 'The profile appears here when research finishes. You can leave this page; it carries on.'));
   };
   async function poll() {
@@ -1892,7 +1935,7 @@ async function renderClientDetail(clientId, inPlace = false) {
   const [{ data: c, error }, blogs, schedRes, slots, flow, poolRes, wpRes, deliveryRes, alertRes, siteRes] = await Promise.all([
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,created_at,status_changed_at,'
-      + 'status_changed_by,scheduled_for,published_at,review_flag,last_error')
+      + 'status_changed_by,scheduled_for,published_at,review_flag,last_error,draft_url')
       .eq('client_id', clientId).order('created_at', { ascending: false }).limit(200),
     sb.from('client_schedules').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('schedule_slots').select('slot_at,status,blog_id,note').eq('client_id', clientId)
@@ -1999,7 +2042,7 @@ async function renderClientDetail(clientId, inPlace = false) {
       const count = (table) => sb.from(table).select('client_id', { count: 'exact', head: true }).eq('client_id', c.client_id);
       const [b, p] = await Promise.all([count('blogs'), count('topic_plans')]);
       const n = (res, one) => (res.error || res.count == null ? `all its ${one}s` : `${res.count} ${one}${res.count === 1 ? '' : 's'}`);
-      const typed = await askTyped(`Delete ${c.name} (${c.client_id}) and all its data?\n\n`
+      const typed = await askTyped(`Delete ${c.name} and all its data?\n\n`
         + `This removes ${n(b, 'blog')}, ${n(p, 'topic plan')}, its site research, schedule and calendar slots, link pool, `
         + 'WordPress login and alerts. It cannot be undone.\n\n'
         + 'Posts already on the client\'s WordPress site and rows in the Google Sheet are not touched.', 'Delete for good', c.name);
@@ -2014,7 +2057,7 @@ async function renderClientDetail(clientId, inPlace = false) {
   }
 
   const transitions = flow.data || [];
-  const COLS = 5;
+  const COLS = 4;
   const blogRows = (blogs.data || []).map((b) => {
     const moves = teamMoves(b.status, transitions, state.perms);
     const subject = b.title || b.blog_id;
@@ -2033,17 +2076,16 @@ async function renderClientDetail(clientId, inPlace = false) {
     const title = b.title || '(untitled)';
     return h('tr', {},
       h('th', { scope: 'row' }, h('div', { class: 'cell-title' },
-        h('a', { href: blogHref(b) }, title),
-        h('span', { class: 'mono text-muted' }, b.blog_id))),
+        h('a', { href: blogHref(b) }, title))),
       h('td', { 'data-label': 'Status' }, blogStatus(b, deliveries[b.blog_id])),
       h('td', { class: 'text-muted text-sm', 'data-label': 'Last change' }, h('div', {}, fmtDate(b.status_changed_at || b.created_at),
         b.status_changed_by ? h('div', { class: 'cell-note' }, b.status_changed_by) : null)),
-      h('td', { class: 'text-sm', 'data-label': 'Links' }, blogLinks(b)),
-      h('td', {}, h('div', { class: 'table-actions' }, changeBtn, historyBtn)));
+      h('td', {}, h('div', { class: 'table-actions' }, changeBtn, historyBtn,
+        deleteBlogButton(b, deliveries[b.blog_id], () => renderClientDetail(clientId, true), { small: true }))));
   });
   const failed = (what, res) => (res.error ? alertBox('danger', `${what}: ${friendly(res.error)}`, { role: 'alert' }) : null);
   const slotRow = (sl) => h('li', {}, h('div', { class: 'cluster' }, fmtDate(sl.slot_at), pill(SLOT_LABEL[sl.status] || sl.status, sl.status)),
-    sl.blog_id ? h('div', { class: 'mono text-muted' }, sl.blog_id) : null, sl.note ? h('div', { class: 'cell-note' }, sl.note) : null);
+    sl.note ? h('div', { class: 'cell-note' }, sl.note) : null);
   const postCount = poolTargets.length - poolPages;
   const side = { compact: true };
 
@@ -2062,7 +2104,7 @@ async function renderClientDetail(clientId, inPlace = false) {
     h('section', { class: 'client-hero', 'aria-label': `${c.name} at a glance` },
       pageHeader(c.name, {
         avatar: logoBox, after: statusPill(c.status),
-        meta: [h('span', { class: 'mono' }, c.client_id), sitePill(c.website_url),
+        meta: [sitePill(c.website_url),
           h('span', {}, PLATFORM_LABEL[c.platform] || c.platform), alertChip],
         actions: [toggle, can('clients.write') ? linkButton('Edit settings', `#/clients/${c.client_id}/edit`, { icon: 'edit', kind: 'btn-primary' }) : null, del],
       })),
@@ -2113,22 +2155,22 @@ async function renderClientDetail(clientId, inPlace = false) {
           h('div', { class: 'card-body' },
             h('div', { class: 'card-header' },
               h('div', {}, h('h2', { class: 'card-title', id: 'h-blogs' }, 'Blogs for this client'),
-                h('p', { class: 'card-desc' }, 'Blog ID = client ID + plan ID, so no two clients can share a record. Open a blog to read, edit '
-                  + 'and copy it; Links open its live page.')),
+                h('p', { class: 'card-desc' }, 'Open a blog to read, edit and copy it.')),
               h('div', { class: 'cluster' },
                 linkButton('Open in Blogs', `#/blogs/${c.client_id}`, { icon: 'blogs', kind: 'btn-sm', id: 'open-blogs' }))),
             failed('Could not load the status rules, so statuses cannot be changed right now', flow),
             failed('Could not load what was sent to WordPress', deliveryRes),
             blogs.error ? alertBox('danger', friendly(blogs.error)) : null),
           blogs.error ? null : h('div', { class: 'table-wrap' }, h('table', { class: 'table is-top' },
-            h('thead', {}, h('tr', {}, ['Topic / Blog ID', 'Status', 'Last change', 'Links', 'Actions'].map((t) => h('th', { scope: 'col' }, t)))),
+            h('thead', {}, h('tr', {}, ['Topic', 'Status', 'Last change', 'Actions'].map((t) => h('th', { scope: 'col' }, t)))),
             h('tbody', {}, blogRows.length ? blogRows
               : h('tr', { class: 'table-empty' }, h('td', { colspan: COLS }, emptyState('blogs', 'No blogs yet.', 'They appear here after the first planning run.')))))))),
       h('aside', { class: 'detail-side', 'aria-label': 'Client settings' },
         card('h-site', 'Website & platform', side, kv([
           ['Research site', sitePill(c.website_url)],
           ['Platform', PLATFORM_LABEL[c.platform] || c.platform],
-          ['Approved blogs go to', c.platform === 'wordpress' && wpLogin ? (wpLogin.site_url ? `The client's WordPress site (${hostOf(wpLogin.site_url)})` : 'The client\'s WordPress site')
+          ['Approved blogs go to', c.platform === 'wordpress' && wpLogin ? (safeUrl(wpLogin.site_url)
+            ? h('div', { class: 'stack-xs' }, 'The client\'s WordPress site', sitePill(wpLogin.site_url)) : 'The client\'s WordPress site')
             : c.platform === 'wordpress' ? 'The test site, until a WordPress login is saved below'
               : 'Copy-paste from the blog\'s page here'],
           ['Planning queue', `${c.min_queue ?? 'default'} waiting · ${c.max_per_day ?? 'default'} a day at most`],
@@ -2381,7 +2423,7 @@ function subjectDialog([name, detail, badge], id, title, content, kind = '') {
   if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', '');   // jsdom (tests) has no showModal
   return close;
 }
-const blogSubject = (b) => [b.title || '(untitled)', h('span', { class: 'mono text-muted' }, b.blog_id), pill(BLOG_STATUS[b.status] || b.status, b.status)];
+const blogSubject = (b) => [b.title || '(untitled)', pill(BLOG_STATUS[b.status] || b.status, b.status)];
 
 // Change a blog's status (TK-1525). The database checks the move and records who made it.
 function statusDialog(b, moves, done) {
@@ -2427,6 +2469,33 @@ function statusDialog(b, moves, done) {
   });
   const close = subjectDialog(blogSubject(b), 'mv-title', 'Change status', form);
   select.focus();
+}
+
+// Delete one blog from the panel's database (admins only). A draft or post already on a
+// WordPress site stays there, and so does its featured image: only our copy goes.
+// `delivery` is the blog's wordpress_deliveries row, if any; `after` runs once it is deleted.
+function deleteBlogButton(b, delivery, after, { small = false, id = `delete-${b.blog_id}` } = {}) {
+  if (state.role !== 'admin') return null;
+  const subject = b.title || b.blog_id;
+  const onWp = Boolean(b.wp_post_id || (delivery && (delivery.state === 'sent' || /^https:\/\//.test(delivery.wp_link || '')))
+    || safeUrl(b.draft_url));
+  const btn = button('Delete', { icon: 'trash', kind: `btn-danger-ghost${small ? ' btn-sm' : ''}`, id, 'aria-haspopup': 'dialog',
+    'aria-label': `Delete: ${subject}` });
+  btn.addEventListener('click', async () => {
+    const ok = await ask(`Delete “${subject}”?\n\n`
+      + 'This removes the blog from the panel: its text, featured image settings, status history and edits. It cannot be undone.\n\n'
+      + (onWp ? 'Its WordPress draft or post is not touched and stays on the site. Delete it there too if you want it gone.\n\n' : '')
+      + 'Its topic stays marked as used, so the same blog is not written again.', 'Delete blog', true);
+    if (!ok) return;
+    btn.disabled = true;
+    const { data: res, error: e } = await sb.rpc('delete_blog', { p_blog_id: b.blog_id });
+    btn.disabled = false;
+    if (e) return toast(friendly(e), 'error');
+    if (res && res.code) return toast(friendly(res), 'error');   // refused (403): shaped like an error
+    toast(res && res.wordpress_kept ? `“${subject}” deleted. Its WordPress post was kept.` : `“${subject}” deleted.`);
+    after();
+  });
+  return btn;
 }
 
 // Every status a blog has had, newest first, in a dialog.
@@ -2577,7 +2646,7 @@ async function renderBlogs(clientId, inPlace = false) {
     return h('tr', { 'data-blog': id },
       h('th', { scope: 'row' }, h('div', { class: 'blog-row' }, blogCover(b, names.get(b.client_id)),
         h('div', { class: 'cell-title' }, h('a', { href: blogHref(b) }, b.title || '(untitled)'),
-          h('span', { class: 'mono text-muted' }, id), b.focus_keyword ? note('', `Keyword: ${b.focus_keyword}`) : null))),
+          b.focus_keyword ? note('', `Keyword: ${b.focus_keyword}`) : null))),
       h('td', { 'data-label': 'Status' }, blogStatus(b, deliveries[id])),
       h('td', { class: 'text-muted text-sm', 'data-label': 'Last change' }, h('div', {}, fmtDate(lastChange(b)),
         b.status_changed_by ? note('', changedBy(b.status_changed_by)) : null)),
@@ -2585,7 +2654,8 @@ async function renderBlogs(clientId, inPlace = false) {
       h('td', {}, h('div', { class: 'table-actions' }, change,
         linkButton('Open', blogHref(b), { icon: 'view', kind: 'btn-ghost btn-sm', id: `open-${id}`, 'aria-label': `Open: ${subject}` }),
         h('button', { type: 'button', class: 'btn btn-ghost btn-sm', id: `history-${id}`, 'aria-haspopup': 'dialog', 'aria-label': `History: ${subject}`,
-          onclick: () => historyDialog(b) }, icon('history'), 'History'))));
+          onclick: () => historyDialog(b) }, icon('history'), 'History'),
+        deleteBlogButton(b, deliveries[id], () => reload('blog_q'), { small: true }))));
   };
   const blogCard = (b) => h('li', {}, h('a', { class: 'blog-card', href: blogHref(b), 'data-card': b.blog_id },
     blogCover(b, names.get(b.client_id)),
@@ -2602,7 +2672,6 @@ async function renderBlogs(clientId, inPlace = false) {
     h('div', { class: 'blog-group-text' },
       h(Tag, { class: 'blog-group-title' }, h('a', { href: `#/blogs/${c.client_id}` }, c.name)),
       h('div', { class: 'blog-group-meta' },
-        h('span', { class: 'mono' }, c.client_id),
         c.platform ? h('span', {}, PLATFORM_LABEL[c.platform] || c.platform) : null,
         h('span', {}, `${count} blog${count === 1 ? '' : 's'}${drawn < count ? `, ${drawn} shown` : ''}`),
         c.status === 'paused' ? statusPill('paused') : null)));
@@ -2623,7 +2692,7 @@ async function renderBlogs(clientId, inPlace = false) {
   const sort = h('select', { class: 'input', id: 'blog_sort', 'aria-label': 'Sort', onchange: (e) => { f.sort = e.target.value; refresh(); } },
     SORTS.map(([v, label]) => h('option', { value: v, selected: f.sort === v }, label)));
   const pick = h('select', { class: 'input', id: 'blog_client', 'aria-label': 'Client', onchange: (e) => go(e.target.value ? `/blogs/${e.target.value}` : '/blogs') },
-    h('option', { value: '' }, 'All clients'), clients.map((c) => h('option', { value: c.client_id, selected: c.client_id === clientId }, `${c.name} (${c.client_id})`)));
+    h('option', { value: '' }, 'All clients'), clients.map((c) => h('option', { value: c.client_id, selected: c.client_id === clientId }, c.name)));
   const view = segmented('View', 'blogview', [['list', 'List'], ['cards', 'Cards']], state.blogView, (v) => {
     state.blogView = v;
     try { window.localStorage.setItem(VIEW_KEY, v); } catch { /* lasts until reload */ }
@@ -2665,7 +2734,7 @@ async function renderBlogs(clientId, inPlace = false) {
       }
       if (empty) rows.push(h('tr', { class: 'table-empty' }, h('td', { colspan: COLS }, empty)));
       fill(results, h('div', { class: 'card table-wrap' }, h('table', { class: 'table is-top', 'aria-label': client ? client.name : 'Blogs' },
-        h('thead', {}, h('tr', {}, ['Topic / Blog ID', 'Status', 'Last change', 'Links', 'Actions'].map((t) => h('th', { scope: 'col' }, t)))),
+        h('thead', {}, h('tr', {}, ['Topic', 'Status', 'Last change', 'Links', 'Actions'].map((t) => h('th', { scope: 'col' }, t)))),
         h('tbody', {}, rows))));
     }
     const drawn = Math.min(limit, shown.length);
@@ -2875,9 +2944,10 @@ function sendCard(b, delivery, actions, reload) {
     if (!a) return null;
     if (ACTION_OPEN.has(a.status)) {
       const slow = Date.now() - new Date(a.created_at).getTime() > ACTION_SLOW_MS && a.status === 'queued';
-      return h('div', { class: 'generate-status', role: 'status' }, slow ? icon('warning') : h('span', { class: 'spinner', 'aria-hidden': 'true' }),
-        slow ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)?'
-          : a.status === 'queued' ? 'Waiting for the pipeline…' : 'Sending to WordPress…');
+      return tracker({ compact: true, warn: slow, since: a.created_at,
+        label: slow ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)?'
+          : a.status === 'queued' ? 'Waiting for the pipeline…' : 'Sending to WordPress…',
+        tips: a.status === 'queued' ? [] : ['Uploading the featured image…', 'Setting the title, slug and meta…', 'Saving it as a draft…'] });
     }
     const when = a.finished_at ? ` · ${fmtDate(a.finished_at)}${a.requested_by_email ? ` · ${a.requested_by_email}` : ''}` : '';
     if (a.status === 'failed') return alertBox('danger', [a.message || 'It failed.', h('span', { class: 'text-muted text-xs' }, when)]);
@@ -2965,7 +3035,22 @@ function imageEditor(b, c, actions, reload) {
   let timer = 0;
   let dismissed = false;
 
-  const fileInput = h('input', { type: 'file', id: 'image-file', accept: Object.keys(IMAGE_TYPES).join(','), class: 'input' });
+  const fileInput = h('input', { type: 'file', id: 'image-file', accept: Object.keys(IMAGE_TYPES).join(','), class: 'sr-only', 'aria-describedby': 'image-file-hint' });
+  const drop = h('label', { class: 'dropzone', for: 'image-file' },
+    h('span', { class: 'dropzone-icon', 'aria-hidden': 'true' }, icon('upload')),
+    h('span', { class: 'dropzone-text' },
+      h('span', { class: 'dropzone-title' }, 'Drop an image here or ', h('span', { class: 'dropzone-browse' }, 'browse')),
+      h('span', { class: 'dropzone-hint', id: 'image-file-hint' }, 'PNG, JPG or WebP, up to 10 MB. It is resized for the web.')));
+  // Dragging a file onto the box picks it like the file dialog does.
+  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('is-over'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('is-over'));
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault();
+    drop.classList.remove('is-over');
+    if (!e.dataTransfer || !e.dataTransfer.files.length) return;
+    try { fileInput.files = e.dataTransfer.files; } catch { return; }
+    fileInput.dispatchEvent(new Event('change'));
+  });
   const logo = h('input', { type: 'checkbox', id: 'image-logo', checked: settings.logo });
   const position = h('select', { id: 'image-position' }, LOGO_CORNERS.map(([v, t]) => h('option', { value: v, selected: v === settings.position }, t)));
   const size = h('select', { id: 'image-size' }, LOGO_SIZES.map(([v, t]) => h('option', { value: v, selected: v === settings.size }, t)));
@@ -2974,7 +3059,7 @@ function imageEditor(b, c, actions, reload) {
   const previewBtn = button('Preview', { icon: 'image', kind: 'btn-primary', id: 'image-preview' });
   const altBtn = button('Save alt text', { kind: 'btn-sm', id: 'image-alt-save' });
   const removeBtn = b.featured_image_url ? button('Remove image', { icon: 'trash', kind: 'btn-sm btn-danger-ghost', id: 'image-remove' }) : null;
-  const chosen = h('div', { class: 'cell-note', id: 'image-chosen', 'aria-live': 'polite' });
+  const chosen = h('div', { class: 'image-chosen', id: 'image-chosen', 'aria-live': 'polite' });
   const status = h('div', { id: 'image-status' });
 
   // Without a clean copy (an image made before editing) only a replacement can change the logo.
@@ -2997,8 +3082,9 @@ function imageEditor(b, c, actions, reload) {
       else {
         file = f;
         if (window.URL && URL.createObjectURL) fileUrl = URL.createObjectURL(f);
-        chosen.append(fileUrl ? h('img', { class: 'image-thumb', src: fileUrl, alt: '' }) : null,
-          `${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB): click Preview to see it with the logo.`);
+        fill(chosen, fileUrl ? h('img', { class: 'image-thumb', src: fileUrl, alt: '' }) : null,
+          h('div', { class: 'image-chosen-text' }, h('strong', { class: 'break' }, f.name),
+            h('span', { class: 'cell-note' }, `${Math.max(1, Math.round(f.size / 1024))} KB · click Preview to see it with the logo.`)));
       }
     }
     sync();
@@ -3052,9 +3138,10 @@ function imageEditor(b, c, actions, reload) {
     if (!latest || dismissed) return null;
     if (ACTION_OPEN.has(latest.status)) {
       const slow = Date.now() - new Date(latest.created_at).getTime() > ACTION_SLOW_MS && latest.status === 'queued';
-      return h('div', { class: 'generate-status', role: 'status' }, slow ? icon('warning') : h('span', { class: 'spinner', 'aria-hidden': 'true' }),
-        slow ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)?'
-          : latest.status === 'queued' ? 'Waiting for the pipeline…' : 'Making the preview…');
+      return tracker({ compact: true, warn: slow, since: latest.created_at,
+        label: slow ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)?'
+          : latest.status === 'queued' ? 'Waiting for the pipeline…' : 'Making the preview…',
+        tips: latest.status === 'queued' ? [] : ['Placing the headline…', 'Stamping the logo…', 'Optimising for the web…'] });
     }
     if (latest.status === 'failed') return alertBox('danger', latest.message || 'The preview could not be made.');
     // A finished preview counts only while the blog still has the image it was made from.
@@ -3091,11 +3178,10 @@ function imageEditor(b, c, actions, reload) {
   function schedule() { clearTimeout(timer); timer = setTimeout(poll, ACTION_POLL_MS); }
 
   const edited = b.image_edited_at ? `Changed ${fmtDate(b.image_edited_at)}${b.image_edited_by ? ` by ${b.image_edited_by}` : ''}` : '';
-  box.append(
+  fill(box,
     hasBase ? null : alertBox('info', 'This image was made before image editing, so its logo is part of the picture. '
       + 'Upload a replacement to change the logo or headline. Alt text and Remove work as usual.'),
-    field('image-file', 'Replace with your own image', fileInput, 'PNG, JPG or WebP, up to 10 MB. It is resized for the web.'),
-    chosen,
+    h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Replace with your own image'), fileInput, drop, chosen),
     h('fieldset', { class: 'image-options' },
       h('legend', {}, 'Logo and headline'),
       h('label', { class: 'choice', for: 'image-logo' }, logo, 'Show the logo'),
@@ -3155,7 +3241,6 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
     safeUrl(b.published_url) ? linkButton('Live page', b.published_url, { icon: 'external', kind: 'btn-sm', ...newTab }) : null,
     safeUrl(b.draft_url) ? linkButton('WordPress draft', b.draft_url, { icon: 'external', kind: 'btn-sm', ...newTab }) : null,
     delivery && /^https:\/\//.test(delivery.wp_link || '') ? linkButton('On the client\'s site', delivery.wp_link, { icon: 'external', kind: 'btn-sm', ...newTab }) : null,
-    safeUrl(c.website_url) ? linkButton('Client website', c.website_url, { icon: 'link', kind: 'btn-sm btn-ghost', ...newTab }) : null,
   ].filter(Boolean);
 
   // Google search preview and the checks a reviewer looks at.
@@ -3244,9 +3329,10 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
   return render(shell('blogs', title, [
     pageHeader(title, {
       after: pill(BLOG_STATUS[b.status] || b.status, b.status),
-      meta: [h('a', { href: `#/blogs/${c.client_id}` }, c.name), h('span', { class: 'mono' }, b.blog_id),
+      meta: [h('a', { href: `#/blogs/${c.client_id}` }, c.name),
         c.platform ? h('span', {}, PLATFORM_LABEL[c.platform] || c.platform) : null],
-      actions: [change, button('History', { icon: 'history', kind: 'btn-ghost', id: 'blog-history', 'aria-haspopup': 'dialog', onclick: () => historyDialog(b) })],
+      actions: [change, button('History', { icon: 'history', kind: 'btn-ghost', id: 'blog-history', 'aria-haspopup': 'dialog', onclick: () => historyDialog(b) }),
+        deleteBlogButton(b, delivery, () => go(`/blogs/${clientId}`), { id: 'blog-delete' })],
     }),
     b.status === 'failed' ? alertBox('danger', ['Writing this blog failed: ', b.last_error || 'no error recorded',
       '. Retry it from its Discord alert or with python src/runner.py --retry ', b.request_id || 'its request ID', '.'], { role: 'alert' }) : null,
@@ -3281,14 +3367,12 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
         card('h-glance', 'At a glance', side, kv([
           b.focus_keyword ? ['Focus keyword', h('span', { class: 'chip is-accent' }, b.focus_keyword)] : null,
           keywords.length ? ['Other keywords', h('div', { class: 'chips' }, keywords.map((k) => h('span', { class: 'chip' }, k)))] : null,
+          safeUrl(c.website_url) ? ['Client website', sitePill(c.website_url)] : null,
           b.word_count ? ['Length', `${b.word_count.toLocaleString()} words · ${minutes} min read`] : null,
-          b.slug ? ['URL slug', h('span', { class: 'mono break' }, `/${b.slug}/`)] : null,
           ['Planned', fmtDate(b.created_at)],
           b.generated_at ? ['Written', fmtDate(b.generated_at)] : null,
           ['Last change', fmtDate(lastChange(b)), b.status_changed_by ? ` · ${changedBy(b.status_changed_by)}` : ''],
-          b.request_id ? ['Request ID', h('span', { class: 'mono' }, b.request_id)] : null,
           b.wp_post_id ? ['WordPress post', `#${b.wp_post_id}`] : null,
-          b.legacy_sheet_row ? ['Old Sheet1 row', String(b.legacy_sheet_row)] : null,
         ])),
         card('h-hist', 'History', side, historyTimeline(historyRes)))),
   ], page));
@@ -3312,19 +3396,21 @@ async function renderCalendar(clientId, inPlace = false) {
   const win = calendarWindow(now, weeks);
   const one = (q) => (clientId ? q.eq('client_id', clientId) : q);
   const results = await Promise.all([
-    sb.from('clients').select('client_id,name,status').order('client_id'),
+    sb.from('clients').select('client_id,name,status,logo_path,logo_url').order('client_id'),
     sb.from('client_schedules').select('client_id,enabled,period,blogs_per_period,days,time_of_day,timezone,start_date,next_slot_at'),
     one(sb.from('schedule_slots').select('slot_id,client_id,slot_at,planned_at,status,plan_id,blog_id,pinned,changed_by,changed_at,note'))
       .gte('planned_at', win.from).lt('planned_at', win.to).order('planned_at'),
     one(sb.from('topic_plans').select('plan_id,client_id,title,focus_keyword,status')).in('status', ['queued', 'backlog']).order('created_at'),
     // Topics already in a slot anywhere (also beyond the window): not offered again.
     sb.from('schedule_slots').select('plan_id').in('status', ['planned', 'claimed']),
+    sb.from('site_profiles').select('client_id,logo_url'),   // logos for the client chips
   ]);
   const current = () => here() && weeks === state.calendarWeeks;
   if (!current()) return undefined;
-  const failed = results.find((r) => r.error);
+  const failed = results.slice(0, 5).find((r) => r.error);   // a missing logo never blocks the calendar
   if (failed) return renderProblem('calendar', 'Content calendar', friendly(failed.error), page);
-  const [clientsRes, schedRes, slotsRes, topicsRes, takenRes] = results;
+  const [clientsRes, schedRes, slotsRes, topicsRes, takenRes, logoRes] = results;
+  const chipLogo = clientLogos(logoRes.data, 'is-chip');
   const clients = clientsRes.data || [];
   if (clientId && !clients.some((c) => c.client_id === clientId)) return renderProblem('calendar', 'Client not found', `${clientId} was not found.`, page, false);
   const slots = (slotsRes.data || []).filter((s) => s.status !== 'skipped');
@@ -3354,7 +3440,7 @@ async function renderCalendar(clientId, inPlace = false) {
     if (toggle) toggle.addEventListener('click', async () => { if (await setStatus(c, active ? 'paused' : 'active')) reload(); });
     const planned = slots.filter((s) => s.client_id === c.client_id && s.status === 'planned').length;
     return h('section', { class: 'card is-compact', 'aria-label': c.name, 'data-cal-client': c.client_id }, h('div', { class: 'card-body' },
-      h('div', { class: 'card-header' }, h('div', { class: 'cell-title' }, h('a', { href: `#/clients/${c.client_id}` }, c.name), h('span', { class: 'mono text-muted' }, c.client_id)), statusPill(c.status)),
+      h('div', { class: 'card-header' }, h('div', { class: 'cell-title' }, h('a', { href: `#/clients/${c.client_id}` }, c.name)), statusPill(c.status)),
       h('div', { class: on ? null : 'text-muted' }, on ? describeSchedule(sch) : 'No schedule: its topics are generated as soon as they are queued.',
         !active ? note('is-warning', 'Paused: nothing new is planned or generated. Slots that pass while it is paused are missed.')
           : on ? note('', planned ? `${planned} planned in the next ${weeks} weeks` : 'Its slots appear after the next scheduled run.') : null),
@@ -3395,14 +3481,16 @@ async function renderCalendar(clientId, inPlace = false) {
     const topic = t ? [h('strong', { class: 'break' }, name),
       t.focus_keyword ? note('', `Focus keyword: ${t.focus_keyword}`) : null,
       t.status === 'backlog' ? note('is-warning', 'Backlog idea: topic planning queues it before its slot') : null]
-      : s.plan_id ? h('span', { class: 'mono' }, s.plan_id)
+      : s.plan_id ? h('span', { class: 'text-muted' }, 'Topic no longer in the queue')
         : h('span', { class: 'text-muted' }, s.status === 'planned' ? 'No topic yet: the next scheduled run gives it the oldest waiting topic' : '—');
 
     return h('tr', { 'data-slot': s.slot_id },
       h('th', { scope: 'row' }, h('strong', {}, localParts(s.planned_at, tz).time), note('', tz),
         moved ? note('', `Moved from ${slotLabel(s.slot_at, tz)}`) : null,
         s.pinned && s.changed_by ? note('', `Changed by ${s.changed_by.replace(/^panel:/, '')}`) : null),
-      clientId ? null : h('td', { 'data-label': 'Client' }, c ? h('a', { href: `#/calendar/${c.client_id}` }, c.name) : s.client_id),
+      clientId ? null : h('td', { 'data-label': 'Client' }, c
+        ? h('a', { class: 'client-chip', href: `#/calendar/${c.client_id}`, title: `Show only ${c.name}` }, chipLogo(c), h('span', { class: 'client-chip-name' }, c.name))
+        : h('span', { class: 'text-muted' }, 'Removed client')),
       h('td', { 'data-label': 'Topic' }, h('div', {}, topic)),
       h('td', { 'data-label': 'Blog status' }, h('div', {}, status)),
       h('td', {}, h('div', { class: 'table-actions' }, actions)));
@@ -3419,7 +3507,7 @@ async function renderCalendar(clientId, inPlace = false) {
     h('div', { class: 'filter-bar' },
       h('select', { class: 'input', id: 'cal_client', 'aria-label': 'Client', onchange: (e) => go(e.target.value ? `/calendar/${e.target.value}` : '/calendar') },
         h('option', { value: '' }, 'All clients'),
-        clients.map((c) => h('option', { value: c.client_id, selected: c.client_id === clientId }, `${c.name} (${c.client_id})`))),
+        clients.map((c) => h('option', { value: c.client_id, selected: c.client_id === clientId }, c.name))),
       segmented('Weeks shown', 'weeks', [2, 3, 4].map((w) => [w, `${w} weeks`]), weeks, (w) => { state.calendarWeeks = w; reload(); })),
     h('div', { class: 'detail' },
       h('section', { class: 'card detail-main', 'aria-labelledby': 'h-cal' },

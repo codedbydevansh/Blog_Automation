@@ -422,6 +422,18 @@ class ClientRegistry:
         rows = [r for r in _json_list(resp, "/blogs") if isinstance(r, dict)]
         return [r.get("image_settings") if isinstance(r.get("image_settings"), dict) else {} for r in reversed(rows)]
 
+    def recent_image_scenes(self, client_id: str, limit: int = 12) -> list[str]:
+        """Alt texts of the client's latest featured images, oldest first. Each describes what its
+        picture shows, so a new image can be drawn unlike them (image_concept.direct)."""
+        _check_client_id(client_id)
+        resp = self._request("GET", "/rest/v1/blogs", params={
+            "select": "featured_image_alt", "client_id": f"eq.{client_id}", "featured_image_url": "neq.",
+            "featured_image_alt": "neq.", "order": "created_at.desc", "limit": str(max(1, min(int(limit), 50)))})
+        rows = [r for r in _json_list(resp, "/blogs") if isinstance(r, dict)]
+        alts = [str(r.get("featured_image_alt") or "").strip() for r in reversed(rows)]
+        # "Illustration for <title>" says nothing about the picture.
+        return [a for a in alts if a and not a.startswith("Illustration for ")]
+
     # -- WordPress publishing (TK-1527) ------------------------------------------------
     def get_blog(self, blog_id: str, select: str = "*") -> dict | None:
         resp = self._request("GET", "/rest/v1/blogs", params={"select": select, "blog_id": f"eq.{blog_id}", "limit": "1"})

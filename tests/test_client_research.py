@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import client_research  # noqa: E402
+import image_style  # noqa: E402
 import topic_planner as tp  # noqa: E402
 from client_registry import Client  # noqa: E402
 from site_crawler import SiteSnapshot  # noqa: E402
@@ -18,7 +19,7 @@ PROFILE = {"site_name": "Law", "business_purpose": "A law firm.", "target_audien
            "niche": "Family law", "content_pillars": ["Divorce (process and costs)"]}
 STYLE = {"style": "Editorial photo, navy and gold palette, warm wood desk, gavel and law books.", "mode": "photo",
          "text_on_image": True, "layout": "headline left, subject right", "samples": ["https://law.example/a.png"],
-         "colors": ["#0b1d3a", "#d4af37"], "font": "serif", "version": 3}
+         "colors": ["#0b1d3a", "#d4af37"], "font": "serif", "version": image_style.STYLE_VERSION}
 
 
 class FakeRegistry:
