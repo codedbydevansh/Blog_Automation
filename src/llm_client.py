@@ -266,6 +266,15 @@ def _gap_seconds() -> float:
 DEFAULT_GIVEUP_SECONDS = 90.0
 
 
+def _fallback_model(model: str) -> str:
+    """OPENROUTER_FALLBACK_MODEL, when set and different from `model` ('' = none)."""
+    fallback = os.environ.get("OPENROUTER_FALLBACK_MODEL", "").strip()
+    return fallback if fallback and fallback != model else ""
+
+
+MAX_AVOIDED_PROVIDERS = 3   # an ignore list this long still leaves the model's other providers
+
+
 def _giveup_seconds() -> float:
     return _env_seconds("OPENROUTER_GIVEUP_SECONDS", DEFAULT_GIVEUP_SECONDS, 20.0, 900.0)
 
@@ -350,6 +359,8 @@ def _read_stream(
             progress["id"] = chunk["id"]
         if chunk.get("model"):
             out["model"] = progress["model"] = chunk["model"]
+        if chunk.get("provider"):
+            out["provider"] = progress["provider"] = chunk["provider"]
         if chunk.get("usage"):
             out["usage"] = progress["usage"] = chunk["usage"]
         for choice in chunk.get("choices") or []:
@@ -449,17 +460,35 @@ def openrouter_chat(
     started = 0
     last_err = ""
     wait_before_next = True
+    fallback = _fallback_model(model)
+    avoid: list[str] = []   # providers that stalled or failed in this call: a retry never goes back to them
+
+    def avoid_provider(attempt: _Attempt) -> None:
+        name = str(attempt.progress.get("provider") or "")
+        if name and name not in avoid:
+            avoid.append(name)
+            del avoid[:-MAX_AVOIDED_PROVIDERS]
 
     def start() -> None:
         nonlocal started
         started += 1
+        sent = copy.deepcopy(body)
+        use = model
+        if fallback:
+            # OpenRouter's own fallback list; the last attempt leads with the fallback model.
+            last = attempts > 1 and started == attempts
+            use = fallback if last else model
+            sent["model"], sent["models"] = use, ([fallback, model] if last else [model, fallback])
+        if avoid:
+            sent["provider"] = {"ignore": list(avoid)}
         # Logged before the call: a long wait now shows what it is waiting on.
         logger.info(
-            "OpenRouter %s call to %s (attempt %d/%d; limits: first output %.0fs, silence %.0fs starts "
+            "OpenRouter %s call to %s%s (attempt %d/%d; limits: first output %.0fs, silence %.0fs starts "
             "a second attempt, connection dropped after %.0fs with nothing received, %.0fs in all)...",
-            schema_name, model, started, attempts, stall, gap, giveup, timeout,
+            schema_name, use, f", avoiding {', '.join(avoid)}" if avoid else "", started, attempts,
+            stall, gap, giveup, timeout,
         )
-        running.append(_Attempt(started, copy.deepcopy(body), stall, giveup, timeout, changed))
+        running.append(_Attempt(started, sent, stall, giveup, timeout, changed))
 
     def drop_others(reason: str) -> None:
         for other in running:
@@ -489,8 +518,8 @@ def openrouter_chat(
                 choice = (data.get("choices") or [{}])[0]
                 first = data.get("first_output_s")
                 logger.info(
-                    "OpenRouter %s call done in %.1fs (first output after %s, %d tokens, $%.4f)",
-                    schema_name, time.monotonic() - a.started,
+                    "OpenRouter %s call done in %.1fs via %s (first output after %s, %d tokens, $%.4f)",
+                    schema_name, time.monotonic() - a.started, data.get("provider") or "unknown provider",
                     f"{first:.1f}s" if first is not None else "n/a",
                     int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0),
                     float(usage.get("cost") or 0.0),
@@ -512,12 +541,21 @@ def openrouter_chat(
                 )
                 wait_before_next = False
                 continue
+            if a.status == 404 and avoid:
+                # Every provider left was ignored ("no endpoints"): try again with all of them.
+                logger.warning("OpenRouter has no provider left after avoiding %s; retrying with all of them",
+                               ", ".join(avoid))
+                avoid.clear()
+                wait_before_next = False
+                continue
             last_err = a.error or f"HTTP {a.status}: {a.text}"
             if a.status == 200:
                 _record_abandoned(model, schema_name, a.progress)
+            avoid_provider(a)
             logger.warning(
-                "OpenRouter %s attempt %d/%d failed: %s%s",
-                schema_name, a.number, attempts, last_err[:200],
+                "OpenRouter %s attempt %d/%d failed%s: %s%s",
+                schema_name, a.number, attempts,
+                f" on {a.progress['provider']}" if a.progress.get("provider") else "", last_err[:200],
                 "; retrying" if started < attempts or running else "",
             )
         if not running:
@@ -537,10 +575,12 @@ def openrouter_chat(
                 # Keep the silent stream open (its reply often arrives once the network recovers)
                 # and race a fresh connection against it.
                 logger.warning(
-                    "OpenRouter %s attempt %d silent for %.0fs after %d characters; starting attempt %d "
+                    "OpenRouter %s attempt %d silent for %.0fs after %d characters%s; starting attempt %d "
                     "alongside it, first complete reply wins",
-                    schema_name, a.number, silent, int(a.progress.get("chars") or 0), started + 1,
+                    schema_name, a.number, silent, int(a.progress.get("chars") or 0),
+                    f" on {a.progress['provider']}" if a.progress.get("provider") else "", started + 1,
                 )
+                avoid_provider(a)
                 start()
 
 

@@ -332,3 +332,44 @@ def test_a_late_price_never_lands_in_the_next_run(monkeypatch):
     gate.set()
     usage = llm_client.usage_snapshot(settle=5)
     assert usage["cost_usd"] == 0.0 and usage["calls"] == 0
+
+
+def _on(provider, lines):
+    """The SSE lines with every data chunk marked as served by `provider`."""
+    out = []
+    for line in lines:
+        if line.startswith(b"data: {"):
+            chunk = json.loads(line[6:])
+            chunk["provider"] = provider
+            line = b"data: " + json.dumps(chunk).encode()
+        out.append(line)
+    return out
+
+
+def test_a_retry_never_goes_back_to_the_provider_that_failed(post, monkeypatch, caplog):
+    # TK-1575: every retry went to the same model through the same slow provider.
+    monkeypatch.setattr(llm_client, "_generation_cost", lambda gen_id: None)
+    monkeypatch.delenv("OPENROUTER_FALLBACK_MODEL", raising=False)
+    calls = post(_on("SlowCo", _lines(REPLY[:40])), _on("FastCo", _lines(REPLY, finish="stop", done=True)))
+    with caplog.at_level(logging.INFO, logger="llm-client"):
+        assert _chat() == REPLY
+    assert "provider" not in calls[0]
+    assert calls[1]["provider"] == {"ignore": ["SlowCo"]}
+    assert "failed on SlowCo" in caplog.text and "via FastCo" in caplog.text
+
+
+def test_the_fallback_model_leads_on_the_last_attempt(post, monkeypatch):
+    monkeypatch.setattr(llm_client, "_generation_cost", lambda gen_id: None)
+    monkeypatch.setenv("OPENROUTER_FALLBACK_MODEL", "backup/model")
+    cut = _lines(REPLY[:40])
+    calls = post(cut, cut, _lines(REPLY, finish="stop", done=True))
+    assert _chat() == REPLY
+    assert calls[0]["models"] == ["m", "backup/model"] and calls[0]["model"] == "m"
+    assert calls[2]["models"] == ["backup/model", "m"] and calls[2]["model"] == "backup/model"
+
+
+def test_no_fallback_list_without_a_fallback_model(post, monkeypatch):
+    monkeypatch.delenv("OPENROUTER_FALLBACK_MODEL", raising=False)
+    calls = post(_lines(REPLY, finish="stop", done=True))
+    assert _chat() == REPLY
+    assert "models" not in calls[0] and "provider" not in calls[0]
