@@ -436,6 +436,9 @@ def describe(samples: list[str], *, timeout: float = 90) -> dict:
     usage = data.get("usage") or {}
     record_usage("openrouter", str(data.get("model") or model), int(usage.get("prompt_tokens") or 0),
                  int(usage.get("completion_tokens") or 0), float(usage.get("cost") or 0.0))
+    logger.info("Image style read by %s (%d tokens, $%.4f)", str(data.get("model") or model),
+                int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0),
+                float(usage.get("cost") or 0.0))
     raw = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
     start, end = raw.find("{"), raw.rfind("}")
     try:

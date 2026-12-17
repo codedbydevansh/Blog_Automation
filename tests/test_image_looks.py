@@ -171,3 +171,27 @@ def test_the_researched_logo_is_used_before_the_website(monkeypatch):
         got[1]()                                   # too small: the usual website lookup runs instead
     assert client_look.client_logo(_ProfileRegistry(""), client) is None
     assert client_look.client_logo(_ProfileRegistry("http://x.example/l.png"), client) is None
+
+
+def test_the_researched_logo_is_used_without_fetching_the_site(monkeypatch, tmp_path, caplog):
+    # TK-1585: the featured-image step fetched the client's homepage again to find its logo.
+    import logging
+
+    import branding
+    import client_look
+    from client_registry import Client
+
+    monkeypatch.setattr(branding, "_cache_dir", lambda: tmp_path)
+    monkeypatch.delenv("LOGO_PATH", raising=False)
+    monkeypatch.setenv("LOGO_WATERMARK", "true")
+    branding.clear_cache()
+    url = "https://synapsetechsolution.com/wp-content/uploads/favicon-300.png"
+    monkeypatch.setattr(branding, "download_logo_url", lambda u: _png(300, 300))
+    monkeypatch.setattr(branding, "fetch_website_logo", lambda *a, **k: pytest.fail("the site must not be fetched"))
+    monkeypatch.setattr(branding, "_cached_wordpress_logo", lambda: pytest.fail("the site must not be fetched"))
+    client = Client(client_id="CL-0015", name="Synapse", website_url="https://synapsetechsolution.com")
+    with caplog.at_level(logging.INFO), branding.for_site(client.website_url,
+                                                          logo=client_look.client_logo(_ProfileRegistry(url), client)):
+        assert branding.load_logo() is not None
+    assert f"CL-0015's researched logo {url}" in caplog.text
+    branding.clear_cache()

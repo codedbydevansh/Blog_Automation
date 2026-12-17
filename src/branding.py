@@ -486,7 +486,13 @@ def _cached_client_logo(key: str, loader: Callable[[], bytes]) -> bytes | None:
         return None
     cache.mkdir(parents=True, exist_ok=True)
     file.write_bytes(data)
-    logger.info("Logo for featured images: the client's logo from the registry (%s)", key.split(":", 1)[0])
+    client_id, _, rest = key.partition(":")
+    if rest.startswith("researched:"):
+        # The logo client research found once: no request to the client's site (TK-1585).
+        logger.info("Logo for featured images: %s's researched logo %s (cached, the site is not fetched again)",
+                    client_id, rest.split(":", 1)[1])
+    else:
+        logger.info("Logo for featured images: the client's logo from the registry (%s)", client_id)
     return data
 
 

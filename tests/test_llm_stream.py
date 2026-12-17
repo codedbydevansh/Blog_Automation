@@ -373,3 +373,25 @@ def test_no_fallback_list_without_a_fallback_model(post, monkeypatch):
     calls = post(_lines(REPLY, finish="stop", done=True))
     assert _chat() == REPLY
     assert "models" not in calls[0] and "provider" not in calls[0]
+
+
+class _SilentStream(FakeStream):
+    """Sends nothing more, then the socket read times out (a fully silent connection)."""
+
+    def iter_lines(self):
+        yield from self._lines
+        raise llm_client.requests.ConnectionError("HTTPSConnectionPool(host='openrouter.ai'): Read timed out.")
+
+
+def test_a_silent_connection_names_the_limit_from_the_call_line(monkeypatch, caplog):
+    # TK-1582: a silent socket failed as a bare "Read timed out" that matched no logged limit.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_GIVEUP_SECONDS", "90")
+    monkeypatch.setattr(reliability, "_sleep", lambda s: None)
+    monkeypatch.setattr(llm_client, "_generation_cost", lambda gen_id: None)
+    streams = [_SilentStream(_lines(REPLY[:40])), FakeStream(_lines(REPLY, finish="stop", done=True))]
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: streams.pop(0))
+    with caplog.at_level(logging.INFO, logger="llm-client"):
+        assert _chat() == REPLY
+    assert "nothing received for 90s mid-reply (connection limit 90s)" in caplog.text
+    assert "dropped after 90s with nothing received" in caplog.text       # the same limit on the call line

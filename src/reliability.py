@@ -209,6 +209,10 @@ class RedactingFilter(logging.Filter):
             message = record.getMessage()
         except Exception:  # noqa: BLE001 - a bad format string must not break logging
             message = str(record.msg)
+        if "\n" in message:
+            # One entry, one line: a multi-line error (pydantic) otherwise leaves lines with no
+            # timestamp that break grep and line-based parsing (TK-1584). Tracebacks stay as they are.
+            message = " | ".join(part.strip() for part in message.splitlines() if part.strip())
         record.msg, record.args = redact(message), None
         if record.exc_info:
             record.exc_text = redact(logging.Formatter().formatException(record.exc_info))

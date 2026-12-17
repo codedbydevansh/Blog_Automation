@@ -218,6 +218,95 @@ def data_backed(spec: VisualSpec, article_text: str) -> bool:
     return spec_numbers(spec) <= stated
 
 
+_BLOCK_END_RE = re.compile(r"</(p|li|h[1-6]|td|th|tr|figcaption|blockquote)>|<br\s*/?>", re.IGNORECASE)
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_LABEL_WORD_RE = re.compile(r"[a-z][a-z0-9-]{2,}")
+_STOP = {"the", "and", "for", "with", "per", "of", "a", "an", "to", "in", "on", "or", "your", "you", "its", "are"}
+
+
+def _sentences(html: str) -> list[str]:
+    text = html_lib.unescape(re.sub(r"<[^>]+>", " ", _BLOCK_END_RE.sub("\n", html or "")))
+    return [s.strip() for s in _SENTENCE_RE.split(text) if s.strip()]
+
+
+def _label_words(text: str) -> set[str]:
+    return {w.rstrip("s") for w in _LABEL_WORD_RE.findall(text.lower()) if w not in _STOP}
+
+
+def _unit_numbers(sentence: str, unit: str) -> set[float]:
+    """Numbers in a sentence written with `unit` ('%', a currency sign or a word such as 'days');
+    with no unit, every number that is not a year."""
+    unit = (unit or "").strip()
+    found: set[float] = set()
+    for m in _NUM_RE.finditer(sentence):
+        try:
+            value = float(m.group().replace(",", ""))
+        except ValueError:
+            continue
+        before, after = sentence[: m.start()].rstrip(), sentence[m.end():].lstrip()
+        if not unit:
+            ok = not (1900 <= value <= 2100 and float(value).is_integer())
+        elif unit in ("%", "percent"):
+            ok = after.startswith("%") or after.lower().startswith(("percent", "per cent"))
+        elif unit in _CURRENCY:
+            ok = any(before.endswith(c) for c in _CURRENCY)
+        else:
+            word = unit.lower().rstrip("s")
+            ok = after.lower().startswith(word)
+        if ok:
+            found.add(value)
+    return found
+
+
+def rederive(spec: VisualSpec, article_html: str) -> VisualSpec | None:
+    """A data graphic whose numbers the article no longer states (a revision changed them),
+    with each wrong number replaced by the one the article now gives for that item.
+
+    An item's number is taken only when the sentences naming that item hold exactly one
+    number in the graphic's unit; otherwise None (the graphic is dropped as before)."""
+    if spec.kind not in DATA_KINDS:
+        return None
+    stated = _numbers(html_lib.unescape(re.sub(r"<[^>]+>", " ", article_html or "")))
+    sentences = _sentences(article_html)
+
+    def candidates(about: str, unit: str) -> set[float]:
+        words = _label_words(about)
+        if not words:
+            return set()
+        need = max(1, (len(words) + 1) // 2)
+        hits = [s for s in sentences if len(words & _label_words(s)) >= need]
+        return set().union(*(_unit_numbers(s, unit) for s in hits)) if hits else set()
+
+    items: list[VisualItem] = []
+    for item in spec.items:
+        if spec.kind in ("bar", "donut"):
+            if item.value is not None and float(item.value) in stated:
+                items.append(item)
+                continue
+            found = candidates(item.label, spec.unit)
+            if len(found) != 1:
+                return None
+            items.append(item.model_copy(update={"value": found.pop()}))
+        else:   # stats: the figure is the label ("60 days"), its meaning the detail
+            if _numbers(item.label) <= stated:
+                items.append(item)
+                continue
+            m = _NUM_RE.search(item.label)
+            if not m:
+                return None
+            rest = item.label[m.end():].strip()
+            prefix = item.label[: m.start()].strip()
+            unit = prefix if prefix in _CURRENCY else (rest.split()[0] if rest else "")
+            found = candidates(item.detail, unit)
+            if len(found) != 1:
+                return None
+            new = found.pop()
+            text = f"{int(new):,}" if float(new).is_integer() else f"{new:g}"
+            items.append(item.model_copy(update={"label": item.label[: m.start()] + text + item.label[m.end():]}))
+    fixed = spec.model_copy(update={"items": items})
+    return fixed if data_backed(fixed, article_html) else None
+
+
 def _cut(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit + 1].rsplit(" ", 1)[0].rstrip(",;:-")

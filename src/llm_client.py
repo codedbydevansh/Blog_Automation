@@ -144,8 +144,9 @@ def _price_later(gen_id: str, label: str, schema_name: str) -> None:
             record_usage("openrouter", str(data.get("model") or label),
                          int(data.get("tokens_prompt") or 0), int(data.get("tokens_completion") or 0),
                          float(data.get("total_cost") or 0.0), kind="abandoned")
-            logger.info("Abandoned OpenRouter %s attempt priced from its generation record: $%.4f",
-                        schema_name, float(data.get("total_cost") or 0.0))
+            logger.info("Abandoned OpenRouter %s attempt priced from its generation record: %d tokens, $%.4f",
+                        schema_name, int(data.get("tokens_prompt") or 0) + int(data.get("tokens_completion") or 0),
+                        float(data.get("total_cost") or 0.0))
             return
         logger.warning("Abandoned OpenRouter %s attempt %s: no cost found; it stays out of the logged spend",
                        schema_name, gen_id)
@@ -397,7 +398,8 @@ def _record_abandoned(model: str, schema_name: str, progress: dict[str, Any]) ->
             int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0), cost,
             kind="abandoned",
         )
-        logger.info("Abandoned OpenRouter %s attempt still billed $%.4f", schema_name, cost)
+        logger.info("Abandoned OpenRouter %s attempt still billed: %d tokens, $%.4f", schema_name,
+                    int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0), cost)
         return
     with _usage_lock:
         USAGE["unpriced_calls"] += 1
@@ -615,6 +617,9 @@ class _Attempt:
             # The read timeout covers a connection that sends nothing at all, keep-alives included.
             resp = requests.post(OPENROUTER_URL, headers=_headers(), json=body,
                                  timeout=(15, giveup), stream=True)
+        except requests.Timeout:
+            # Named like the stream's own stall messages (TK-1582), not as a bare "Read timed out".
+            self.error = f"request failed: no response within {giveup:.0f}s (connection limit {giveup:.0f}s)"
         except requests.RequestException as exc:
             self.error = f"request failed: {exc}"
         else:
@@ -627,6 +632,12 @@ class _Attempt:
                     try:
                         self.data = _read_stream(resp, stall=stall, total=total, gap=giveup, progress=self.progress,
                                                  sent_at=self.started)
+                    except (requests.Timeout, requests.ConnectionError) as exc:
+                        if not self.cancelled and "timed out" in str(exc).lower():
+                            msg = f"nothing received for {giveup:.0f}s mid-reply (connection limit {giveup:.0f}s)"
+                        else:
+                            msg = str(exc)
+                        self.data = {"error": f"stream failed: {msg}"}
                     except Exception as exc:  # noqa: BLE001 - stalls, cut-offs, and a close from cancel()
                         self.data = {"error": f"stream failed: {exc}"}
                     if "error" in self.data:

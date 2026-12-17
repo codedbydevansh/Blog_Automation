@@ -93,6 +93,10 @@ install_log_redaction()
 install_discord_voice_filter()
 
 
+# Sites already told "Topic planner off" in this process (low mark 0, no schedule).
+_PLANNER_OFF_NOTED: set[str] = set()
+
+
 def _setup_file_logging() -> None:
     """Rotating log file (LOG_FILE_PATH, default logs/agent.log) alongside the console."""
     raw = os.environ.get("LOG_FILE_PATH", "logs/agent.log").strip() or "logs/agent.log"
@@ -981,6 +985,15 @@ def _auto_plan_topics(rows: list[list[str]], notifier: Notifier, sites: list[Res
             # Low/high mark: plan only below min_queue, then fill up to the target, so research
             # runs once every several blogs instead of after each one.
             if waiting >= site.min_queue and not wanted:
+                if site.min_queue <= 0:
+                    # Low mark 0 and no schedule: by design nothing is ever planned here, so say it
+                    # once per process instead of every few minutes (TK-1586).
+                    level = logging.DEBUG if host in _PLANNER_OFF_NOTED else logging.INFO
+                    _PLANNER_OFF_NOTED.add(host)
+                    logger.log(level, "Topic planner off for %s: low mark 0 and no publishing schedule, so its "
+                               "topics come only from Generate blog, the content calendar or rows added by hand "
+                               "(not repeated until restart)", host)
+                    continue
                 logger.info("Topic planner skipped %s: %d row(s) waiting, not below the low mark of %d",
                             host, waiting, site.min_queue)
                 continue

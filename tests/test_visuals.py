@@ -274,3 +274,29 @@ def test_styled_spec_and_striped_table_blocks():
     out = to_blocks("<table><thead><tr><th>A</th></tr></thead></table>", "stripes")
     assert '<!-- wp:table {"className":"is-style-stripes"} -->' in out
     assert '<figure class="wp-block-table is-style-stripes">' in out
+
+
+def test_a_revision_that_changes_a_figure_keeps_a_corrected_chart():
+    # TK-1580: the revision changed a number and the chart built on the old one was dropped.
+    html = ("<p>A maintenance petition costs ₹10 and a divorce petition ₹100.</p>"
+            "<p>An appeal now costs ₹300 under the revised schedule.</p><p>[[visual:fees]]</p>")
+    out, specs = settle_visuals(html, [DATA_KINDS[0]])
+    assert [i["value"] for i in specs[0]["items"]] == [10, 100, 300]
+    assert "[[visual:fees]]" in out
+
+
+def test_a_stats_figure_is_taken_from_the_sentence_that_explains_it():
+    html = ("<p>Courts aim to decide interim maintenance within 90 days.</p>"
+            "<p>An example monthly award is ₹10,000. Wife, children and parents form 3 groups who can claim.</p>")
+    fixed = vis.rederive(vis.usable_specs([DATA_KINDS[2]])[0], html)
+    assert fixed is not None and fixed.items[0].label == "90 days"
+
+
+def test_an_unclear_figure_still_drops_the_chart():
+    two = "<p>A maintenance petition costs ₹10, a divorce petition ₹100; an appeal costs ₹270 or ₹300.</p>"
+    assert vis.rederive(vis.usable_specs([DATA_KINDS[0]])[0], two) is None          # two candidates for appeal
+    none = "<p>A maintenance petition costs ₹10 and a divorce petition ₹100.</p>"
+    assert vis.rederive(vis.usable_specs([DATA_KINDS[0]])[0], none) is None         # appeal not mentioned
+    wrong_unit = ("<p>A maintenance petition costs ₹10, a divorce petition ₹100.</p>"
+                  "<p>An appeal takes 30 days.</p>")
+    assert vis.rederive(vis.usable_specs([DATA_KINDS[0]])[0], wrong_unit) is None   # not a rupee amount

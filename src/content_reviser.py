@@ -489,7 +489,9 @@ def run_quality_gate(
                 candidate = social_reviser(candidate, best_report, request)
         except Exception as exc:
             failed += 1
-            logger.warning("Revision %d (%s) failed: %s", revisions, "+".join(targets), one_line(exc))
+            # Attempt N is revision N's result, so a failed revision leaves no attempt N in the log.
+            logger.warning("Revision %d (%s) failed, so there is no quality attempt %d: %s",
+                           revisions, "+".join(targets), revisions, one_line(exc))
             history.append(_summary(revisions, targets, None, f"revision failed: {exc}"))
             continue
 

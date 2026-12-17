@@ -291,11 +291,17 @@ def test_a_big_schedule_is_planned_over_a_few_runs(planner_env):
     assert count == runner.SCHEDULED_PLAN_STEP and "18 more on the next runs" in reason
 
 
-def test_an_unscheduled_client_still_follows_the_zero_settings(planner_env, caplog):
+def test_an_unscheduled_client_still_follows_the_zero_settings(planner_env, caplog, monkeypatch):
     runner, calls = planner_env
+    monkeypatch.setattr(runner, "_PLANNER_OFF_NOTED", set())
     with caplog.at_level(logging.INFO):
         runner._auto_plan_topics(_rows(0), _NoAlerts(), [runner.ResearchSite(SITE, 0, 0)])
-    assert calls == [] and "not below the low mark of 0" in caplog.text
+    assert calls == [] and "low mark 0 and no publishing schedule" in caplog.text
+    # TK-1586: said once, not on every batch.
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        runner._auto_plan_topics(_rows(0), _NoAlerts(), [runner.ResearchSite(SITE, 0, 0)])
+    assert calls == [] and "Topic planner off" not in caplog.text
 
 
 def test_schedule_targets_mark_only_scheduled_clients():

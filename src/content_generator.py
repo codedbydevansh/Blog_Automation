@@ -852,6 +852,15 @@ def settle_visuals(html: str, drafts) -> tuple[str, list[dict]]:
     specs = vis.usable_specs(drafts)
     placed = set(vis.placeholder_ids(html))
     # A chart may only show figures the article itself states (and the quality judge checks).
+    # A revision that changed the numbers: take the article's new figures for the chart when
+    # each one can be read unambiguously (TK-1580); otherwise the chart is dropped.
+    for i, spec in enumerate(specs):
+        if spec.id in placed and not vis.data_backed(spec, html):
+            fixed = vis.rederive(spec, html)
+            if fixed is not None:
+                logger.info("Data graphic %s: numbers updated to match the article (%s -> %s)", spec.id,
+                            sorted(vis.spec_numbers(spec)), sorted(vis.spec_numbers(fixed)))
+                specs[i] = fixed
     unbacked = [s.id for s in specs if not vis.data_backed(s, html)]
     if unbacked:
         logger.info("Data graphic(s) with numbers not stated in the article dropped: %s", ", ".join(unbacked))
