@@ -388,3 +388,13 @@ def test_approved_no_draft_moves_the_blog_to_approved():
 
     assert blog_status.record_decision("req_abc123def456", "APPROVED_NO_DRAFT", "vikas", registry=R())
     assert moves == [("approved", "Approved in Discord (no WordPress draft yet)")]
+
+
+def test_discord_is_off_for_a_client_that_never_switched_it_on():
+    import client_registry as cr
+
+    assert cr.Client(client_id="CL-0099", name="New", website_url="https://new.example").discord_notifications is False
+    with notifier.discord_for_client(SimpleNamespace()) as on:                         # unset counts as off
+        assert on is False
+    with notifier.discord_for_client(None) as on:                                      # the shared site stays on
+        assert on is True

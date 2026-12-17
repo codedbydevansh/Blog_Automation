@@ -261,7 +261,7 @@ def collect(registry: Any, settings: Settings, now: datetime) -> tuple[list[Find
 def _discord_off_clients(registry: Any) -> set[str]:
     """Clients whose Discord notifications are switched off in the admin panel."""
     try:
-        return {c.client_id for c in registry.list_clients() if getattr(c, "discord_notifications", True) is False}
+        return {c.client_id for c in registry.list_clients() if getattr(c, "discord_notifications", False) is not True}
     except Exception as exc:  # noqa: BLE001 - unknown means on: an alert is never lost by mistake
         logger.warning("Could not read the clients' Discord switches: %s", str(exc)[:200])
         return set()

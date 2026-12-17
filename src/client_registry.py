@@ -150,7 +150,7 @@ class Client:
     show_toc: bool = True
     hidden_graphics: tuple[str, ...] = ()
     # Approval cards and failure alerts about this client in Discord (admin panel switch).
-    discord_notifications: bool = True
+    discord_notifications: bool = False   # off unless switched on in the admin panel
     extra: dict = field(default_factory=dict, compare=False, repr=False)
 
     @property
@@ -200,7 +200,7 @@ class Client:
             image_text=image_text if image_text in ("on", "off") else "auto",
             show_toc=row.get("show_toc") is not False,
             hidden_graphics=tuple(k for k in _strings(row, "hidden_graphics", 9) if k in GRAPHIC_KINDS),
-            discord_notifications=row.get("discord_notifications") is not False,
+            discord_notifications=row.get("discord_notifications") is True,
         )
 
 

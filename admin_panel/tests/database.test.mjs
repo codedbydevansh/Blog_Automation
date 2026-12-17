@@ -1110,8 +1110,9 @@ console.log('blog text edits, the WordPress draft and sheet buttons, Discord per
 
   // Discord notifications per client
   const d0 = (await db.query(`select discord_notifications, discord_changed_at from public.clients where client_id = '${cid}'`)).rows[0];
-  d0.discord_notifications === true && d0.discord_changed_at === null ? ok('Discord notifications are on for a new client') : bad('discord default', JSON.stringify(d0));
-  await expectAffected('a manager turns them off', 'authenticated', MANAGER, `update public.clients set discord_notifications = false where client_id = '${cid}'`, 1);
+  d0.discord_notifications === false && d0.discord_changed_at === null ? ok('Discord notifications are off for a new client') : bad('discord default', JSON.stringify(d0));
+  await expectAffected('a manager turns them on', 'authenticated', MANAGER, `update public.clients set discord_notifications = true where client_id = '${cid}'`, 1);
+  await expectAffected('a manager turns them off again', 'authenticated', MANAGER, `update public.clients set discord_notifications = false where client_id = '${cid}'`, 1);
   const d1 = (await db.query(`select discord_notifications, discord_changed_at, discord_changed_by from public.clients where client_id = '${cid}'`)).rows[0];
   d1.discord_notifications === false && d1.discord_changed_at && d1.discord_changed_by === 'outsider@gmail.test'
     ? ok('who turned them off, and when, is kept') : bad('discord stamp', JSON.stringify(d1));

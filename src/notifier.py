@@ -35,8 +35,9 @@ _client_discord: ContextVar[bool] = ContextVar("client_discord", default=True)
 
 @contextmanager
 def discord_for_client(client) -> Iterator[bool]:
-    """Inside it, Discord messages about this request follow the client's switch (None = on)."""
-    on = getattr(client, "discord_notifications", True) is not False if client is not None else True
+    """Inside it, Discord messages about this request follow the client's switch. A client whose
+    switch is unset counts as off (the default); no client at all (the shared site) stays on."""
+    on = getattr(client, "discord_notifications", False) is True if client is not None else True
     token = _client_discord.set(on)
     try:
         yield on

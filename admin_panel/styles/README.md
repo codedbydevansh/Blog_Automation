@@ -326,6 +326,47 @@ A row of headline numbers above a list. The tone (`is-success`, `is-warning`, `i
 </div>
 ```
 
+### Alerts bell (`alertsBell`) and alert chip
+
+The top bar's bell, before the theme switch, for anyone with `alerts.view`. The badge counts unread alerts; the dropdown is an auto popover that drops straight down from the bell (CSS anchor positioning, right edges lined up), 400px wide at most, scrolling inside. On a client's pages it lists that client's alerts, elsewhere every client's. Each item has a tone (`data-tone="warning"` or danger) and, for `clients.write`, an icon-only Mark read. Mark read anywhere fires the `alerts-read` event, so the bell, the Overview card and the client page chip drop the alert together.
+
+```html
+<button type="button" class="btn btn-ghost btn-icon bell-button has-unread" popovertarget="alerts-menu" aria-label="Alerts, 3 unread" data-tip="Alerts, 3 unread"><svg class="icon">…</svg><span class="bell-badge" aria-hidden="true">3</span></button>
+<div class="menu alerts-menu" id="alerts-menu" popover="auto" role="dialog" aria-labelledby="h-bell">
+  <div class="bell-head"><span class="bell-head-icon" aria-hidden="true">…</span><div class="bell-head-text"><h2 id="h-bell">Alerts</h2><span>All clients · 3 unread</span></div><button type="button" class="btn btn-ghost btn-icon btn-sm" aria-label="Close alerts">×</button></div>
+  <ul class="bell-list">
+    <li data-tone="warning"><span class="bell-item-icon" aria-hidden="true">…</span>
+      <div class="bell-item-text"><div class="bell-item-head"><strong>Waiting for review</strong><a href="#/clients/CL-0001">Bakshi</a></div><p>Message</p><span class="bell-item-meta">17 Dec 2026, 10:04 · CL-0001-tp_…</span></div>
+      <button type="button" class="btn btn-ghost btn-icon btn-sm bell-read" aria-label="Mark read: Waiting for review" data-tip="Mark read">✓</button></li>
+  </ul>
+  <div class="bell-foot"><a href="#/overview">All alerts on the Overview</a><button type="button" class="btn btn-sm">Mark all read</button></div>
+</div>
+<button type="button" class="alert-chip" popovertarget="alerts-menu"><svg class="icon">…</svg>3 unread alerts</button>
+```
+
+With nothing unread the list is a `bell-empty` (a `bell-empty-icon`, a `strong` line and a short note).
+
+### Client hero and create grid
+
+The client page opens with a `client-hero`: the page header (logo tile, name, status, meta with the `alert-chip`, actions) on a soft brand gradient. Under it, the main column holds the content profile, then "Create blogs" (a `create-grid` stacking the two `generate-box`es) and the blogs table; the side column starts with Website & platform, WordPress publishing and Publishing schedule, then the other settings. The bell sits before the theme switch in the top bar.
+
+```html
+<section class="client-hero" aria-label="Bakshi at a glance"><header class="page-header">…</header></section>
+<div class="create-grid"><div class="generate-box" id="generate-box">…</div><div class="generate-box" id="schedule-box">…</div></div>
+```
+
+### Content profile groups and site pill (`sitePill`)
+
+The client page's content profile is a `profile` of `profile-group`s, each with a `profile-group-title` (icon in `profile-group-icon`). Short facts go in a `kv profile-facts` row: tiles that share the row evenly, so an odd count leaves no gap. Long text and chip lists go full width in a `kv profile-wide`. A website is a `site-pill`: the globe on the brand gradient, the bare domain, and the new-tab arrow.
+
+```html
+<section class="profile-group"><h3 class="profile-group-title"><span class="profile-group-icon" aria-hidden="true">…</span>The business</h3>
+  <dl class="kv profile-facts"><div><dt>Niche / industry</dt><dd>Accounting</dd></div><div><dt>Tone of voice</dt><dd>Warm</dd></div></dl>
+  <dl class="kv profile-wide"><div><dt>Target audience</dt><dd>…</dd></div></dl>
+</section>
+<a class="site-pill" href="https://bakshiandassociates.com" target="_blank" rel="noopener noreferrer" aria-label="bakshiandassociates.com (opens in a new tab)"><span class="site-pill-icon" aria-hidden="true">…</span><span class="site-pill-text">bakshiandassociates.com</span>…</a>
+```
+
 ### Client rows
 
 `table is-clients` inside `card table-wrap is-registry`. The first cell is `cell-client`: an `avatar is-row` (logo or initials) beside a `cell-title` with an `id-chip`. Websites are a `site-link` showing the bare domain; long niches use `cell-niche` (two lines, then an ellipsis). A `tr.is-paused` is dimmed.

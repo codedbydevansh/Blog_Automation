@@ -288,6 +288,15 @@ const pageHeader = (title, { subtitle, meta, avatar, after, actions } = {}) => h
   h('div', { class: 'page-heading' }, avatar, h('div', {}, h('div', { class: 'page-title' }, h('h1', {}, title), after),
     subtitle ? h('p', { class: 'page-subtitle' }, subtitle) : null, meta ? h('div', { class: 'page-meta' }, meta) : null)),
   actions ? h('div', { class: 'page-actions' }, actions) : null);
+// A website as a pill: a globe, the bare domain, and an arrow that says it opens in a new tab.
+const sitePill = (url) => h('a', { class: 'site-pill', href: url, target: '_blank', rel: 'noopener noreferrer', title: url,
+  'aria-label': `${hostOf(url)} (opens in a new tab)` },
+h('span', { class: 'site-pill-icon', 'aria-hidden': 'true' }, icon('globe')), h('span', { class: 'site-pill-text' }, hostOf(url)), icon('external'));
+// One figure in a .stats row: icon, label, value and a short hint; `tone` is is-success, is-warning or is-info.
+const statTile = (name, label, value, hint, tone = '') => h('div', { class: `stat ${tone}`.trim() },
+  h('span', { class: 'stat-icon', 'aria-hidden': 'true' }, icon(name)),
+  h('div', { class: 'stat-text' }, h('span', { class: 'stat-label' }, label), h('span', { class: 'stat-value' }, String(value)),
+    h('span', { class: 'stat-hint' }, hint)));
 // A card with a title; `compact` for the side column. `body: false` puts the children straight in the card.
 function card(id, title, { desc, compact } = {}, ...children) {
   const heading = h('h2', { class: 'card-title', id }, title);
@@ -591,16 +600,17 @@ function buildFrame(key) {
 
   const crumbs = h('ol');
   const page = h('div');
+  const bell = can('alerts.view') ? alertsBell() : null;
   const body = h('div', { class: 'app-body' },
     h('header', { class: 'topbar' },
       h('button', { type: 'button', class: 'btn btn-ghost btn-icon topbar-menu', popovertarget: 'sidebar', 'aria-label': 'Menu' }, icon('menu')),
       h('nav', { class: 'breadcrumb', 'aria-label': 'Breadcrumb' }, crumbs),
-      h('div', { class: 'topbar-actions' }, themeButton())),
+      h('div', { class: 'topbar-actions' }, bell ? [bell.btn, bell.panel] : null, themeButton())),
     page);
   // While the drawer is open the page behind it is inert, which keeps the focus inside.
   sidebar.addEventListener('beforetoggle', (e) => { body.inert = e.newState === 'open'; });
   sidebar.addEventListener('toggle', (e) => { if (e.newState === 'open') (sidebar.querySelector('[aria-current]') || sidebar.querySelector('a')).focus(); });
-  return { key, el: h('div', { class: 'app' }, sidebar, body), sidebar, toggle, crumbs, body };
+  return { key, el: h('div', { class: 'app' }, sidebar, body), sidebar, toggle, crumbs, body, bell };
 }
 
 function drawToggle() {
@@ -631,6 +641,7 @@ if (window.matchMedia) window.matchMedia('(min-width: 900px)').addEventListener(
 const shell = (active, title, content, { crumbs = [], loading = false } = {}) => () => {
   const key = [state.email, state.role, ...state.perms].join(' ');
   if (!frame || frame.key !== key) { frame = buildFrame(key); drawToggle(); }
+  if (frame.bell) frame.bell.refresh();   // a new page may be another client's: the bell follows it
   frame.sidebar.querySelectorAll('a.nav-item').forEach((a) => {
     if (a.getAttribute('href') === `#/${active}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
@@ -660,38 +671,171 @@ const ALERT_TONE = { review_waiting: 'is-warning', low_queue: 'is-warning' };   
 const TRACK_TONE = { ok: 'is-success', bad: 'is-danger', wait: 'is-warning' };
 const note = (tone, ...kids) => h('div', { class: `cell-note ${tone}`.trim() }, ...kids);
 
-function alertsCard(list, { clientId = '', names = new Map(), reload }) {
-  const alerts = sortAlerts(list);
-  const unread = alerts.filter((a) => !a.read_at).length;
-  const markRead = (btn, args, message) => btn.addEventListener('click', () => busy(btn, async () => {
-    const { error } = await sb.rpc('mark_notifications_read', args);
+// Alert read state is shared by the whole team: once anyone marks an alert read, it is read for everyone.
+// Marking one read anywhere (the bell, the Overview, a client page) tells the others through this event,
+// so the alert leaves every list at once without reloading the page.
+const ALERTS_READ = 'alerts-read';
+const readMatches = (a, d) => (d.ids ? d.ids.includes(a.id) : d.clientId ? a.client_id === d.clientId : true);
+async function markAlertsRead(btn, { ids, clientId } = {}) {
+  let ok = false;
+  await busy(btn, async () => {
+    const { error } = await sb.rpc('mark_notifications_read', ids ? { p_ids: ids } : clientId ? { p_client_id: clientId } : {});
     if (error) return toast(friendly(error), 'error');
-    if (message) toast(message);
-    return reload();
-  }));
-  const markAll = unread && can('clients.write') ? button('Mark all read', { icon: 'check', kind: 'btn-sm', id: 'alerts_read_all' }) : null;
-  if (markAll) markRead(markAll, clientId ? { p_client_id: clientId } : {}, 'Alerts marked read.');
+    ok = true;
+    return undefined;
+  });
+  if (ok) document.dispatchEvent(new window.CustomEvent(ALERTS_READ, { detail: { ids, clientId, by: state.email } }));
+  return ok;
+}
+// Listens while `el` is on the page; forgets itself once the page holding it is gone.
+function onAlertsRead(el, fn) {
+  const listener = (e) => { if (!el.isConnected) document.removeEventListener(ALERTS_READ, listener); else fn(e.detail); };
+  document.addEventListener(ALERTS_READ, listener);
+}
+
+// Overview: every client's open alerts. Like Activity, a read alert is hidden until "Show read".
+function alertsCard(list, { names = new Map() } = {}) {
+  const box = h('section', { class: 'card', 'aria-labelledby': 'h-alerts', id: 'alerts' });
+  const alerts = sortAlerts(list);
+  let showRead = false;
+  onAlertsRead(box, (d) => {
+    const now = new Date().toISOString();
+    alerts.forEach((a) => { if (!a.read_at && readMatches(a, d)) Object.assign(a, { read_at: now, read_by: `panel:${d.by}` }); });
+    draw();
+  });
+
   const item = (a) => {
-    const read = a.read_at || !can('clients.write') ? null : button('Mark read', { icon: 'check', kind: 'btn-ghost btn-sm is-info' });
-    if (read) markRead(read, { p_ids: [a.id] });
     const label = ALERT_KIND[a.kind] || a.kind;
-    if (read) read.setAttribute('aria-label', `Mark read: ${label}${a.client_id ? `, ${names.get(a.client_id) || a.client_id}` : ''}`);
+    const read = a.read_at || !can('clients.write') ? null
+      : button('Mark read', { icon: 'check', kind: 'btn-ghost btn-sm is-info',
+        'aria-label': `Mark read: ${label}${a.client_id ? `, ${names.get(a.client_id) || a.client_id}` : ''}` });
+    if (read) read.addEventListener('click', () => markAlertsRead(read, { ids: [a.id] }));
     return h('li', { class: a.read_at ? 'is-read' : null, 'data-alert': a.id },
       h('div', { class: 'cluster' }, h('span', { class: `pill ${ALERT_TONE[a.kind] || 'is-danger'}` }, label),
-        a.client_id && !clientId ? h('a', { href: `#/clients/${a.client_id}` }, names.get(a.client_id) || a.client_id) : null,
+        a.client_id ? h('a', { href: `#/clients/${a.client_id}` }, names.get(a.client_id) || a.client_id) : null,
         a.blog_id ? h('span', { class: 'mono text-muted' }, a.blog_id) : null),
       h('p', { class: 'break' }, a.message),
       h('div', { class: 'cluster text-xs text-muted' }, [`Raised ${fmtDate(a.created_at)}`,
         a.times_sent ? `Posted to Discord ${a.times_sent === 1 ? 'once' : `${a.times_sent} times`}` : 'Not posted to Discord yet',
         a.read_at ? `Read by ${(a.read_by || '').replace(/^panel:/, '')}` : read ? null : 'Unread'].filter(Boolean).join(' · '), read));
   };
-  return h('section', { class: 'card', 'aria-labelledby': 'h-alerts' },
-    h('div', { class: 'card-body' }, h('div', { class: 'card-header' },
-      h('div', {}, h('h2', { class: 'card-title', id: 'h-alerts' }, unread ? `Alerts · ${unread} unread` : 'Alerts'),
-        h('p', { class: 'card-desc' }, 'Open issues the pipeline found and posted to Discord. Each is posted once, and again only '
-          + 'after a while if it lasts; it disappears here when the issue is fixed.')), markAll)),
-    alerts.length ? h('ul', { class: 'list', tabindex: '0', 'aria-labelledby': 'h-alerts' }, alerts.map(item))
-      : h('div', { class: 'card-footer' }, 'No open alerts.'));
+
+  function draw() {
+    const unread = alerts.filter((a) => !a.read_at);
+    const shown = showRead ? alerts : unread;
+    const markAll = unread.length && can('clients.write') ? button('Mark all read', { icon: 'check', kind: 'btn-sm', id: 'alerts_read_all' }) : null;
+    if (markAll) markAll.addEventListener('click', async () => { if (await markAlertsRead(markAll)) toast('Alerts marked read.'); });
+    const toggle = alerts.length > unread.length || showRead
+      ? button(showRead ? 'Hide read' : 'Show read', { kind: 'btn-ghost btn-sm', id: 'alerts_show_read', 'aria-pressed': String(showRead) }) : null;
+    if (toggle) toggle.addEventListener('click', () => { showRead = !showRead; draw(); });
+    fill(box, h('div', { class: 'card-body' }, h('div', { class: 'card-header' },
+      h('div', {}, h('h2', { class: 'card-title', id: 'h-alerts' }, unread.length ? `Alerts · ${unread.length} unread` : 'Alerts'),
+        h('p', { class: 'card-desc' }, 'Open issues the pipeline found and posted to Discord. Mark read hides an alert for the whole team; '
+          + 'it disappears for good when the issue is fixed.')),
+      h('div', { class: 'cluster' }, toggle, markAll))),
+    shown.length ? h('ul', { class: 'list', tabindex: '0', 'aria-labelledby': 'h-alerts' }, shown.map(item))
+      : h('div', { class: 'card-footer' }, alerts.length ? 'Nothing unread. Show read to see the alerts already read.' : 'No open alerts.'));
+  }
+  draw();
+  return box;
+}
+
+// The alerts bell in the top bar, after the theme switch: a count of unread alerts and, on a click, a
+// dropdown listing them. On a client's own pages it lists that client's alerts, elsewhere every client's.
+// The list is drawn only while the dropdown is open.
+const BELL_POLL_MS = 60 * 1000;
+const BELL_FRESH_MS = 15 * 1000;
+function alertsBell() {
+  const badge = h('span', { class: 'bell-badge', 'aria-hidden': 'true', hidden: true });
+  const btn = h('button', { type: 'button', class: 'btn btn-ghost btn-icon bell-button', id: 'alerts-bell', popovertarget: 'alerts-menu',
+    'aria-haspopup': 'dialog' }, icon('bell'), badge);
+  const panel = h('div', { class: 'menu alerts-menu', id: 'alerts-menu', popover: 'auto', role: 'dialog', 'aria-labelledby': 'h-bell' });
+  let list = [];
+  let names = new Map();
+  let problem = '';
+  let scope = null;     // the client the list is for, '' for all of them; null before the first load
+  let loadedAt = 0;
+  let open = false;
+  const wanted = () => { const m = currentPath().match(/^\/(?:clients|blogs|calendar)\/(CL-\d{4,})(?:\/|$)/); return m ? m[1] : ''; };
+
+  function drawButton() {
+    const n = list.length;
+    badge.hidden = !n;
+    badge.textContent = n > 99 ? '99+' : String(n);
+    const label = n ? `Alerts, ${n} unread` : 'Alerts, none unread';
+    btn.setAttribute('aria-label', label);
+    btn.dataset.tip = label;
+    btn.classList.toggle('has-unread', n > 0);
+  }
+
+  async function load() {
+    const want = wanted();
+    let q = sb.from('notifications').select(ALERT_COLUMNS).is('resolved_at', null).is('read_at', null);
+    if (want) q = q.eq('client_id', want);
+    const [res, who] = await Promise.all([q.order('created_at', { ascending: false }).limit(100),
+      names.size ? Promise.resolve({ data: null }) : sb.from('clients').select('client_id,name')]);
+    scope = want;
+    loadedAt = Date.now();
+    problem = res.error ? friendly(res.error) : '';
+    if (!res.error) list = sortAlerts(res.data || []);
+    if (who.data) names = new Map(who.data.map((c) => [c.client_id, c.name]));
+    drawButton();
+    if (open) draw();
+  }
+  const refresh = (force = false) => { if (force || wanted() !== scope || Date.now() - loadedAt > BELL_FRESH_MS) load(); };
+
+  function close() { if (panel.hidePopover) panel.hidePopover(); else setOpen(false); }
+  function setOpen(next) {
+    open = next;
+    if (open) { draw(); refresh(); } else fill(panel);
+  }
+
+  function item(a) {
+    const label = ALERT_KIND[a.kind] || a.kind;
+    const tone = ALERT_TONE[a.kind] ? 'warning' : 'danger';
+    const read = can('clients.write') ? h('button', { type: 'button', class: 'btn btn-ghost btn-icon btn-sm bell-read',
+      'aria-label': `Mark read: ${label}${!scope && a.client_id ? `, ${names.get(a.client_id) || a.client_id}` : ''}`, 'data-tip': 'Mark read' }, icon('check')) : null;
+    if (read) read.addEventListener('click', () => markAlertsRead(read, { ids: [a.id] }));
+    return h('li', { 'data-bell-alert': a.id, 'data-tone': tone },
+      h('span', { class: 'bell-item-icon', 'aria-hidden': 'true' }, icon(ALERT_ICON[tone])),
+      h('div', { class: 'bell-item-text' },
+        h('div', { class: 'bell-item-head' }, h('strong', {}, label),
+          !scope && a.client_id ? h('a', { href: `#/clients/${a.client_id}`, onclick: close }, names.get(a.client_id) || a.client_id) : null),
+        h('p', {}, a.message),
+        h('span', { class: 'bell-item-meta' }, [fmtDate(a.created_at), a.blog_id].filter(Boolean).join(' · '))),
+      read);
+  }
+
+  function draw() {
+    const where = scope ? names.get(scope) || scope : 'All clients';
+    const markAll = list.length && can('clients.write') ? button('Mark all read', { icon: 'check', kind: 'btn-sm', id: 'bell_read_all' }) : null;
+    if (markAll) markAll.addEventListener('click', async () => { if (await markAlertsRead(markAll, scope ? { clientId: scope } : {})) toast('Alerts marked read.'); });
+    fill(panel,
+      h('div', { class: 'bell-head' },
+        h('span', { class: 'bell-head-icon', 'aria-hidden': 'true' }, icon('bell')),
+        h('div', { class: 'bell-head-text' }, h('h2', { id: 'h-bell' }, 'Alerts'),
+          h('span', {}, `${where} · ${list.length ? `${list.length} unread` : 'nothing unread'}`)),
+        h('button', { type: 'button', class: 'btn btn-ghost btn-icon btn-sm', 'aria-label': 'Close alerts', onclick: close }, icon('close'))),
+      problem ? h('div', { class: 'bell-empty' }, alertBox('danger', `Could not load the alerts: ${problem}`, { role: 'alert' }))
+        : list.length ? h('ul', { class: 'bell-list', tabindex: '0', 'aria-labelledby': 'h-bell' }, list.map(item))
+          : h('div', { class: 'bell-empty' }, h('span', { class: 'bell-empty-icon', 'aria-hidden': 'true' }, icon('test')),
+            h('strong', {}, 'You\'re all caught up'), h('span', {}, scope ? 'No unread alerts for this client.' : 'No unread alerts.')),
+      h('div', { class: 'bell-foot' }, h('a', { href: '#/overview', onclick: close }, 'All alerts on the Overview'), markAll));
+  }
+
+  panel.addEventListener('toggle', (e) => setOpen(e.newState === 'open'));
+  btn.addEventListener('click', () => { if (!panel.showPopover) setOpen(!open); });   // jsdom (tests): no popovers
+  onAlertsRead(btn, (d) => { list = list.filter((a) => !readMatches(a, d)); drawButton(); if (open) draw(); });
+  const self = { btn, panel, refresh };
+  // shell() loads it with each page; this keeps the count fresh while someone stays on one page.
+  const poll = () => {
+    if (frame && frame.bell !== self) return;   // the frame was rebuilt: this bell is gone
+    if (document.visibilityState !== 'hidden') refresh(true);
+    setTimeout(poll, BELL_POLL_MS);
+  };
+  setTimeout(poll, BELL_POLL_MS);
+  drawButton();
+  return self;
 }
 
 // Activity: one message for every operation (blogs written, In Review, failed, approved; Generate
@@ -830,7 +974,7 @@ async function renderOverview(inPlace = false) {
         + 'come. On track compares the client\'s schedule this week or month with its missed, failed and overdue slots.',
       actions: segmented('Counts for', 'period', [['week', 'This week'], ['month', 'This month']], period, (p) => { state.overviewPeriod = p; reload(); }),
     }),
-    can('alerts.view') ? alertsCard(alertRes.data || [], { names, reload }) : null,
+    can('alerts.view') ? alertsCard(alertRes.data || [], { names }) : null,
     activityCard(),
     h('section', { class: 'card', 'aria-labelledby': 'h-ov' },
       h('div', { class: 'card-body' }, h('div', { class: 'card-header' }, h('h2', { class: 'card-title', id: 'h-ov' }, period === 'week' ? 'This week' : 'This month'),
@@ -942,10 +1086,7 @@ async function renderClientList() {
       ['pause', 'Paused', clients.length - active, 'Skipped by every run', 'is-warning'],
       ['grid', 'Platforms', new Set(clients.map((c) => c.platform).filter(Boolean)).size,
         `${clients.filter((c) => c.platform === 'wordpress').length} on WordPress`, 'is-info'],
-    ].map(([ic, label, value, hint, tone]) => h('div', { class: `stat ${tone}`.trim() },
-      h('span', { class: 'stat-icon', 'aria-hidden': 'true' }, icon(ic)),
-      h('div', { class: 'stat-text' }, h('span', { class: 'stat-label' }, label), h('span', { class: 'stat-value' }, String(value)),
-        h('span', { class: 'stat-hint' }, hint)))));
+    ].map((args) => statTile(...args)));
   }
 
   refresh();
@@ -1788,9 +1929,16 @@ async function renderClientDetail(clientId, inPlace = false) {
   };
   const plain = (v) => v;
   const block = (v) => h('div', { class: 'prewrap' }, v);
-  const logoNote = c.logo_path ? 'Uploaded · used on featured images' : c.logo_url ? 'Logo URL · used on featured images'
-    : siteLogo ? h('a', { href: siteLogo, target: '_blank', rel: 'noopener noreferrer' }, 'Found on the website · used on featured images') : '';
-  const logoBlank = site.logo_checked_at ? 'None found on the website — upload one in Edit settings' : notYet;
+  // The profile in groups: short facts as tiles side by side (as many columns as there are facts, so no gaps),
+  // longer text and chip lists full width under them.
+  const group = (name, title, facts, wide) => {
+    const f = facts.filter(Boolean);
+    const w = wide.filter(Boolean);
+    return f.length || w.length ? h('section', { class: 'profile-group' },
+      h('h3', { class: 'profile-group-title' }, h('span', { class: 'profile-group-icon', 'aria-hidden': 'true' }, icon(name)), title),
+      f.length ? h('dl', { class: 'kv profile-facts' }, f) : null,
+      w.length ? h('dl', { class: 'kv profile-wide' }, w) : null) : null;
+  };
   // The featured image look, typed in the panel or else learned from the client's own blog images.
   const learned = site.image_style && typeof site.image_style === 'object' ? site.image_style : {};
   const learnedStyle = typeof learned.style === 'string' ? learned.style.trim() : '';
@@ -1885,43 +2033,68 @@ async function renderClientDetail(clientId, inPlace = false) {
   const postCount = poolTargets.length - poolPages;
   const side = { compact: true };
 
+  // Unread alerts open the bell's dropdown, which lists this client's alerts on this page.
+  let unreadAlerts = (alertRes.data || []).filter((a) => !a.read_at);
+  const alertChip = h('button', { type: 'button', class: 'alert-chip', popovertarget: 'alerts-menu', hidden: !unreadAlerts.length,
+    onclick: () => { if (!document.getElementById('alerts-menu')?.showPopover) document.getElementById('alerts-bell')?.click(); } });
+  const drawChip = () => {
+    alertChip.hidden = !unreadAlerts.length;
+    fill(alertChip, icon('bell'), `${unreadAlerts.length} unread alert${unreadAlerts.length === 1 ? '' : 's'}`);
+  };
+  drawChip();
+  onAlertsRead(alertChip, (d) => { unreadAlerts = unreadAlerts.filter((a) => !readMatches(a, d)); drawChip(); });
+
   return render(shell('clients', c.name, [
-    pageHeader(c.name, {
-      avatar: logoBox, after: statusPill(c.status),
-      meta: [h('span', { class: 'mono' }, c.client_id), h('a', { href: c.website_url, target: '_blank', rel: 'noopener noreferrer' }, c.website_url),
-        h('span', {}, PLATFORM_LABEL[c.platform] || c.platform)],
-      actions: [toggle, can('clients.write') ? linkButton('Edit settings', `#/clients/${c.client_id}/edit`, { icon: 'edit', kind: 'btn-primary' }) : null, del],
-    }),
+    h('section', { class: 'client-hero', 'aria-label': `${c.name} at a glance` },
+      pageHeader(c.name, {
+        avatar: logoBox, after: statusPill(c.status),
+        meta: [h('span', { class: 'mono' }, c.client_id), sitePill(c.website_url),
+          h('span', {}, PLATFORM_LABEL[c.platform] || c.platform), alertChip],
+        actions: [toggle, can('clients.write') ? linkButton('Edit settings', `#/clients/${c.client_id}/edit`, { icon: 'edit', kind: 'btn-primary' }) : null, del],
+      })),
     c.status === 'paused' ? alertBox('warning',
       'Paused: research, topic planning and generation skip this client. Its queued rows wait until it is reactivated.') : null,
+    failed('Could not load the alerts', alertRes),
     h('div', { class: 'detail' },
       h('div', { class: 'detail-main' },
-        failed('Could not load the alerts', alertRes),
-        (alertRes.data || []).length ? alertsCard(alertRes.data, { clientId, reload: () => renderClientDetail(clientId, true) }) : null,
         card('h-used', 'Content profile', { desc: `Used to plan and write blogs. A setting made here wins; a blank one uses what site research `
           + `found. ${researched}. It runs once and is saved, so it is not repeated for every blog.` },
           researching >= 0 ? researchLoader(c, site, async () => {
             const y = window.scrollY;
             await renderClientDetail(clientId, true);
             window.scrollTo(0, y);
-          }) : h('div', { class: 'grid-2' }, h('dl', { class: 'kv', id: 'content-profile' },
-            found && researchText(found, 'business_purpose') ? view('What the business does', '', researchText(found, 'business_purpose'), block) : null,
-            view('Niche / industry', c.niche, researchText(found, 'niche'), plain),
-            view('Tone of voice', c.tone_of_voice, researchText(found, 'brand_tone'), plain),
-            view('Target audience', c.target_audience, researchText(found, 'target_audience'), block),
-            found && researchList(found, 'offerings').length ? view('Products & services', [], researchList(found, 'offerings'), chipList) : null,
-            view('Keywords', c.keywords || [], [], chipList, 'None set — the model chooses keywords for each blog', 'perblog'),
-            view('Content pillars', c.content_pillars || [], researchList(found, 'content_pillars'), chipList),
-            found && researchText(found, 'geography') ? view('Main market', '', researchText(found, 'geography'), plain) : null,
-            view('Logo', c.logo_path || c.logo_url ? logoNote : '', siteLogo ? logoNote : '', plain, logoBlank),
-            view('Featured image style', c.image_style || '', learnedStyle, styleView, styleBlank),
-            h('div', {}, h('dt', {}, 'Blog title on images', source(textChoice === 'auto' ? (site.image_style_checked_at ? 'found' : 'auto') : 'set')),
-              h('dd', {}, textNote, textChoice !== 'off' && typeNote ? h('div', { class: 'text-muted text-xs' }, typeNote) : null)),
-            h('div', {}, h('dt', {}, 'Article layout', source('set')),
-              h('dd', { id: 'article-layout' }, c.show_toc === false ? 'No “In this article” contents box' : '“In this article” contents box on long posts',
-                h('div', { class: 'text-muted text-xs' }, (c.hidden_graphics || []).length
-                  ? `Graphics never used: ${GRAPHIC_KINDS.filter(([v]) => c.hidden_graphics.includes(v)).map(([, l]) => l).join(', ')}`
-                  : 'Every graphic kind may be used')))))),
+          }) : h('div', { class: 'profile', id: 'content-profile' },
+            group('clients', 'The business', [
+              view('Niche / industry', c.niche, researchText(found, 'niche'), plain),
+              found && researchText(found, 'geography') ? view('Main market', '', researchText(found, 'geography'), plain) : null,
+              view('Tone of voice', c.tone_of_voice, researchText(found, 'brand_tone'), plain),
+            ], [
+              found && researchText(found, 'business_purpose') ? view('What the business does', '', researchText(found, 'business_purpose'), block) : null,
+              view('Target audience', c.target_audience, researchText(found, 'target_audience'), block),
+              found && researchList(found, 'offerings').length ? view('Products & services', [], researchList(found, 'offerings'), chipList) : null,
+            ]),
+            group('topic', 'Topics & keywords', [
+              view('Content pillars', c.content_pillars || [], researchList(found, 'content_pillars'), chipList),
+              view('Keywords', c.keywords || [], [], chipList, 'None set — the model chooses keywords for each blog', 'perblog'),
+            ], []),
+            group('image', 'Featured images', [
+              h('div', {}, h('dt', {}, 'Blog title on images', source(textChoice === 'auto' ? (site.image_style_checked_at ? 'found' : 'auto') : 'set')),
+                h('dd', {}, textNote, textChoice !== 'off' && typeNote ? h('div', { class: 'text-muted text-xs' }, typeNote) : null)),
+            ], [
+              view('Featured image style', c.image_style || '', learnedStyle, styleView, styleBlank),
+            ]))),
+        h('section', { class: 'card', 'aria-labelledby': 'h-create' },
+          h('div', { class: 'card-body' },
+            h('div', {}, h('h2', { class: 'card-title', id: 'h-create' }, 'Create blogs'),
+              h('p', { class: 'card-desc' }, 'Write one blog now, or let the schedule write them on set days. Every blog lands In Review here; '
+                + 'nothing is published without a person.')),
+            h('div', { class: 'create-grid' },
+              generateBox(c, () => renderClientDetail(clientId, true)),
+              schedRes.error ? alertBox('danger', friendly(schedRes.error)) : scheduleBox(c, sch, async () => {
+                const y = window.scrollY;
+                await renderClientDetail(clientId, true);
+                window.scrollTo(0, y);
+              })))),
         h('section', { class: 'card', 'aria-labelledby': 'h-blogs' },
           h('div', { class: 'card-body' },
             h('div', { class: 'card-header' },
@@ -1931,12 +2104,6 @@ async function renderClientDetail(clientId, inPlace = false) {
               h('div', { class: 'cluster' },
                 sheetViewUrl(c.library_view_url) ? sheetButton('Google Sheets', c.library_view_url, 'btn-sm') : null,
                 linkButton('Open in Blogs', `#/blogs/${c.client_id}`, { icon: 'blogs', kind: 'btn-sm', id: 'open-blogs' }))),
-            generateBox(c, () => renderClientDetail(clientId, true)),
-            schedRes.error ? null : scheduleBox(c, sch, async () => {
-              const y = window.scrollY;
-              await renderClientDetail(clientId, true);
-              window.scrollTo(0, y);
-            }),
             failed('Could not load the status rules, so statuses cannot be changed right now', flow),
             failed('Could not load what was sent to WordPress', deliveryRes),
             blogs.error ? alertBox('danger', friendly(blogs.error)) : null),
@@ -1946,14 +2113,13 @@ async function renderClientDetail(clientId, inPlace = false) {
               : h('tr', { class: 'table-empty' }, h('td', { colspan: COLS }, emptyState('blogs', 'No blogs yet.', 'They appear here after the first planning run.')))))))),
       h('aside', { class: 'detail-side', 'aria-label': 'Client settings' },
         card('h-site', 'Website & platform', side, kv([
-          ['Research site', c.website_url],
+          ['Research site', sitePill(c.website_url)],
           ['Platform', PLATFORM_LABEL[c.platform] || c.platform],
           ['Approved blogs go to', c.platform === 'wordpress' && wpLogin ? (wpLogin.site_url ? `The client's WordPress site (${hostOf(wpLogin.site_url)})` : 'The client\'s WordPress site')
             : c.platform === 'wordpress' ? 'The test site, until a WordPress login is saved below'
               : 'Copy-paste from the Blog Library tab'],
           ['Planning queue', `${c.min_queue ?? 'default'} waiting · ${c.max_per_day ?? 'default'} a day at most`],
         ])),
-        discordCard(c, () => renderClientDetail(clientId, true)),
         can('credentials.manage') ? wordpressCard(c, wpRes, () => renderClientDetail(clientId, true)) : null,
         card('h-sch', 'Publishing schedule', side, schedRes.error ? alertBox('danger', friendly(schedRes.error)) : [
           h('p', { class: sch && sch.enabled ? null : 'text-muted' }, describeSchedule(sch)),
@@ -1965,6 +2131,7 @@ async function renderClientDetail(clientId, inPlace = false) {
             (slots.data || []).length ? ['Recent slots', h('ul', { class: 'timeline' }, slots.data.map(slotRow))] : null,
           ]) : null,
         ]),
+        discordCard(c, () => renderClientDetail(clientId, true)),
         card('h-pool', 'Internal-link pool', side, poolRes.error ? alertBox('danger', friendly(poolRes.error))
           : pool && pool.refreshed_at ? h('div', {},
             `${poolPages} page${poolPages === 1 ? '' : 's'} and ${postCount} post${postCount === 1 ? '' : 's'} on ${pool.website_host}`,
@@ -1981,7 +2148,7 @@ async function renderClientDetail(clientId, inPlace = false) {
 
 // Discord notifications for this client: its approval cards and failure alerts (clients.discord_notifications).
 function discordCard(c, reload) {
-  const on = c.discord_notifications !== false;
+  const on = c.discord_notifications === true;   // off for a new client
   const allowed = can('clients.write');
   const box = h('input', { type: 'checkbox', id: 'discord-on', checked: on, disabled: !allowed, 'aria-describedby': 'discord-help' });
   box.addEventListener('change', async () => {
@@ -1998,8 +2165,8 @@ function discordCard(c, reload) {
     h('label', { class: 'choice', for: 'discord-on' }, box, on ? 'On' : 'Off'),
     h('p', { class: 'cell-note', id: 'discord-help' }, on
       ? 'New blogs post an approval card, and failures post an alert, in Discord.'
-      : 'Nothing about this client is posted in Discord. Its blogs are reviewed and approved here in the panel; failures show under Alerts. '
-        + 'Turning it back on applies from the next blog.'),
+      : 'Nothing about this client is posted in Discord. Its blogs are reviewed and approved here in the panel'
+        + (can('alerts.view') ? '; failures show under Alerts. ' : '. ') + 'Turning it back on applies from the next blog.'),
     who ? h('p', { class: 'text-muted text-xs', id: 'discord-changed' }, who) : null,
     allowed ? null : h('p', { class: 'text-muted text-xs' }, 'Only admins and managers can change this.'));
 }

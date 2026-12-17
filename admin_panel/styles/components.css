@@ -325,6 +325,7 @@
   .generate-box { display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4); border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
   .generate-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-3); }
   .generate-text { display: grid; gap: 2px; min-width: 0; flex: 1 1 260px; }
+  .stack > .generate-text { flex: none; }   /* in a column (the schedule form) 260px would be its height: a gap */
   .generate-text strong { font-size: var(--fs-sm); color: var(--text); }
   .generate-text span { font-size: var(--fs-xs); color: var(--text-muted); }
   .generate-status { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-sm); font-weight: 550; color: var(--text); }
@@ -483,4 +484,77 @@
   .site-link:is(:hover, :focus-visible) .icon, tr:hover .site-link .icon { opacity: 1; translate: 0 0; }
   .cell-niche { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; max-width: 46ch; }
   @media (hover: none) { .site-link .icon { opacity: 1; translate: 0 0; } }
+
+  /* ---- alerts bell: the top bar's unread count and its dropdown ---- */
+  .bell-button { position: relative; }
+  .bell-button.has-unread > .icon { transform-origin: 50% 8%; animation: bell-ring calc(var(--dur-3) * 3) var(--ease-out) 1; }
+  @keyframes bell-ring { 15% { rotate: 14deg; } 35% { rotate: -12deg; } 55% { rotate: 8deg; } 75% { rotate: -4deg; } }
+  .bell-badge { position: absolute; top: 2px; right: 1px; min-width: 17px; height: 17px; padding: 0 5px; display: grid; place-items: center; border-radius: var(--r-full); background: var(--danger-solid); color: var(--white); font-size: 10px; font-weight: 750; line-height: 1; font-variant-numeric: tabular-nums; box-shadow: 0 0 0 2px var(--surface); pointer-events: none; }
+  .bell-badge[hidden] { display: none; }
+  /* Drops straight down from the bell, its right edge under the bell's; scrolls inside, never past the window.
+     Without anchor positioning it sits at the same place, worked out from the top bar's layout. */
+  .bell-button { anchor-name: --bell; }
+  .bell-button.is-tip-anchor { anchor-name: --bell, --tip; }
+  .alerts-menu { position: fixed; inset: calc(var(--bar-h) - var(--sp-1)) calc(var(--sp-6) + var(--control) + var(--sp-1)) auto auto; margin: 0; width: min(400px, calc(100vw - 2 * var(--sp-4))); max-height: min(560px, calc(100dvh - var(--bar-h) - var(--sp-6))); padding: 0; overflow: hidden; border-radius: var(--r-xl); }
+  .alerts-menu:popover-open { display: flex; flex-direction: column; }
+  @supports (anchor-name: --bell) {
+    .alerts-menu { position-anchor: --bell; inset: auto; top: calc(anchor(bottom) + var(--sp-2)); right: anchor(right); }
+  }
+  @media (width < 600px) { .alerts-menu { right: var(--sp-3); left: var(--sp-3); width: auto; } }
+  .bell-head { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-4) var(--sp-3) var(--sp-4) var(--sp-4); border-bottom: 1px solid var(--border); background: linear-gradient(135deg, color-mix(in oklab, var(--accent-from) 14%, var(--surface)), color-mix(in oklab, var(--accent-to) 10%, var(--surface))); }
+  .bell-head-icon { display: grid; place-items: center; width: 36px; height: 36px; flex: none; border-radius: var(--r-md); background: var(--gradient); color: var(--on-accent); box-shadow: var(--shadow-accent); }
+  .bell-head-text { flex: 1; min-width: 0; display: grid; gap: 1px; }
+  .bell-head-text h2 { font-size: var(--fs-md); font-weight: 700; }
+  .bell-head-text span { font-size: var(--fs-xs); color: var(--text-muted); overflow-wrap: anywhere; }
+  .bell-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: var(--sp-1) 0; overflow-y: auto; overscroll-behavior: contain; list-style: none; }
+  .bell-list:focus-visible { outline-offset: -3px; }
+  .bell-list > li { --tone: var(--danger-dot); --tone-soft: var(--danger-bg); display: flex; align-items: flex-start; gap: var(--sp-3); padding: var(--sp-3) var(--sp-3) var(--sp-3) var(--sp-4); transition: background var(--dur-1); }
+  .bell-list > li + li { border-top: 1px solid var(--border); }
+  .bell-list > li:hover { background: var(--surface-2); }
+  .bell-list > li[data-tone="warning"] { --tone: var(--warning-dot); --tone-soft: var(--warning-bg); }
+  .bell-item-icon { display: grid; place-items: center; width: 30px; height: 30px; flex: none; border-radius: var(--r-full); background: var(--tone-soft); color: var(--tone); }
+  .bell-item-icon .icon { width: 15px; height: 15px; }
+  .bell-item-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
+  .bell-item-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--sp-2); font-size: var(--fs-sm); }
+  .bell-item-head a { font-size: var(--fs-xs); font-weight: 600; }
+  .bell-item-text p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; font-size: var(--fs-sm); color: var(--text-muted); overflow-wrap: anywhere; }
+  .bell-item-meta { font-size: var(--fs-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .bell-read { opacity: .55; transition: opacity var(--dur-1), color var(--dur-1); }
+  li:hover > .bell-read, .bell-read:focus-visible { opacity: 1; color: var(--success-fg); }
+  @media (hover: none) { .bell-read { opacity: 1; } }
+  .bell-empty { display: grid; justify-items: center; gap: var(--sp-1); padding: var(--sp-10) var(--sp-6); text-align: center; font-size: var(--fs-sm); color: var(--text-muted); }
+  .bell-empty > .alert { justify-self: stretch; text-align: start; }
+  .bell-empty strong { font-size: var(--fs-md); color: var(--text); }
+  .bell-empty-icon { display: grid; place-items: center; width: 44px; height: 44px; margin-bottom: var(--sp-2); border-radius: var(--r-full); background: var(--success-bg); color: var(--success-fg); }
+  .bell-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4); border-top: 1px solid var(--border); background: var(--surface-2); font-size: var(--fs-sm); font-weight: 600; }
+  /* A client's unread alerts, beside its name: opens the bell's dropdown. */
+  .alert-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px 2px 8px; border: 1px solid var(--warning-border); border-radius: var(--r-full); background: var(--warning-bg); color: var(--warning-fg); font: inherit; font-size: var(--fs-xs); font-weight: 650; cursor: pointer; transition: border-color var(--dur-1), translate var(--dur-1); }
+  .alert-chip:hover { border-color: var(--warning-dot); translate: 0 -1px; }
+  .alert-chip[hidden] { display: none; }
+  .alert-chip .icon { width: 14px; height: 14px; }
+
+  /* ---- client page: who the client is and its blogs at a glance, then the work, then the settings ---- */
+  .client-hero { position: relative; isolation: isolate; display: grid; gap: var(--sp-6); padding: var(--sp-6); overflow: clip; border: 1px solid var(--border); border-radius: var(--r-xl); background: linear-gradient(135deg, color-mix(in oklab, var(--accent-from) 10%, var(--surface)), var(--surface) 55%, color-mix(in oklab, var(--accent-to) 8%, var(--surface))); box-shadow: var(--shadow-2); }
+  .client-hero::before { content: ""; position: absolute; z-index: -1; right: -120px; top: -160px; width: 420px; height: 420px; border-radius: 50%; background: radial-gradient(closest-side, color-mix(in oklab, var(--accent-to) 18%, transparent), transparent); }
+  .client-hero .avatar.is-tile { width: 72px; height: 72px; box-shadow: var(--shadow-2); }
+  .create-grid { display: grid; gap: var(--sp-3); }
+  /* Content profile in groups: facts as tiles that share the row evenly, long text full width under them. */
+  .profile { display: grid; gap: var(--sp-6); }
+  .profile-group { display: grid; gap: var(--sp-3); }
+  .profile-group + .profile-group { padding-top: var(--sp-6); border-top: 1px solid var(--border); }
+  .profile-group-title { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-xs); font-weight: 700; letter-spacing: var(--track-caps); text-transform: uppercase; color: var(--text-muted); }
+  .profile-group-icon { display: grid; place-items: center; width: 26px; height: 26px; flex: none; border-radius: var(--r-sm); background: var(--selected-bg); color: var(--primary); }
+  .profile-group-icon .icon { width: 15px; height: 15px; }
+  .profile-facts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: var(--sp-3); }
+  .profile-facts > div { min-width: 0; padding: var(--sp-3) var(--sp-4); border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
+  .profile-wide { gap: var(--sp-4); }
+  .profile-wide > div + div { padding-top: var(--sp-4); border-top: 1px dashed var(--border); }
+  /* A website as a pill (sitePill): globe on the brand gradient, the bare domain, a new-tab arrow. */
+  .site-pill { display: inline-flex; align-items: center; gap: var(--sp-2); max-width: 100%; padding: 3px 12px 3px 3px; border: 1px solid color-mix(in oklab, var(--primary) 30%, var(--border)); border-radius: var(--r-full); background: color-mix(in oklab, var(--primary) 7%, var(--surface)); color: var(--text); font-size: var(--fs-sm); font-weight: 650; text-decoration: none; transition: border-color var(--dur-1), box-shadow var(--dur-2), translate var(--dur-2) var(--ease-out); }
+  .site-pill-icon { display: grid; place-items: center; width: 24px; height: 24px; flex: none; border-radius: var(--r-full); background: var(--gradient); color: var(--on-accent); }
+  .site-pill-icon .icon { width: 14px; height: 14px; }
+  .site-pill-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .site-pill > .icon { width: 14px; height: 14px; color: var(--text-muted); transition: color var(--dur-1), translate var(--dur-2) var(--ease-out); }
+  .site-pill:is(:hover, :focus-visible) { border-color: var(--primary); box-shadow: var(--shadow-2); translate: 0 -1px; }
+  .site-pill:is(:hover, :focus-visible) > .icon { color: var(--link); translate: 2px -2px; }
 }

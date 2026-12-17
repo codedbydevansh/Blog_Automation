@@ -588,18 +588,22 @@ async function editScenario() {
 // Discord notifications per client: the switch on the client page.
 async function discordScenario() {
   await nav('#/clients/CL-0001');
+  delete db.clients[0].discord_notifications;     // never set: a new client
+  await nav('#/clients/CL-0002'); await nav('#/clients/CL-0001');
   const box = $('#discord-on');
-  check(`${role}: Discord notifications switch on the client page`, Boolean(box) && box.checked && box.disabled === !PERMS[role].includes('clients.write'));
+  check(`${role}: Discord notifications switch on the client page, off for a new client`, Boolean(box) && !box.checked
+    && box.disabled === !PERMS[role].includes('clients.write') && /Nothing about this client is posted in Discord/.test(text()));
   if (!PERMS[role].includes('clients.write')) return;
-  box.checked = false;
+  box.checked = true;
   box.dispatchEvent(new window.Event('change'));
   await tick(); await tick(); await tick();
-  check(`${role}: turning it off saves it`, log.some((l) => l.table === 'clients' && l.op === 'update' && l.payload.discord_notifications === false)
-    && $('#discord-on') && !$('#discord-on').checked && /Nothing about this client is posted in Discord/.test(text()));
-  $('#discord-on').checked = true;
+  check(`${role}: turning it on saves it`, log.some((l) => l.table === 'clients' && l.op === 'update' && l.payload.discord_notifications === true)
+    && $('#discord-on') && $('#discord-on').checked);
+  $('#discord-on').checked = false;
   $('#discord-on').dispatchEvent(new window.Event('change'));
   await tick(); await tick(); await tick();
-  check(`${role}: and back on`, db.clients[0].discord_notifications === true);
+  check(`${role}: and back off`, db.clients[0].discord_notifications === false
+    && /Nothing about this client is posted in Discord/.test(text()));
 }
 
 // Contributors and viewers (TK-1530): they see everything they may read, and none of the
@@ -672,8 +676,14 @@ async function readOnlyScenario() {
     check('contributor: no alerts read', !log.some((l) => l.table === 'notifications') && !/Alerts/.test(text()));
   } else {
     check('viewer: no status changes at all', !buttons('Change status').length);
-    check('viewer: alerts shown, but not "Mark read"', /Alerts · 1 unread/.test(text()) && !buttons('Mark read').length
-      && !document.querySelector('#alerts_read_all') && /Unread/.test(text()));
+    check('viewer: the client page shows its unread alerts', $('.alert-chip').textContent === '1 unread alert'
+      && $('#alerts-bell .bell-badge').textContent === '1');
+    $('#alerts-bell').click();
+    await tick(); await tick();
+    check('viewer: the bell lists this client\'s unread alerts, but not "Mark read"',
+      JSON.stringify([...document.querySelectorAll('[data-bell-alert]')].map((li) => Number(li.dataset.bellAlert))) === '[1]'
+      && !document.querySelector('.bell-read') && !document.querySelector('#bell_read_all'));
+    $('#alerts-bell').click();
   }
   await blogsScenario();
   await nav('#/calendar');
@@ -832,27 +842,61 @@ if (role === 'none') {
     && /1 slot this week without a topic/.test(ovRow('CL-0001').textContent) && /None yet/.test(ovRow('CL-0002').textContent));
   check('totals line', /All clients/.test($('tfoot').textContent));
   const alertItems = () => [...document.querySelectorAll('[data-alert]')].map((li) => Number(li.dataset.alert));
-  check('open alerts only, unread first, as text', JSON.stringify(alertItems()) === '[1,2]' && /1 unread/.test(text())
-    && /<b>TDS guide<\/b>/.test(text()) && !document.querySelector('[data-alert] b') && /Posted to Discord 2 times/.test(text())
-    && /Read by me@team.test/.test(text()));
+  const bellItems = () => [...document.querySelectorAll('[data-bell-alert]')].map((li) => Number(li.dataset.bellAlert));
+  check('open alerts: unread only, as text', JSON.stringify(alertItems()) === '[1]' && /Alerts · 1 unread/.test(text())
+    && /<b>TDS guide<\/b>/.test(text()) && !document.querySelector('[data-alert] b') && !/Read by me@team.test/.test(text()));
+  $('#alerts_show_read').click();
+  check('show read: read alerts too, unread first', JSON.stringify(alertItems()) === '[1,2]' && /Posted to Discord 2 times/.test(text())
+    && /Read by me@team.test/.test(text()) && $('#alerts_show_read').getAttribute('aria-pressed') === 'true');
+  $('#alerts_show_read').click();
   check('an alert links to its client', Boolean(document.querySelector('[data-alert="1"] a[href="#/clients/CL-0001"]')));
+  check('bell: unread count for every client, list only when open', $('#alerts-bell .bell-badge').textContent === '1'
+    && /1 unread/.test($('#alerts-bell').getAttribute('aria-label')) && !bellItems().length);
+  $('#alerts-bell').click();
+  await tick(); await tick();
+  check('bell: open lists the unread alerts of every client', JSON.stringify(bellItems()) === '[1]' && /All clients · 1 unread/.test(text())
+    && Boolean(document.querySelector('[data-bell-alert="1"] a[href="#/clients/CL-0001"]')) && Boolean($('#bell_read_all')));
   [...document.querySelectorAll('[data-alert="1"] button')].find((b) => b.textContent === 'Mark read').click();
   await tick(); await tick();
-  check('mark one read', log.some((l) => l.rpc === 'mark_notifications_read' && JSON.stringify(l.args.p_ids) === '[1]')
-    && db.notifications[0].read_at && !document.querySelector('#alerts_read_all'));
+  check('mark one read: it leaves the card and the bell', log.some((l) => l.rpc === 'mark_notifications_read' && JSON.stringify(l.args.p_ids) === '[1]')
+    && db.notifications[0].read_at && !alertItems().length && !document.querySelector('#alerts_read_all') && /Nothing unread/.test(text())
+    && !bellItems().length && $('#alerts-bell .bell-badge').hidden && /all caught up/.test(text()));
+  $('#alerts-bell').click();
+  check('bell: closed again', !document.querySelector('.bell-head'));
   [...document.querySelectorAll('.seg button')].find((b) => b.textContent === 'This month').click();
   await tick(); await tick();
   check('switch to this month', log.filter((l) => l.rpc === 'client_overview').at(-1).args.p_period === 'month'
     && count('CL-0001', 'published') === '4' && /This month/.test(text()));
   db.notifications[0].read_at = null;
+  db.notifications[1].read_at = null;
   await activityScenario();
 
   await nav('#/clients/CL-0001');
-  check('client page shows its open alerts', /Alerts · 1 unread/.test(text()) && alertItems().length === 2);
-  $('#alerts_read_all').click();
+  check('client page: its unread alerts on a chip, no alerts card', /2 unread alerts/.test(text()) && !alertItems().length
+    && $('#alerts-bell .bell-badge').textContent === '2');
+  $('#alerts-bell').click();
+  await tick(); await tick();
+  check('bell on a client page: that client\'s alerts only', JSON.stringify(bellItems()) === '[1,2]' && /Bakshi[^·]*· 2 unread/.test(text())
+    && !document.querySelector('[data-bell-alert] a[href^="#/clients/"]'));
+  $('.bell-read').click();
+  await tick(); await tick();
+  check('bell: mark one read', JSON.stringify(log.filter((l) => l.rpc === 'mark_notifications_read').at(-1).args) === '{"p_ids":[1]}' && JSON.stringify(bellItems()) === '[2]' && $('.alert-chip').textContent === '1 unread alert');
+  $('#bell_read_all').click();
   await tick(); await tick();
   check('mark all read for one client', log.some((l) => l.rpc === 'mark_notifications_read' && l.args.p_client_id === 'CL-0001')
-    && db.notifications.filter((n) => n.client_id === 'CL-0001').every((n) => n.read_at));
+    && db.notifications.filter((n) => n.client_id === 'CL-0001').every((n) => n.read_at)
+    && !bellItems().length && $('.alert-chip').hidden && $('#alerts-bell .bell-badge').hidden);
+  $('#alerts-bell').click();
+  {
+    const main = [...document.querySelectorAll('.detail-main > section')].map((el) => el.getAttribute('aria-labelledby'));
+    const side = [...document.querySelectorAll('.detail-side > section')].map((el) => el.getAttribute('aria-labelledby'));
+    check('client page: header without figures; content profile, create blogs, then the blogs', Boolean(document.querySelector('.client-hero .page-header'))
+      && !document.querySelector('.client-hero .stats') && JSON.stringify(main) === '["h-used","h-create","h-blogs"]'
+      && Boolean(document.querySelector('.create-grid #generate-box')) && Boolean(document.querySelector('.create-grid #schedule-box')));
+    check('client page: website, WordPress and the schedule head the side column', JSON.stringify(side.filter((x) => x !== 'h-wp').slice(0, 3)) === '["h-site","h-sch","h-discord"]'
+      && (!side.includes('h-wp') || side.indexOf('h-wp') === 1));
+    check('bell comes before the theme switch', $('.topbar-actions').firstElementChild === $('#alerts-bell'));
+  }
   check('blogs link to their library row and live page', Boolean(document.querySelector('a[href="https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&range=A3"]'))
     && Boolean(document.querySelector('a[href="https://bakshiandassociates.com/itr-guide/"]'))
     && !document.querySelector('a[href^="javascript:"]') && /Old Sheet1 row 32/.test(text()));
@@ -1142,7 +1186,8 @@ if (role === 'none') {
   check('a setting made in the panel wins over research', /Warm/.test(profile()) && !/Formal/.test(profile()));
   check('research text is shown as text, not HTML', /<b>internal committees<\/b>/.test(profile()) && !document.querySelector('#content-profile b'));
   check('the website logo is shown in the header', Boolean(document.querySelector('#client-logo.has-logo img[src="https://poshworkplace.com/logo.png"]'))
-    && /Found on the website/.test(profile()));
+    && !/Found on the website/.test(profile()) && !/Logo/.test(profile()) && !/Article layout/.test(profile())
+    && Boolean(document.querySelector('.site-pill[href="https://poshworkplace.com"]')) && $('.site-pill').textContent === 'poshworkplace.com');
   check('the logo falls back to the initials if it cannot load', (() => {
     $('#client-logo img').dispatchEvent(new window.Event('error'));
     return !$('#client-logo img') && $('#client-logo').textContent === 'PW';
