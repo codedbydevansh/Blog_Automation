@@ -2,7 +2,7 @@
 
 A client whose platform is WordPress, and whose WordPress login the team saved in the
 admin panel, gets its approved blogs on its own site; every other client stays
-copy-paste from the Blog_Library tab (TK-1524), as before.
+copy-paste from the blog's page in the admin panel.
 
   * The login (site URL, user name, application password) is in Supabase: the password
     in Vault, readable by the pipeline only (migration 20261217000000_client_wordpress).

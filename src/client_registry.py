@@ -321,27 +321,6 @@ class ClientRegistry:
         self._clients = None
         return Client.from_row(rows[0] if isinstance(rows, list) else rows)
 
-    def set_library_views(self, urls: dict[str, str]) -> int:
-        """clients.library_view_url: each client's own view of the Blog_Library tab (the admin
-        panel opens it). Only changed links are written. Returns how many were written; 0 when
-        the column does not exist yet (its migration is not applied)."""
-        written = 0
-        for client_id, url in sorted(urls.items()):
-            _check_client_id(client_id)
-            if not _VIEW_URL_RE.match(url or ""):
-                logger.warning("Not a Google Sheets filter view link for %s: %r", client_id, (url or "")[:120])
-                continue
-            resp = self._request("PATCH", "/rest/v1/clients",
-                                 params={"client_id": f"eq.{client_id}", "library_view_url": f"neq.{url}"},
-                                 json={"library_view_url": url}, headers={"Prefer": "return=representation"}, allow=(400,))
-            if resp.status_code == 400:
-                if "library_view_url" in _error_detail(resp):
-                    logger.info("clients.library_view_url does not exist yet: apply its migration to link each client's sheet view")
-                    return written
-                raise RegistryError(f"Supabase PATCH /rest/v1/clients failed (400): {_error_detail(resp)}")
-            written += len(_json_list(resp, "/clients"))
-        return written
-
     def record_planning(self, client_id: str, result: str) -> None:
         """last_planned_at / last_result on the client (shown in the panel)."""
         _check_client_id(client_id)
@@ -371,16 +350,11 @@ class ClientRegistry:
                           headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
         return sum(len(rows) for rows in groups.values())
 
-    def library_blogs(self, *, only_dirty: bool = True, limit: int = 200) -> list[dict]:
-        """Generated blogs for the Blog_Library tab, with the client's name. Oldest change first.
-
-        only_dirty: just the blogs whose sheet row is behind (sheet_dirty); False = all of them.
-        Planned blogs with no content yet are included, so every blog's status shows (TK-1525).
-        """
+    def library_blogs(self, *, limit: int = 200) -> list[dict]:
+        """Every blog record with the client's name, oldest first. Planned blogs with no
+        content yet are included, so every blog's status shows (TK-1525)."""
         params = {"select": f"{LIBRARY_COLUMNS},clients(name)",
                   "order": "created_at.asc", "limit": str(max(1, min(1000, limit)))}
-        if only_dirty:
-            params["sheet_dirty"] = "is.true"
         rows = _json_list(self._request("GET", "/rest/v1/blogs", params=params), "/blogs")
         out = []
         for r in rows:
@@ -526,23 +500,6 @@ class ClientRegistry:
                 body[key] = str(body[key] or "")[:cap]
         self._request("PATCH", "/rest/v1/generate_requests", params={"id": f"eq.{int(request_id)}"}, json=body,
                       headers={"Prefer": "return=minimal"})
-
-    def mark_blog_mirrored(self, blog_id: str, revision: int, row_url: str = "") -> bool:
-        """Clear sheet_dirty, unless the blog changed again since `revision` was read. True = cleared.
-        row_url: the blog's Blog_Library row, for the admin panel's link (TK-1529)."""
-        params = {"blog_id": f"eq.{blog_id}", "revision": f"eq.{int(revision)}"}
-        body: dict[str, Any] = {"sheet_dirty": False}
-        if row_url:
-            body["library_row_url"] = row_url[:500]
-        resp = self._request("PATCH", "/rest/v1/blogs", params=params, json=body,
-                             headers={"Prefer": "return=representation"}, allow=(400,))
-        if resp.status_code == 400 and row_url and "library_row_url" in _error_detail(resp):
-            # The TK-1529 migration is not applied yet: mirror without the link.
-            resp = self._request("PATCH", "/rest/v1/blogs", params=params, json={"sheet_dirty": False},
-                                 headers={"Prefer": "return=representation"})
-        elif resp.status_code >= 400:
-            raise RegistryError(f"Supabase PATCH /rest/v1/blogs failed ({resp.status_code}): {_error_detail(resp)}")
-        return bool(_json_list(resp, "/blogs"))
 
     # -- overview and alerts (TK-1529, see alerts.py) ----------------------------------
     def client_overview(self, period: str = "week", *, grace_hours: int = 6, queue_days: int = 7) -> list[dict] | None:
@@ -962,8 +919,6 @@ def _json_list(resp: requests.Response, what: str) -> list:
     return data
 
 
-# As the clients.library_view_url check in the database.
-_VIEW_URL_RE = re.compile(r"^https://docs\.google\.com/spreadsheets/d/[A-Za-z0-9_-]+(?:/[^\s#]*)?#gid=[0-9]+&fvid=[0-9]+$")
 
 
 def _check_client_id(client_id: str) -> None:

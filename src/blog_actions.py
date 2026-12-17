@@ -1,9 +1,9 @@
-"""The blog page's buttons in the admin panel: "Send to WordPress as draft" and "Update Google Sheet".
+"""The blog page's buttons in the admin panel: "Send to WordPress as draft" and the featured image preview.
 
 A blog in the blog library is written without a WordPress draft (WP_AUTO_DRAFT off, the
 default). An admin or manager sends it from the blog's page when they want it there:
 
-  * the panel cannot reach WordPress or the sheet, so a click leaves a request in Supabase
+  * the panel cannot reach WordPress, so a click leaves a request in Supabase
     (`blog_actions`, migration 20270101000000_manual_wordpress_drafts) and the pipeline
     (`runner.py --mode scheduler`) answers it within seconds, in its own thread so a batch
     that is writing blogs does not hold it up;
@@ -14,7 +14,6 @@ default). An admin or manager sends it from the blog's page when they want it th
     a post that is already published or scheduled is never touched;
   * the blog's draft link, Sheet1's WP URL / Post ID and a still-pending Audit_Log row are
     updated, so Discord's Approve finds the draft as before;
-  * "Update Google Sheet" writes the blog's row in the Blog_Library tab now;
   * "Preview" in the Featured image box draws the featured image again from its clean copy
     (or the team's upload) with the logo on or off, in the chosen corner and size, and the
     headline on or off. The same code as a new image, and no AI call. The result is stored in
@@ -151,24 +150,6 @@ def _record_in_sheets(request_id: str, post_id: int, link: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Update Google Sheet
-# ---------------------------------------------------------------------------
-def sync_sheet(reg, blog_id: str) -> Outcome:
-    import blog_library
-
-    if not blog_library.enabled():
-        return Outcome(False, "The Blog_Library tab is switched off (BLOG_LIBRARY_ENABLED).")
-    try:
-        result = blog_library.sync(reg)
-    except Exception as exc:  # noqa: BLE001
-        return Outcome(False, f"Could not write the {blog_library.tab_name()} tab: {redact(str(exc))}"[:500])
-    blog = reg.get_blog(blog_id, "blog_id,sheet_dirty,library_row_url") or {}
-    if blog.get("sheet_dirty"):
-        return Outcome(False, "The blog changed again while the sheet was written. Click again.")
-    return Outcome(True, f"{blog_library.tab_name()} tab updated ({result}).", url=str(blog.get("library_row_url") or ""))
-
-
-# ---------------------------------------------------------------------------
 # Featured image preview
 # ---------------------------------------------------------------------------
 _CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
@@ -251,7 +232,9 @@ def make_preview(reg, action: dict, *, look=None) -> Outcome:
 # ---------------------------------------------------------------------------
 # The watcher
 # ---------------------------------------------------------------------------
-HANDLERS = {"wordpress_draft": send_draft, "sheet_sync": sync_sheet}
+HANDLERS = {"wordpress_draft": send_draft}
+# The Google Sheet blog library (TK-1524) was removed on 2026-12-17: a leftover request is answered, not left waiting.
+REMOVED = {"sheet_sync": "The Google Sheet blog library was removed: the blog's page in the admin panel is the place to copy it from."}
 
 
 def handle(reg, action: dict) -> Outcome:
@@ -262,6 +245,8 @@ def handle(reg, action: dict) -> Outcome:
         except Exception as exc:  # noqa: BLE001 - never leave a click unanswered
             logger.exception("Blog action %s failed", action.get("id"))
             return Outcome(False, f"Unexpected error: {type(exc).__name__}: {redact(str(exc))}"[:500])
+    if kind in REMOVED:
+        return Outcome(False, REMOVED[kind])
     fn = HANDLERS.get(kind)
     if fn is None:
         return Outcome(False, "Unknown action.")
@@ -326,5 +311,5 @@ def start_thread(worker: str, seconds: int | None = None) -> threading.Thread | 
 
     thread = threading.Thread(target=loop, name="blog-actions", daemon=True)
     thread.start()
-    logger.info("Blog page buttons (WordPress draft, Google Sheet, image preview) are answered within %d seconds.", every)
+    logger.info("Blog page buttons (WordPress draft, image preview) are answered within %d seconds.", every)
     return thread

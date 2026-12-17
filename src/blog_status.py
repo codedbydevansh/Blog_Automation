@@ -17,7 +17,7 @@ published blog and the time for a scheduled one. Who moves a blog:
   * the team, in the admin panel: approve, reject, schedule, mark published with the
     live URL (any platform), or step back.
 
-The Blog_Library tab mirrors it (with a dropdown of these labels); Sheet1 column X
+Sheet1 column X
 "Blog Status" shows the same status for every row, worked out from its lifecycle
 Status (D) and Approval Status (S), which are kept as they are for debugging.
 """
@@ -250,7 +250,7 @@ def migrate(rows: list[list[str]], registry=None, *, apply: bool = True,
 
     if registry is None:
         return out
-    blogs = registry.library_blogs(only_dirty=False, limit=1000)
+    blogs = registry.library_blogs(limit=1000)
     for b in blogs:
         hit = wanted.get(str(b.get("blog_id") or "")) or wanted.get(str(b.get("request_id") or ""))
         if not hit:

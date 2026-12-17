@@ -60,7 +60,7 @@ Design documents: [content workflow](docs/content-workflow.md) · [SEO standard]
 - 📝 **~1,500-word SEO article** (`BLOG_TARGET_WORDS`) in a blog layout: short intro, Key takeaways, question-led H2s with direct answers, lists, FAQs and next steps. SEO title, meta description and slug follow the [SEO standard](docs/seo-standard.md). Your own data (column U) is built in and every figure kept exactly.
 - ✍️ **Humanizer.** Sentences with machine cadence are rewritten before every quality check; a rewrite is kept only if every number, link and keyword survives.
 - 📈 **In-article visuals.** HTML tables plus graphics drawn with Pillow (flow, timeline, checklist, comparison, cards, rating, bar/donut/stat charts) from exact text in the article, never invented data. Each post's colour theme and layouts differ from the last few posts.
-- 📚 **Blog library.** Every generated blog of a client is stored in Supabase with its full HTML, SEO fields, keywords, featured image and internal links, and mirrored one way into the sheet's `Blog_Library` tab (one row per blog, filter per client) for copy-pasting into any CMS. See [Blog library](#-blog-library).
+- 📚 **Blog library.** Every generated blog of a client is stored in Supabase with its full HTML, SEO fields, keywords, featured image and internal links, and found, edited and copied into any CMS from the admin panel. See [Blog library](#-blog-library).
 - 📣 **Social posts for LinkedIn, X and Instagram, off by default.** Set `GENERATE_SOCIAL_POSTS=true` to switch them back on: X posts are trimmed to ≤280 chars, template posts are used if generation fails, and the quality gate scores them too.
 - 🧪 **Automated quality gate.** Every article is scored on 13 blog criteria (plus 5 social criteria when social posts are on) and a PASS/FAIL SEO checklist. Content under 75/100 is revised automatically (default 2 times, hard cap 3) and flagged `NEEDS_REVIEW` if it still fails.
 - 🔗 **Automatic interlinking.** When a post goes live, up to 3 related older posts get a contextual link to it, on words already in their paragraphs (its keywords or a title phrase), with varied anchors and never in headings or tables. `--interlink` links existing posts to each other.
@@ -148,7 +148,7 @@ A row is only "left behind" in an in-flight status when a run was killed mid-req
 
 `PENDING_APPROVAL` (passed the quality gate) or `NEEDS_REVIEW` (failed it after automatic revisions) → `PUBLISHED` | `REJECTED` | `EXPIRED`
  
-**Blog status (one per blog, TK-1525):** see [Blog status flow](#-blog-status-flow). Sheet1 column **X** shows it for every row, worked out from D and S; Supabase `blogs.status` and the `Blog_Library` tab hold it for client blogs.
+**Blog status (one per blog, TK-1525):** see [Blog status flow](#-blog-status-flow). Sheet1 column **X** shows it for every row, worked out from D and S; Supabase `blogs.status` holds it for client blogs.
 
 **Audit log:** `PENDING → APPROVED | REJECTED | EXPIRED`. The `decided_by` column records the Discord user, or `SYSTEM_TIMEOUT` for expired drafts. All timestamps are UTC ISO-8601.
 
@@ -278,7 +278,7 @@ Blank header cells for the agent's columns are named automatically.
 | S | Approval Status | Agent / bot | — |
 | T | Topic Plan ID (`tp_…`) | Topic planner | Set on rows the planner queued; links the row to its brief in `Topic_Plans`. Leave blank on rows you type |
 | U | Our Experience / Data | **You** (optional) | ≤ 3,000 characters. Your own results, numbers, tests and opinions on the topic (e.g. `We moved 40 client sites to static hosting; median load time fell from 3.1s to 1.2s`). The article is built around them, uses every figure exactly as given, and the quality gate fails a draft that ignores them. This is what makes a post more than a summary of what already ranks |
-| V | Blog ID (`CL-0001-tp_…`) | Topic planner / agent | Client ID + plan ID: the stable link between the row, its plan, the `blogs` record and its `Blog_Library` row. A row you type gets client ID + Request ID (`CL-0001-req_…`) once its article exists, if its Website is a client's site. Blank when the client registry is not in use (then it is the plan ID) |
+| V | Blog ID (`CL-0001-tp_…`) | Topic planner / agent | Client ID + plan ID: the stable link between the row, its plan and the `blogs` record. A row you type gets client ID + Request ID (`CL-0001-req_…`) once its article exists, if its Website is a client's site. Blank when the client registry is not in use (then it is the plan ID) |
 | W | WordPress Post ID | Agent | The draft's post ID, written with the WordPress URL (F) when the draft is created |
 | X | Blog Status | Agent / bot | One status from D and S: Created, Generating, Draft, In Review, Approved, Scheduled, Published, Rejected or Failed (see [Blog status flow](#-blog-status-flow)). D and S are kept as they are |
 
@@ -488,14 +488,13 @@ How the providers behave:
 | `SCHEDULER_GRACE_HOURS` | `6` | A schedule slot found this late is still filled; later, it is recorded as missed (no catch-up burst) |
 | `SCHEDULER_PLAN_DAYS` | `28` | Days of slots in each scheduled client's content calendar; its topic queue is filled up to them |
 | `GENERATE_SOCIAL_POSTS` | `false` | `true` writes LinkedIn, X and Instagram posts (columns G-I) and scores them in the quality gate |
-| `BLOG_LIBRARY_ENABLED` | `true` | Store generated blogs in Supabase `blogs` and mirror them to the `Blog_Library` tab. Needs the client registry (`SUPABASE_URL` + key) |
-| `BLOG_LIBRARY_TAB` | `Blog_Library` | Name of the mirror tab (created on first sync) |
+| `BLOG_LIBRARY_ENABLED` | `true` | Store generated blogs in Supabase `blogs`. Needs the client registry (`SUPABASE_URL` + key) |
 | `LINK_POOL_ENABLED` | `true` | A registry client's articles link to the client's own website, from its link pool (TK-1526). Needs the client registry |
 | `LINK_POOL_HOURS` | `24` | Rebuild a client's link pool before an article when it is older than this (1-720) |
 | `WP_CLIENT_PUBLISHING` | `true` | Approved blogs of clients on WordPress with a saved login go to their own site as a draft or scheduled post (TK-1527). Needs the client registry. `false`: every client stays copy-paste |
-| `WP_AUTO_DRAFT` | `false` | A blog of an admin-panel client is written **without** a WordPress draft: its images are kept in Supabase Storage (public `blog-images` bucket) and an admin or manager sends it with **Send to WordPress as draft** on the blog's page (and **Update Google Sheet** writes its Blog_Library row). `true`: every run makes the draft itself, as before. Rows for sites that are not clients always get their draft |
+| `WP_AUTO_DRAFT` | `false` | A blog of an admin-panel client is written **without** a WordPress draft: its images are kept in Supabase Storage (public `blog-images` bucket) and an admin or manager sends it with **Send to WordPress as draft** on the blog's page. `true`: every run makes the draft itself, as before. Rows for sites that are not clients always get their draft |
 | `ADMIN_PANEL_URL` | blank | Where the admin panel is served (`https://…`). The Discord card of a blog with no draft yet links to the blog's page there |
-| `BLOG_ACTION_POLL_SECONDS` | `5` | How often `--mode scheduler` answers the blog page's buttons (Send to WordPress as draft, Update Google Sheet), in a thread of its own so a running batch does not hold them up. `0` turns them off |
+| `BLOG_ACTION_POLL_SECONDS` | `5` | How often `--mode scheduler` answers the blog page's buttons (Send to WordPress as draft, featured image preview), in a thread of its own so a running batch does not hold them up. `0` turns them off |
 | `WP_CLIENT_DRAFTS` | `true` | Once a client's WordPress login passes **Test connection** in the admin panel, its review drafts (images, graphics, the draft) are made on its own site instead of `WP_SITE_URL`. Drafts only: nothing is published without a person. `false`: review drafts stay on the test site until approval |
 | `WP_SYNC_MINUTES` | `15` | How often the Discord bot sends due posts and syncs post status back from client sites (5-1440) |
 | `LINK_POOL_VERIFY` | `true` | Fetch each link candidate first; only pages answering 200 on the client's site are offered |
@@ -628,8 +627,6 @@ To run everything on a server instead (scheduler, trigger endpoint with HTTPS, D
 | `--interlink` | Link the agent's related published posts to each other (backfill), then exit | — |
 | `--refresh-profile` | With `--plan-topics`: re-crawl key pages and rebuild the site profile | — |
 | `--then-run` | With `--plan-topics`: process the queued rows right away | — |
-| `--sync-library` | Mirror changed blogs from Supabase into the `Blog_Library` tab, then exit. Every batch does this at its end too | — |
-| `--full` | With `--sync-library`: rewrite every blog's row (e.g. after someone edited the tab) | — |
 | `--research-clients` | Research each client's website once (niche, audience, tone, content pillars, logo, featured image style) and save it for planning and the admin panel; only what is missing, for every client or each `--client CL-…`. With `--refresh-profile`: research again | — |
 | `--refresh-link-pools` | TK-1526: rebuild the internal-link pool of every active client (or each `--client CL-…`) from its own website, then exit. Pools also rebuild themselves before an article when older than `LINK_POOL_HOURS` | — |
 | `--sync-wordpress` | TK-1527: send approved blogs of WordPress clients to their own sites and sync post status (draft / scheduled / published / deleted) back, then exit. The Discord bot does this every `WP_SYNC_MINUTES` | — |
@@ -699,35 +696,12 @@ Table changes: [`admin_panel/supabase/migrations/20261219000000_content_calendar
 
 ## 📚 Blog library
 
-Every generated blog of a registry client is one record in Supabase `blogs` (the single source of truth), and one row in the sheet's **`Blog_Library`** tab, a one-way mirror for finding a blog and copying it into the client's CMS (WordPress, Webflow, Shopify or custom).
+Every generated blog of a registry client is one record in Supabase `blogs`, the single source of truth. The team finds, edits and copies blogs in the admin panel: the **Blogs** page lists them per client, and each blog's page has the article with **Copy** buttons (formatted HTML pastes into WordPress, Webflow, Shopify or a custom CMS as headings, lists and links), its SEO fields, keywords, featured image, internal links and suggested back-links.
 
-| Col | Field |
-|-----|-------|
-| A | Blog ID: `CL-0001-tp_…` for a planned topic, `CL-0001-req_…` for a row typed into Sheet1 whose Website is the client's site |
-| B-C | Client ID and client name |
-| D | **Status**: Created, Generating, Draft, In Review, Approved, Scheduled, Published, Rejected or Failed (dropdown; see [Blog status flow](#-blog-status-flow)) |
-| E | Flag / error: "Needs review (quality gate)", "Approval expired", or why it failed |
-| F-G | When the status last changed (UTC) and who changed it: `pipeline`, `discord:<user>`, `panel:<email>` |
-| H-I | Scheduled for and published at (UTC) |
-| J | Live URL |
-| K-N | Blog title, slug, meta title, meta description |
-| O-P | Focus keyword, secondary keywords (the row's other keywords, then related keywords) |
-| Q | Word count |
-| R | Featured image link (Media Library URL) |
-| S | Internal links used: links to the client's own site (one URL per line) |
-| T | Suggested back-links: older posts on the client's site that should link to this blog, with anchor phrases (added by hand) |
-| U | WordPress draft link |
-| V-W | Created (when the article was generated) and last updated, UTC |
-| X | **Content (HTML)**: the full article, sanitised as for WordPress, with graphics as `<img>` links. Copy the cell into the CMS's HTML / code view |
-
-- **One row per blog, never duplicated.** Rows are matched by Blog ID, not row number. A re-run or retry updates the blog's record, and the next sync rewrites its row in place.
-- **Filter per client.** The tab has a filter on every column, plus a saved filter view per client (**Data → Filter views → Client: <name>**).
-- **Edits go in the admin panel, not the sheet.** The tab is protected with a warning: anything typed there is overwritten when that blog next changes, or by `--sync-library --full`.
-- **When it syncs.** At the end of every batch, for the blogs that changed (Supabase marks them; a blog that changes again mid-sync is picked up by the next one). `python src/runner.py --sync-library` syncs on demand.
+- **One record per blog, never duplicated.** Records are matched by Blog ID (`CL-0001-tp_…` for a planned topic, `CL-0001-req_…` for a row typed into Sheet1 whose Website is the client's site). A re-run or retry updates the same record.
 - **Who is in it.** Blogs of clients in the admin panel, from the moment a topic is planned (status Created, no content yet). A row for a site that is not a client still gets its WordPress draft, and its Error / Note cell says it is not in the library.
-- **Older tabs upgrade themselves.** A tab with the TK-1524 columns gets the new headers, widths and status dropdown on the next sync, and every row is rewritten.
-- **Cell limit.** Sheets cells hold 50,000 characters. Articles are well under that (≈15-20k of HTML); a longer one shows the start with a note, and the full HTML stays in Supabase.
-- **No social captions** are generated (unless `GENERATE_SOCIAL_POSTS=true`) and none are written to the library.
+- **No social captions** are generated (unless `GENERATE_SOCIAL_POSTS=true`).
+- **No Google Sheet copy.** The `Blog_Library` tab of the Google Sheet (a one-way mirror) was removed on 2026-12-17: nothing writes it any more, and an old tab can be deleted. The database columns it used (`blogs.library_row_url`, `blogs.sheet_dirty`, `clients.library_view_url`) are kept but no longer read or written.
 
 Table changes: [`admin_panel/supabase/migrations/20261214000000_blog_library.sql`](admin_panel/supabase/migrations/20261214000000_blog_library.sql).
 
@@ -735,7 +709,7 @@ Table changes: [`admin_panel/supabase/migrations/20261214000000_blog_library.sql
 
 ## 🚥 Blog status flow
 
-Each blog has one status (TK-1525). Supabase `blogs.status` is the source of truth; the `Blog_Library` tab and Sheet1 column X show it.
+Each blog has one status (TK-1525). Supabase `blogs.status` is the source of truth; the admin panel and Sheet1 column X show it.
 
 ```
 Created → Generating → Draft → In Review → Approved → Scheduled → Published
@@ -770,7 +744,7 @@ A registry client's articles link to **the client's own website**, whatever it r
 - **Link pool.** Each client has a pool of the pages and posts on its website, in Supabase `client_link_pools`: URL, title, page or post, a short summary and keywords. It is built with the site crawler: the WordPress REST API when the site has one, else its `sitemap.xml` (and sitemap index files), else a crawl of its key pages and blog listing. robots.txt and the private-address guard apply. The home page, drafts, previews and other sites are left out.
 - **Refresh.** Before a client's article, its pool is rebuilt when older than `LINK_POOL_HOURS` (24 h). `python src/runner.py --refresh-link-pools` rebuilds them on demand. If the site cannot be read, the last pool is kept and the error shows on the client's page in the admin panel. Blogs marked **Published** with a live URL on the client's site join the pool immediately.
 - **Relevance.** The planner's rule (TK-1503), made site-aware: a post or page is offered when it shares 2+ meaningful words with the article's title, focus and secondary keywords and content pillar, or a word of the focus keyword. Words found in 8%+ of the client's own titles (on a Faridabad law firm's site: "lawyer", "faridabad", "legal", "court"…) don't count, since every page shares them. Up to two service / business pages sharing a specific title word (or two specific keywords) are offered too. Never the article itself, nor tag, category, author or feed archive pages. Each candidate is fetched first: only a 200 answer on the client's site is offered.
-- **"This site" is the client's site.** While a client's article is written, the writer gets only those candidates, links to other pages of the client's site that are not in the pool are removed, links to the WordPress test site are removed, and the quality gate counts links to the client's site as internal. In the `Blog_Library` HTML these links stay followed (no `nofollow`).
+- **"This site" is the client's site.** While a client's article is written, the writer gets only those candidates, links to other pages of the client's site that are not in the pool are removed, links to the WordPress test site are removed, and the quality gate counts links to the client's site as internal. In the blog's saved HTML these links stay followed (no `nofollow`).
 - **Recorded in the library.** The `Internal Links` column lists the links to the client's site. `Suggested Back-links` lists older posts on the client's site that should link to the new blog, with anchor phrases to look for: the pipeline cannot edit a client's site, so the team adds them by hand. Automatic back-links on the WordPress site (`src/interlinker.py`) still run when a draft is approved there.
 - **Rows without a client** (a site that is not in the admin panel) work as before: links come from the WordPress site.
 
@@ -801,7 +775,7 @@ Table changes: [`admin_panel/supabase/migrations/20261217000000_client_wordpress
 - its last generated and next planned blog;
 - its queued topics, and its upcoming slots that have no topic.
 
-**How the numbers are worked out.** The counts come from the blog records in Supabase, never from sheet row numbers. Each blog is counted once, under its current status, if that status was set inside the period. These are the Status and Status Changed columns of the `Blog_Library` tab, so the two always agree. Planned means calendar slots in the period that have not started yet. Periods follow the client's time zone, and weeks start on Monday.
+**How the numbers are worked out.** The counts come from the blog records in Supabase, never from sheet row numbers. Each blog is counted once, under its current status, if that status was set inside the period. Planned means calendar slots in the period that have not started yet. Periods follow the client's time zone, and weeks start on Monday.
 
 **Behind** means one of these, in the schedule's current week or month:
 - a slot was missed or failed;
@@ -810,7 +784,7 @@ Table changes: [`admin_panel/supabase/migrations/20261217000000_client_wordpress
 
 Everything comes from one database function, `client_overview()`. The panel uses it, and so does the alert pass below.
 
-**Client page.** Each blog shows its status, a **Library row** link to its row in the `Blog_Library` tab (recorded by each library sync) and a **Live page** link once it is published. The page also lists the client's open alerts.
+**Client page.** Each blog shows its status, a link to its own page and a **Live page** link once it is published. The page also lists the client's open alerts.
 
 **Alerts.** At the end of each batch (or with `python src/runner.py --check-alerts`), every client is checked for:
 

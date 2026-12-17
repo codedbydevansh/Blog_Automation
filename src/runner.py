@@ -557,8 +557,6 @@ def run_batch(
                 trace_path = sched.write_trace()
                 if trace_path:
                     logger.info("Scheduler decision log: %s", trace_path)
-            if real_sheet and registry is not None and blog_library.enabled():
-                _sync_library(registry)
             if real_sheet and registry is not None:
                 _raise_alerts(registry, notifier)
             notifier.flush_suppressed()
@@ -1352,31 +1350,6 @@ def _now_utc_iso() -> str:
     return utc_now_iso()
 
 
-def _sync_library(registry: ClientRegistry, *, full: bool = False) -> blog_library.SyncResult | None:
-    """Mirror changed blogs into the Blog_Library tab (best effort: what is left syncs next run)."""
-    try:
-        result = blog_library.sync(registry, full=full)
-    except Exception as exc:  # noqa: BLE001 - never fails the batch; the blogs stay marked as behind
-        logger.warning("Could not sync the %s tab: %s", blog_library.tab_name(), exc)
-        return None
-    if result.added or result.updated:
-        logger.info("%s tab: %s", blog_library.tab_name(), result)
-    return result
-
-
-def _cli_sync_library(full: bool) -> int:
-    _load_env_override(_ENV_PATH)
-    if not client_registry.configured():
-        print("error: the blog library needs the client registry (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)")
-        return 1
-    result = _sync_library(ClientRegistry(), full=full)
-    if result is None:
-        print("error: sync failed (see the log)")
-        return 1
-    print(f"{blog_library.tab_name()}: {result}")
-    return 0
-
-
 def _cli_refresh_link_pools(client_ids: list[str]) -> int:
     """TK-1526: rebuild the internal-link pool of each active client (or the --client ones)."""
     _load_env_override(_ENV_PATH)
@@ -1532,8 +1505,6 @@ def _cli_migrate_statuses(dry_run: bool) -> int:
     else:
         print(f"Blog library: {result['blogs_moved']} blog(s) {'to move' if dry_run else 'moved'}, "
               f"{result['blogs_ok']} already right")
-        if not dry_run and result["blogs_moved"]:
-            _sync_library(registry)
     for problem in result["problems"]:
         print(f"  ! {problem}")
     return 1 if result["problems"] else 0
@@ -2037,9 +2008,6 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--refresh-profile", action="store_true", help="With --plan-topics: re-crawl key pages and rebuild the site profile")
     parser.add_argument("--then-run", action="store_true", help="With --plan-topics: process the queued rows right away")
-    parser.add_argument("--sync-library", action="store_true",
-                        help="Mirror changed blogs from Supabase into the Blog_Library tab, then exit (add --full for every blog)")
-    parser.add_argument("--full", action="store_true", help="With --sync-library: rewrite every blog's row")
     parser.add_argument("--sync-wordpress", action="store_true",
                         help="Send approved blogs of WordPress clients to their own sites and sync their status back (TK-1527).")
     parser.add_argument("--test-wordpress", action="store_true",
@@ -2121,8 +2089,6 @@ if __name__ == "__main__":
         raise SystemExit(_cli_plan_topics(args.plan_topics, args.count, args.dry_run, args.refresh_profile, args.then_run))
     if args.interlink:
         raise SystemExit(_cli_interlink(args.dry_run))
-    if args.sync_library:
-        raise SystemExit(_cli_sync_library(args.full))
     if args.refresh_link_pools:
         raise SystemExit(_cli_refresh_link_pools(list(_cli_clients)))
     if args.research_clients:

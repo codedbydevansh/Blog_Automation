@@ -22,7 +22,7 @@ stage that already succeeded:
 * social posts (only with GENERATE_SOCIAL_POSTS on) are written to fixed
   cells of the request's own row;
 * the final article HTML is kept in the request's state, for the blog
-  library (Supabase `blogs` + the Blog_Library tab, TK-1524).
+  library (Supabase `blogs`, TK-1524).
 
 process() never raises: one failing request cannot stop the batch.
 """

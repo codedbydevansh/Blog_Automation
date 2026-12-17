@@ -73,15 +73,6 @@ test('blog page IDs', async () => {
   for (const bad of ['CL-0001-tp_XYZ', 'CL-01-tp_0123456789', 'CL-0001-tp_0123456789/x', 'x']) assert.ok(!BLOG_ID_RE.test(bad), bad);
 });
 
-test('sheet view links: Google Sheets filter views only', async () => {
-  const { sheetViewUrl } = await import('../blogs.js');
-  const good = 'https://docs.google.com/spreadsheets/d/abc_DEF-1/edit#gid=99&fvid=41';
-  assert.equal(sheetViewUrl(good), good);
-  const plain = 'https://docs.google.com/spreadsheets/d/abc_DEF-1#gid=99&fvid=41';   // as the sync writes it
-  assert.equal(sheetViewUrl(plain), plain);
-  for (const bad of ['javascript:alert(1)', 'https://evil.example/spreadsheets/d/a/edit#gid=1&fvid=1', `${good} x`, '', null]) assert.equal(sheetViewUrl(bad), '');
-});
-
 test('reading time', async () => {
   const { readingMinutes } = await import('../blogs.js');
   assert.deepEqual([readingMinutes(0), readingMinutes(null), readingMinutes(90), readingMinutes(1450)], [0, 0, 1, 7]);

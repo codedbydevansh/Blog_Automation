@@ -9,9 +9,9 @@
 import { ICONS } from './icons.js';
 import { normalizeLogoUrl, normalizeSiteUrl, splitList } from './urls.js';
 import { DEFAULT_ZONE, calendarWindow, editable, groupByDay, localParts, slotLabel, zonedToUtc } from './calendar.js';
-import { ALERT_KIND, COUNT_COLUMNS, frequency, libraryLink, sortAlerts, total, track } from './overview.js';
+import { ALERT_KIND, COUNT_COLUMNS, frequency, sortAlerts, total, track } from './overview.js';
 import { ATTEMPT_LABEL, AUDIT_LABEL, ROLES, ROLE_HELP, ROLE_LABEL, can as hasPerm, teamMoves } from './roles.js';
-import { BLOG_ID_RE, SORTS, STAGES, firstRows, groupByClient, inStage, lastChange, matches, readingMinutes, safeUrl, seoChecks, sheetViewUrl,
+import { BLOG_ID_RE, SORTS, STAGES, firstRows, groupByClient, inStage, lastChange, matches, readingMinutes, safeUrl, seoChecks,
   sortBlogs, stageCounts } from './blogs.js';
 import { META_BEST, META_MAX, TITLE_MAX, cleanArticle, plainText, textLock, wordCount } from './article.js';
 
@@ -853,7 +853,7 @@ function alertsBell() {
 }
 
 // Activity: one message for every operation (blogs written, In Review, failed, approved; Generate
-// blog; scheduled blogs; WordPress drafts and Google Sheet updates; schedules, clients, logins, team).
+// blog; scheduled blogs; WordPress drafts; schedules, clients, logins, team).
 // Database triggers write them (public.activity), wherever the operation was done: the panel, the
 // pipeline or the Discord buttons. Each person sees the operations their role may do (Row Level
 // Security) and marks them read for themselves only (activity_reads, mark_activity_read).
@@ -904,7 +904,7 @@ function activityCard() {
       a.message ? h('p', { class: 'break' }, a.message) : null,
       h('div', { class: 'cluster text-xs text-muted' },
         [fmtDate(a.created_at), a.actor ? `by ${a.actor}` : null, isRead ? 'Read' : null].filter(Boolean).join(' · '),
-        a.link ? h('a', { href: a.link, target: '_blank', rel: 'noopener noreferrer' }, a.kind.startsWith('sheet_') ? 'Open the sheet row' : 'Open it') : null,
+        a.link ? h('a', { href: a.link, target: '_blank', rel: 'noopener noreferrer' }, 'Open it') : null,
         markBtn));
   };
 
@@ -921,7 +921,7 @@ function activityCard() {
     fill(box, h('div', { class: 'card-body' }, h('div', { class: 'card-header' },
       h('div', {}, h('h2', { class: 'card-title', id: 'h-activity' }, unread.length ? `Activity · ${unread.length} unread` : 'Activity'),
         h('p', { class: 'card-desc' }, 'What was done in the last 30 days, by the team, the pipeline and the Discord buttons: blogs written, '
-          + 'reviewed and published, WordPress drafts, sheet updates, schedules and more. You see the operations your role can do. '
+          + 'reviewed and published, WordPress drafts, schedules and more. You see the operations your role can do. '
           + 'Mark read hides a message for you only.')),
       h('div', { class: 'cluster' }, toggle, markAll))),
     problem ? h('div', { class: 'card-footer' }, alertBox('danger', `Could not load the activity: ${problem}`, { role: 'alert' }))
@@ -984,7 +984,7 @@ async function renderOverview(inPlace = false) {
   return render(shell('overview', 'Overview', [
     pageHeader('Overview', {
       subtitle: 'How each client is doing. Counts are blogs whose status was set in the period, from the blog records '
-        + '(the same as the Status and Status Changed columns of the Blog_Library tab); Planned is calendar slots still to '
+        + '(their status and when it last changed); Planned is calendar slots still to '
         + 'come. On track compares the client\'s schedule this week or month with its missed, failed and overdue slots.',
       actions: segmented('Counts for', 'period', [['week', 'This week'], ['month', 'This month']], period, (p) => { state.overviewPeriod = p; reload(); }),
     }),
@@ -1891,7 +1891,7 @@ async function renderClientDetail(clientId, inPlace = false) {
   if (!inPlace) renderLoading('clients', clientId, 'Loading…', page);
   const [{ data: c, error }, blogs, schedRes, slots, flow, poolRes, wpRes, deliveryRes, alertRes, siteRes] = await Promise.all([
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
-    sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,library_row_url,created_at,status_changed_at,'
+    sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,created_at,status_changed_at,'
       + 'status_changed_by,scheduled_for,published_at,review_flag,last_error')
       .eq('client_id', clientId).order('created_at', { ascending: false }).limit(200),
     sb.from('client_schedules').select('*').eq('client_id', clientId).maybeSingle(),
@@ -2113,10 +2113,9 @@ async function renderClientDetail(clientId, inPlace = false) {
           h('div', { class: 'card-body' },
             h('div', { class: 'card-header' },
               h('div', {}, h('h2', { class: 'card-title', id: 'h-blogs' }, 'Blogs for this client'),
-                h('p', { class: 'card-desc' }, 'Blog ID = client ID + plan ID, so no two clients can share a record. Links open the blog\'s '
-                  + 'row in the Blog_Library tab and its live page.')),
+                h('p', { class: 'card-desc' }, 'Blog ID = client ID + plan ID, so no two clients can share a record. Open a blog to read, edit '
+                  + 'and copy it; Links open its live page.')),
               h('div', { class: 'cluster' },
-                sheetViewUrl(c.library_view_url) ? sheetButton('Google Sheets', c.library_view_url, 'btn-sm') : null,
                 linkButton('Open in Blogs', `#/blogs/${c.client_id}`, { icon: 'blogs', kind: 'btn-sm', id: 'open-blogs' }))),
             failed('Could not load the status rules, so statuses cannot be changed right now', flow),
             failed('Could not load what was sent to WordPress', deliveryRes),
@@ -2131,7 +2130,7 @@ async function renderClientDetail(clientId, inPlace = false) {
           ['Platform', PLATFORM_LABEL[c.platform] || c.platform],
           ['Approved blogs go to', c.platform === 'wordpress' && wpLogin ? (wpLogin.site_url ? `The client's WordPress site (${hostOf(wpLogin.site_url)})` : 'The client\'s WordPress site')
             : c.platform === 'wordpress' ? 'The test site, until a WordPress login is saved below'
-              : 'Copy-paste from the Blog Library tab'],
+              : 'Copy-paste from the blog\'s page here'],
           ['Planning queue', `${c.min_queue ?? 'default'} waiting · ${c.max_per_day ?? 'default'} a day at most`],
         ])),
         can('credentials.manage') ? wordpressCard(c, wpRes, () => renderClientDetail(clientId, true)) : null,
@@ -2222,10 +2221,9 @@ function planningSummary(c, blogs) {
 }
 
 function blogLinks(b) {
-  const lib = libraryLink(b.library_row_url);
   const live = /^https?:\/\/\S+$/.test(b.published_url || '') ? b.published_url : '';
-  const link = (href, label) => (href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label) : null);
-  return h('div', { class: 'link-list' }, lib || live ? [link(lib, 'Library row'), link(live, 'Live page')] : h('span', { class: 'text-muted' }, 'After the next library sync'),
+  return h('div', { class: 'link-list' }, live ? h('a', { href: live, target: '_blank', rel: 'noopener noreferrer' }, 'Live page')
+    : h('a', { href: blogHref(b) }, 'Open the blog'),
     b.legacy_sheet_row ? note('', `Old Sheet1 row ${b.legacy_sheet_row}`) : null);
 }
 
@@ -2334,7 +2332,7 @@ function wordpressCard(c, wpRes, refresh) {
 
   if (c.platform !== 'wordpress') {
     show(h('div', { class: 'stack' },
-      h('p', { class: 'text-muted' }, `Copy-paste from the Blog Library tab: automatic publishing is for WordPress clients only (this one is ${PLATFORM_LABEL[c.platform] || c.platform}).`),
+      h('p', { class: 'text-muted' }, `Copy-paste from the blog's page here: automatic publishing is for WordPress clients only (this one is ${PLATFORM_LABEL[c.platform] || c.platform}).`),
       login ? [alertBox('warning', `A WordPress login for ${hostOf(login.site_url)} is saved but not used.`), removeBtn] : null));
     return section;
   }
@@ -2451,10 +2449,10 @@ async function historyDialog(b) {
 const BLOG_LIMIT = 1000;   // newest first; the page says so when there may be more
 const BLOG_PAGE = 100;     // blogs drawn at first, then this many more at a time
 const BLOG_COLUMNS = 'blog_id,client_id,title,focus_keyword,secondary_keywords,status,review_flag,last_error,request_id,'
-  + 'legacy_sheet_row,published_url,library_row_url,draft_url,featured_image_url,slug,seo_title,meta_description,word_count,'
+  + 'legacy_sheet_row,published_url,draft_url,featured_image_url,slug,seo_title,meta_description,word_count,'
   + 'generated_at,created_at,status_changed_at,status_changed_by,scheduled_for,published_at';
 // A blog's own page also reads its article, image alt text, internal links and WordPress post.
-const BLOG_PAGE_COLUMNS = `${BLOG_COLUMNS},content_html,featured_image_alt,internal_links,wp_post_id,edited_at,edited_by,`
+const BLOG_PAGE_COLUMNS = `${BLOG_COLUMNS},content_html,featured_image_alt,internal_links,backlink_suggestions,wp_post_id,edited_at,edited_by,`
   + 'image_base_url,image_settings,image_edited_at,image_edited_by';
 const changedBy = (who) => String(who || '').replace(/^panel:/, '').replace(/^wordpress:/, 'WordPress: ');
 const newTab = { target: '_blank', rel: 'noopener noreferrer' };
@@ -2533,7 +2531,6 @@ function historyTimeline(res) {
     r.note ? h('p', { class: 'timeline-note' }, r.note) : null)));
 }
 
-const sheetButton = (label, href, kind = '') => linkButton(label, href, { icon: 'sheet', kind, ...newTab });
 
 async function renderBlogs(clientId, inPlace = false) {
   const here = stillHere();
@@ -2599,8 +2596,6 @@ async function renderBlogs(clientId, inPlace = false) {
       b.focus_keyword ? h('span', { class: 'blog-card-meta' }, b.focus_keyword) : null,
       h('span', { class: 'blog-card-meta' }, [b.word_count ? `${b.word_count.toLocaleString()} words` : null, `Changed ${fmtDate(lastChange(b))}`]
         .filter(Boolean).join(' · ')))));
-  const sheetLink = (c) => (sheetViewUrl(c.library_view_url) ? h('a', { class: 'btn btn-sm', href: c.library_view_url, ...newTab,
-    'aria-label': `${c.name} blogs in Google Sheets` }, icon('sheet'), 'Sheet') : null);
   const groupLogo = clientLogos(logoRes.data, 'is-group');
   const groupHead = (c, drawn, count, Tag) => h('div', { class: 'blog-group-head' },
     groupLogo(c),
@@ -2610,8 +2605,7 @@ async function renderBlogs(clientId, inPlace = false) {
         h('span', { class: 'mono' }, c.client_id),
         c.platform ? h('span', {}, PLATFORM_LABEL[c.platform] || c.platform) : null,
         h('span', {}, `${count} blog${count === 1 ? '' : 's'}${drawn < count ? `, ${drawn} shown` : ''}`),
-        c.status === 'paused' ? statusPill('paused') : null)),
-    sheetLink(c));
+        c.status === 'paused' ? statusPill('paused') : null)));
 
   const results = h('div');
   const count = h('p', { role: 'status' });
@@ -2690,13 +2684,12 @@ async function renderBlogs(clientId, inPlace = false) {
         : 'Every blog the agent has planned or written, grouped by client. Pick a stage to see what needs you, or open a blog for its picture, SEO and article.',
       after: client && client.status === 'paused' ? statusPill('paused') : null,
       actions: [
-        client && sheetViewUrl(client.library_view_url) ? sheetButton('Open in Google Sheets', client.library_view_url, 'btn-sm') : null,
         client ? linkButton('Client page', `#/clients/${client.client_id}`, { icon: 'clients', kind: 'btn-sm' }) : null,
         button('Refresh', { kind: 'btn-sm', id: 'blogs-refresh', onclick: () => reload('blogs-refresh') }),
       ],
     }),
     all.length >= BLOG_LIMIT ? alertBox('info', `Showing the newest ${BLOG_LIMIT} blogs. ${clientId
-      ? 'Older ones are in the Blog_Library tab.' : 'Pick a client to see more of theirs.'}`) : null,
+      ? 'Older ones are not listed here.' : 'Pick a client to see more of theirs.'}`) : null,
     flowRes.error ? alertBox('danger', `Could not load the status rules, so statuses cannot be changed right now: ${friendly(flowRes.error)}`, { role: 'alert' }) : null,
     deliveryRes.error ? alertBox('danger', `Could not load what was sent to WordPress: ${friendly(deliveryRes.error)}`, { role: 'alert' }) : null,
     h('div', { class: 'stack gap-2' },
@@ -2714,8 +2707,7 @@ async function renderBlogs(clientId, inPlace = false) {
 
 // ---------------------------------------------------------------------------
 // The blog page's tools (TK-1572): copy with formatting, edit in place, and the buttons that
-// send the blog to WordPress as a draft or write its Google Sheet row (blog_actions: the
-// pipeline answers within seconds). The rules are in article.js.
+// send the blog to WordPress as a draft (blog_actions: the pipeline answers within seconds). The rules are in article.js.
 // ---------------------------------------------------------------------------
 // Copy text, and formatted HTML when given (pastes into WordPress and Google Docs as headings,
 // lists and links). Falls back to the copy event where the Clipboard API is missing or refused.
@@ -2862,20 +2854,20 @@ function articleEditor(b, c, { onSaved, onCancel }) {
       if (error) return toast(friendly(error), 'error');
       if (data && data.code) return toast(friendly(data), 'error');
       leave();
-      toast(data && data.changed ? 'Saved. Send it to WordPress or update the sheet when you are ready.' : 'Nothing had changed.');
+      toast(data && data.changed ? 'Saved. Send it to WordPress when you are ready.' : 'Nothing had changed.');
       onSaved();
     });
   });
   return form;
 }
 
-// The buttons that hand the blog to the pipeline: a WordPress draft, its Google Sheet row.
+// The button that hands the blog to the pipeline: a WordPress draft.
 const ACTION_POLL_MS = 2500;
 const ACTION_SLOW_MS = 60 * 1000;
 const ACTION_OPEN = new Set(['queued', 'working']);
 function sendCard(b, delivery, actions, reload) {
   const box = h('div', { class: 'stack', id: 'send-box' });
-  const latest = { wordpress_draft: actions.find((a) => a.kind === 'wordpress_draft'), sheet_sync: actions.find((a) => a.kind === 'sheet_sync') };
+  const latest = { wordpress_draft: actions.find((a) => a.kind === 'wordpress_draft') };
   const lock = textLock(b, delivery, true);
   let timer = 0;
 
@@ -2885,12 +2877,12 @@ function sendCard(b, delivery, actions, reload) {
       const slow = Date.now() - new Date(a.created_at).getTime() > ACTION_SLOW_MS && a.status === 'queued';
       return h('div', { class: 'generate-status', role: 'status' }, slow ? icon('warning') : h('span', { class: 'spinner', 'aria-hidden': 'true' }),
         slow ? 'Still waiting: is the pipeline running (runner.py --mode scheduler)?'
-          : a.status === 'queued' ? 'Waiting for the pipeline…' : (what === 'wordpress_draft' ? 'Sending to WordPress…' : 'Writing the sheet row…'));
+          : a.status === 'queued' ? 'Waiting for the pipeline…' : 'Sending to WordPress…');
     }
     const when = a.finished_at ? ` · ${fmtDate(a.finished_at)}${a.requested_by_email ? ` · ${a.requested_by_email}` : ''}` : '';
     if (a.status === 'failed') return alertBox('danger', [a.message || 'It failed.', h('span', { class: 'text-muted text-xs' }, when)]);
     const link = /^https:\/\//.test(a.result_url || '') ? h('a', { href: a.result_url, ...newTab },
-      what === 'wordpress_draft' ? 'Open the draft in WordPress' : 'Open the row') : null;
+      'Open the draft in WordPress') : null;
     return h('div', { class: 'cell-note' }, icon('check'), ' ', a.message, link ? [' ', link] : null, h('span', { class: 'text-muted' }, when));
   };
 
@@ -2915,27 +2907,22 @@ function sendCard(b, delivery, actions, reload) {
         + 'own site once its WordPress login passes Test connection, otherwise to the test site.'),
       actionButton('wordpress_draft', wpLabel, 'upload', true, lock),
       lock ? h('div', { class: 'cell-note' }, lock) : null,
-      line(latest.wordpress_draft, 'wordpress_draft'),
-      h('hr', { class: 'divider' }),
-      actionButton('sheet_sync', 'Update Google Sheet', 'sheet', false, ''),
-      h('p', { class: 'cell-note' }, 'Writes this blog\'s row in the Blog_Library tab now, with your latest edits.'),
-      line(latest.sheet_sync, 'sheet_sync'));
+      line(latest.wordpress_draft, 'wordpress_draft'));
     if (Object.values(latest).some((a) => a && ACTION_OPEN.has(a.status))) schedule();
   }
   async function poll() {
     if (!box.isConnected) return;
-    const { data, error } = await sb.from('blog_actions').select('*').eq('blog_id', b.blog_id).in('kind', ['wordpress_draft', 'sheet_sync'])
+    const { data, error } = await sb.from('blog_actions').select('*').eq('blog_id', b.blog_id).eq('kind', 'wordpress_draft')
       .order('created_at', { ascending: false }).limit(10);
     if (!box.isConnected) return;
     if (error) { schedule(); return; }
     const before = { ...latest };
     latest.wordpress_draft = data.find((a) => a.kind === 'wordpress_draft');
-    latest.sheet_sync = data.find((a) => a.kind === 'sheet_sync');
     const finished = Object.keys(latest).some((k) => before[k] && ACTION_OPEN.has(before[k].status) && latest[k] && latest[k].status === 'done');
     if (finished) {
       const which = Object.keys(latest).find((k) => before[k] && ACTION_OPEN.has(before[k].status) && latest[k] && latest[k].status === 'done');
       toast(latest[which].message || 'Done.');
-      await reload();   // the draft link and the sheet row link appear on the page
+      await reload();   // the draft link appears on the page
       return;
     }
     draw();
@@ -3079,7 +3066,7 @@ function imageEditor(b, c, actions, reload) {
       const { data, error } = await sb.rpc('apply_image_preview', { p_action_id: latest.id });
       if (error) return toast(friendly(error), 'error');
       if (data && data.code) return toast(friendly(data), 'error');
-      toast('Featured image updated. Send the WordPress draft again or update the Google Sheet to use it there.');
+      toast('Featured image updated. Send the WordPress draft again to use it there.');
       await reload('image-edit');
     }));
     return h('div', { class: 'stack', id: 'image-result' },
@@ -3125,7 +3112,7 @@ function imageEditor(b, c, actions, reload) {
   return box;
 }
 
-// One blog: its picture, Google Sheets row, Google search preview with SEO checks, the article, links and history.
+// One blog: its picture, Google search preview with SEO checks, the article, links and history.
 async function renderBlog(blogId, inPlace = false, editing = false) {
   const here = stillHere();
   const clientId = blogId.replace(/^(CL-\d{4,})-.*$/, '$1');
@@ -3163,17 +3150,6 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
       document.getElementById('blog-change')?.focus({ preventScroll: true });
     }));
   }
-
-  // Google Sheets: this blog's row, and every blog of this client through its filter view.
-  const rowUrl = libraryLink(b.library_row_url);
-  const viewUrl = sheetViewUrl(c.library_view_url);
-  const sheetCard = card('h-sheet', 'Google Sheets', { ...side, desc: 'The Blog_Library tab holds every blog with its article, SEO fields and links, ready to copy.' },
-    rowUrl || viewUrl ? h('div', { class: 'sheet-links' },
-      rowUrl ? sheetButton('Open this blog\'s row', rowUrl, 'btn-primary') : null,
-      viewUrl ? sheetButton(`All ${c.name} blogs`, viewUrl) : null) : null,
-    !rowUrl || !viewUrl ? h('p', { class: 'cell-note' }, !rowUrl && !viewUrl
-      ? 'The links appear after the next library sync. Every run does one; to do it now: python src/runner.py --sync-library'
-      : !rowUrl ? 'This blog\'s row link appears after the next library sync.' : 'The client\'s own sheet view appears after the next library sync.') : null);
 
   const links = [
     safeUrl(b.published_url) ? linkButton('Live page', b.published_url, { icon: 'external', kind: 'btn-sm', ...newTab }) : null,
@@ -3237,8 +3213,8 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
   const articleCard = h('section', { class: 'card', 'aria-labelledby': 'h-article' }, h('div', { class: 'card-body' },
     h('div', { class: 'card-header' },
       h('div', {}, h('h2', { class: 'card-title', id: 'h-article' }, editingText ? 'Edit the blog' : 'Article'),
-        h('p', { class: 'card-desc' }, editingText ? 'Saved text is what Copy, the Google Sheet and the WordPress draft use.'
-          : written ? [facts || 'As saved for the Blog_Library tab.', edited ? ` · ${edited}` : ''] : 'Not written yet.')),
+        h('p', { class: 'card-desc' }, editingText ? 'Saved text is what Copy and the WordPress draft use.'
+          : written ? [facts || 'As saved.', edited ? ` · ${edited}` : ''] : 'Not written yet.')),
       editingText ? null : editBtn),
     editingText ? articleEditor(b, c, { onSaved: () => redraw(false, 'article-edit'), onCancel: () => redraw(false, 'article-edit') })
       : written ? [copies, can('blogs.review') && editLock && written ? h('p', { class: 'cell-note' }, `Not editable here: ${editLock}`) : null,
@@ -3260,6 +3236,9 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
   }
 
   const internal = Array.isArray(b.internal_links) ? b.internal_links.filter((l) => l && safeUrl(l.url)) : [];
+  // TK-1526: older posts on the client's site that should link here (added by hand). Only https links, as text.
+  const backlinks = (Array.isArray(b.backlink_suggestions) ? b.backlink_suggestions : [])
+    .filter((l) => l && safeUrl(l.source_url)).map((l) => ({ ...l, anchors: (Array.isArray(l.anchors) ? l.anchors : []).filter((t) => typeof t === 'string').slice(0, 5) }));
   const keywords = b.secondary_keywords || [];
 
   return render(shell('blogs', title, [
@@ -3284,15 +3263,20 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
           internal.length ? h('ol', { class: 'link-table' }, internal.map((l) => h('li', {},
             h('a', { href: l.url, ...newTab }, l.text || l.url), h('span', { class: 'mono text-muted text-xs break' }, l.url))))
             : h('p', { class: 'text-muted' }, 'None found in the article.')),
+        backlinks.length ? card('h-backlinks', 'Suggested back-links', { desc: 'Older posts on the client\'s site that could link to this blog. '
+          + 'Add the link by hand, with one of the suggested anchor texts.' },
+        h('ol', { class: 'link-table', id: 'backlinks' }, backlinks.map((l) => h('li', {},
+          h('a', { href: l.source_url, ...newTab }, l.source_title || l.source_url),
+          h('span', { class: 'mono text-muted text-xs break' }, l.source_url),
+          l.anchors.length ? h('div', { class: 'chips' }, l.anchors.map((t) => h('span', { class: 'chip' }, t))) : null)))) : null,
       ] : h('section', { class: 'card', 'aria-labelledby': 'h-waiting', 'data-waiting': '' },
         h('div', { class: 'empty-state' }, h('div', { class: 'empty-state-icon' }, icon('blogs')),
           h('h2', { id: 'h-waiting' }, b.status === 'generating' ? 'Being written now' : 'Not written yet'),
           stageHelp ? h('p', {}, stageHelp) : null))),
       h('aside', { class: 'detail-side', 'aria-label': 'Blog details' },
-        can('blogs.review') && written ? card('h-send', 'WordPress & Google Sheet', side,
+        can('blogs.review') && written ? card('h-send', 'WordPress', side,
           actionRes.error ? alertBox('danger', friendly(actionRes.error)) : null,
           sendCard(b, delivery, actionRes.data || [], () => redraw(false, 'send-wordpress-draft'))) : null,
-        sheetCard,
         card('h-status', 'Status', side, blogStatus(b, delivery), links.length ? h('div', { class: 'cluster' }, links) : null),
         card('h-glance', 'At a glance', side, kv([
           b.focus_keyword ? ['Focus keyword', h('span', { class: 'chip is-accent' }, b.focus_keyword)] : null,

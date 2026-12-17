@@ -297,14 +297,10 @@ def test_the_watch_answers_every_waiting_click(fake_wp, monkeypatch):
     assert reg.finished[1][:3] == (2, "failed", "Unknown action.")
 
 
-def test_update_google_sheet_runs_the_library_sync(monkeypatch):
-    import blog_library
-
-    monkeypatch.setattr(blog_library, "enabled", lambda: True)
-    monkeypatch.setattr(blog_library, "sync", lambda reg: blog_library.SyncResult(updated=1))
-    reg = Reg({"sheet_dirty": False, "library_row_url": "https://docs.google.com/spreadsheets/d/x/edit#gid=1&range=A5"})
-    out = blog_actions.sync_sheet(reg, BLOG["blog_id"])
-    assert out.ok and "1 updated" in out.message and out.url.endswith("range=A5")
+def test_a_leftover_update_google_sheet_request_is_answered_not_left_waiting():
+    # The Google Sheet blog library was removed on 2026-12-17.
+    out = blog_actions.handle(Reg({}), {"id": 9, "kind": "sheet_sync", "blog_id": BLOG["blog_id"]})
+    assert not out.ok and "removed" in out.message
 
 
 # ---------------------------------------------------------------------------

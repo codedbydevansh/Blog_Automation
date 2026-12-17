@@ -254,7 +254,7 @@ For five or more choices with a count each, use the stage bar. `is-attention` co
 <div class="code-block"><code>python src/runner.py --list-sites</code><button type="button" class="btn btn-sm">Copy</button></div>
 <dl class="kv"><div><dt>Platform</dt><dd>WordPress</dd></div></dl>
 <ul class="list" tabindex="0" aria-label="Alerts"><li>Unread item</li><li class="is-read">Read item</li></ul>
-<div class="link-list"><a href="#">Library row</a><a href="#">Live page</a></div>
+<div class="link-list"><a href="#">Live page</a><a href="#">Open the blog</a></div>
 <ol class="timeline"><li>Published<div class="cell-note">12 Dec 2026 · pipeline</div><p class="timeline-note">A note.</p></li></ol>
 ```
 

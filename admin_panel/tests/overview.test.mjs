@@ -1,7 +1,7 @@
 // npm run test:overview : the Overview page's helpers (overview.js, TK-1529).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ALERT_KIND, COUNT_COLUMNS, frequency, libraryLink, sortAlerts, total, track } from '../overview.js';
+import { ALERT_KIND, COUNT_COLUMNS, frequency, sortAlerts, total, track } from '../overview.js';
 
 test('every status the ticket asks for is counted, in flow order', () => {
   assert.deepEqual(COUNT_COLUMNS.map(([k]) => k),
@@ -36,9 +36,3 @@ test('alerts: unread first, then newest', () => {
   assert.equal(Object.keys(ALERT_KIND).length, 6);
 });
 
-test('only Google Sheets links become library row links', () => {
-  assert.equal(libraryLink('https://docs.google.com/spreadsheets/d/x/edit#gid=1&range=A2'), 'https://docs.google.com/spreadsheets/d/x/edit#gid=1&range=A2');
-  assert.equal(libraryLink('javascript:alert(1)'), '');
-  assert.equal(libraryLink('https://evil.example/spreadsheets/'), '');
-  assert.equal(libraryLink(null), '');
-});

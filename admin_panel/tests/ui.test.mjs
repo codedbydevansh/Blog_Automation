@@ -147,7 +147,9 @@ db.blogs.push({ blog_id: 'CL-0002-tp_eeeeeeeeee', client_id: 'CL-0002', title: '
   featured_image_url: 'https://poshworkplace.com/img.webp', featured_image_alt: 'A <b>meeting</b> room', seo_title: 'POSH policy guide for small offices in India',
   meta_description: 'What a POSH policy must cover, who sits on the committee and how a complaint is handled, step by step for small offices in India.',
   slug: 'posh-policy-guide', secondary_keywords: ['internal committee'], word_count: 1450, request_id: 'req_abcdef123456', wp_post_id: 812,
-  library_row_url: 'https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&range=A9',
+  library_row_url: 'https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&range=A9',   // left over from the removed sheet: not shown
+  backlink_suggestions: [{ source_url: 'https://poshworkplace.com/blog/ic-guide/', source_title: 'IC guide <b>', anchors: ['posh compliance audit'] },
+    { source_url: 'javascript:alert(3)', source_title: 'bad', anchors: [] }],
   content_html: '<p>Every POSH policy needs a committee.<script>window.hacked = 1</script><a href="javascript:alert(2)">bad link</a></p>'
     + '<h2>Who is covered</h2><p onclick="window.hacked = 2">Staff <img src="http://insecure.test/x.png" alt="x"> and '
     + '<a href="https://poshworkplace.com/committee/" onclick="x()">committee guide</a></p>'
@@ -384,7 +386,7 @@ async function blogsScenario() {
   check(`${role}: cards view, with the picture or an initials tile`, document.querySelectorAll('a.blog-card').length === db.blogs.length
     && Boolean(document.querySelector('a.blog-card[data-card="CL-0002-tp_eeeeeeeeee"] img.blog-cover[src="https://poshworkplace.com/img.webp"]'))
     && Boolean(document.querySelector('a.blog-card[href="#/blog/CL-0001-tp_c000000001"] .blog-cover.is-empty'))
-    && Boolean(document.querySelector('section.blog-group[data-group="CL-0002"] .blog-group-head > a[href="https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&fvid=77"]')));
+    && !document.querySelector('a[href*="docs.google.com/spreadsheets"]'));
   $('#blogview-list').click();
   check(`${role}: back to the list; titles open the blog's page`, rows().length === db.blogs.length
     && Boolean(document.querySelector('tr[data-blog="CL-0002-tp_eeeeeeeeee"] a[href="#/blog/CL-0002-tp_eeeeeeeeee"]')));
@@ -396,9 +398,12 @@ async function blogsScenario() {
     && Boolean(document.querySelector('img.blog-cover.is-big[src="https://poshworkplace.com/img.webp"]'))
     && /Alt text: A <b>meeting<\/b> room/.test(text()) && document.querySelector('nav a[aria-current="page"]').textContent === 'Blogs'
     && [...document.querySelectorAll('.breadcrumb a')].map((a) => a.textContent).join('|') === 'Blogs|POSH Workplace');
-  check(`${role}: Google Sheets row and the client's own view`,
-    Boolean(document.querySelector('a.btn-primary[href="https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&range=A9"][target="_blank"]'))
-    && Boolean(document.querySelector('a[href="https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&fvid=77"]')));
+  check(`${role}: no Google Sheet links on the blog page (the sheet library was removed)`,
+    !document.querySelector('a[href*="docs.google.com/spreadsheets"]') && !$('#h-sheet') && !/Blog_Library/.test(text()));
+  check(`${role}: suggested back-links listed as text, https only`, document.querySelectorAll('#backlinks > li').length === 1
+    && Boolean(document.querySelector('#backlinks a[href="https://poshworkplace.com/blog/ic-guide/"][target="_blank"]'))
+    && /IC guide <b>/.test($('#backlinks').textContent) && !document.querySelector('#backlinks b')
+    && [...document.querySelectorAll('#backlinks .chip')].map((c) => c.textContent).join() === 'posh compliance audit');
   check(`${role}: Google search preview with its checks`, $('.serp-title').textContent === 'POSH policy guide for small offices in India'
     && /poshworkplace.com › posh-policy-guide/.test($('.serp-url').textContent)
     && document.querySelectorAll('.check-list > li').length === 6 && /6 of 6 checks pass/.test($('#seo-score').textContent));
@@ -408,14 +413,14 @@ async function blogsScenario() {
     && Boolean(art.querySelector('.article-table th[scope="col"]')) && !window.hacked && /2 sections/.test(text()));
   $('#article-toggle').click();
   check(`${role}: the whole article unfolds`, !art.classList.contains('is-folded') && $('#article-toggle').getAttribute('aria-expanded') === 'true');
-  check(`${role}: internal links, keywords and history`, document.querySelectorAll('.link-table > li').length === 1
+  check(`${role}: internal links, keywords and history`, $('#h-links').closest('section').querySelectorAll('.link-table > li').length === 1
     && /internal committee/.test(text()) && /req_abcdef123456/.test(text()) && /#812/.test(text()) && /7 min read/.test(text()));
   await nav('#/blog/CL-0001-tp_c000000001');
   check(`${role}: a queued blog shows only what is known, with no empty placeholders`, /Not written yet/.test(text())
     && Boolean(document.querySelector('[data-waiting]')) && /Topics planned from the client's website/.test(text())
     && !document.querySelector('.blog-cover.is-big') && !$('.serp') && !$('#article-body') && !$('#h-links')
     && !/Not yet|Chosen when written|URL slug|Length/.test($('#h-glance').closest('section').textContent)
-    && /gst late fee/i.test(text()) && /--sync-library/.test(text()));
+    && /gst late fee/i.test(text()) && !/--sync-library/.test(text()));
   await nav('#/blog/CL-0001-tp_ffffffffff');
   check(`${role}: unknown blog`, /Blog not found/.test(text()));
   await nav('#/blog/not-a-blog');
@@ -540,8 +545,8 @@ async function editScenario() {
   $('#copy-title').click();
   await tick();
   check(`${role}: Copy title copies plain text`, clip[clip.length - 1].text === 'GST returns' && clip[clip.length - 1].html === undefined);
-  check(`${role}: Edit and the WordPress / sheet buttons only for admins and managers`,
-    Boolean($('#article-edit')) === reviewer && Boolean($('#send-wordpress-draft')) === reviewer && Boolean($('#send-sheet-sync')) === reviewer);
+  check(`${role}: Edit and the WordPress button only for admins and managers`,
+    Boolean($('#article-edit')) === reviewer && Boolean($('#send-wordpress-draft')) === reviewer && !$('#send-sheet-sync'));
   if (reviewer) {
     $('#article-edit').click();
     await tick(); await tick();
@@ -572,9 +577,7 @@ async function editScenario() {
     check(`${role}: when the draft is made the page links to it`, /Draft created on test.example/.test(text())
       && Boolean(document.querySelector('#send-box a[href="https://test.example/wp-admin/post.php?post=301&action=edit"]'))
       && /Send again with the latest text/.test($('#send-wordpress-draft').textContent));
-    $('#send-sheet-sync').click();
-    await tick(); await tick();
-    check(`${role}: Update Google Sheet asks the pipeline`, log.some((l) => l.rpc === 'request_blog_action' && l.args.p_kind === 'sheet_sync'));
+    check(`${role}: no Update Google Sheet button`, !$('#send-sheet-sync') && !/Google Sheet/.test($('#send-box').textContent));
     db.blog_actions.forEach((a) => Object.assign(a, { status: 'done', finished_at: '2026-12-16T10:02:00Z' }));
     // A published blog is not editable and cannot be sent.
     await nav('#/blog/CL-0002-tp_eeeeeeeeee');
@@ -897,8 +900,9 @@ if (role === 'none') {
       && (!side.includes('h-wp') || side.indexOf('h-wp') === 1));
     check('bell comes before the theme switch', $('.topbar-actions').firstElementChild === $('#alerts-bell'));
   }
-  check('blogs link to their library row and live page', Boolean(document.querySelector('a[href="https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&range=A3"]'))
+  check('blogs link to their live page or their own page, never the sheet', !document.querySelector('a[href*="docs.google.com/spreadsheets"]')
     && Boolean(document.querySelector('a[href="https://bakshiandassociates.com/itr-guide/"]'))
+    && Boolean(document.querySelector('.link-list a[href="#/blog/CL-0001-tp_0123456789"]'))
     && !document.querySelector('a[href^="javascript:"]') && /Old Sheet1 row 32/.test(text()));
   check('calendar linked from the client page', Boolean(document.querySelector('a[href="#/calendar/CL-0001"]')));
   check('detail page', /Content profile/.test(text()) && /CL-0001-tp_0123456789/.test(text()) && !/--plan-topics/.test(text()));
@@ -1193,7 +1197,7 @@ if (role === 'none') {
     return !$('#client-logo img') && $('#client-logo').textContent === 'PW';
   })());
   check('a client on another platform stays copy-paste', (role !== 'admin' || /automatic publishing is for WordPress clients only/.test(text()))
-    && /Copy-paste from the Blog Library tab/.test(text()) && !document.querySelector('#wp_pw'));
+    && /Copy-paste from the blog's page here/.test(text()) && !document.querySelector('#wp_pw'));
 
   const toggle = $('.sidebar-toggle');
   toggle.click();

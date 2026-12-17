@@ -85,10 +85,6 @@ export const safeUrl = (url) => (/^https?:\/\/[^\s]+$/i.test(String(url || '')) 
 // A blog's own page: #/blog/<blog ID>. A blog ID is the client ID and the plan (tp_…) or request (req_…) ID.
 export const BLOG_ID_RE = /^CL-\d{4,}-(?:tp|req)_[0-9a-f]{6,20}$/;
 
-// A client's own view of the Blog_Library tab, as the database's check allows it.
-export const sheetViewUrl = (url) =>
-  (/^https:\/\/docs\.google\.com\/spreadsheets\/d\/[A-Za-z0-9_-]+(?:\/[^\s#]*)?#gid=\d+&fvid=\d+$/.test(String(url || '')) ? url : '');
-
 export const readingMinutes = (words) => (Number(words) > 0 ? Math.max(1, Math.round(Number(words) / 220)) : 0);
 
 const norm = (s) => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();

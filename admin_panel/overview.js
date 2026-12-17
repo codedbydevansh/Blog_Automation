@@ -47,5 +47,3 @@ export function sortAlerts(list) {
     || new Date(b.sent_at || b.created_at) - new Date(a.sent_at || a.created_at));
 }
 
-// Only a link into Google Sheets is shown as the Blog_Library row link.
-export const libraryLink = (url) => (typeof url === 'string' && /^https:\/\/docs\.google\.com\/spreadsheets\/\S+$/.test(url) ? url : '');

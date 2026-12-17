@@ -10,7 +10,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import blog_library as bl  # noqa: E402
 import blog_status as bs  # noqa: E402
 import client_registry as cr  # noqa: E402
 from sheets_client import COLUMNS, MAIN_COLUMNS  # noqa: E402
@@ -203,8 +202,7 @@ class MigrationRegistry(MoveRegistry):
         super().__init__()
         self.blogs = blogs
 
-    def library_blogs(self, only_dirty=True, limit=200):
-        assert only_dirty is False
+    def library_blogs(self, limit=200):
         return self.blogs
 
 
@@ -242,97 +240,5 @@ def test_migration_dry_run_writes_nothing():
 
 
 # ---------------------------------------------------------------------------
-# Blog_Library columns
+# Status helpers
 # ---------------------------------------------------------------------------
-def test_library_row_shows_the_status_and_its_details():
-    blog = {"blog_id": "CL-0001-tp_0123456789", "client_id": "CL-0001", "client_name": "Acme", "status": "published",
-            "status_changed_at": "2026-12-15T09:30:00+00:00", "status_changed_by": "panel:vikas@sts.test",
-            "published_at": "2026-12-15T09:30:00+00:00", "published_url": "https://acme.test/blog/logs"}
-    row = dict(zip([k for k, _ in bl.LIBRARY_COLUMNS], bl.sheet_row(blog)))
-    assert row["status"] == "Published" and row["flag"] == ""
-    assert row["status_changed_at"] == "2026-12-15 09:30:00" and row["status_changed_by"] == "panel:vikas@sts.test"
-    assert row["published_url"] == "https://acme.test/blog/logs" and row["content_html"] == ""   # planned: no content
-    failed = dict(zip([k for k, _ in bl.LIBRARY_COLUMNS], bl.sheet_row({"status": "failed", "last_error": "draft: 401"})))
-    assert failed["status"] == "Failed" and failed["flag"] == "draft: 401"
-    flagged = dict(zip([k for k, _ in bl.LIBRARY_COLUMNS], bl.sheet_row({"status": "in_review", "review_flag": "expired"})))
-    assert flagged["flag"] == "Approval expired"
-    assert bl.HEADERS[bl.STATUS_COL] == "Status" and bl.HEADERS[1] == "Client ID"   # client views filter column B
-
-
-def test_status_dropdown_allows_only_the_ticket_statuses():
-    rule = bl._status_dropdown(99, 500)["setDataValidation"]
-    assert rule["range"]["startColumnIndex"] == bl.STATUS_COL and rule["range"]["endRowIndex"] == 500
-    assert rule["rule"]["strict"] is True
-    assert [v["userEnteredValue"] for v in rule["rule"]["condition"]["values"]] == list(bs.LABELS.values())
-
-
-class LayoutWorksheet:
-    id = 99
-
-    def __init__(self, header):
-        self.header, self.col_count, self.row_count = list(header), 17, 300
-        self.written = None
-        self.spreadsheet = LayoutSpreadsheet()
-
-    def row_values(self, n):
-        return self.header
-
-    def add_cols(self, n):
-        self.col_count += n
-
-    def update(self, range_name, values, value_input_option=None):
-        self.written = (range_name, values, value_input_option)
-
-
-class LayoutSpreadsheet:
-    def __init__(self):
-        self.requests = []
-
-    def batch_update(self, body):
-        self.requests += body["requests"]
-
-    def fetch_sheet_metadata(self, params=None):
-        return {"sheets": [{"properties": {"sheetId": 99}, "filterViews": [{"filterViewId": 5}]}]}
-
-
-def test_an_old_library_tab_gets_the_new_columns_and_a_full_rewrite():
-    old_headers = ["Blog ID", "Client ID", "Client", "Status", "Blog Title"]   # TK-1524 layout
-    ws = LayoutWorksheet(old_headers)
-    sheet = bl.LibrarySheet(worksheet=ws)
-    assert sheet.ensure_layout() is True
-    assert ws.col_count >= len(bl.HEADERS) and ws.written == ("A1", [bl.HEADERS], "RAW")
-    kinds = [next(iter(r)) for r in ws.spreadsheet.requests]
-    assert "setDataValidation" in kinds and "setBasicFilter" in kinds and "updateFilterView" in kinds
-    current = LayoutWorksheet(bl.HEADERS)
-    assert bl.LibrarySheet(worksheet=current).ensure_layout() is False and current.written is None
-
-
-def test_sync_rewrites_every_blog_after_a_layout_change():
-    class Sheet(bl.LibrarySheet):
-        def __init__(self):
-            super().__init__(worksheet=object())
-            self.rows = []
-
-        def ensure_layout(self):
-            return True
-
-        def write(self, rows):
-            self.rows += rows
-            return len(rows), 0
-
-        def ensure_client_views(self, clients):
-            return 0
-
-    class Reg:
-        asked = None
-
-        def library_blogs(self, only_dirty=True, limit=200):
-            Reg.asked = (only_dirty, limit)
-            return [{"blog_id": "CL-0001-tp_0123456789", "client_id": "CL-0001", "status": "created", "revision": 1}]
-
-        def mark_blog_mirrored(self, blog_id, revision, row_url=""):
-            return True
-
-    sheet = Sheet()
-    result = bl.sync(Reg(), sheet)
-    assert Reg.asked == (False, 1000) and result.updated == 1 and sheet.rows[0][bl.STATUS_COL] == "Created"

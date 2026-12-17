@@ -11,7 +11,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import blog_library as bl  # noqa: E402
 import client_registry as cr  # noqa: E402
 import link_pool as lp  # noqa: E402
 import seo  # noqa: E402
@@ -262,13 +261,6 @@ def test_backlink_suggestions_list_related_older_posts_with_anchors():
                                               "https://poshworkplace.com/blog/posh-act-compliance-checklist/"]
     assert out[0]["anchors"] and all(isinstance(a, str) for a in out[0]["anchors"])
     assert all(t["kind"] == "post" for t in TARGETS if t["url"] in {b["source_url"] for b in out})
-
-
-def test_library_row_lists_suggested_backlinks():
-    row = dict(zip(bl.HEADERS, bl.sheet_row({"blog_id": "CL-0003-tp_0123456789", "status": "in_review",
-                                             "backlink_suggestions": [{"source_url": "https://poshworkplace.com/blog/ic-guide/",
-                                                                       "anchors": ["posh compliance audit"]}]})))
-    assert row["Suggested Back-links"] == 'https://poshworkplace.com/blog/ic-guide/  (anchor: "posh compliance audit")'
 
 
 def test_registry_reads_and_writes_pools_by_client_id():
