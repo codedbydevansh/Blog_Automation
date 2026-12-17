@@ -209,16 +209,16 @@ def test_abandoned_attempt_with_usage_is_recorded(post):
     assert usage["unpriced_calls"] == 0
 
 
-def test_abandoned_attempt_without_usage_is_logged_as_unknown_cost(post, caplog):
+def test_abandoned_attempt_without_usage_is_logged_as_unknown_cost(post, caplog, monkeypatch):
+    monkeypatch.setattr(llm_client, "_generation_cost", lambda gen_id: None)   # OpenRouter has no record
     llm_client.reset_usage()
     cut = [b"data: " + json.dumps({"id": "gen-abc", "model": "m", "choices": [{"delta": {"content": REPLY[:40]}}]}).encode()]
     post(cut, _lines(REPLY, finish="stop", done=True))
     with caplog.at_level(logging.WARNING, logger="llm-client"):
         assert _chat() == REPLY
-    usage = llm_client.usage_snapshot()
+    usage = llm_client.usage_snapshot(settle=5)
     assert usage["hosted_calls"] == 1 and usage["unpriced_calls"] == 1
-    assert "after 40 characters; cost unknown" in caplog.text
-    assert "generation gen-abc" in caplog.text
+    assert "gen-abc: no cost found" in caplog.text
     assert llm_client.reset_usage()["unpriced_calls"] == 1
     assert llm_client.usage_snapshot()["unpriced_calls"] == 0
 
@@ -280,3 +280,55 @@ def test_silent_stream_that_recovers_still_wins(monkeypatch):
     threading.Timer(6.0, silent.release.set).start()   # network recovers after the race began
     assert _chat() == REPLY
     assert len(calls) == 2 and never.closed
+
+
+def test_first_output_counts_from_when_the_request_was_sent(monkeypatch):
+    # Audit row 96: headers held 12s, then output 1s later, was logged as "first output after 1.0s".
+    lines = _lines(REPLY, finish="stop", done=True)
+    resp = _timed_stream(monkeypatch, lines, [0, 1] + [0.1] * 20)
+    out = llm_client._read_stream(resp, stall=30, total=300, sent_at=-12.0)
+    assert out["first_output_s"] == pytest.approx(13.1)   # first data line is read at 1.1s
+
+
+def test_a_stall_names_the_limit_that_fired(monkeypatch):
+    lines = [b": OPENROUTER PROCESSING"] * 5 + _lines(REPLY, finish="stop", done=True)
+    resp = _timed_stream(monkeypatch, lines, [10] * 5)
+    with pytest.raises(llm_client.StreamStalled, match=r"\(limit 30s\)"):
+        llm_client._read_stream(resp, stall=30, total=300)
+
+
+class _GenResp:
+    status_code = 200
+
+    def __init__(self, data):
+        self._data = data
+
+    def json(self):
+        return {"data": self._data}
+
+
+def test_an_abandoned_attempt_is_priced_from_its_generation_record(monkeypatch):
+    # Audit row 96: four abandoned attempts left out of the logged spend.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setattr(reliability, "_sleep", lambda s: None)
+    replies = iter([None, {"model": "m", "tokens_prompt": 900, "tokens_completion": 300, "total_cost": 0.0021}])
+    monkeypatch.setattr(llm_client, "_generation_cost", lambda gen_id: next(replies))
+    llm_client.reset_usage()
+    llm_client._record_abandoned("m", "blog", {"chars": 120, "id": "gen-1"})
+    usage = llm_client.usage_snapshot(settle=5)
+    assert usage["unpriced_calls"] == 0 and usage["cost_usd"] == pytest.approx(0.0021)
+    assert usage["completion_tokens"] == 300
+
+
+def test_a_late_price_never_lands_in_the_next_run(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    gate = threading.Event()
+    monkeypatch.setattr(reliability, "_sleep", lambda s: gate.wait(5))
+    monkeypatch.setattr(llm_client, "_generation_cost",
+                        lambda gen_id: {"model": "m", "tokens_prompt": 1, "tokens_completion": 1, "total_cost": 0.5})
+    llm_client.reset_usage()
+    llm_client._record_abandoned("m", "blog", {"chars": 1, "id": "gen-2"})
+    llm_client.reset_usage()          # the run was logged before the price came back
+    gate.set()
+    usage = llm_client.usage_snapshot(settle=5)
+    assert usage["cost_usd"] == 0.0 and usage["calls"] == 0

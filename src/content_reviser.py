@@ -26,7 +26,7 @@ import seo
 import seo_autofix
 import style
 import visuals as vis
-from reliability import env_flag
+from reliability import env_flag, one_line
 
 from content_evaluator import (
     MAX_REVISIONS_HARD_CAP,
@@ -92,6 +92,8 @@ def revise_blog(pkg: ContentPackage, report: QualityReport, request: ContentRequ
         "- Keep the blog structure below: short direct intro, Key takeaways list, answer-first sections with lists, "
         "and a closing next-steps section.\n"
         "- Do NOT invent statistics, studies or quotes. Remove or soften any claim you cannot attribute.\n"
+        "- A number that has no source in the notes or a link in its sentence (statistic, percentage, price, "
+        "cost range, time saving) is replaced with words, not kept and not swapped for another number.\n"
         "- Replace generic filler with specific examples and concrete steps.\n"
         "- Keep the existing working links, tables and [[visual:id]] placeholders unless a problem names them; "
         "return the graphic specs in visuals.\n"
@@ -283,6 +285,8 @@ def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: Co
         "- Keep each changed block's existing links, numbers, bold text and meaning unless the problem names them.\n"
         "- Never touch [[visual:...]] placeholder blocks. No <h1>, no ```.\n"
         "- Do NOT invent statistics, studies or quotes.\n"
+        "- A number that has no source in the notes or a link in its sentence (statistic, percentage, price, "
+        "cost range, time saving) is replaced with words, not kept and not swapped for another number.\n"
         "- A missing trusted source: add one <a href> to an official or authoritative page you are certain exists, "
         "on descriptive anchor words inside an existing sentence where the article relies on it.\n"
         "- Repeated phrases or AI patterns: rewrite only the sentences named.\n"
@@ -361,7 +365,7 @@ def revise_blog_auto(pkg: ContentPackage, report: QualityReport, request: Conten
         try:
             return revise_blog_targeted(pkg, report, request)
         except Exception as exc:  # noqa: BLE001 - the full rewrite is the fallback
-            logger.warning("Targeted revision failed (%s); rewriting the whole article instead", str(exc)[:200])
+            logger.warning("Targeted revision failed (%s); rewriting the whole article instead", one_line(exc))
     return revise_blog(pkg, report, request)
 
 
@@ -470,7 +474,7 @@ def run_quality_gate(
     logger.info("Quality attempt 0: %s", report.summary_line())
     _log_reasons(report)
 
-    revisions = 0
+    revisions = failed = 0
     while not best_report.passed and revisions < max_revisions:
         targets = best_report.revision_targets()
         if not targets:
@@ -484,7 +488,8 @@ def run_quality_gate(
             if "social" in targets:
                 candidate = social_reviser(candidate, best_report, request)
         except Exception as exc:
-            logger.warning("Revision %d (%s) failed: %s", revisions, "+".join(targets), exc)
+            failed += 1
+            logger.warning("Revision %d (%s) failed: %s", revisions, "+".join(targets), one_line(exc))
             history.append(_summary(revisions, targets, None, f"revision failed: {exc}"))
             continue
 
@@ -509,10 +514,12 @@ def run_quality_gate(
 
     reasons = list(best_report.failure_reasons)
     if not best_report.passed and revisions:
-        reasons.append(f"Still failing after {revisions} automatic revision(s); flagged for manual review.")
+        tried = f"{revisions} automatic revision(s)" + (f", {failed} of which failed" if failed else "")
+        reasons.append(f"Still failing after {tried}; flagged for manual review.")
     final = best_report.model_copy(
         update={
             "revision_count": revisions,
+            "revisions_failed": failed,
             "selected_attempt": best_attempt,
             "attempts": history,
             "failure_reasons": reasons,

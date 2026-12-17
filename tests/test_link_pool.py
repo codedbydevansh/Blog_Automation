@@ -211,6 +211,20 @@ def test_links_to_the_test_site_and_invented_client_pages_are_removed():
     assert "made-up" not in out and "hostingersite" not in out and "invented page" in out   # words stay
 
 
+def test_a_real_page_outside_the_shortlist_is_kept():
+    """Audit row 96: /contact/ was in the client's pool but not in the prompt's shortlist, and was cut."""
+    from content_generator import finalize_links
+
+    reg = PoolRegistry(lp.build(POSH, crawl=lambda u, deep: _snapshot()).to_row())
+    html = ('<p><a href="https://poshworkplace.com/posh-training/">training</a>, '
+            '<a href="https://poshworkplace.com/">home</a>, '
+            '<a href="https://poshworkplace.com/pricing-calculator/">calculator</a></p>')
+    with lp.for_client(reg, POSH):
+        out = finalize_links(html, [])
+    assert 'href="https://poshworkplace.com/posh-training/"' in out and 'href="https://poshworkplace.com/"' in out
+    assert "pricing-calculator" not in out and "calculator" in out     # made-up page still removed
+
+
 def test_quality_gate_counts_links_to_the_clients_site_as_internal():
     html = '<p><a href="https://poshworkplace.com/a/">x</a> <a href="https://www.indiacode.nic.in/">y</a></p>'
     with seo.links_on("poshworkplace.com"):

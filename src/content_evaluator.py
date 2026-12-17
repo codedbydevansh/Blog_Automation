@@ -215,7 +215,8 @@ class QualityReport(BaseModel):
     failure_reasons: list[str] = Field(default_factory=list)
     ai_judge_available: bool = True
     judge_model: str = ""
-    revision_count: int = 0
+    revision_count: int = 0          # revisions tried (each one a rewrite request)
+    revisions_failed: int = 0        # of those, how many errored before producing a version
     selected_attempt: int = 0
     attempts: list[AttemptSummary] = Field(default_factory=list)
     stats: dict[str, float | int] = Field(default_factory=dict)
@@ -226,7 +227,14 @@ class QualityReport(BaseModel):
     # -- convenience --------------------------------------------------------
     def summary_line(self) -> str:
         label = "PASSED" if self.passed else "NEEDS REVIEW"
-        rev = f", {self.revision_count} revision{'s' if self.revision_count != 1 else ''}"
+        if not self.attempts:   # one attempt's report, mid-cycle: the revision count is not known yet
+            return f"{self.overall_score}/100 {label}"
+        n, failed = self.revision_count, self.revisions_failed
+        rev = f", {n} revision{'s' if n != 1 else ''} tried" if n else ", no revisions"
+        if failed:
+            rev += f" ({failed} failed)"
+        if n:
+            rev += f", final = attempt {self.selected_attempt}"
         return f"{self.overall_score}/100 {label}{rev}"
 
     def revision_targets(self) -> list[str]:
@@ -1815,7 +1823,9 @@ def report_to_markdown(report: QualityReport, title: str = "", approval_id: str 
         f"- Threshold: {report.threshold}/100; minimum per criterion: {report.criterion_floor}",
         f"- Blog score: {report.blog.score}/100"
         + (f" · Social score: {report.social.score}/100" if report.social_platforms else " · Social posts: off"),
-        f"- Revisions: {report.revision_count} (final version = attempt {report.selected_attempt})",
+        (f"- Revisions: {report.revision_count} tried"
+         f"{f', {report.revisions_failed} failed' if report.revisions_failed else ''}"
+         f" (final version = attempt {report.selected_attempt})"),
         f"- AI judge: {report.judge_model or 'not used'}{'' if report.ai_judge_available else ' (UNAVAILABLE)'}",
         f"- Evaluated: {report.evaluated_at}",
         "",

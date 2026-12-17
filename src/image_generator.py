@@ -503,7 +503,7 @@ def generate_featured_image(
     served_model = str(data.get("model") or model)
     record_usage(
         "openrouter", served_model,
-        int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0), cost,
+        int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0), cost, kind="image",
     )
 
     message = ((data.get("choices") or [{}])[0].get("message") or {})

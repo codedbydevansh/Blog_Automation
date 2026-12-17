@@ -5,6 +5,7 @@ import pytest
 def _no_live_humanizer(monkeypatch):
     """The humanizer calls the LLM; tests that need it pass a fake `ask` instead."""
     monkeypatch.setenv("HUMANIZER_ENABLED", "false")
+    monkeypatch.setenv("SEO_KEYWORD_REWRITE", "false")   # the keyword paragraph fix calls the LLM too
 
 
 @pytest.fixture(autouse=True)

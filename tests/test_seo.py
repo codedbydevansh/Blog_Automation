@@ -451,3 +451,49 @@ def test_rewriter_reply_parsing_and_model_list(monkeypatch):
     assert humanizer.rewrite_models() == ["deepseek/deepseek-v4.1-flash-1017"]
     monkeypatch.setenv("HUMANIZER_MODELS", "a/one, b/two")
     assert humanizer.rewrite_models() == ["a/one", "b/two"]
+
+
+def _long_article(opening, closing):
+    filler = " ".join(["Teams compare tools, costs and support before they commit to anything."] * 12)
+    return (f"<p>{opening}</p><h2>Costs</h2><p>{filler}</p><h2>Support</h2><p>{filler}</p>"
+            f"<h2>Next steps</h2><p>{closing}</p>")
+
+
+def test_keyword_is_worked_into_the_opening_and_closing_paragraphs():
+    # Audit row 96: "Keyword prominence" failed on both ends and nothing repaired it.
+    import seo_autofix
+
+    kw = "custom crm"
+    opening = 'Picking software is hard for a small firm with <a href="https://x.example/a">12 staff</a>.'
+    closing = "Book a call and we will walk you through the choice."
+    html = _long_article(opening, closing)
+    assert seo_autofix.prominence(html, kw) == (False, False)
+
+    def ask(inner, keyword, where):
+        if where == "opening":
+            return inner.replace("Picking software", "Picking a custom CRM")
+        return "Book a call about a custom CRM and we will walk you through the choice."
+
+    out, changes = seo_autofix.keyword_prominence(html, kw, ask)
+    assert seo_autofix.prominence(out, kw) == (True, True) and len(changes) == 2
+    assert 'href="https://x.example/a"' in out and "12 staff" in out
+
+
+def test_a_keyword_rewrite_that_drops_a_link_or_adds_a_figure_is_not_kept():
+    import seo_autofix
+
+    kw = "custom crm"
+    html = _long_article('Picking software is hard for <a href="https://x.example/a">small firms</a>.',
+                         "Book a call and we will walk you through it.")
+    answers = {"opening": "Picking a custom CRM is hard for small firms.",            # link dropped
+               "closing": "Book a call: 87% of firms pick a custom CRM within a week."}  # new figure
+    out, changes = seo_autofix.keyword_prominence(html, kw, lambda inner, k, where: answers[where])
+    assert out == html and changes == []
+
+
+def test_the_keyword_rewrite_is_off_when_switched_off(monkeypatch):
+    import seo_autofix
+
+    monkeypatch.setenv("SEO_KEYWORD_REWRITE", "false")
+    html = _long_article("Picking software is hard.", "Book a call.")
+    assert seo_autofix.keyword_prominence(html, "custom crm") == (html, [])

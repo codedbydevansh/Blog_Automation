@@ -279,7 +279,7 @@ def build_services() -> Services:
         send_card=send_discord_approval_request,
         link_domains=external_link_domains,
         usage_reset=reset_usage,
-        usage_snapshot=usage_snapshot,
+        usage_snapshot=lambda: usage_snapshot(settle=45.0),   # abandoned attempts priced first
         generate_image=generate_featured_image if images else None,
         upload_image=upload_featured_image if images else None,
         set_featured_media=set_post_featured_media if images else None,

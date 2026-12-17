@@ -47,7 +47,7 @@ from collections.abc import Callable
 
 import requests
 
-from reliability import backoff_delay, classify_error, retry_call
+from reliability import backoff_delay, classify_error, one_line, retry_call
 
 logger = logging.getLogger("llm-client")
 
@@ -62,6 +62,8 @@ USAGE: dict[str, Any] = {
     "cost_usd": 0.0,
     "hosted_calls": 0,   # calls that cost money (OpenRouter)
     "unpriced_calls": 0,  # abandoned OpenRouter attempts whose cost is unknown
+    "abandoned_calls": 0,  # attempts closed before their reply was used (priced, inside "calls")
+    "image_calls": 0,      # featured-image generations (inside "calls")
     "models": [],        # "provider:model", in first-use order
 }
 
@@ -72,18 +74,85 @@ def _copy(usage: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+# Abandoned attempts priced later from OpenRouter's generation record (the usage chunk never came).
+# A lookup only lands in the usage it started in: _usage_epoch moves on with every reset.
+_usage_epoch = 0
+_pricing: list[threading.Thread] = []
+GENERATION_URL = "https://openrouter.ai/api/v1/generation"
+PRICE_RETRY_DELAYS = (3.0, 6.0, 12.0, 24.0)   # the record appears once the provider finishes
+
+
 def reset_usage() -> dict[str, Any]:
+    global _usage_epoch
     with _usage_lock:
+        _usage_epoch += 1
         snapshot = _copy(USAGE)
         USAGE.update(
-            calls=0, prompt_tokens=0, completion_tokens=0, cost_usd=0.0, hosted_calls=0, unpriced_calls=0, models=[]
+            calls=0, prompt_tokens=0, completion_tokens=0, cost_usd=0.0, hosted_calls=0, unpriced_calls=0,
+            abandoned_calls=0, image_calls=0, models=[],
         )
     return snapshot
 
 
-def usage_snapshot() -> dict[str, Any]:
+def usage_snapshot(settle: float = 0.0) -> dict[str, Any]:
+    """The usage so far; with `settle`, first wait up to that many seconds for abandoned
+    attempts still being priced, so the logged spend includes them."""
+    if settle > 0:
+        settle_pricing(settle)
     with _usage_lock:
         return _copy(USAGE)
+
+
+def settle_pricing(timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    for thread in list(_pricing):   # noqa: PERF101 - a copy: lookups may start meanwhile
+        thread.join(max(0.0, deadline - time.monotonic()))
+    _pricing[:] = [t for t in _pricing if t.is_alive()]
+
+
+def _generation_cost(gen_id: str) -> dict | None:
+    """OpenRouter's record of one generation (tokens and cost), or None while it is not ready."""
+    try:
+        resp = requests.get(GENERATION_URL, headers=_headers(), params={"id": gen_id}, timeout=15)
+    except requests.RequestException:
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        data = (resp.json() or {}).get("data") or {}
+    except ValueError:
+        return None
+    return data if data.get("total_cost") is not None else None
+
+
+def _price_later(gen_id: str, label: str, schema_name: str) -> None:
+    """Look up an abandoned attempt's real cost and move it from unpriced into the spend."""
+    epoch = _usage_epoch
+
+    def run() -> None:
+        from reliability import _sleep
+
+        for delay in PRICE_RETRY_DELAYS:
+            _sleep(delay)
+            data = _generation_cost(gen_id)
+            if data is None:
+                continue
+            with _usage_lock:
+                if epoch != _usage_epoch:
+                    return   # the run it belonged to has already been logged
+                USAGE["unpriced_calls"] = max(0, int(USAGE["unpriced_calls"]) - 1)
+            record_usage("openrouter", str(data.get("model") or label),
+                         int(data.get("tokens_prompt") or 0), int(data.get("tokens_completion") or 0),
+                         float(data.get("total_cost") or 0.0), kind="abandoned")
+            logger.info("Abandoned OpenRouter %s attempt priced from its generation record: $%.4f",
+                        schema_name, float(data.get("total_cost") or 0.0))
+            return
+        logger.warning("Abandoned OpenRouter %s attempt %s: no cost found; it stays out of the logged spend",
+                       schema_name, gen_id)
+
+    thread = threading.Thread(target=run, daemon=True)
+    _pricing.append(thread)
+    thread.start()
 
 
 def record_usage(
@@ -92,10 +161,17 @@ def record_usage(
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
     cost_usd: float = 0.0,
+    kind: str = "text",
 ) -> None:
+    """Add one call to the run's usage; kind is "text", "image" or "abandoned" (an attempt
+    closed before its reply was used, so calls = text + image + abandoned)."""
     label = f"{provider}:{model}"
     with _usage_lock:
         USAGE["calls"] += 1
+        if kind == "abandoned":
+            USAGE["abandoned_calls"] += 1
+        elif kind == "image":
+            USAGE["image_calls"] += 1
         USAGE["prompt_tokens"] += int(prompt_tokens or 0)
         USAGE["completion_tokens"] += int(completion_tokens or 0)
         USAGE["cost_usd"] += float(cost_usd or 0.0)
@@ -201,6 +277,7 @@ def _read_stream(
     total: float,
     gap: float | None = None,
     progress: dict[str, Any] | None = None,
+    sent_at: float | None = None,
 ) -> dict:
     """Collect an OpenRouter SSE stream into the non-streaming response shape.
 
@@ -223,11 +300,16 @@ def _read_stream(
 
     `gap` defaults to OPENROUTER_GAP_SECONDS capped at `stall`; an explicit
     `gap` is used as given (openrouter_chat passes its give-up limit).
+
+    `sent_at` is the monotonic time the request was sent: first output, the wait for it and
+    the whole-call limit count from there, not from when the response headers came back
+    (a provider can hold the headers for most of the wait).
     """
     gap = min(_gap_seconds(), stall) if gap is None else gap
     progress = {} if progress is None else progress
     progress.setdefault("chars", 0)
-    started = last_output = last_alive = time.monotonic()
+    last_alive = time.monotonic()
+    started = last_output = last_alive if sent_at is None else min(sent_at, last_alive)
     first_output: float | None = None
     parts: list[str] = []
     done = False
@@ -241,13 +323,13 @@ def _read_stream(
         now = time.monotonic()
         if first_output is None:
             if now - last_output > stall:
-                raise StreamStalled(f"no output for {now - last_output:.0f}s before the first output")
+                raise StreamStalled(f"no output for {now - last_output:.0f}s before the first output (limit {stall:.0f}s)")
         elif now - last_alive > gap:
-            raise StreamStalled(f"no output for {now - last_output:.0f}s mid-reply")
+            raise StreamStalled(f"nothing received for {now - last_alive:.0f}s mid-reply (limit {gap:.0f}s)")
         elif now - last_output > stall:
-            raise StreamStalled(f"no output for {now - last_output:.0f}s mid-reply (keep-alives only)")
+            raise StreamStalled(f"no output for {now - last_output:.0f}s mid-reply, keep-alives only (limit {stall:.0f}s)")
         if now - started > total:
-            raise StreamStalled(f"call exceeded {total:.0f}s")
+            raise StreamStalled(f"call exceeded its {total:.0f}s limit")
         progress["last_activity"] = now
         if raw.startswith(":"):
             last_alive = now  # OpenRouter keep-alive: the provider is still working
@@ -302,6 +384,7 @@ def _record_abandoned(model: str, schema_name: str, progress: dict[str, Any]) ->
         record_usage(
             "openrouter", label,
             int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0), cost,
+            kind="abandoned",
         )
         logger.info("Abandoned OpenRouter %s attempt still billed $%.4f", schema_name, cost)
         return
@@ -309,10 +392,14 @@ def _record_abandoned(model: str, schema_name: str, progress: dict[str, Any]) ->
         USAGE["unpriced_calls"] += 1
         if f"openrouter:{label}" not in USAGE["models"]:
             USAGE["models"].append(f"openrouter:{label}")
+    if progress.get("id"):
+        logger.info("Abandoned OpenRouter %s attempt after %d characters; pricing generation %s from OpenRouter",
+                    schema_name, int(progress.get("chars") or 0), progress["id"])
+        _price_later(str(progress["id"]), label, schema_name)
+        return
     logger.warning(
-        "Abandoned OpenRouter %s attempt after %d characters; cost unknown (not in the logged spend)%s",
+        "Abandoned OpenRouter %s attempt after %d characters; cost unknown (not in the logged spend)",
         schema_name, int(progress.get("chars") or 0),
-        f", generation {progress['id']}" if progress.get("id") else "",
     )
 
 
@@ -368,8 +455,9 @@ def openrouter_chat(
         started += 1
         # Logged before the call: a long wait now shows what it is waiting on.
         logger.info(
-            "OpenRouter %s call to %s (attempt %d/%d, gives up after %.0fs without output)...",
-            schema_name, model, started, attempts, stall,
+            "OpenRouter %s call to %s (attempt %d/%d; limits: first output %.0fs, silence %.0fs starts "
+            "a second attempt, connection dropped after %.0fs with nothing received, %.0fs in all)...",
+            schema_name, model, started, attempts, stall, gap, giveup, timeout,
         )
         running.append(_Attempt(started, copy.deepcopy(body), stall, giveup, timeout, changed))
 
@@ -497,7 +585,8 @@ class _Attempt:
                     self.error = "cancelled"
                 elif resp.status_code == 200:
                     try:
-                        self.data = _read_stream(resp, stall=stall, total=total, gap=giveup, progress=self.progress)
+                        self.data = _read_stream(resp, stall=stall, total=total, gap=giveup, progress=self.progress,
+                                                 sent_at=self.started)
                     except Exception as exc:  # noqa: BLE001 - stalls, cut-offs, and a close from cancel()
                         self.data = {"error": f"stream failed: {exc}"}
                     if "error" in self.data:
@@ -575,10 +664,10 @@ def call_with_fallback(kind: str, calls: dict[str, Callable[[], str | None]]) ->
                 _ollama_down_until = time.monotonic() + OLLAMA_DOWN_SECONDS
                 logger.warning(
                     "Ollama is not reachable (%s); switching to %s for the next %d minutes",
-                    str(exc)[:120], chain[i + 1], OLLAMA_DOWN_SECONDS // 60,
+                    one_line(exc, 120), chain[i + 1], OLLAMA_DOWN_SECONDS // 60,
                 )
             else:
-                logger.warning("%s call via %s failed: %s", kind, name, str(exc)[:200])
+                logger.warning("%s call via %s failed: %s", kind, name, one_line(exc))
             continue
         if text:
             if i > 0:

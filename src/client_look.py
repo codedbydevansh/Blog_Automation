@@ -17,14 +17,42 @@ logger = logging.getLogger("client-look")
 
 
 def client_logo(registry: Any, client) -> tuple[str, Any] | None:
-    """(cache key, loader) for the client's logo from the registry, or None (the usual lookup)."""
-    if client is None or not client.has_logo:
+    """(cache key, loader) for the client's logo, or None (the usual lookup of its website).
+
+    The logo set in the admin panel wins; else the one client research found once (its
+    site profile's logo_url), so the website is not read again for every article."""
+    if client is None:
         return None
     if client.logo_path and registry is not None:
         return client.logo_key, lambda: registry.download_logo(client.logo_path)
     if client.logo_url:
         return client.logo_key, lambda: branding.download_logo_url(client.logo_url)
+    researched = _researched_logo_url(registry, client)
+    if researched:
+        return f"{client.client_id}:researched:{researched}", lambda: _big_enough(branding.download_logo_url(researched))
     return None
+
+
+MIN_RESEARCHED_LOGO_PX = 128   # a 32px favicon would look blurred as a watermark: the site lookup finds better
+
+
+def _big_enough(data: bytes) -> bytes:
+    w, h = branding._image_size(data)
+    if min(w, h) < MIN_RESEARCHED_LOGO_PX:
+        raise ValueError(f"the researched logo is only {w}x{h} pixels")
+    return data
+
+
+def _researched_logo_url(registry: Any, client) -> str:
+    if registry is None:
+        return ""
+    try:
+        url = str((registry.get_site_profile(client.client_id) or {}).get("logo_url") or "").strip()
+    except Exception as exc:  # noqa: BLE001 - best effort: the website lookup still runs
+        logger.warning("Researched logo of %s not read (%s); its website is looked up instead",
+                       client.client_id, str(exc)[:160])
+        return ""
+    return url if url.startswith("https://") else ""
 
 
 def client_image_style(registry: Any, client) -> image_style.ClientStyle | None:

@@ -244,6 +244,27 @@ def active() -> tuple | None:
     return _active.get()
 
 
+def known_urls() -> set[str]:
+    """Every page of the active client's site known to exist (normalised): its link pool, its
+    published blogs and its home page. Empty outside for_client() or when the pool is missing.
+
+    The prompt's shortlist decides what the model is encouraged to link; this decides what is
+    real, so a link to e.g. the contact page is kept rather than removed as invented."""
+    current = active()
+    if current is None:
+        return set()
+    registry, client = current
+    try:
+        urls = {_norm(t["url"]) for t in all_targets(registry, client)}
+    except Exception as exc:  # noqa: BLE001 - best effort: the shortlist alone still applies
+        logger.warning("Known pages of %s not read: %s", getattr(client, "client_id", "?"), exc)
+        return set()
+    home = str(getattr(client, "website_url", "") or "")
+    if home:
+        urls.add(_norm(home))
+    return urls
+
+
 def pool_for(registry, client, crawl: Callable[..., Any] | None = None) -> Pool | None:
     """The client's pool: from this run's cache, else Supabase when fresh, else rebuilt.
     None when it cannot be had (the article is then written without internal links)."""

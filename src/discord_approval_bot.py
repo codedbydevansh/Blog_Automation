@@ -196,6 +196,8 @@ def _add_quality_fields(embed: discord.Embed, report: "QualityReport") -> None:
     thr = report.threshold
     verdict = "✅ Passed" if report.passed else "⚠️ **Failed — manual review required**"
     revisions = f"{report.revision_count} automatic revision{'s' if report.revision_count != 1 else ''}"
+    if getattr(report, "revisions_failed", 0):
+        revisions += f" ({report.revisions_failed} failed)"
     embed.add_field(
         name="Quality Score",
         value=f"**{report.overall_score}/100** — {verdict}\nThreshold {thr} · {revisions}"

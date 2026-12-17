@@ -132,3 +132,42 @@ def test_blog_row_drops_bad_image_fields():
         "client_id": "CL-0001", "request_id": "req_0123456789ab", "image_base_url": "javascript:alert(1)",
         "image_settings": {"logo": "yes", "position": "middle"}})
     assert row["image_base_url"] == "" and row["image_settings"] == {}
+
+
+# ---------------------------------------------------------------------------
+# The researched logo (audit row 96: the website was read again for every article)
+# ---------------------------------------------------------------------------
+def _png(w, h):
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGBA", (w, h), (10, 20, 30, 255)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+class _ProfileRegistry:
+    def __init__(self, logo_url):
+        self.logo_url = logo_url
+
+    def get_site_profile(self, client_id):
+        return {"logo_url": self.logo_url}
+
+
+def test_the_researched_logo_is_used_before_the_website(monkeypatch):
+    import branding
+    import client_look
+    from client_registry import Client
+
+    client = Client(client_id="CL-0015", name="Synapse", website_url="https://synapsetechsolution.com")
+    url = "https://synapsetechsolution.com/wp-content/uploads/favicon-300.png"
+    got = client_look.client_logo(_ProfileRegistry(url), client)
+    assert got is not None and got[0] == f"CL-0015:researched:{url}"
+    monkeypatch.setattr(branding, "download_logo_url", lambda u: _png(300, 300))
+    assert len(got[1]()) > 0
+    monkeypatch.setattr(branding, "download_logo_url", lambda u: _png(32, 32))
+    with pytest.raises(ValueError, match="32x32"):
+        got[1]()                                   # too small: the usual website lookup runs instead
+    assert client_look.client_logo(_ProfileRegistry(""), client) is None
+    assert client_look.client_logo(_ProfileRegistry("http://x.example/l.png"), client) is None

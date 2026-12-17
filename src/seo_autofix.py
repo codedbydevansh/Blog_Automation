@@ -1,27 +1,49 @@
 """Mechanical fixes for SEO rules a rewrite sometimes misses.
 
 Some SEO rules are about placement, not writing: the focus keyword must be
-in one H2 and near the front of the title. When the writer misses them even
-after revisions, these small, predictable edits fix them, so an otherwise
-good article is not sent for manual review over a heading.
+in one H2, near the front of the title, and in the first and last words of
+the body. When the writer misses them even after revisions, these small edits
+fix them, so an otherwise good article is not sent for manual review over a
+heading or one missing phrase.
 
-Each fix is minimal (one heading or the title prefix) and is only kept if
-the quality gate scores the result at least as well.
+Each fix is minimal (one heading, the title prefix, or one paragraph). The
+paragraph fix is a short model rewrite, kept only when the rule then passes
+and the paragraph kept its links and figures.
 """
 
 from __future__ import annotations
 
 import html as html_lib
+import json
+import logging
 import re
+from collections.abc import Callable
 
 import seo
-from content_evaluator import ContentRequest, _split_keywords, contains_keyphrase, significant_terms
+from content_evaluator import (
+    ArticleView,
+    ContentRequest,
+    _split_keywords,
+    contains_keyphrase,
+    significant_terms,
+    words_of,
+)
 from content_generator import ContentPackage, post_slug
+from reliability import env_flag, one_line
 
 _H2_RE = re.compile(r"<h2([^>]*)>(.*?)</h2>", re.DOTALL | re.IGNORECASE)
 _TAG_RE = re.compile(r"<[^>]+>")
 _SKIP_H2_RE = re.compile(r"frequently asked|faq|next step|action plan|key takeaway|conclusion|final thought", re.IGNORECASE)
 MAX_HEADING_WORDS = 10
+_P_RE = re.compile(r"<p(\s[^>]*)?>(.*?)</p>", re.DOTALL | re.IGNORECASE)
+_HREF_RE = re.compile(r'href="([^"]+)"', re.IGNORECASE)
+_ALLOWED_TAG_RE = re.compile(r"</?(a|strong|em|b|i)(\s[^>]*)?>", re.IGNORECASE)
+_NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
+
+logger = logging.getLogger("seo-autofix")
+
+# (paragraph inner HTML, keyword, where) -> rewritten inner HTML, or None
+AskFn = Callable[[str, str, str], "str | None"]
 
 
 def _plain(fragment: str) -> str:
@@ -67,7 +89,96 @@ def keyword_title(title: str, keyword: str) -> str | None:
     return None
 
 
-def autofix(pkg: ContentPackage, request: ContentRequest) -> tuple[ContentPackage, list[str]]:
+def prominence(html: str, keyword: str) -> tuple[bool, bool]:
+    """(keyword in the first words, keyword in the last words), as the SEO rule counts them."""
+    terms = significant_terms(keyword)
+    body = words_of(" ".join(b.text for b in ArticleView.from_html(html).body_blocks()))
+    return (contains_keyphrase(keyword, terms, " ".join(body[: seo.KEYWORD_FIRST_WORDS])),
+            contains_keyphrase(keyword, terms, " ".join(body[-seo.KEYWORD_LAST_WORDS:])))
+
+
+_PROMINENCE_SYSTEM = (
+    "You edit one paragraph of a blog article so it includes the focus keyword phrase word for word, "
+    "once, where it reads naturally. Change as little as possible. Keep every link (<a href> exactly as "
+    "given), every figure and every fact; add no new figures, facts or claims. No em dashes. Return JSON: "
+    '{"paragraph": "<the paragraph\'s inner HTML>"}'
+)
+
+
+def _ask_model(inner: str, keyword: str, where: str) -> str | None:
+    from content_generator import _ask_ollama, ollama_settings
+
+    cfg = ollama_settings()
+    schema = {"title": "KeywordParagraph", "type": "object",
+              "properties": {"paragraph": {"type": "string"}}, "required": ["paragraph"]}
+    raw = _ask_ollama(
+        model=cfg["model"], system=_PROMINENCE_SYSTEM,
+        user=f"Focus keyword: {keyword}\nThis is the article's {where} paragraph.\n\nParagraph:\n{inner}",
+        schema=schema, opts={"num_ctx": cfg["num_ctx"], "num_predict": 600, "temperature": 0.3},
+    )
+    text = raw or ""
+    start, end = text.find("{"), text.rfind("}")
+    try:
+        return str(json.loads(text[start:end + 1]).get("paragraph") or "").strip() or None
+    except ValueError:
+        return None
+
+
+def _paragraph_ok(old: str, new: str, keyword: str) -> bool:
+    plain_old, plain_new = _plain(old), _plain(new)
+    if keyword.lower() not in plain_new.lower():
+        return False
+    n_old, n_new = len(plain_old.split()), len(plain_new.split())
+    if not (0.7 * n_old - 2 <= n_new <= 1.5 * n_old + 10):
+        return False
+    if set(_NUM_RE.findall(plain_new)) - set(_NUM_RE.findall(plain_old)):
+        return False                       # no new figures
+    if sorted(_HREF_RE.findall(new)) != sorted(_HREF_RE.findall(old)):
+        return False                       # same links, none dropped or invented
+    if "\u2014" in new and "\u2014" not in old:
+        return False
+    tags = re.findall(r"<[^>]+>", new)
+    return all(_ALLOWED_TAG_RE.fullmatch(tag) for tag in tags)
+
+
+def keyword_prominence(html: str, keyword: str, ask: AskFn | None = None) -> tuple[str, list[str]]:
+    """Put the keyword into the opening or closing paragraph when the rule misses it there.
+    Returns (html, what changed); the html is unchanged when no rewrite passes the checks."""
+    first_ok, last_ok = prominence(html, keyword)
+    if first_ok and last_ok:
+        return html, []
+    if ask is None:
+        if not env_flag("SEO_KEYWORD_REWRITE", True):
+            return html, []
+        ask = _ask_model
+    if not any(_plain(m.group(2)) for m in _P_RE.finditer(html)):
+        return html, []
+    changes: list[str] = []
+    for where, needed, pick in (("opening", not first_ok, 0), ("closing", not last_ok, -1)):
+        if not needed:
+            continue
+        match = [m for m in _P_RE.finditer(html) if _plain(m.group(2))][pick]
+        old = match.group(2)
+        try:
+            new = ask(old, keyword, where)
+        except Exception as exc:  # noqa: BLE001 - a failed rewrite leaves the article as it was
+            logger.warning("Keyword rewrite of the %s paragraph failed: %s", where, one_line(exc, 160))
+            continue
+        if not new or not _paragraph_ok(old, new, keyword):
+            logger.info("Keyword rewrite of the %s paragraph not kept (it changed links, figures or length, "
+                        "or left the keyword out)", where)
+            continue
+        candidate = html[: match.start(2)] + new + html[match.end(2):]
+        if prominence(candidate, keyword)[0 if where == "opening" else 1]:
+            html = candidate
+            changes.append(f"focus keyword worked into the {where} paragraph")
+        else:
+            logger.info("Keyword rewrite of the %s paragraph still misses the rule; not kept", where)
+    return html, changes
+
+
+def autofix(pkg: ContentPackage, request: ContentRequest,
+            ask: AskFn | None = None) -> tuple[ContentPackage, list[str]]:
     """Apply the fixes that are needed. Returns the (possibly unchanged) package and what was changed."""
     keyword = _split_keywords(request, pkg)[0].strip()
     if not keyword:
@@ -78,6 +189,10 @@ def autofix(pkg: ContentPackage, request: ContentRequest) -> tuple[ContentPackag
     if fixed:
         update["blog_html"], note = fixed
         changes.append(note)
+    html, placed = keyword_prominence(update.get("blog_html", pkg.blog_html), keyword, ask)
+    if placed:
+        update["blog_html"] = html
+        changes.extend(placed)
     title = keyword_title(pkg.blog_title, keyword)
     if title:
         update.update(blog_title=title, slug=post_slug(title))

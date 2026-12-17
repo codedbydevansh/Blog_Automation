@@ -53,6 +53,7 @@ from reliability import (
     classify_error,
     new_execution_id,
     new_request_id,
+    one_line,
     redact,
     retry_call,
 )
@@ -160,6 +161,18 @@ class Services:
     discord_on: Callable[[], bool] = lambda: True
     # Where the card links when there is no draft yet: the blog's page in the admin panel ('' = none).
     panel_link: Callable[[str], str] = lambda request_id: ""   # request_id -> URL
+
+
+def _calls_breakdown(usage: dict) -> str:
+    """" (11 text, 1 image, 3 abandoned)": what the call total is made of, so it adds up
+    against the per-call lines ('' when every call was a text call that was used)."""
+    image = int(usage.get("image_calls") or 0)
+    abandoned = int(usage.get("abandoned_calls") or 0)
+    if not image and not abandoned:
+        return ""
+    text = max(0, int(usage.get("calls") or 0) - image - abandoned)
+    parts = [f"{text} text"] + ([f"{image} image"] if image else []) + ([f"{abandoned} abandoned"] if abandoned else [])
+    return f" ({', '.join(parts)})"
 
 
 def _now_iso() -> str:
@@ -652,7 +665,7 @@ class RequestProcessor:
                                                  f"{pkg.slug or pkg.blog_title}-clean")
             self.store.save(state)
         except Exception as exc:  # noqa: BLE001 - never holds back the article
-            logger.warning("[%s] clean copy of the featured image not stored: %s", request_id, str(exc)[:200])
+            logger.warning("[%s] clean copy of the featured image not stored: %s", request_id, one_line(exc))
 
     def _visuals(self, rec, state, pkg, enter, drafting: bool = True) -> str:
         """Render and upload each graphic once (checkpointed per graphic), then place them.
@@ -687,7 +700,7 @@ class RequestProcessor:
                         label=f"store graphic {spec.id}",
                     )
                 except Exception as exc:  # noqa: BLE001 - one graphic never sinks the article
-                    logger.warning("[%s] graphic %r skipped: %s", rec.execution_id, spec.id, str(exc)[:200])
+                    logger.warning("[%s] graphic %r skipped: %s", rec.execution_id, spec.id, one_line(exc))
                     rec.stages.append({"stage": f"visual:{spec.id}", "seconds": round(time.monotonic() - t0, 3), "result": "skipped"})
                     continue
                 done[key] = {"media_id": None, "url": url, "width": width, "height": height, "stored": True}
@@ -705,7 +718,7 @@ class RequestProcessor:
                         label=f"upload graphic {spec.id}",
                     )
                 except Exception as exc:  # noqa: BLE001 - one graphic never sinks the article
-                    logger.warning("[%s] graphic %r skipped: %s", rec.execution_id, spec.id, str(exc)[:200])
+                    logger.warning("[%s] graphic %r skipped: %s", rec.execution_id, spec.id, one_line(exc))
                     rec.stages.append({"stage": f"visual:{spec.id}", "seconds": round(time.monotonic() - t0, 3), "result": "skipped"})
                     continue
                 done[key] = {
@@ -830,6 +843,8 @@ class RequestProcessor:
             return ""
 
     def _fill_usage(self, rec: ExecutionRecord) -> None:
+        self._unpriced = 0
+        self._calls_note = ""
         try:
             usage = self.s.usage_snapshot()
         except Exception:
@@ -840,6 +855,8 @@ class RequestProcessor:
         rec.completion_tokens = int(usage.get("completion_tokens") or 0)
         rec.total_tokens = rec.prompt_tokens + rec.completion_tokens
         rec.cost_usd = round(float(usage.get("cost_usd") or 0.0), 6)
+        self._unpriced = int(usage.get("unpriced_calls") or 0)
+        self._calls_note = _calls_breakdown(usage)
 
     def _finish_record(self, rec: ExecutionRecord, started: float) -> None:
         self._fill_usage(rec)
@@ -847,7 +864,10 @@ class RequestProcessor:
         rec.duration_s = round(time.monotonic() - started, 3)
         self.exec_log.write(rec)
         logger.info(
-            "[%s] %s %s in %.1fs (attempt %d, %d LLM calls, %d tokens, $%.4f)",
+            "[%s] %s %s in %.1fs (attempt %d, %d LLM calls%s, %d tokens = %d in + %d out, $%.4f%s)",
             rec.execution_id, rec.request_id, rec.status, rec.duration_s, rec.attempt,
-            rec.llm_calls, rec.total_tokens, rec.cost_usd,
+            rec.llm_calls, getattr(self, "_calls_note", ""), rec.total_tokens, rec.prompt_tokens,
+            rec.completion_tokens, rec.cost_usd,
+            f" + {self._unpriced} abandoned attempt{'' if self._unpriced == 1 else 's'} not priced"
+            if getattr(self, "_unpriced", 0) else "",
         )

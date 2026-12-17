@@ -482,7 +482,7 @@ def _cached_client_logo(key: str, loader: Callable[[], bytes]) -> bytes | None:
     except Exception as exc:  # noqa: BLE001 - fall back to the usual lookup
         if file.exists():
             return file.read_bytes()   # a stale logo beats none
-        logger.warning("The client's logo from the registry could not be used (%s); looking it up instead", str(exc)[:200])
+        logger.warning("The client's saved logo could not be used (%s); looking it up instead", str(exc)[:200])
         return None
     cache.mkdir(parents=True, exist_ok=True)
     file.write_bytes(data)

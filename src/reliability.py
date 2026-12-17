@@ -53,6 +53,13 @@ def env_float(name: str, default: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
 
 
+def one_line(exc: BaseException | str, limit: int = 200) -> str:
+    """An error's text on one log line: a validation error's detail sits on later lines,
+    so the lines are joined rather than cut to the first one."""
+    text = " ".join(part.strip() for part in str(exc).splitlines() if part.strip())
+    return text[:limit]
+
+
 class Status(str, Enum):
     NEW = "NEW"
     READY = "READY"

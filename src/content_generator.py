@@ -312,6 +312,7 @@ def blog_seo_rules(
         "(official documentation, standards bodies such as OWASP or NIST, government or research sites, major "
         "publications), placed where you rely on them. Only use URLs you are certain exist; prefer a site's main "
         "documentation page over a guessed deep link.",
+        FIGURES_RULE,
         "- Image: write image_alt, the scene the featured image is drawn from. It must show the article's main "
         "idea at a glance to someone who has not read it: the specific tool, task, problem or outcome the focus "
         "keyword names, shown through objects, actions and setting, not a generic person at a laptop, and with "
@@ -330,16 +331,31 @@ def blog_seo_rules(
     return "\n".join(lines)
 
 
-def finalize_links(html: str, internal_links: "list[dict] | None" = None) -> str:
-    """Remove internal links the model invented (URLs on this site that are not published posts).
+# Audit row 96: the draft stated statistics with no source, and its chart was dropped for them.
+FIGURES_RULE = (
+    "- Figures: every statistic, percentage, price, cost range, count or time saving you state must come from "
+    "the notes given above or carry a link, in the same sentence, to the trusted source that publishes it. "
+    "Without one, say it in words ('most small firms', 'within a few weeks'), never with a number you made up "
+    "or estimated. A figure you cannot source is worse than no figure."
+)
 
+
+def finalize_links(html: str, internal_links: "list[dict] | None" = None) -> str:
+    """Remove internal links the model invented (URLs on this site that are not real pages).
+
+    Real = the prompt's shortlist plus every page the client's link pool knows (its pages,
+    posts, published blogs, home page): the shortlist is guidance, the pool is what exists.
     The anchor words stay in the text; only the <a> goes. External links are
     left as written; the approver sees every linked domain on the Discord card.
     """
+    import link_pool
+
     site_host = seo.link_host()   # the client's site while a client's article is written (TK-1526)
     # A client's article never links to the WordPress site its draft is stored on (a shared test site).
     draft_host = seo.site_host() if site_host != seo.site_host() else ""
     allowed = {seo.normalize_url(link["url"]) for link in internal_links or []}
+    if site_host and any(seo.host_of(h) == site_host for h in re.findall(r'href="([^"]+)"', html)):
+        allowed |= link_pool.known_urls()   # read only when the article links to the site
 
     def keep(href: str) -> bool:
         host = seo.host_of(href)
@@ -351,7 +367,7 @@ def finalize_links(html: str, internal_links: "list[dict] | None" = None) -> str
 
     html, removed = seo.unwrap_links(html, keep)
     if removed:
-        logger.warning("Removed %d invented internal link(s): %s", len(removed), ", ".join(h[:80] for h in removed[:5]))
+        logger.warning("Removed %d internal link(s) to pages not on the site: %s", len(removed), ", ".join(h[:80] for h in removed[:5]))
     return html
 
 

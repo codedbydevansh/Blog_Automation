@@ -32,7 +32,7 @@ from pydantic import AliasChoices, BaseModel, Field, ValidationError, field_vali
 import style
 import visuals as vis
 from content_generator import normalize_model_text
-from reliability import env_flag, env_float
+from reliability import env_flag, env_float, one_line
 
 logger = logging.getLogger("humanizer")
 
@@ -216,7 +216,7 @@ def _rewrites(ask, items: list[dict], keyword: str) -> dict[int, str]:
         raw = ask(json.dumps(items, ensure_ascii=False), keyword)
         rewrites = SentenceRewrites.model_validate_json(raw or "").rewrites
     except (ValidationError, ValueError, RuntimeError) as exc:
-        logger.warning("Humanizer skipped a batch: %s", str(exc)[:160])
+        logger.warning("Humanizer skipped a batch: %s", one_line(exc, 160))
         return {}
     return {r.id: " ".join(normalize_model_text(r.rewrite).split()) for r in rewrites if r.rewrite.strip()}
 
@@ -286,7 +286,7 @@ def _ask_rewriter(system: str, user: str, max_tokens: int) -> str | None:
                 except RuntimeError as exc:
                     # The call itself failed (network, provider down): bench the model for a while.
                     logger.warning("Humanize model %s failed, skipping it for %ds: %s",
-                                   model, MODEL_COOLDOWN, str(exc)[:160])
+                                   model, MODEL_COOLDOWN, one_line(exc, 160))
                     _down_until[model] = time.monotonic() + MODEL_COOLDOWN
                     break
                 try:
@@ -294,7 +294,7 @@ def _ask_rewriter(system: str, user: str, max_tokens: int) -> str | None:
                         raise ValueError("reply has no usable rewrites")
                 except (ValidationError, ValueError) as exc:
                     # A malformed reply is a one-off: ask again, and never bench the model for it.
-                    logger.warning("Humanize reply from %s unusable (%s)%s", model, str(exc)[:160],
+                    logger.warning("Humanize reply from %s unusable (%s)%s", model, one_line(exc, 160),
                                    "; asking again" if tries_left else "; keeping this batch as drafted")
                     continue
                 logger.info("Humanize ok via %s", model)
