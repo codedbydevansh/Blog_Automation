@@ -15,11 +15,14 @@ Settings (.env):
                          are streamed, so a slow model that is still writing
                          is never cut off, but a hung provider is noticed in
                          seconds, not minutes.
-  OPENROUTER_GAP_SECONDS once text is flowing, a silence this long (default
-                         15, 5-600, never more than the stall limit) also
-                         counts as hung. While OpenRouter keep-alive comments
-                         keep arriving the reply is waited on up to the stall
-                         limit instead.
+  OPENROUTER_GAP_SECONDS when an attempt's connection goes silent this long
+                         (default 15, 5-600: no output and no keep-alive), a
+                         second attempt starts alongside it and the first
+                         complete reply wins. The silent stream stays open:
+                         silences on the network path to OpenRouter often end
+                         and the (already finished) reply then arrives at once.
+  OPENROUTER_GIVEUP_SECONDS a stream silent this long is abandoned for good
+                         (default 90, 20-900, never under the stall limit).
 
 Every LLM call (OpenRouter or Ollama) adds its provider:model, token counts
 and dollar cost to USAGE so each execution can log real spend. Ollama is
@@ -33,6 +36,7 @@ when no fallback provider is configured; OpenRouter retries internally.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -181,6 +185,15 @@ def _gap_seconds() -> float:
     return _env_seconds("OPENROUTER_GAP_SECONDS", DEFAULT_GAP_SECONDS, 5.0, 600.0)
 
 
+# A stream silent this long is dead. Shorter silences are usually the network path to
+# OpenRouter: every stalled attempt checked on 2026-12-17 had finished upstream ("stop").
+DEFAULT_GIVEUP_SECONDS = 90.0
+
+
+def _giveup_seconds() -> float:
+    return _env_seconds("OPENROUTER_GIVEUP_SECONDS", DEFAULT_GIVEUP_SECONDS, 20.0, 900.0)
+
+
 def _read_stream(
     resp,
     *,
@@ -204,10 +217,14 @@ def _read_stream(
     retried, instead of returning half a JSON reply as if it were whole.
 
     `progress`, when given, is filled as the stream is read (model, generation
-    id, usage, characters received) so a caller can still account for an
-    attempt that raises part way through.
+    id, usage, characters received, monotonic time of the last line in
+    "last_activity") so a caller can watch the attempt and still account for
+    one that raises part way through.
+
+    `gap` defaults to OPENROUTER_GAP_SECONDS capped at `stall`; an explicit
+    `gap` is used as given (openrouter_chat passes its give-up limit).
     """
-    gap = min(_gap_seconds() if gap is None else gap, stall)
+    gap = min(_gap_seconds(), stall) if gap is None else gap
     progress = {} if progress is None else progress
     progress.setdefault("chars", 0)
     started = last_output = last_alive = time.monotonic()
@@ -231,6 +248,7 @@ def _read_stream(
             raise StreamStalled(f"no output for {now - last_output:.0f}s mid-reply (keep-alives only)")
         if now - started > total:
             raise StreamStalled(f"call exceeded {total:.0f}s")
+        progress["last_activity"] = now
         if raw.startswith(":"):
             last_alive = now  # OpenRouter keep-alive: the provider is still working
             continue
@@ -338,57 +356,65 @@ def openrouter_chat(
     if "effort" in body["reasoning"]:
         stall = max(stall, 180.0)  # hidden reasoning sends no output while the model thinks
     gap = _gap_seconds()
+    giveup = max(_giveup_seconds(), stall)
+    changed = threading.Event()
+    running: list[_Attempt] = []
+    started = 0
     last_err = ""
-    for attempt in range(1, attempts + 1):
-        try:
-            # Logged before the call: a long wait now shows what it is waiting on.
-            logger.info(
-                "OpenRouter %s call to %s (attempt %d/%d, gives up after %.0fs without output)...",
-                schema_name, model, attempt, attempts, stall,
-            )
-            started = time.monotonic()
-            resp = requests.post(
-                OPENROUTER_URL, headers=_headers(), json=body, timeout=(15, stall), stream=True
-            )
-        except requests.RequestException as exc:
-            last_err = f"request failed: {exc}"
-        else:
-            if resp.status_code == 200:
-                progress: dict[str, Any] = {}
-                try:
-                    data = _read_stream(resp, stall=stall, total=timeout, gap=gap, progress=progress)
-                except (requests.RequestException, StreamStalled, StreamCutOff) as exc:
-                    data = {"error": f"stream failed: {exc}"}
-                finally:
-                    resp.close()
-                if "error" in data:
-                    last_err = f"error: {str(data['error'])[:200]}"
-                    _record_abandoned(model, schema_name, progress)
-                else:
-                    usage = data.get("usage") or {}
-                    record_usage(
-                        "openrouter",
-                        str(data.get("model") or model),
-                        int(usage.get("prompt_tokens") or 0),
-                        int(usage.get("completion_tokens") or 0),
-                        float(usage.get("cost") or 0.0),
-                    )
-                    choice = (data.get("choices") or [{}])[0]
-                    first = data.get("first_output_s")
-                    logger.info(
-                        "OpenRouter %s call done in %.1fs (first output after %s, %d tokens, $%.4f)",
-                        schema_name, time.monotonic() - started,
-                        f"{first:.1f}s" if first is not None else "n/a",
-                        int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0),
-                        float(usage.get("cost") or 0.0),
-                    )
-                    if choice.get("finish_reason") == "length":
-                        logger.warning("OpenRouter output hit max_tokens=%d", max_tokens)
-                    return ((choice.get("message") or {}).get("content") or "").strip() or None
-            elif resp.status_code in (401, 402, 403):
+    wait_before_next = True
+
+    def start() -> None:
+        nonlocal started
+        started += 1
+        # Logged before the call: a long wait now shows what it is waiting on.
+        logger.info(
+            "OpenRouter %s call to %s (attempt %d/%d, gives up after %.0fs without output)...",
+            schema_name, model, started, attempts, stall,
+        )
+        running.append(_Attempt(started, copy.deepcopy(body), stall, giveup, timeout, changed))
+
+    def drop_others(reason: str) -> None:
+        for other in running:
+            other.cancel()
+            if other.status == 200:
+                logger.info("OpenRouter %s attempt %d closed: %s", schema_name, other.number, reason)
+                _record_abandoned(model, schema_name, other.progress)
+        running.clear()
+
+    start()
+    while True:
+        changed.wait(0.25)
+        changed.clear()
+        for a in [a for a in running if a.finished]:
+            running.remove(a)
+            if a.status == 200 and not a.error:
+                drop_others(f"attempt {a.number} finished first")
+                data = a.data or {}
+                usage = data.get("usage") or {}
+                record_usage(
+                    "openrouter",
+                    str(data.get("model") or model),
+                    int(usage.get("prompt_tokens") or 0),
+                    int(usage.get("completion_tokens") or 0),
+                    float(usage.get("cost") or 0.0),
+                )
+                choice = (data.get("choices") or [{}])[0]
+                first = data.get("first_output_s")
+                logger.info(
+                    "OpenRouter %s call done in %.1fs (first output after %s, %d tokens, $%.4f)",
+                    schema_name, time.monotonic() - a.started,
+                    f"{first:.1f}s" if first is not None else "n/a",
+                    int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0),
+                    float(usage.get("cost") or 0.0),
+                )
+                if choice.get("finish_reason") == "length":
+                    logger.warning("OpenRouter output hit max_tokens=%d", max_tokens)
+                return ((choice.get("message") or {}).get("content") or "").strip() or None
+            if a.status in (401, 402, 403):
                 # Bad key / no credit: retrying will not help. Never log the key.
-                raise RuntimeError(f"OpenRouter HTTP {resp.status_code}: {resp.text[:200]}")
-            elif resp.status_code == 400 and schema is not None and "response_format" in body:
+                drop_others("the key was refused")
+                raise RuntimeError(f"OpenRouter HTTP {a.status}: {a.text}")
+            if a.status == 400 and schema is not None and body["response_format"].get("type") == "json_schema":
                 # Provider rejected structured output: fall back to JSON mode
                 # with the schema spelled out in the prompt.
                 logger.warning("OpenRouter rejected json_schema; retrying in json_object mode")
@@ -396,19 +422,93 @@ def openrouter_chat(
                 body["messages"][0]["content"] = (
                     f"{system}\n\nReturn ONLY a JSON object matching this JSON schema:\n{schema}"
                 )
+                wait_before_next = False
                 continue
-            else:
-                last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
-        logger.warning(
-            "OpenRouter %s attempt %d/%d failed: %s%s",
-            schema_name, attempt, attempts, last_err[:200], "; retrying" if attempt < attempts else "",
-        )
-        if attempt < attempts:
-            from reliability import _sleep
+            last_err = a.error or f"HTTP {a.status}: {a.text}"
+            if a.status == 200:
+                _record_abandoned(model, schema_name, a.progress)
+            logger.warning(
+                "OpenRouter %s attempt %d/%d failed: %s%s",
+                schema_name, a.number, attempts, last_err[:200],
+                "; retrying" if started < attempts or running else "",
+            )
+        if not running:
+            if started >= attempts:
+                raise RuntimeError(f"OpenRouter call failed after retries ({last_err})")
+            if wait_before_next:
+                from reliability import _sleep
 
-            # Rate limited (free models): wait longer instead of hammering.
-            _sleep(20.0 * attempt if last_err.startswith("HTTP 429") else backoff_delay(attempt, 2.0, 20.0))
-    raise RuntimeError(f"OpenRouter call failed after retries ({last_err})")
+                # Rate limited (free models): wait longer instead of hammering.
+                _sleep(20.0 * started if last_err.startswith("HTTP 429") else backoff_delay(started, 2.0, 20.0))
+            wait_before_next = True
+            start()
+        elif len(running) == 1 and started < attempts:
+            a = running[0]
+            silent = time.monotonic() - a.progress["last_activity"]
+            if silent >= gap:
+                # Keep the silent stream open (its reply often arrives once the network recovers)
+                # and race a fresh connection against it.
+                logger.warning(
+                    "OpenRouter %s attempt %d silent for %.0fs after %d characters; starting attempt %d "
+                    "alongside it, first complete reply wins",
+                    schema_name, a.number, silent, int(a.progress.get("chars") or 0), started + 1,
+                )
+                start()
+
+
+class _Attempt:
+    """One streamed OpenRouter request, read on its own thread so a silent one can be raced."""
+
+    def __init__(self, number: int, body: dict, stall: float, giveup: float, total: float,
+                 changed: threading.Event) -> None:
+        self.number = number
+        self.started = time.monotonic()
+        self.progress: dict[str, Any] = {"chars": 0, "last_activity": self.started}
+        self.status: int | None = None
+        self.text = ""
+        self.data: dict | None = None
+        self.error = ""
+        self.finished = False
+        self.cancelled = False
+        self._resp = None
+        threading.Thread(target=self._run, args=(body, stall, giveup, total, changed), daemon=True).start()
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        resp = self._resp
+        if resp is not None:
+            try:
+                resp.close()  # unblocks the reading thread
+            except Exception:  # noqa: BLE001 - closing a half-read stream may raise; it is abandoned anyway
+                pass
+
+    def _run(self, body: dict, stall: float, giveup: float, total: float, changed: threading.Event) -> None:
+        try:
+            # The read timeout covers a connection that sends nothing at all, keep-alives included.
+            resp = requests.post(OPENROUTER_URL, headers=_headers(), json=body,
+                                 timeout=(15, giveup), stream=True)
+        except requests.RequestException as exc:
+            self.error = f"request failed: {exc}"
+        else:
+            self._resp = resp
+            self.status = resp.status_code
+            try:
+                if self.cancelled:
+                    self.error = "cancelled"
+                elif resp.status_code == 200:
+                    try:
+                        self.data = _read_stream(resp, stall=stall, total=total, gap=giveup, progress=self.progress)
+                    except Exception as exc:  # noqa: BLE001 - stalls, cut-offs, and a close from cancel()
+                        self.data = {"error": f"stream failed: {exc}"}
+                    if "error" in self.data:
+                        self.error = f"error: {str(self.data['error'])[:200]}"
+                else:
+                    self.text = resp.text[:200]
+            finally:
+                resp.close()
+        finally:
+            self.finished = True
+            changed.set()
 
 
 def _llm_retry_attempts() -> int:

@@ -27,7 +27,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import AliasChoices, BaseModel, Field, ValidationError, field_validator
 
 import style
 import visuals as vis
@@ -112,11 +112,23 @@ Return one rewrite per id."""
 
 class Rewrite(BaseModel):
     id: int = Field(..., description="The id of the sentence being rewritten")
-    rewrite: str = Field(..., description="The rewritten sentence(s)")
+    # Models sometimes answer under the input's own key ("paragraph" for voice batches, seen
+    # 2026-12-15..17: one such reply failed the whole batch and benched the model for 15 minutes).
+    rewrite: str = Field("", description="The rewritten sentence(s)",
+                         validation_alias=AliasChoices("rewrite", "paragraph", "sentence", "text"))
 
 
 class SentenceRewrites(BaseModel):
     rewrites: list[Rewrite] = Field(default_factory=list)
+
+    @field_validator("rewrites", mode="before")
+    @classmethod
+    def _drop_unusable(cls, value: Any) -> Any:
+        """One malformed item (no id, not an object) is skipped instead of failing the batch."""
+        if not isinstance(value, list):
+            return value
+        return [v for v in value if isinstance(v, dict) and isinstance(v.get("id"), int | str)
+                and str(v.get("id")).strip().lstrip("-").isdigit()]
 
 
 def enabled() -> bool:
@@ -188,7 +200,7 @@ def humanize_html(html: str, keyword: str = "", ask=None) -> tuple[str, list[str
     for item in items:
         original = item["sentence"]
         new = by_id.get(item["id"], "")
-        if not _acceptable(original, new, keyword):
+        if _same_text(original, new) or not _acceptable(original, new, keyword):
             continue
         for variant in _variants(original):
             if html.count(variant) == 1:
@@ -206,7 +218,14 @@ def _rewrites(ask, items: list[dict], keyword: str) -> dict[int, str]:
     except (ValidationError, ValueError, RuntimeError) as exc:
         logger.warning("Humanizer skipped a batch: %s", str(exc)[:160])
         return {}
-    return {r.id: " ".join(normalize_model_text(r.rewrite).split()) for r in rewrites}
+    return {r.id: " ".join(normalize_model_text(r.rewrite).split()) for r in rewrites if r.rewrite.strip()}
+
+
+def _same_text(a: str, b: str) -> bool:
+    """An echo of the original (quotes and spacing aside) is not a rewrite."""
+    def norm(s: str) -> str:
+        return " ".join(s.replace("’", "'").split()).lower()
+    return norm(a) == norm(b)
 
 
 VOICE_BATCH = 30   # paragraphs per voice call: a whole article in one request, so the model can vary them against each other
@@ -257,18 +276,29 @@ def _ask_rewriter(system: str, user: str, max_tokens: int) -> str | None:
         for model in models:
             if time.monotonic() < _down_until.get(model, 0.0):
                 continue  # failed recently: don't stall every batch on a model that is down
-            try:
-                raw = _json_text(openrouter_chat(
-                    system + _JSON_ONLY, user, None, model=model, temperature=temperature(),
-                    max_tokens=max_tokens, schema_name="Humanize", top_p=0.95, reasoning_effort=reasoning(),
-                    attempts=2, timeout=300,
-                ))
-                SentenceRewrites.model_validate_json(raw)
+            for tries_left in (1, 0):
+                try:
+                    raw = _json_text(openrouter_chat(
+                        system + _JSON_ONLY, user, None, model=model, temperature=temperature(),
+                        max_tokens=max_tokens, schema_name="Humanize", top_p=0.95, reasoning_effort=reasoning(),
+                        attempts=2, timeout=300,
+                    ))
+                except RuntimeError as exc:
+                    # The call itself failed (network, provider down): bench the model for a while.
+                    logger.warning("Humanize model %s failed, skipping it for %ds: %s",
+                                   model, MODEL_COOLDOWN, str(exc)[:160])
+                    _down_until[model] = time.monotonic() + MODEL_COOLDOWN
+                    break
+                try:
+                    if not SentenceRewrites.model_validate_json(raw).rewrites:
+                        raise ValueError("reply has no usable rewrites")
+                except (ValidationError, ValueError) as exc:
+                    # A malformed reply is a one-off: ask again, and never bench the model for it.
+                    logger.warning("Humanize reply from %s unusable (%s)%s", model, str(exc)[:160],
+                                   "; asking again" if tries_left else "; keeping this batch as drafted")
+                    continue
                 logger.info("Humanize ok via %s", model)
                 return raw
-            except (RuntimeError, ValidationError, ValueError) as exc:
-                logger.warning("Humanize model %s failed, skipping it for %ds: %s", model, MODEL_COOLDOWN, str(exc)[:160])
-                _down_until[model] = time.monotonic() + MODEL_COOLDOWN
         if os.environ.get("HUMANIZER_FALLBACK", "none").strip().lower() != "draft":
             raise RuntimeError("every humanize model failed or is cooling down; keeping the drafted text")
     cfg = ollama_settings()
@@ -385,7 +415,7 @@ def voice_html(html: str, keyword: str = "", ask=None, changed_from: str = "") -
         for s in batch:
             text, kept, _ = candidates[s]
             new = by_id.get(s, "")
-            if _voice_ok(text, new, len(kept), keyword):
+            if not _same_text(text, new) and _voice_ok(text, new, len(kept), keyword):
                 accepted[s] = _restore_tokens(html_lib.escape(new, quote=False), kept)
                 changes.append(f"[voice] {text[:50]} -> {new[:50]}")
     if not accepted:

@@ -1,6 +1,8 @@
 """A stream that stops before [DONE] or a finish_reason was cut off, and is retried."""
 import json
 import logging
+import threading
+import time
 import sys
 from pathlib import Path
 
@@ -219,3 +221,62 @@ def test_abandoned_attempt_without_usage_is_logged_as_unknown_cost(post, caplog)
     assert "generation gen-abc" in caplog.text
     assert llm_client.reset_usage()["unpriced_calls"] == 1
     assert llm_client.usage_snapshot()["unpriced_calls"] == 0
+
+
+class _BlockingStream(FakeStream):
+    """Sends its first lines, then goes silent until released or closed (a stalled network path)."""
+
+    def __init__(self, head, tail):
+        super().__init__(head)
+        self._tail = tail
+        self.release = threading.Event()
+        self.closed = False
+
+    def iter_lines(self):
+        yield from self._lines
+        while not self.release.wait(0.05):
+            if self.closed:
+                raise ConnectionError("closed")
+        yield from self._tail
+
+    def close(self):
+        self.closed = True
+
+
+def _race(monkeypatch, streams, gap="5"):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_GAP_SECONDS", gap)
+    monkeypatch.setattr(reliability, "_sleep", lambda s: None)
+    queue = list(streams)
+    calls = []
+
+    def fake_post(url, headers=None, json=None, timeout=None, stream=None):  # noqa: A002
+        calls.append(timeout)
+        return queue.pop(0)
+
+    monkeypatch.setattr(llm_client.requests, "post", fake_post)
+    return calls
+
+
+def test_silent_stream_is_raced_and_closed_when_the_new_attempt_wins(monkeypatch, caplog):
+    full = _lines(REPLY, finish="stop", done=True)
+    silent = _BlockingStream(full[:3], full[3:])
+    calls = _race(monkeypatch, [silent, FakeStream(full)])
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO, logger="llm-client"):
+        assert _chat() == REPLY
+    assert len(calls) == 2 and 5 <= time.monotonic() - started < 9
+    assert calls[0] == (15, 90.0)            # a dead connection is given up only after 90s
+    assert silent.closed
+    assert "starting attempt 2 alongside it" in caplog.text
+    assert "attempt 1 closed: attempt 2 finished first" in caplog.text
+
+
+def test_silent_stream_that_recovers_still_wins(monkeypatch):
+    full = _lines(REPLY, finish="stop", done=True)
+    silent = _BlockingStream(full[:3], full[3:])
+    never = _BlockingStream([], [])
+    calls = _race(monkeypatch, [silent, never])
+    threading.Timer(6.0, silent.release.set).start()   # network recovers after the race began
+    assert _chat() == REPLY
+    assert len(calls) == 2 and never.closed
