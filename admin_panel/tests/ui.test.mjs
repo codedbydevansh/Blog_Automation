@@ -403,6 +403,10 @@ async function blogsScenario() {
     && Boolean(document.querySelector('img.blog-cover.is-big[src="https://poshworkplace.com/img.webp"]'))
     && /Alt text: A <b>meeting<\/b> room/.test(text()) && document.querySelector('nav a[aria-current="page"]').textContent === 'Blogs'
     && [...document.querySelectorAll('.breadcrumb a')].map((a) => a.textContent).join('|') === 'Blogs|POSH Workplace');
+  check(`${role}: chips under the title: client (initials, links to its blogs), platform and written date`,
+    Boolean(document.querySelector('#blog-meta a.meta-chip.is-client[href="#/blogs/CL-0002"] .meta-chip-avatar'))
+    && /POSH Workplace/.test($('#blog-meta').textContent) && $('#blog-meta').querySelectorAll('.meta-chip').length >= 3
+    && /Written /.test($('#blog-meta').textContent));
   check(`${role}: no Google Sheet links on the blog page (the sheet library was removed)`,
     !document.querySelector('a[href*="docs.google.com/spreadsheets"]') && !$('#h-sheet') && !/Blog_Library/.test(text()));
   check(`${role}: suggested back-links listed as text, https only`, document.querySelectorAll('#backlinks > li').length === 1

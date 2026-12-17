@@ -6,7 +6,7 @@
 //
 // Data is always rendered as text (h() below); innerHTML is never used.
 
-import { ICONS } from './icons.js';
+import { ICONS } from './icons.js?v=20261217g';   // bump with a new icon: browsers keep modules cached
 import { normalizeLogoUrl, normalizeSiteUrl, splitList } from './urls.js';
 import { DEFAULT_ZONE, calendarWindow, editable, groupByDay, localParts, slotLabel, zonedToUtc } from './calendar.js';
 import { ALERT_KIND, COUNT_COLUMNS, frequency, sortAlerts, total, track } from './overview.js';
@@ -2477,6 +2477,30 @@ function statusDialog(b, moves, done) {
   select.focus();
 }
 
+// The chips under a blog's title: its client (logo and name, to the client's blogs), the
+// platform, how long it is and when it was written.
+function blogMeta(b, c, siteLogo = '') {
+  const avatar = h('span', { class: 'meta-chip-avatar', 'aria-hidden': 'true' }, initials(c.name) || '·');
+  const showLogo = (src) => {
+    if (!src) return;
+    const img = logoImg(src, '');
+    img.addEventListener('error', () => { avatar.classList.remove('has-logo'); fill(avatar, initials(c.name) || '·'); });
+    avatar.classList.add('has-logo');
+    fill(avatar, img);
+  };
+  logoSrc(c).then((src) => showLogo(src || httpsUrl(siteLogo))).catch(() => showLogo(httpsUrl(siteLogo)));
+  const minutes = readingMinutes(b.word_count);
+  const written = b.generated_at || b.created_at;
+  const chip = (name, text, label) => h('span', { class: 'meta-chip', title: label || null }, icon(name), text);
+  return h('div', { class: 'meta-chips', id: 'blog-meta' },
+    h('a', { class: 'meta-chip is-client', href: `#/blogs/${c.client_id}`, title: `All blogs of ${c.name}` },
+      avatar, h('span', { class: 'meta-chip-text' }, c.name)),
+    c.platform ? chip('layout', PLATFORM_LABEL[c.platform] || c.platform, 'Where the client\'s site runs') : null,
+    b.word_count ? chip('blogs', `${b.word_count.toLocaleString()} words${minutes ? ` · ${minutes} min read` : ''}`) : null,
+    written ? chip('clock', `Written ${new Date(written).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}`,
+      fmtDate(written)) : null);
+}
+
 // Delete one blog from the panel's database (admins only). A draft or post already on a
 // WordPress site stays there, and so does its featured image: only our copy goes.
 // `delivery` is the blog's wordpress_deliveries row, if any; `after` runs once it is deleted.
@@ -3238,7 +3262,7 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
   const clientId = blogId.replace(/^(CL-\d{4,})-.*$/, '$1');
   const page = { crumbs: [['Blogs', '/blogs'], [clientId, `/blogs/${clientId}`]] };
   if (!inPlace) renderLoading('blogs', 'Blog', 'Loading the blog…', page);
-  const [blogRes, clientRes, flowRes, deliveryRes, historyRes, actionRes, wpRes] = await Promise.all([
+  const [blogRes, clientRes, flowRes, deliveryRes, historyRes, actionRes, wpRes, siteRes] = await Promise.all([
     sb.from('blogs').select(BLOG_PAGE_COLUMNS).eq('blog_id', blogId).maybeSingle(),
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('blog_status_transitions').select('from_status,to_status,by_team,permission'),
@@ -3254,6 +3278,7 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
         ? sb.from('client_wordpress').select('site_url,username,set_at,set_by,tested_at,test_ok,test_message')
           .eq('client_id', clientId).maybeSingle()
         : sb.rpc('client_has_wordpress_login', { p_client_id: clientId }),
+    sb.from('site_profiles').select('logo_url').eq('client_id', clientId).maybeSingle(),   // the logo research found
   ]);
   if (!here()) return undefined;
   if (blogRes.error) return renderProblem('blogs', 'Blog', friendly(blogRes.error), page);
@@ -3369,8 +3394,7 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
   return render(shell('blogs', title, [
     pageHeader(title, {
       after: pill(BLOG_STATUS[b.status] || b.status, b.status),
-      meta: [h('a', { href: `#/blogs/${c.client_id}` }, c.name),
-        c.platform ? h('span', {}, PLATFORM_LABEL[c.platform] || c.platform) : null],
+      meta: blogMeta(b, c, siteRes && siteRes.data ? siteRes.data.logo_url : ''),
       actions: [change, button('History', { icon: 'history', kind: 'btn-ghost', id: 'blog-history', 'aria-haspopup': 'dialog', onclick: () => historyDialog(b) }),
         deleteBlogButton(b, delivery, () => go(`/blogs/${clientId}`), { id: 'blog-delete' })],
     }),

@@ -387,3 +387,7 @@ The client page's content profile is a `profile` of `profile-group`s, each with 
 ### Client rows
 
 `table is-clients` inside `card table-wrap is-registry`. The first cell is `cell-client`: an `avatar is-row` (logo or initials) beside a `cell-title` with an `id-chip`. Websites are a `site-link` showing the bare domain; long niches use `cell-niche` (two lines, then an ellipsis). A `tr.is-paused` is dimmed.
+
+### Blog meta chips (`blogMeta()`)
+
+Under a blog's title: `.meta-chips` holds a client chip (`.meta-chip.is-client`: the client's logo, else its initials on the gradient, and its name; links to the client's blogs, lifts on hover) and plain `.meta-chip`s with an accent icon for the platform, length and reading time, and the date written (full time in the tooltip).
