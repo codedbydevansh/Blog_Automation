@@ -24,9 +24,17 @@ and "Text on images" (Auto / On / Off) decides whether the blog title is put on 
 image as a headline (Auto: whatever the client's own images do).
 
 The headline is never drawn by the image model (it misspells words and ignores margins).
-The model draws a text-free picture with a calm left side, and draw_headline() then sets
-the exact title there in the client's brand colours, inside the area every theme crop
-keeps (branding.safe_box), before the logo is stamped.
+The model draws a text-free picture with a calm area where the headline goes, and
+draw_headline() then sets the exact title there in the client's brand colours, inside the
+area every theme crop keeps (branding.safe_box), before the logo is stamped.
+
+Each image has a Look (saved in blogs.image_settings.look, so an edit in the admin panel
+draws it the same way again). In every FRESH_WINDOW images of a client, FRESH_PER_WINDOW
+(2 of 5 = 40%) get a fresh look: a new art direction and headline layout, chosen
+least-recently-used so they don't repeat. The rest (60%) get the brand look, read from the
+client's learned style: dark panel for a dark blog (Bakshi's navy), light panel with dark type
+for a light blog (letmecheck's cream), a highlight block behind the headline where the
+client's images use one (Synapse).
 
 Settings (.env):
   IMAGE_STYLE_RESEARCH  true | false (default true): learn each client's image style
@@ -43,7 +51,7 @@ import logging
 import os
 import re
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -76,6 +84,59 @@ _SIZE_SUFFIX = re.compile(r"-\d{2,5}x\d{2,5}(?=\.[a-z]{3,4}$)", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
+# The look of one image: the client's own (brand) or a fresh one
+# ---------------------------------------------------------------------------
+LOOK_MODES = ("brand", "fresh")
+LAYOUTS = ("left", "right", "bottom")       # where the headline sits
+TONES = ("dark", "light", "highlight")      # dark panel / light panel / light panel + highlight block
+_ART_ID = re.compile(r"^[a-z0-9-]{0,24}$")
+
+# Art directions for fresh images: each one clearly unlike a client's usual photo look.
+FRESH_ART: dict[str, str] = {
+    "isometric-3d": "Style: clean isometric 3D render, soft studio lighting, matte materials, gentle shadows, "
+                    "a simple pastel backdrop.",
+    "flat-vector": "Style: modern flat vector illustration, bold simple shapes, a limited palette, subtle grain "
+                   "texture, crisp edges.",
+    "flat-lay": "Style: overhead flat-lay photograph, the objects arranged neatly on a textured surface, soft "
+                "even daylight, gentle shadows.",
+    "cinematic": "Style: cinematic photograph, low-key lighting with one warm practical light, rich shadows, "
+                 "shallow depth of field, film-like colour grade.",
+    "paper-cut": "Style: layered paper-cut craft illustration, visible paper depth, soft drop shadows, tactile "
+                 "handmade feel.",
+    "line-art": "Style: minimal line-art illustration on a plain background, thin confident strokes, one accent "
+                "colour, lots of breathing room.",
+    "clay-3d": "Style: soft clay 3D render, rounded friendly forms, bright even light, professional and calm.",
+    "duotone": "Style: duotone photograph in two strong tones, high contrast, bold graphic and modern.",
+    "macro": "Style: close-up macro photograph of the key object, crisp detail, creamy bokeh background.",
+    "blueprint": "Style: technical blueprint illustration, white line drawing on a deep blue grid paper.",
+}
+FRESH_WINDOW = 5         # in every 5 images of a client...
+FRESH_PER_WINDOW = 2     # ...2 are fresh (40%) and 3 follow the brand look (60%)
+
+
+@dataclass(frozen=True)
+class Look:
+    """How one featured image is drawn. The default is the original look (dark panel, left)."""
+    mode: str = "brand"
+    layout: str = "left"
+    tone: str = "dark"
+    art: str = ""            # FRESH_ART id for a fresh image; '' = the client's own style
+
+    def as_dict(self) -> dict:
+        return {"mode": self.mode, "layout": self.layout, "tone": self.tone, "art": self.art}
+
+    @classmethod
+    def from_dict(cls, raw: object) -> Look | None:
+        """A saved look, or None when it is missing or not valid."""
+        if not isinstance(raw, dict):
+            return None
+        mode, layout, tone, art = (str(raw.get(k) or "") for k in ("mode", "layout", "tone", "art"))
+        if mode not in LOOK_MODES or layout not in LAYOUTS or tone not in TONES or not _ART_ID.match(art):
+            return None
+        return cls(mode, layout, tone, art if art in FRESH_ART else "")
+
+
+# ---------------------------------------------------------------------------
 # The style used for the featured image being made (set per article by the runner)
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
@@ -86,6 +147,61 @@ class ClientStyle:
     source: str = ""         # "panel", "research" or "" (the default)
     colors: tuple[str, ...] = ()   # brand colours (#rrggbb) for the headline panel
     font: str = "sans"
+    look: Look = Look()      # this image's look (brand_look() unless the runner chose a fresh one)
+
+
+_HIGHLIGHT_RE = re.compile(r"\bhighlight(?:ed|ing)?\b[^.]{0,40}\b(?:banner|block|background|box|bar|strip)", re.I)
+_LIGHT_RE = re.compile(
+    r"\b(?:off-white|cream|ivory|pale|light(?: neutral| grey| gray| beige)?|white|bright(?:,)? clean)\s+"
+    r"(?:neutral\s+)?(?:background|backdrop|canvas|panel)", re.I)
+_DARK_RE = re.compile(r"\b(?:dark|navy|black|charcoal|deep)\b[^.]{0,25}?\b(?:panel|background|backdrop|gradient)", re.I)
+
+
+def brand_look(style: ClientStyle) -> Look:
+    """The client's own look, read from its learned style and layout text (cross-checked
+    against what the client's blog images actually show)."""
+    text = f"{style.style} {style.layout}"
+    if _HIGHLIGHT_RE.search(text):
+        tone = "highlight"
+    elif _LIGHT_RE.search(text):
+        tone = "light"
+    else:
+        tone = "dark"        # dark panels, or nothing said: the original look
+    lay = style.layout.lower()
+    layout = "right" if re.search(r"headline[^.]{0,60}\bright\b", lay) and "left" not in lay else \
+        "bottom" if re.search(r"headline[^.]{0,60}\b(?:bottom|lower)\b", lay) else "left"
+    return Look("brand", layout, tone, "")
+
+
+def choose_look(style: ClientStyle, history: list[Look]) -> Look:
+    """This image's look, from the client's recent looks (oldest first).
+
+    FRESH_PER_WINDOW of every FRESH_WINDOW images are fresh, never two in a row: the first image
+    follows the brand, then brand, fresh, brand, fresh, brand, ... A fresh image takes the art
+    direction and the headline layout/tone used least recently, and never the brand's own pair.
+    """
+    import random
+
+    brand = brand_look(style)
+    recent = history[-(FRESH_WINDOW - 1):]
+    fresh_due = (bool(history) and history[-1].mode != "fresh"
+                 and sum(1 for h in recent if h.mode == "fresh") < FRESH_PER_WINDOW)
+    if not fresh_due:
+        return brand
+
+    def last_use(key) -> int:
+        for age, h in enumerate(reversed(history)):
+            if h.mode == "fresh" and key(h):
+                return -age            # used `age` images ago: older is better
+        return -10_000                 # never used: best
+
+    arts = list(FRESH_ART)
+    random.shuffle(arts)
+    art = min(arts, key=lambda a: last_use(lambda h: h.art == a))
+    pairs = [(lay, tone) for lay in LAYOUTS for tone in TONES if (lay, tone) != (brand.layout, brand.tone)]
+    random.shuffle(pairs)
+    layout, tone = min(pairs, key=lambda p: last_use(lambda h: (h.layout, h.tone) == p))
+    return Look("fresh", layout, tone, art)
 
 
 _current: contextvars.ContextVar[ClientStyle] = contextvars.ContextVar("client_image_style", default=ClientStyle())
@@ -117,7 +233,7 @@ def resolve(panel_style: str, panel_text: str, found: dict | None) -> ClientStyl
     choice = (panel_text or "auto").strip().lower()
     text = (choice == "on") or (choice not in ("on", "off") and bool(found.get("text_on_image")))
     font = str(found.get("font") or "").strip().lower()
-    return ClientStyle(
+    chosen = ClientStyle(
         style=style or researched,
         text_on_image=text,
         layout=_clean(found.get("layout"), LAYOUT_MAX),
@@ -125,6 +241,7 @@ def resolve(panel_style: str, panel_text: str, found: dict | None) -> ClientStyl
         colors=clean_colors(found.get("colors")),
         font=font if font in FONTS else "sans",
     )
+    return replace(chosen, look=brand_look(chosen))
 
 
 def clean_colors(value: object) -> tuple[str, ...]:
@@ -439,11 +556,34 @@ def split_headline(headline: str) -> tuple[str, str]:
     return headline.strip(), ""
 
 
-def draw_headline(img, headline: str, style: ClientStyle):
-    """img with the headline on a brand-colour panel down its left side. Returns an RGB image.
+_DEFAULT_LIGHT = (247, 245, 240)     # warm off-white, when the brand has no light colour
+_DEFAULT_INK = (17, 17, 17)
 
+
+def light_palette(colors: tuple[str, ...]) -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]:
+    """(panel, text, accent) for a light panel: the brand's lightest colour (or off-white), its
+    darkest colour as the type (or near-black), and its most vivid other colour as the accent."""
+    rgb = [_rgb(c) for c in colors]
+    # Only a near-neutral light colour makes a panel (cream, off-white); a vivid one (Synapse's
+    # yellow) is an accent, not a background.
+    neutral = [c for c in rgb if _lum(c) >= 200 and _saturation(c) < 0.25]
+    panel = max(neutral, key=_lum) if neutral else _DEFAULT_LIGHT
+    dark = min(rgb, key=_lum) if rgb else None
+    ink = dark if dark is not None and _lum(dark) <= 70 else _DEFAULT_INK
+    others = [c for c in rgb if c not in (panel, ink) and _lum(panel) - _lum(c) > 40]
+    vivid = [c for c in others if _saturation(c) > 0.35]
+    accent = max(vivid or others, key=lambda c: (_saturation(c), -_lum(c))) if (vivid or others) else ink
+    return panel, ink, accent
+
+
+def draw_headline(img, headline: str, style: ClientStyle):
+    """img with the headline set on a brand-colour panel, as style.look says. Returns an RGB image.
+
+    layout: left / right (a panel down that side, fading towards the subject) or bottom (a band
+    across the foot of the picture). tone: dark (white type on the brand's dark colour), light
+    (dark type on its light colour) or highlight (light panel, the lead set on an accent block).
     Every line stays inside branding.safe_box(), so the theme's 3:2 crop and social cards
-    never cut a word. The panel fades out towards the subject on the right."""
+    never cut a word."""
     from PIL import Image, ImageDraw
 
     import branding
@@ -451,29 +591,52 @@ def draw_headline(img, headline: str, style: ClientStyle):
     headline = " ".join((headline or "").split())
     if not headline:
         return img
+    look = style.look
     base = img.convert("RGBA")
     w, h = base.size
     s_left, s_top, s_right, s_bottom = branding.safe_box(w, h)
     safe_w, safe_h = s_right - s_left, s_bottom - s_top
-    panel, ink, accent = headline_palette(style.colors)
+    if look.tone == "dark":
+        panel, ink, accent = headline_palette(style.colors)
+        opacity = 232
+    else:
+        panel, ink, accent = light_palette(style.colors)
+        opacity = 240
 
-    # The panel: solid behind the text, fading out across the middle of the picture.
-    solid, fade = s_left + round(safe_w * 0.47), s_left + round(safe_w * 0.85)
-    ramp = Image.new("L", (w, 1))
-    # smoothstep, so the panel melts into the picture instead of ending in a visible edge
-    def alpha(x: int) -> int:
-        t = min(1.0, max(0.0, (x - solid) / max(fade - solid, 1)))
-        return round(232 * (1 - t * t * (3 - 2 * t)))
-    ramp.putdata([alpha(x) for x in range(w)])
+    # The panel: solid behind the text, melting into the picture (smoothstep, no visible edge).
+    def smooth(t: float) -> int:
+        t = min(1.0, max(0.0, t))
+        return round(opacity * (1 - t * t * (3 - 2 * t)))
+
+    pad = round(safe_w * 0.06)
+    if look.layout == "bottom":
+        band = round(safe_h * 0.44)
+        solid, fade = s_bottom - band, s_bottom - band - round(safe_h * 0.22)
+        ramp = Image.new("L", (1, h))
+        ramp.putdata([smooth((solid - y) / max(solid - fade, 1)) for y in range(h)])
+        box_top, box_h = solid, s_bottom - solid
+        x0, max_w = s_left + pad, round(safe_w * 0.72) - pad      # the logo keeps the bottom-right corner
+    else:
+        solid_w, fade_w = round(safe_w * 0.47), round(safe_w * 0.85)
+        ramp = Image.new("L", (w, 1))
+        if look.layout == "right":
+            solid, fade = s_right - solid_w, s_right - fade_w
+            ramp.putdata([smooth((solid - x) / max(solid - fade, 1)) for x in range(w)])
+            x0 = s_right - round(safe_w * 0.50) + pad
+        else:
+            solid, fade = s_left + solid_w, s_left + fade_w
+            ramp.putdata([smooth((x - solid) / max(fade - solid, 1)) for x in range(w)])
+            x0 = s_left + pad
+        box_top, box_h = s_top, safe_h
+        max_w = round(safe_w * 0.50) - 2 * pad if look.layout == "right" else round(safe_w * 0.50) - pad
     shade = Image.new("RGBA", (w, h), panel + (0,))
     shade.putalpha(ramp.resize((w, h)))
     base = Image.alpha_composite(base, shade)
 
     lead, rest = split_headline(headline)
-    pad = round(safe_w * 0.06)
-    x0, max_w = s_left + pad, round(safe_w * 0.50) - pad
     draw = ImageDraw.Draw(base)
-    size = round(h * 0.085)
+    size = round(h * (0.075 if look.layout == "bottom" else 0.085))
+    max_lines = 4 if look.layout == "bottom" else 6
     while True:
         f_lead, f_rest = _font(style.font, size), _font(style.font, round(size * 0.72))
         lead_lines = _wrap(draw, lead, f_lead, max_w)
@@ -484,23 +647,44 @@ def draw_headline(img, headline: str, style: ClientStyle):
         block = rule + len(lead_lines) * step_lead + gap + len(rest_lines) * step_rest
         fits = all(draw.textlength(l, font=f_lead) <= max_w for l in lead_lines) and \
             all(draw.textlength(l, font=f_rest) <= max_w for l in rest_lines)
-        if (fits and block <= safe_h * 0.78 and len(lead_lines) + len(rest_lines) <= 6) or size <= round(h * 0.034):
+        if (fits and block <= box_h * 0.82 and len(lead_lines) + len(rest_lines) <= max_lines) \
+                or size <= round(h * 0.034):
             break
         size = round(size * 0.93)
 
-    y = s_top + (safe_h - block) // 2
+    y = box_top + (box_h - block) // 2
     bar_h = max(4, round(size * 0.09))
     draw.rectangle((x0, y, x0 + round(size * 1.6), y + bar_h), fill=accent + (255,))
     y += rule
+    dark = look.tone == "dark"
     shadow = (0, 0, 0, 110)
     off = max(1, round(size * 0.03))
-    for line in lead_lines:
-        draw.text((x0 + off, y + off), line, font=f_lead, fill=shadow)
-        draw.text((x0, y), line, font=f_lead, fill=(accent if rest_lines else ink) + (255,))
-        y += step_lead
+    if look.tone == "highlight":
+        # The lead on an accent block (a marker highlight); type that reads on that block.
+        on_block = ink if _lum(accent) >= 120 else (255, 255, 255)
+        hp = round(size * 0.14)
+        asc, desc = f_lead.getmetrics()
+        # Every block first, then the type: a block drawn after a line would cover its descenders.
+        for i, line in enumerate(lead_lines):
+            top = y + i * step_lead
+            draw.rectangle((x0 - hp, top - hp // 2, x0 + draw.textlength(line, font=f_lead) + hp,
+                            top + asc + desc - hp // 2), fill=accent + (255,))
+        for line in lead_lines:
+            draw.text((x0, y), line, font=f_lead, fill=on_block + (255,))
+            y += step_lead
+    else:
+        lead_ink = accent if rest_lines else ink
+        if not dark and _lum(lead_ink) > 170:
+            lead_ink = ink           # a pale accent does not read on a light panel
+        for line in lead_lines:
+            if dark:
+                draw.text((x0 + off, y + off), line, font=f_lead, fill=shadow)
+            draw.text((x0, y), line, font=f_lead, fill=lead_ink + (255,))
+            y += step_lead
     y += gap
     for line in rest_lines:
-        draw.text((x0 + off, y + off), line, font=f_rest, fill=shadow)
+        if dark:
+            draw.text((x0 + off, y + off), line, font=f_rest, fill=shadow)
         draw.text((x0, y), line, font=f_rest, fill=ink + (255,))
         y += step_rest
     return base.convert("RGB")

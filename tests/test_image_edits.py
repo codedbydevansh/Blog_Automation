@@ -139,7 +139,8 @@ def test_a_replacement_becomes_the_clean_copy_and_gets_the_logo():
     [made] = [p for p in reg.uploaded if "/featured-" in p]
     assert clean.startswith("req_abc123def456/") and made.startswith("req_abc123def456/")
     assert out.url == STORE + made and out.result["base_url"] == STORE + clean
-    assert out.result["settings"] == SETTINGS
+    # The look the image was made with is kept (a blog from before looks: the original one).
+    assert out.result["settings"] == {**SETTINGS, "look": {"mode": "brand", "layout": "left", "tone": "dark", "art": ""}}
     assert _red(_image(reg.uploaded[clean][0]), (0, 0, 1600, 900)) == 0
     assert _red(_image(reg.uploaded[made][0]), (0, 0, 800, 450)) > 500, "logo top-left"
 
@@ -309,3 +310,22 @@ def test_a_removed_image_is_taken_off_the_draft_too(monkeypatch):
 
 def test_logo_sizes_are_known_to_branding():
     assert set(branding.SIZES) == {"small", "medium", "large"}
+
+
+def test_an_edit_keeps_the_look_the_image_was_made_with():
+    import image_style
+
+    look = {"mode": "fresh", "layout": "right", "tone": "light", "art": "blueprint"}
+    reg = Reg({"image_base_url": STORE + "req_abc123def456/clean.webp", "image_settings": {**SETTINGS, "look": look}},
+              files={"req_abc123def456/clean.webp": _png(1600, 900)})
+    drawn = []
+    real = image_style.draw_headline
+    image_style.draw_headline = lambda img, headline, style: drawn.append(style.look) or real(img, headline, style)
+    try:
+        action = _action()
+        action["payload"]["settings"] = {**SETTINGS, "headline": True}
+        out = blog_actions.make_preview(reg, action, look=(_logo(), image_style.ClientStyle(text_on_image=True)))
+    finally:
+        image_style.draw_headline = real
+    assert out.ok, out.message
+    assert drawn == [image_style.Look(**look)] and out.result["settings"]["look"] == look

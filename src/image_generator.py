@@ -133,6 +133,22 @@ def output_modalities(model: str) -> list[str]:
     return ["image", "text"] if model.lower().startswith(_TEXT_AND_IMAGE_PREFIXES) else ["image"]
 
 
+def logo_corner(look: image_style.Look, headline: bool = True) -> str:
+    """The logo's corner (LOGO_POSITION), moved off the headline: a headline on the right sends a
+    right-hand logo to the left, and a bottom band keeps the logo on its right end."""
+    corner = branding.position()
+    if not headline:
+        return corner
+    vertical, side = corner.split("-")
+    if look.layout == "right" and side == "right":
+        return f"{vertical}-left"
+    if look.layout == "left" and side == "left":
+        return f"{vertical}-right"
+    if look.layout == "bottom" and corner == "bottom-left":
+        return "bottom-right"
+    return corner
+
+
 def build_prompt(title: str, summary: str = "", scene: str = "", keyword: str = "") -> str:
     """scene: the exact scene to draw, which is also the image's alt text, so the two match.
     keyword: the article's focus keyword. The picture must show its meaning through what it
@@ -148,7 +164,13 @@ def build_prompt(title: str, summary: str = "", scene: str = "", keyword: str = 
     summary = _plain(summary)[:300]
     scene = _plain(scene)[:300]
     keyword = _plain(keyword)[:80]
-    if client.style:
+    look = client.look
+    if look.mode == "fresh" and look.art in image_style.FRESH_ART:
+        # A fresh look (image_style.choose_look): a different art direction from the client's usual one.
+        style = image_style.FRESH_ART[look.art] + " A new, original image."
+        if client.colors:
+            style += f" Use {', '.join(client.colors[:3])} as accent colours so it still fits the brand."
+    elif client.style:
         # Same look as the client's own blog images; the picture itself is new.
         style = (f"Style, matching the rest of this blog: {client.style} Create a new, original image "
                  "in this style; do not copy any existing picture.")
@@ -168,11 +190,17 @@ def build_prompt(title: str, summary: str = "", scene: str = "", keyword: str = 
     if scene:
         parts.append(f"Depict exactly this scene: {scene}")
     if headline:
+        tones = "the darker tones of the scene" if look.tone == "dark" else "bright, light, airy tones"
+        if look.layout == "bottom":
+            where, subject = "bottom 40% of the frame", "in the upper part of the frame, centred"
+        elif look.layout == "right":
+            where, subject = "right 45% of the frame", "in the left half of the frame"
+        else:
+            where, subject = "left 45% of the frame", "in the right half of the frame"
         composition = (
-            "Composition: wide 16:9 banner. Put the one clear focal subject in the right half of the frame. "
-            "Keep the left 45% of the frame calm and simple: softly blurred background in the darker tones "
-            "of the scene, with no people, hands, faces or important objects there, because a headline is "
-            "placed over it later."
+            f"Composition: wide 16:9 banner. Put the one clear focal subject {subject}. "
+            f"Keep the {where} calm and simple: softly blurred background in {tones}, "
+            "with no people, hands, faces or important objects there, because a headline is placed over it later."
         )
     else:
         composition = (
@@ -180,7 +208,7 @@ def build_prompt(title: str, summary: str = "", scene: str = "", keyword: str = 
             "kept in the centre of the frame (the edges may be cropped)."
         )
     if branding.watermark_enabled():
-        corner = branding.position().replace("-", " ")
+        corner = logo_corner(look, bool(headline)).replace("-", " ")
         composition += (
             f" Keep the {corner} corner calm, plain background with no faces, hands or important objects, "
             "because a small logo is placed there."
@@ -372,7 +400,8 @@ def optimise_for_web(data: bytes, mime: str, logo=None, headline: str = "",
 
 
 def optimise_with_base(data: bytes, mime: str, logo=None, headline: str = "",
-                       style: image_style.ClientStyle | None = None) -> tuple[bytes, str, bytes, str]:
+                       style: image_style.ClientStyle | None = None,
+                       where: str | None = None) -> tuple[bytes, str, bytes, str]:
     """optimise_for_web(), and the clean copy before the headline and logo: (image, mime, clean, clean mime).
 
     The clean copy lets the admin panel move or remove the logo later without a new
@@ -387,7 +416,7 @@ def optimise_with_base(data: bytes, mime: str, logo=None, headline: str = "",
     img = _web_image(data)
     try:
         base, base_mime = _encode_base(img)
-        out = _encode_within_budget(_compose(img, logo, headline, style), fmt)
+        out = _encode_within_budget(_compose(img, logo, headline, style, where), fmt)
     except ImageGenerationError:
         raise
     except Exception as exc:  # noqa: BLE001 - a corrupt image is a bad generation
@@ -494,10 +523,15 @@ def generate_featured_image(
     client = image_style.current()
     headline = image_style.headline_for(title) if client.text_on_image else ""
     logo = branding.load_logo()
-    out, mime, base, base_mime = optimise_with_base(raw, mime, logo, headline, client)
-    settings = {"logo": logo is not None, "position": branding.position(), "size": "medium",
-                "headline": bool(headline)}
-    logger.info("Featured image generated by %s (%d KB, $%.4f)", served_model, len(out) // 1024, cost)
+    corner = logo_corner(client.look, bool(headline))
+    out, mime, base, base_mime = optimise_with_base(raw, mime, logo, headline, client, where=corner)
+    # look: saved with the image, so an edit in the admin panel draws the headline the same way.
+    settings = {"logo": logo is not None, "position": corner, "size": "medium",
+                "headline": bool(headline), "look": client.look.as_dict()}
+    look = client.look
+    logger.info("Featured image generated by %s (%d KB, $%.4f), %s look: %s%s", served_model, len(out) // 1024,
+                cost, look.mode, f"{look.art} art, " if look.art else "", f"headline {look.layout} on {look.tone}"
+                if headline else "no headline")
     return GeneratedImage(
         data=out, mime=mime, alt_text=alt_text_for(title, scene), prompt=prompt, model=served_model, cost_usd=cost,
         base_data=base, base_mime=base_mime, settings=settings,

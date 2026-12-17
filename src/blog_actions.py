@@ -31,7 +31,7 @@ import os
 import threading
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import wp_publisher as wp
@@ -229,8 +229,12 @@ def make_preview(reg, action: dict, *, look=None) -> Outcome:
                     if not branding.watermark_enabled() else " No logo was found for this client, so none was added.")
             settings["logo"] = False
         headline = image_style.headline_for(str(blog.get("title") or "")) if settings["headline"] else ""
+        # The look the image was made with (an image from before looks existed: the original one).
+        saved = blog.get("image_settings") if isinstance(blog.get("image_settings"), dict) else {}
+        look = image_style.Look.from_dict(saved.get("look")) or image_style.Look()
+        settings["look"] = look.as_dict()
         data, mime = ig.render_featured(base, logo if settings["logo"] else None, headline,
-                                        style or image_style.ClientStyle(),
+                                        replace(style or image_style.ClientStyle(), look=look),
                                         where=settings["position"], size=settings["size"])
         digest = hashlib.sha256(data).hexdigest()[:12]
         ext = {"image/webp": "webp", "image/jpeg": "jpg"}[mime]

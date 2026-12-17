@@ -438,6 +438,16 @@ class ClientRegistry:
         rows = [r for r in _json_list(resp, "/blogs") if isinstance(r, dict)]
         return rows[0] if rows else None
 
+    def recent_image_settings(self, client_id: str, limit: int = 10) -> list[dict]:
+        """image_settings of the client's latest blogs that have a featured image, oldest first
+        (image_style.choose_look balances brand and fresh looks over them)."""
+        _check_client_id(client_id)
+        resp = self._request("GET", "/rest/v1/blogs", params={
+            "select": "image_settings", "client_id": f"eq.{client_id}", "featured_image_url": "neq.",
+            "order": "created_at.desc", "limit": str(max(1, min(int(limit), 50)))})
+        rows = [r for r in _json_list(resp, "/blogs") if isinstance(r, dict)]
+        return [r.get("image_settings") if isinstance(r.get("image_settings"), dict) else {} for r in reversed(rows)]
+
     # -- WordPress publishing (TK-1527) ------------------------------------------------
     def get_blog(self, blog_id: str, select: str = "*") -> dict | None:
         resp = self._request("GET", "/rest/v1/blogs", params={"select": select, "blog_id": f"eq.{blog_id}", "limit": "1"})
@@ -1013,7 +1023,33 @@ def _blog_row(r: dict) -> dict:
         value = r.get(key)
         if isinstance(value, int) and not isinstance(value, bool) and value >= (1 if key == "wp_post_id" else 0):
             row[key] = value
+    # The featured image's clean copy and how it was drawn (TK-1572: edited on the blog's page).
+    # Left out of this list until 2026-12-17, so no blog had them and image edits could not work.
+    if r.get("image_base_url") is not None:
+        url = str(r["image_base_url"])[:2000]
+        row["image_base_url"] = url if re.match(r"^https://\S+$", url) else ""
+    if isinstance(r.get("image_settings"), dict):
+        row["image_settings"] = clean_image_settings(r["image_settings"])
     return row
+
+
+_CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")
+
+
+def clean_image_settings(raw: dict) -> dict:
+    """image_settings as public.clean_image_settings() keeps them; {} when they are not valid."""
+    import image_style
+
+    logo, headline = raw.get("logo"), raw.get("headline")
+    position, size = raw.get("position"), raw.get("size")
+    if not isinstance(logo, bool) or not isinstance(headline, bool) or position not in _CORNERS \
+            or size not in ("small", "medium", "large"):
+        return {}
+    out = {"logo": logo, "position": position, "size": size, "headline": headline}
+    look = image_style.Look.from_dict(raw.get("look"))
+    if look is not None:
+        out["look"] = look.as_dict()
+    return out
 
 
 def _check_host(host: str) -> None:

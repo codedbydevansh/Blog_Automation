@@ -1153,9 +1153,10 @@ class ClientGate:
 
 
 # A client's logo and image style, as its featured images use them (shared with the
-# blog page's image preview in blog_actions).
+# blog page's image preview in blog_actions). Each new image also gets its look: the client's
+# brand look, or a fresh one for 2 of every 5 (image_style.choose_look).
 _client_logo = client_look.client_logo
-_client_image_style = client_look.client_image_style
+_client_image_style = client_look.image_style_for_new_image
 
 
 def _record_blogs(registry: ClientRegistry | None, plans: list) -> None:

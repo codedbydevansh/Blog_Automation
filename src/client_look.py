@@ -6,6 +6,7 @@ the admin panel (blog_actions.make_preview), so both look the same.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 import branding
@@ -43,6 +44,30 @@ def client_image_style(registry: Any, client) -> image_style.ClientStyle | None:
         logger.info("Featured image for %s: %s style, %s", client.client_id, chosen.source or "default",
                     "title drawn on the image" if chosen.text_on_image else "no text")
     return chosen
+
+
+def image_style_for_new_image(registry: Any, client) -> image_style.ClientStyle | None:
+    """client_image_style() with this image's look chosen: the brand look most of the time, a fresh
+    one for FRESH_PER_WINDOW of every FRESH_WINDOW images (image_style.choose_look)."""
+    chosen = client_image_style(registry, client)
+    if chosen is None:
+        return None
+    history: list[image_style.Look] = []
+    if registry is not None:
+        try:
+            for settings in registry.recent_image_settings(client.client_id):
+                # An image saved before looks existed was drawn in the original (brand) look.
+                history.append(image_style.Look.from_dict(settings.get("look")) or image_style.Look())
+        except Exception as exc:  # noqa: BLE001 - best effort: the brand look is used
+            logger.warning("Recent image looks of %s not read (%s); using the brand look",
+                           client.client_id, str(exc)[:200])
+            return chosen
+    look = image_style.choose_look(chosen, history)
+    logger.info("Featured image look for %s: %s (%s, headline %s on %s; %d of the last %d fresh)",
+                client.client_id, look.mode, look.art or "brand style", look.layout, look.tone,
+                sum(1 for h in history[-(image_style.FRESH_WINDOW - 1):] if h.mode == "fresh"),
+                len(history[-(image_style.FRESH_WINDOW - 1):]))
+    return replace(chosen, look=look)
 
 
 def logo_and_style(registry: Any, client) -> tuple[Any, image_style.ClientStyle | None]:
