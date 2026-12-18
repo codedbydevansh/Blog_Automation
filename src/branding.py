@@ -19,6 +19,9 @@ Then these settings (.env):
                       Appearance > Customize > Site Identity, else its site icon.
   LOGO_POSITION    bottom-right (default), bottom-left, top-right or top-left.
   LOGO_WIDTH_PCT   logo width as a percentage of the image width (default 12).
+  LOGO_SAFE_AREA   false (default): the logo sits in the image's own corner. true: in the
+                   corner of the area every theme crop keeps (safe_box), for themes that
+                   crop featured images (the headline always stays in that area).
 On a blog's page in the admin panel the team can move the logo to another corner, make it
 small, medium or large, or hide it (blog_actions.make_preview draws it again).
 
@@ -625,6 +628,15 @@ def safe_box(w: int, h: int) -> tuple[int, int, int, int]:
     return left, top, w - left, h - top
 
 
+def logo_box(w: int, h: int) -> tuple[int, int, int, int]:
+    """The area whose corner the logo goes in: the whole image, the client's mark right in its
+    corner (the team's choice, 2026-12-18); safe_box() with LOGO_SAFE_AREA=true, for a theme
+    that crops featured images and would cut a corner logo off."""
+    if env_flag("LOGO_SAFE_AREA", False):
+        return safe_box(w, h)
+    return 0, 0, w, h
+
+
 # Logo sizes chosen on the blog's page in the admin panel, relative to LOGO_WIDTH_PCT (medium).
 SIZES = {"small": 0.65, "medium": 1.0, "large": 1.5}
 
@@ -632,8 +644,7 @@ SIZES = {"small": 0.65, "medium": 1.0, "large": 1.5}
 def apply_watermark(img, logo=None, where: str | None = None, size: str = "medium"):
     """img with the logo in a corner on a contrasting rounded plate. Returns an RGB image.
 
-    The corner is the corner of safe_box(), so a theme that crops the image never
-    cuts the logo off.
+    The corner is the image's own corner (logo_box(); the safe-area corner with LOGO_SAFE_AREA=true).
     logo: an RGBA image (load_logo() when None); with no logo the image is returned unchanged.
     where: one of POSITIONS (LOGO_POSITION when None). size: small, medium or large.
     """
@@ -647,7 +658,7 @@ def apply_watermark(img, logo=None, where: str | None = None, size: str = "mediu
         return img
     base = img.convert("RGBA")
     w, h = base.size
-    s_left, s_top, s_right, s_bottom = safe_box(w, h)
+    s_left, s_top, s_right, s_bottom = logo_box(w, h)
     target_w = max(round(96 * factor), round(w * min(_width_fraction() * factor, 0.40)))
     scale = target_w / logo.width
     # Wide wordmarks are capped by width, tall marks by height (at most 9% of the image at medium).

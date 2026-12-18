@@ -91,7 +91,7 @@ def test_an_icon_on_its_own_tile_gets_no_plate():
     base = Image.new("RGB", (2048, 1152), (250, 250, 250))
     icon = Image.new("RGBA", (32, 32), (17, 17, 17, 255))
     out = branding.apply_watermark(base, icon)
-    left, top, right, bottom = branding.safe_box(2048, 1152)
+    left, top, right, bottom = branding.logo_box(2048, 1152)
     # the icon itself is stamped (dark) and no light plate surrounds it
     assert out.getpixel((right - 60, bottom - 60))[0] < 60
     xs = [x for x in range(left, right) if out.getpixel((x, bottom - 60))[0] < 60]
@@ -119,3 +119,21 @@ def test_a_logo_cached_before_icons_came_first_is_looked_up_again(monkeypatch, t
     assert branding._cached_wordpress_logo() == b"new icon"
     assert branding._cached_wordpress_logo() == b"new icon"            # now cached with the new lookup mark
     assert json.loads((tmp_path / f"site-logo{tag}.json").read_text())["lookup"] == branding._LOOKUP_VERSION
+
+
+def test_the_logo_sits_in_the_images_own_corner(monkeypatch):
+    # 2026-12-18: the team wants the client's mark right in the bottom-right corner, not 320 px in
+    # (the 4:3 safe area), where it landed on the picture's own icons.
+    from PIL import Image
+
+    monkeypatch.delenv("LOGO_SAFE_AREA", raising=False)
+    base = Image.new("RGB", (2560, 1440), (250, 250, 250))
+    icon = Image.new("RGBA", (64, 64), (17, 17, 17, 255))
+    out = branding.apply_watermark(base, icon, where="bottom-right")
+    dark = [x for x in range(2560) if out.getpixel((x, 1440 - 100))[0] < 60]
+    assert dark and 2560 - max(dark) < 80                  # within the normal margin of the right edge
+    monkeypatch.setenv("LOGO_SAFE_AREA", "true")             # a theme that crops: back inside the safe area
+    out = branding.apply_watermark(base, icon, where="bottom-right")
+    dark = [x for x in range(2560) if out.getpixel((x, 1440 - 140))[0] < 60]
+    left, top, right, bottom = branding.safe_box(2560, 1440)
+    assert dark and max(dark) < right
