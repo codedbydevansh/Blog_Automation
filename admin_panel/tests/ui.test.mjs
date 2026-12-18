@@ -908,6 +908,13 @@ async function auditsScenario() {
   check(`${role}: the client page lists only its own audits`, JSON.stringify(auditRows('#client-audits')) === '["2","1"]'
     && $('#open-audits').getAttribute('href') === '#/audits?client=CL-0001');
   check(`${role}: "Run SEO audit" only for admins and managers`, Boolean($('#run-audit')) === canRun);
+  check(`${role}: SEO Audits is a button under the header actions, closed at first`, Boolean($('.client-hero .hero-actions > #seo-audits-toggle'))
+    && $('#seo-audits-toggle').getAttribute('aria-expanded') === 'false' && $('#seo-audits').hidden
+    && $('#seo-audits').parentElement === $('.client-hero') && !$('.detail-main #seo-audits'));
+  $('#seo-audits-toggle').click();
+  check(`${role}: the SEO Audits button opens the audits in place`, !$('#seo-audits').hidden && $('#seo-audits-toggle').getAttribute('aria-expanded') === 'true');
+  $('#seo-audits-toggle').click();
+  check(`${role}: and closes them again`, $('#seo-audits').hidden && $('#seo-audits-toggle').getAttribute('aria-expanded') === 'false');
   document.querySelector('#client-audits tr[data-audit="1"] td:last-child').click();
   await tick(); await tick();
   check(`${role}: from the client page, the audit goes back to the client`, location.hash === '#/audit/1'
@@ -935,6 +942,7 @@ async function auditsScenario() {
     && asked.args.p_target_url === 'https://bakshiandassociates.com/services/');
   const started = db.seo_audits.at(-1);
   check('its progress is shown, with Cancel', /Single page waiting to start/.test($('#audit-run').textContent) && Boolean($(`#audit-cancel-${started.audit_id}`)));
+  check('a running audit opens the SEO Audits dropdown', !$('#seo-audits').hidden && $('#seo-audits-toggle').getAttribute('aria-expanded') === 'true');
   $(`#audit-cancel-${started.audit_id}`).click();
   await tick(); await tick();
   check('cancel a queued audit', log.some((l) => l.rpc === 'cancel_seo_audit' && l.args.p_audit_id === started.audit_id) && started.status === 'cancelled'
@@ -1134,8 +1142,8 @@ if (role === 'none') {
   {
     const main = [...document.querySelectorAll('.detail-main > section')].map((el) => el.getAttribute('aria-labelledby'));
     const side = [...document.querySelectorAll('.detail-side > section')].map((el) => el.getAttribute('aria-labelledby'));
-    check('client page: header without figures; content profile, create blogs, the blogs, then SEO audits', Boolean(document.querySelector('.client-hero .page-header'))
-      && !document.querySelector('.client-hero .stats') && JSON.stringify(main) === '["h-used","h-create","h-blogs","h-audits"]'
+    check('client page: header without figures; content profile, create blogs, then the blogs (SEO audits are in the header)', Boolean(document.querySelector('.client-hero .page-header'))
+      && !document.querySelector('.client-hero .stats') && JSON.stringify(main) === '["h-used","h-create","h-blogs"]'
       && Boolean(document.querySelector('.create-grid #generate-box')) && Boolean(document.querySelector('.create-grid #schedule-box')));
     check('client page: website, WordPress and the schedule head the side column', JSON.stringify(side.filter((x) => x !== 'h-wp').slice(0, 3)) === '["h-site","h-sch","h-discord"]'
       && (!side.includes('h-wp') || side.indexOf('h-wp') === 1));
@@ -1288,21 +1296,7 @@ if (role === 'none') {
     && /Site research has not run for this client yet/.test(text()) && /Not researched yet/.test(text()));
   check('notes rendered as text, not HTML', !document.querySelector('#app img[src="x"]') && /<img src=x onerror/.test(text()));
   check('uploaded logo shown via signed URL', Boolean(document.querySelector('.avatar img[src^="https://proj.supabase.co/sign/"]')));
-  {
-    // TK-1585: a favicon-sized logo (32 px) is flagged; a large one is not.
-    const img = document.querySelector('#client-logo img');
-    const note = $('#logo-small-note');
-    const loaded = (w) => {
-      Object.defineProperty(img, 'naturalWidth', { value: w, configurable: true });
-      Object.defineProperty(img, 'naturalHeight', { value: w, configurable: true });
-      img.dispatchEvent(new window.Event('load'));
-    };
-    loaded(512);
-    const quietWhenLarge = note.hidden;
-    loaded(32);
-    check('a 32 px logo gets the "looks soft, upload a larger one" note', quietWhenLarge && !note.hidden
-      && /only 32×32 px/.test(note.textContent) && /at least 128 px/.test(note.textContent));
-  }
+  check('no logo-size note on the client page', !$('#logo-small-note') && !/looks soft when enlarged/.test(text()));
   check('schedule and recent slots on the detail page', /2 a week on Tue, Thu at 10:00 Asia\/Kolkata/.test(text())
     && /Next slot/.test(text()) && /Missed/.test(text()) && /not filled within/.test(text()));
   check('blog status, flag and error shown as text', /In Review/.test(text()) && /Needs review \(quality gate\)/.test(text())

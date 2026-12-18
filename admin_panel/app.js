@@ -1201,9 +1201,6 @@ async function logoSrc(client) {
   return client.logo_url || '';
 }
 
-// Matches SHARP_LOGO_PX in src/client_look.py: a smaller logo is enlarged on featured images.
-const SHARP_LOGO_PX = 128;
-
 function logoImg(src, alt) {
   return src ? h('img', { src, alt, referrerpolicy: 'no-referrer' }) : null;
 }
@@ -2006,7 +2003,10 @@ async function renderClientDetail(clientId, inPlace = false) {
   // One setting: the panel's value, else what research found, else why it is blank.
   const view = (label, mine, detected, show, blank = pending, blankKind = 'auto') => {
     const kind = has(mine) ? 'set' : has(detected) ? 'found' : blankKind;
-    return h('div', {}, h('dt', {}, label, source(kind)),
+    const v = kind === 'set' ? mine : kind === 'found' ? detected : '';
+    // A tile that would stand much taller than its neighbours (a long chip list or text) takes the whole row.
+    const size = Array.isArray(v) ? v.join(' ').length + 12 * v.length : String(v || '').length;
+    return h('div', { class: size > 320 ? 'is-span' : null }, h('dt', {}, label, source(kind)),
       h('dd', { class: kind === 'auto' || kind === 'perblog' ? 'text-muted' : null }, kind === 'set' ? show(mine) : kind === 'found' ? show(detected) : blank));
   };
   const plain = (v) => v;
@@ -2015,10 +2015,14 @@ async function renderClientDetail(clientId, inPlace = false) {
   // longer text and chip lists full width under them.
   const group = (name, title, facts, wide) => {
     const f = facts.filter(Boolean);
+    // A tile left alone beside full-row ones takes the whole row too, so no half row stays empty.
+    const short = f.filter((el) => !el.classList.contains('is-span'));
+    if (short.length === 1 && f.length > 1) short[0].classList.add('is-span');
+    const cols = Math.min(3, Math.max(1, f.filter((el) => !el.classList.contains('is-span')).length));
     const w = wide.filter(Boolean);
     return f.length || w.length ? h('section', { class: 'profile-group' },
       h('h3', { class: 'profile-group-title' }, h('span', { class: 'profile-group-icon', 'aria-hidden': 'true' }, icon(name)), title),
-      f.length ? h('dl', { class: 'kv profile-facts' }, f) : null,
+      f.length ? h('dl', { class: `kv profile-facts cols-${cols}` }, f) : null,
       w.length ? h('dl', { class: 'kv profile-wide' }, w) : null) : null;
   };
   // The featured image look, typed in the panel or else learned from the client's own blog images.
@@ -2042,20 +2046,9 @@ async function renderClientDetail(clientId, inPlace = false) {
 
   // The logo in the header: the client's own, else the website's, else the initials.
   const logoBox = h('div', { class: 'avatar is-tile', id: 'client-logo' }, initials(c.name));
-  // A site that serves only a favicon (e.g. 32 px) gives a logo that looks soft when enlarged on a
-  // featured image (TK-1585): say so, and how to fix it.
-  const smallLogo = h('p', { class: 'text-muted text-xs', id: 'logo-small-note', hidden: true });
   const showLogo = (src) => {
     if (!src) return;
     const img = logoImg(src, `${c.name} logo`);
-    img.addEventListener('load', () => {
-      const side = Math.min(img.naturalWidth, img.naturalHeight);
-      if (side > 0 && side < SHARP_LOGO_PX) {
-        fill(smallLogo, `The logo on featured images is only ${img.naturalWidth}×${img.naturalHeight} px, so it looks soft when enlarged. `
-          + (can('clients.write') ? `Upload a logo of at least ${SHARP_LOGO_PX} px in Edit settings.` : `A logo of at least ${SHARP_LOGO_PX} px would look sharper.`));
-        smallLogo.hidden = false;
-      }
-    });
     img.addEventListener('error', () => { logoBox.classList.remove('has-logo'); fill(logoBox, initials(c.name)); });
     logoBox.classList.add('has-logo');
     fill(logoBox, img);
@@ -2136,17 +2129,20 @@ async function renderClientDetail(clientId, inPlace = false) {
   drawChip();
   onAlertsRead(alertChip, (d) => { unreadAlerts = unreadAlerts.filter((a) => !readMatches(a, d)); drawChip(); });
 
+  const audits = can('audits.view') ? clientAudits(c) : null;
+  const heroActions = [toggle, can('clients.write') ? linkButton('Edit settings', `#/clients/${c.client_id}/edit`, { icon: 'edit', kind: 'btn-primary' }) : null, del];
+
   return render(shell('clients', c.name, [
     h('section', { class: 'client-hero', 'aria-label': `${c.name} at a glance` },
       pageHeader(c.name, {
         avatar: logoBox, after: statusPill(c.status),
         meta: [sitePill(c.website_url),
           h('span', {}, PLATFORM_LABEL[c.platform] || c.platform), alertChip],
-        actions: [toggle, can('clients.write') ? linkButton('Edit settings', `#/clients/${c.client_id}/edit`, { icon: 'edit', kind: 'btn-primary' }) : null, del],
-      })),
+        actions: audits ? h('div', { class: 'hero-actions' }, h('div', { class: 'page-actions' }, heroActions), audits.toggle) : heroActions,
+      }),
+      audits ? audits.panel : null),
     c.status === 'paused' ? alertBox('warning',
       'Paused: research, topic planning and generation skip this client. Its queued rows wait until it is reactivated.') : null,
-    smallLogo,
     failed('Could not load the alerts', alertRes),
     h('div', { class: 'detail' },
       h('div', { class: 'detail-main' },
@@ -2201,8 +2197,7 @@ async function renderClientDetail(clientId, inPlace = false) {
           blogs.error ? null : h('div', { class: 'table-wrap' }, h('table', { class: 'table is-top' },
             h('thead', {}, h('tr', {}, ['Topic', 'Status', 'Last change', 'Actions'].map((t) => h('th', { scope: 'col' }, t)))),
             h('tbody', {}, blogRows.length ? blogRows
-              : h('tr', { class: 'table-empty' }, h('td', { colspan: COLS }, emptyState('blogs', 'No blogs yet.', 'They appear here after the first planning run.'))))))),
-        can('audits.view') ? clientAuditsCard(c) : null),
+              : h('tr', { class: 'table-empty' }, h('td', { colspan: COLS }, emptyState('blogs', 'No blogs yet.', 'They appear here after the first planning run.')))))))),
       h('aside', { class: 'detail-side', 'aria-label': 'Client settings' },
         card('h-site', 'Website & platform', side, kv([
           ['Research site', sitePill(c.website_url)],
@@ -3925,8 +3920,9 @@ function auditTracker(a, { onCancel, compact = false } = {}) {
 
 // "Run SEO audit" on a client's page: the five types, a page address for the single-page audit,
 // and the progress of the client's open audit. When it finishes, its page opens.
+// onBusy() is called while an audit is queued or running (the client page opens its dropdown).
 const AUDIT_ROW_COLUMNS = 'audit_id,client_id,type,target_url,status,message,error,health_score,created_at,started_at,finished_at,run_by_email';
-function runAuditBox(c) {
+function runAuditBox(c, { onBusy } = {}) {
   const box = h('div', { class: 'generate-box audit-run', id: 'audit-run', 'aria-live': 'polite' });
   const active = c.status === 'active';
   let timer = 0;
@@ -3973,6 +3969,7 @@ function runAuditBox(c) {
     const wasOpen = seen && OPEN_STATUS.has(seen.status);
     seen = a;
     if (a && OPEN_STATUS.has(a.status)) {
+      if (onBusy) onBusy();
       fill(box, auditTracker(a, { onCancel: (row) => show(row) }),
         h('div', { class: 'cluster' }, linkButton('Open the audit', auditHref(a), { kind: 'btn-sm btn-ghost', icon: 'view' }),
           a.run_by_email ? h('span', { class: 'text-muted text-xs' }, `Started by ${a.run_by_email} · ${fmtDate(a.created_at)}`) : null));
@@ -4137,17 +4134,36 @@ async function renderAudits(params) {
   ]));
 }
 
-// One client's audits on its page.
-function clientAuditsCard(c) {
-  return h('section', { class: 'card', 'aria-labelledby': 'h-audits', id: 'seo-audits' },
-    h('div', { class: 'card-body' },
+// One client's audits on its page: the "SEO Audits" button under the header actions opens them
+// in place, like "Schedule blogs". Built at once (hidden), so a running audit is still followed;
+// it opens by itself while an audit is queued or running.
+function clientAudits(c) {
+  const toggle = h('button', { type: 'button', class: 'btn seo-toggle', id: 'seo-audits-toggle', 'aria-expanded': 'false', 'aria-controls': 'seo-audits' },
+    icon('audit'), 'SEO Audits', icon('chevron'));
+  const panel = clientAuditsCard(c, () => setOpen(true));
+  panel.hidden = true;
+  function setOpen(open) {
+    if (open === !panel.hidden) return;
+    panel.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+  }
+  toggle.addEventListener('click', () => {
+    setOpen(panel.hidden);
+    if (!panel.hidden) panel.querySelector('#run-audit:not([disabled]), input, select')?.focus({ preventScroll: true });
+  });
+  return { toggle, panel };
+}
+
+function clientAuditsCard(c, onBusy) {
+  return h('section', { class: 'seo-dropdown', 'aria-labelledby': 'h-audits', id: 'seo-audits' },
+    h('div', { class: 'stack gap-3' },
       h('div', { class: 'card-header' },
         h('div', {}, h('h2', { class: 'card-title', id: 'h-audits' }, 'SEO Audits'),
           h('p', { class: 'card-desc' }, can('audits.run')
             ? 'Audit the website for search and AI search. The report opens here when it finishes, with a PDF to share with the client.'
             : 'SEO audits of this client\'s website. Open one for its report and PDF.')),
         h('div', { class: 'cluster' }, linkButton('Open in SEO Audits', `#/audits?client=${c.client_id}`, { icon: 'audit', kind: 'btn-sm', id: 'open-audits' }))),
-      can('audits.run') ? runAuditBox(c) : null,
+      can('audits.run') ? runAuditBox(c, { onBusy }) : null,
       h('h3', { class: 'profile-group-title' }, 'History'),
       auditHistory({ clientId: c.client_id, clientName: c.name, pageSize: 10 })));
 }
