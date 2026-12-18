@@ -68,6 +68,16 @@ SEO_WORKER_URL=http://seo:8790        # the scheduler sends audits here
 SEO_WORKER_TOKEN=<a long random string>   # both sides; e.g. python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
+To pay through OpenRouter instead of an Anthropic key:
+
+```
+SEO_AUDIT_PROVIDER=openrouter
+SEO_AUDIT_MODEL=anthropic/claude-haiku-5.5   # an OpenRouter model id; the run and every sub-agent use it
+# OPENROUTER_API_KEY (already used by the blog pipeline) is the key; ANTHROPIC_API_KEY is not needed
+```
+
+The CLI then talks to OpenRouter's Anthropic-compatible API (`https://openrouter.ai/api`). Only Claude models are supported: the skill pack is written for them. `--max-budget-usd` is the CLI's own estimate from the model's name, so through OpenRouter also set a credit limit on the key in OpenRouter, and check the real cost there after a run.
+
 Then apply the migration, and `docker compose up -d --build`. Without `SEO_WORKER_URL` the scheduler does not take audits: they wait queued, and the panel says the SEO worker is not running.
 
 Optional: `SEO_AUDIT_POLL_SECONDS` (5), `SEO_REPORT_BRANDING` (`both`, `agency` or `client`; see below), `SEO_REPORT_AGENCY_NAME` (Synapse Tech Solutions). On a developer machine only, `SEO_AUDIT_LOCAL=true` runs the CLI inside the scheduler process instead of the worker.
@@ -82,8 +92,8 @@ Made by the scheduler right after an audit completes, from the same stored repor
 
 ```bash
 docker compose --profile seo build seo
-docker compose --profile seo run --rm seo python3 /app/src/seo_audit.py --kind audit --url https://synapsetechsolution.com
-docker compose --profile seo run --rm seo python3 /app/src/seo_audit.py --summary   # time and cost per command so far
+docker compose --profile seo run --rm seo /opt/app/bin/python /app/src/seo_audit.py --kind audit --url https://synapsetechsolution.com
+docker compose --profile seo run --rm seo /opt/app/bin/python /app/src/seo_audit.py --summary   # time and cost per command so far
 ```
 
 Locally, with the CLI and the skill installed, use `python src/seo_audit.py --kind page --client CL-0016`. `--client` looks up the client's website URL in the registry. The worker has no Supabase key, so on the server pass `--url`.

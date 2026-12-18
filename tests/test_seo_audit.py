@@ -152,6 +152,61 @@ def test_no_api_key_stops_before_anything_runs(monkeypatch):
     assert fake.calls == []
 
 
+def test_openrouter_runs_every_agent_on_the_chosen_model(monkeypatch):
+    monkeypatch.setenv("SEO_AUDIT_PROVIDER", "openrouter")
+    monkeypatch.setenv("SEO_AUDIT_MODEL", "anthropic/claude-haiku-5.5")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key-456")
+    for name in ("SUPABASE_SERVICE_ROLE_KEY", "DISCORD_BOT_TOKEN"):
+        monkeypatch.setenv(name, "secret-" + name)
+    fake = FakeCLI(_result(ANSWERS["page"]))
+    sa.run("page", URL, runner=fake, now=_now)
+    argv, kw = fake.calls[0]
+    env = kw["env"]
+
+    assert env["ANTHROPIC_BASE_URL"] == "https://openrouter.ai/api"
+    assert env["ANTHROPIC_AUTH_TOKEN"] == "sk-or-test-key-456"
+    assert env["ANTHROPIC_API_KEY"] == ""
+    for alias in ("OPUS", "SONNET", "HAIKU"):
+        assert env[f"ANTHROPIC_DEFAULT_{alias}_MODEL"] == "anthropic/claude-haiku-5.5"
+    assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == "anthropic/claude-haiku-5.5"
+    assert argv[argv.index("--model") + 1] == "anthropic/claude-haiku-5.5"
+    assert not any(v.startswith("secret-") for v in env.values())
+    assert "sk-or-test-key-456" not in " ".join(argv)
+
+
+def test_openrouter_needs_its_key_and_a_full_model_id(monkeypatch):
+    monkeypatch.setenv("SEO_AUDIT_PROVIDER", "openrouter")
+    monkeypatch.setenv("SEO_AUDIT_MODEL", "sonnet")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key-456")
+    fake = FakeCLI(_result(ANSWERS["page"]))
+    with pytest.raises(sa.SeoAuditError, match="OpenRouter model id"):
+        sa.run("page", URL, runner=fake)
+    monkeypatch.setenv("SEO_AUDIT_MODEL", "anthropic/claude-haiku-5.5")
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    with pytest.raises(sa.SeoAuditError, match="OPENROUTER_API_KEY"):
+        sa.run("page", URL, runner=fake)
+    assert fake.calls == []
+    assert sa.key_ready() is False
+
+
+def test_an_unknown_provider_is_refused(monkeypatch):
+    monkeypatch.setenv("SEO_AUDIT_PROVIDER", "gemini")
+    with pytest.raises(sa.SeoAuditError, match="SEO_AUDIT_PROVIDER"):
+        sa.claude_env()
+
+
+def test_the_openrouter_key_never_lands_in_the_saved_files(monkeypatch):
+    monkeypatch.setenv("SEO_AUDIT_PROVIDER", "openrouter")
+    monkeypatch.setenv("SEO_AUDIT_MODEL", "anthropic/claude-haiku-5.5")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key-456")
+    fake = FakeCLI(_result(ANSWERS["page"], result="key is sk-or-test-key-456"), stderr="debug sk-or-test-key-456")
+    sa.run("page", URL, runner=fake, now=_now)
+    out = Path(fake.calls[0][1]["cwd"]).parent
+    for f in out.rglob("*"):
+        if f.is_file():
+            assert "sk-or-test-key-456" not in f.read_text(encoding="utf-8", errors="ignore"), f
+
+
 def test_the_key_never_lands_in_the_saved_files():
     leaked = _result(ANSWERS["page"], result="key is sk-ant-test-key-123")
     fake = FakeCLI(leaked, stderr="debug sk-ant-test-key-123")

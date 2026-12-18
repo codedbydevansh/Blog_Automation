@@ -104,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         if self.path == "/health":
-            return self._json(200, {"ok": True, "api_key": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
+            return self._json(200, {"ok": True, "api_key": seo_audit.key_ready(),
                                     "busy": _audit_lock.locked()})
         return self._json(404, {"ok": False, "error": "not found"})
 
@@ -147,8 +147,8 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     if not token():
         log.error("SEO_WORKER_TOKEN is not set: every audit request would be refused")
-    if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
-        log.warning("ANTHROPIC_API_KEY is not set: audits will fail until it is")
+    if not seo_audit.key_ready():
+        log.warning("The API key for SEO_AUDIT_PROVIDER is not set: audits will fail until it is")
     port = int(os.environ.get("SEO_WORKER_PORT", "8790") or 8790)
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)  # noqa: S104 - private compose network only
     log.info("SEO worker listening on port %d (Claude SEO %s, Claude Code %s)", port, seo_audit.SKILL_VERSION,

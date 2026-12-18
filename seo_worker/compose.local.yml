@@ -1,0 +1,7 @@
+# Developer machine only: lets a scheduler running outside Docker reach the SEO worker.
+# Bound to 127.0.0.1, so nothing else on the network can. Never use this on the server.
+#   docker compose -f docker-compose.yml -f seo_worker/compose.local.yml --profile seo up -d --build seo
+services:
+  seo:
+    ports:
+      - "127.0.0.1:8790:8790"

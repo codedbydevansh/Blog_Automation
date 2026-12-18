@@ -4,7 +4,7 @@
 # (src/html_to_pdf.py) with the skill's own headless Chromium. Built from the repository root:
 #
 #   docker compose --profile seo up -d --build seo
-#   docker compose --profile seo run --rm seo python3 /app/src/seo_audit.py --kind audit --url https://example.com
+#   docker compose --profile seo run --rm seo /opt/app/bin/python /app/src/seo_audit.py --kind audit --url https://example.com
 #
 # Kept apart from the blog services on purpose: the Claude process can run shell
 # commands, so this container gets ANTHROPIC_API_KEY and the worker token, nothing else
@@ -24,12 +24,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
 # python3 + venv: the skill's own scripts run in a venv it builds at setup.
-# python3-requests: our runner (src/seo_audit.py) and its URL check.
 # libatomic1: Playwright's bundled Node driver needs it (install-deps and PDF printing).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates git python3 python3-venv python3-requests tini fonts-dejavu-core libatomic1 \
+        bash ca-certificates git python3 python3-venv tini fonts-dejavu-core libatomic1 \
     && rm -rf /var/lib/apt/lists/*
+
+# Our own code (src/seo_audit.py, safe_http.py) runs in its own venv with the versions the
+# main app uses: Debian's urllib3 1.26 lacks NameResolutionError, which safe_http needs.
+RUN python3 -m venv /opt/app \
+    && /opt/app/bin/pip install "requests==2.34.2" "urllib3==2.8.0"
 
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm cache clean --force \
@@ -71,4 +75,4 @@ ENV SEO_AUDIT_DIR=/data \
 
 EXPOSE 8790
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["python3", "/app/src/seo_worker_server.py"]
+CMD ["/opt/app/bin/python", "/app/src/seo_worker_server.py"]

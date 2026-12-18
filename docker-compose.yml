@@ -78,7 +78,7 @@ services:
   # (COMPOSE_PROFILES=seo in .env). A one-off run from the command line:
   #   docker compose --profile seo run --rm seo python3 /app/src/seo_audit.py --kind audit --url https://example.com
   # Its own image and no env_file: the Claude process can run shell commands, so it
-  # gets the Anthropic key and the worker token (read from .env by compose) and nothing
+  # gets its API key (Anthropic or OpenRouter) and the worker token (read from .env by compose) and nothing
   # else. No `ports:`: only the scheduler reaches it, on the private compose network.
   seo:
     profiles: ["seo"]
@@ -90,9 +90,11 @@ services:
     init: false
     hostname: seo
     environment:
+      SEO_AUDIT_PROVIDER: ${SEO_AUDIT_PROVIDER:-anthropic}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       SEO_WORKER_TOKEN: ${SEO_WORKER_TOKEN:-}
-      SEO_AUDIT_MODEL: ${SEO_AUDIT_MODEL:-sonnet}
+      SEO_AUDIT_MODEL: ${SEO_AUDIT_MODEL:-}
       SEO_AUDIT_MAX_BUDGET_USD: ${SEO_AUDIT_MAX_BUDGET_USD:-}
       SEO_AUDIT_TIMEOUT_MINUTES: ${SEO_AUDIT_TIMEOUT_MINUTES:-}
     healthcheck:

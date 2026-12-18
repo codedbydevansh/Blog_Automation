@@ -15,7 +15,12 @@ spending cap (--max-budget-usd). If a full audit ends without it, its own
 audit-data.json is mapped instead. Every run lands in SEO_AUDIT_DIR/<host>/<kind>-<time>/
 (the skill's files, the CLI answer and report.json) and one line in runs.jsonl.
 
-Secrets: the Claude process gets ANTHROPIC_API_KEY and nothing else from our .env. It can
+Provider: SEO_AUDIT_PROVIDER=anthropic (default) uses ANTHROPIC_API_KEY. With
+SEO_AUDIT_PROVIDER=openrouter the CLI talks to OpenRouter's Anthropic-compatible API with
+OPENROUTER_API_KEY, and SEO_AUDIT_MODEL must be an OpenRouter model id
+(e.g. anthropic/claude-haiku-5.5); the main run and every sub-agent use that one model.
+
+Secrets: the Claude process gets that one key and nothing else from our .env. It can
 run shell commands, so the Supabase keys, WordPress passwords and Discord tokens must
 never reach it. The key is never written to a file or a log line.
 """
@@ -459,8 +464,40 @@ def timeout_s(kind: str) -> float:
     return 60 * _per_kind("SEO_AUDIT_TIMEOUT_MINUTES", kind, DEFAULT_TIMEOUT_MIN[kind])
 
 
-def model() -> str:
-    return os.environ.get("SEO_AUDIT_MODEL", "").strip() or "sonnet"
+PROVIDERS = ("anthropic", "openrouter")
+OPENROUTER_BASE_URL = "https://openrouter.ai/api"
+
+
+def provider(base: dict | None = None) -> str:
+    base = os.environ if base is None else base
+    value = (base.get("SEO_AUDIT_PROVIDER") or "").strip().lower() or "anthropic"
+    if value not in PROVIDERS:
+        raise SeoAuditError(f"SEO_AUDIT_PROVIDER must be one of {', '.join(PROVIDERS)}")
+    return value
+
+
+def model(base: dict | None = None) -> str:
+    base = os.environ if base is None else base
+    value = (base.get("SEO_AUDIT_MODEL") or "").strip()
+    if provider(base) == "openrouter":
+        if "/" not in value:
+            raise SeoAuditError("With SEO_AUDIT_PROVIDER=openrouter, set SEO_AUDIT_MODEL to an OpenRouter "
+                                "model id such as anthropic/claude-haiku-5.5")
+        return value
+    return value or "sonnet"
+
+
+def key_name(base: dict | None = None) -> str:
+    """The one secret the Claude process needs, by provider."""
+    return "OPENROUTER_API_KEY" if provider(base) == "openrouter" else "ANTHROPIC_API_KEY"
+
+
+def key_ready(base: dict | None = None) -> bool:
+    base = os.environ if base is None else base
+    try:
+        return bool((base.get(key_name(base)) or "").strip())
+    except SeoAuditError:
+        return False
 
 
 SYSTEM_NOTE = """\
@@ -496,24 +533,41 @@ def build_command(kind: str, url: str, *, claude_bin: str = "claude") -> list[st
 
 
 def claude_env(base: dict | None = None) -> dict:
-    """Environment for the Claude process: the API key and the basics, nothing else."""
+    """Environment for the Claude process: the provider's key and the basics, nothing else."""
     base = os.environ if base is None else base
-    key = (base.get("ANTHROPIC_API_KEY") or "").strip()
+    name = key_name(base)
+    key = (base.get(name) or "").strip()
     if not key:
-        raise SeoAuditError("ANTHROPIC_API_KEY is not set; it belongs in the server's secrets, never in the panel")
+        raise SeoAuditError(f"{name} is not set; it belongs in the server's secrets, never in the panel")
     env = {k: base[k] for k in _PASS_ENV if base.get(k)}
     env.update({
-        "ANTHROPIC_API_KEY": key,
         "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "DISABLE_TELEMETRY": "1",
     })
+    if name == "OPENROUTER_API_KEY":
+        m = model(base)
+        env.update({
+            "ANTHROPIC_BASE_URL": OPENROUTER_BASE_URL,
+            "ANTHROPIC_AUTH_TOKEN": key,
+            "ANTHROPIC_API_KEY": "",  # must be empty, or the CLI tries Anthropic directly
+            # Every alias the skill's agents may ask for maps to the one chosen model.
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": m,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": m,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": m,
+            "CLAUDE_CODE_SUBAGENT_MODEL": m,
+        })
+    else:
+        env["ANTHROPIC_API_KEY"] = key
     return env
 
 
 def _redact(text: str, env: dict) -> str:
-    key = env.get("ANTHROPIC_API_KEY") or ""
-    return text.replace(key, "[redacted]") if key else text
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        key = env.get(name) or ""
+        if key:
+            text = text.replace(key, "[redacted]")
+    return text
 
 
 def audit_dir() -> Path:
