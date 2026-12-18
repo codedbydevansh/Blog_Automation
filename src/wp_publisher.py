@@ -951,8 +951,12 @@ def send_post(
     slug: str = "",
     excerpt: str = "",
     table_style: str = "",
+    categories: list[int] | None = None,
 ) -> dict:
     """Create or update the agent's post on the active site as a draft or a scheduled post.
+
+    categories: category IDs of the site (wp_categories.for_blog); None or [] leaves them as
+    they are (a new post gets the site's default category).
 
     Never published: status is "draft", or "future" with publish_at (at least
     MIN_SCHEDULE_LEAD ahead). post_id: the post sent before, updated in place. Without it
@@ -991,6 +995,8 @@ def send_post(
             payload["slug"] = clean_slug
     if excerpt:
         payload["excerpt"] = sanitize_post_title(excerpt)
+    if categories:
+        payload["categories"] = [int(c) for c in categories][:10]
 
     created = False
     if not post_id:

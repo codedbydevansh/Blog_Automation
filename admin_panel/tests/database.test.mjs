@@ -1241,5 +1241,41 @@ console.log('editing the content profile researches it again');
   await as('service_role', '', `delete from public.clients where client_id = '${cid}'`);
 }
 
+console.log('WordPress categories: chosen by the pipeline, changed in the panel');
+{
+  const MANAGER = OUTSIDER;
+  const CONTRIB = '00000000-0000-0000-0000-0000000000c1';
+  const cid = (await as('service_role', '', `insert into public.clients (name, website_url) values ('Cat Co', 'https://cat.example') returning client_id`)).rows[0].client_id;
+  const B = `${cid}-tp_cccccccccc`;
+  await as('service_role', '', `insert into public.blogs (blog_id, client_id, plan_id, title, request_id, content_html)
+    values ('${B}', '${cid}', 'tp_cccccccccc', 'Contested divorce', 'req_cat123456789', '<p>one</p>')`);
+  for (const to of ['generating', 'draft', 'in_review']) await as('service_role', '', `select public.move_blog_status('${B}', '${to}')`);
+  const OPTS = [{ id: 14, name: 'Legal Procedures' }, { id: 12, name: 'Legal Advices' }, { id: 11, name: 'Law & Policy' }];
+  await expectAffected('the pipeline saves its choice and the site\'s list', 'service_role', '',
+    `update public.blogs set wp_categories = '[{"id":14,"name":"Legal Procedures"}]', wp_category_options = '${JSON.stringify(OPTS)}',
+       wp_categories_set_by = 'auto' where blog_id = '${B}'`, 1);
+  await expectError('a made-up chooser is refused', 'service_role', '',
+    `update public.blogs set wp_categories_set_by = 'someone' where blog_id = '${B}'`, /check constraint/);
+  await expectError('the panel cannot write the columns directly', 'authenticated', MANAGER,
+    `update public.blogs set wp_categories = '[]' where blog_id = '${B}'`, /permission denied/);
+  await expectDenied('a contributor cannot change categories', CONTRIB, `select public.set_blog_wp_categories('${B}', array[12])`);
+  await expectError('a category the site does not have is refused', 'authenticated', MANAGER,
+    `select public.set_blog_wp_categories('${B}', array[12, 99])`, /not one of the client/);
+  await expectError('no category at all is refused', 'authenticated', MANAGER,
+    `select public.set_blog_wp_categories('${B}', array[]::integer[])`, /at least one/);
+  const r = (await as('authenticated', MANAGER, `select public.set_blog_wp_categories('${B}', array[12, 14]) as r`)).rows[0].r;
+  const saved = (await db.query(`select wp_categories, wp_categories_set_by from public.blogs where blog_id = '${B}'`)).rows[0];
+  r.changed && JSON.stringify(saved.wp_categories) === '[{"id":12,"name":"Legal Advices"},{"id":14,"name":"Legal Procedures"}]'
+    && saved.wp_categories_set_by === 'team'
+    ? ok('a manager sets categories (in the order chosen, names from the site\'s list)') : bad('set categories', JSON.stringify(saved));
+  const hist = (await db.query(`select note from public.blog_status_history where blog_id = '${B}' order by changed_at desc limit 1`)).rows[0];
+  /Legal Advices, Legal Procedures/.test(hist.note) ? ok('the change is in the blog\'s history') : bad('history', JSON.stringify(hist));
+  for (const to of ['approved', 'published']) await as('service_role', '', `select public.move_blog_status('${B}', '${to}', '', 'https://cat.example/p')`);
+  await expectError('a published blog\'s categories are changed in WordPress', 'authenticated', MANAGER,
+    `select public.set_blog_wp_categories('${B}', array[11])`, /published/);
+  await as('service_role', '', `delete from public.blogs where blog_id = '${B}'`);
+  await as('service_role', '', `delete from public.clients where client_id = '${cid}'`);
+}
+
 console.log(failures ? `\n${failures} FAILED` : '\nall checks passed');
 process.exit(failures ? 1 : 0);

@@ -232,6 +232,13 @@ window.supabase = {
           edited_at: '2026-12-16T10:00:00Z', edited_by: 'me@team.test' });
         return { data: { changed: true, blog: b }, error: null };
       }
+      if (name === 'set_blog_wp_categories') {
+        const b = db.blogs.find((x) => x.blog_id === args.p_blog_id);
+        const opts = b.wp_category_options || [];
+        b.wp_categories = args.p_ids.map((id) => opts.find((o) => o.id === id));
+        b.wp_categories_set_by = 'team';
+        return { data: { changed: true, blog: b }, error: null };
+      }
       if (name === 'request_blog_action') {
         const row = { id: db.blog_actions.length + 1, blog_id: args.p_blog_id, kind: args.p_kind, status: 'queued', message: '', result_url: '',
           site_host: '', requested_by_email: 'me@team.test', created_at: new Date().toISOString(), finished_at: null };
@@ -614,6 +621,25 @@ async function editScenario() {
       && Boolean(document.querySelector('#send-box a[href="https://test.example/wp-admin/post.php?post=301&action=edit"]'))
       && /Send again with the latest text/.test($('#send-wordpress-draft').textContent));
     check(`${role}: no Update Google Sheet button`, !$('#send-sheet-sync') && !/Google Sheet/.test($('#send-box').textContent));
+    {
+      // WordPress categories: chosen by the pipeline from the client's own, changed here.
+      const blog = db.blogs.find((x) => x.blog_id === B);
+      Object.assign(blog, { wp_categories: [{ id: 14, name: 'Legal Procedures' }], wp_categories_set_by: 'auto',
+        wp_category_options: [{ id: 14, name: 'Legal Procedures' }, { id: 12, name: 'Legal Advices' }, { id: 11, name: 'Law & Policy' }] });
+      await nav(`#/blog/${B}`);
+      await tick();
+      check(`${role}: the blog page shows the WordPress categories it will go in`,
+        /Legal Procedures/.test($('#wp-categories').textContent) && /Never "Uncategorized"/.test($('#wp-categories').textContent));
+      $('#edit-categories').click();
+      await tick();
+      const box12 = document.querySelector('#wp-categories input[value="12"]');
+      box12.checked = true;
+      $('#save-categories').click();
+      await tick(); await tick(); await tick();
+      check(`${role}: changing them saves the team's choice`,
+        log.some((l) => l.rpc === 'set_blog_wp_categories' && l.args.p_blog_id === B && JSON.stringify(l.args.p_ids) === '[14,12]')
+        && /Legal Advices/.test($('#wp-categories').textContent) && /Set by the team/.test($('#wp-categories').textContent));
+    }
     db.blog_actions.forEach((a) => Object.assign(a, { status: 'done', finished_at: '2026-12-16T10:02:00Z' }));
     // A published blog is not editable and cannot be sent.
     await nav('#/blog/CL-0002-tp_eeeeeeeeee');

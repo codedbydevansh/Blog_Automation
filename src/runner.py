@@ -352,6 +352,27 @@ def _filing(client, plan):
         _filed_blog.reset(token)
 
 
+def _suggest_categories(registry, client, plan) -> None:
+    """A WordPress client's new blog gets its categories chosen now (wp_categories), from its own
+    site, so the blog's page shows them and the team can change them before it is sent. Only with
+    a login that passed its test; reads the site, never writes to it. Never fails the row."""
+    blog_id = str(getattr(plan, "blog_id", "") or "") if plan is not None else ""
+    if registry is None or client is None or not blog_id:
+        return
+    try:
+        blog = registry.get_blog(blog_id)
+        if not blog or blog.get("wp_categories") or blog.get("status") not in ("draft", "in_review", "approved"):
+            return
+        import wp_categories
+
+        with client_wordpress.drafts_on_client_site(registry, client) as site:
+            if site is not None:
+                wp_categories.for_blog(registry, blog)
+    except Exception as exc:  # noqa: BLE001 - chosen again when the blog is sent
+        logger.warning("Categories for %s not chosen yet (%s); they are chosen when it is sent",
+                       blog_id, redact(str(exc))[:200])
+
+
 def _auto_draft() -> bool:
     """Make the WordPress draft in the run? Always for a blog that is not in the blog library
     (the admin panel's button cannot reach it). A library blog is previewed in the panel and
@@ -579,6 +600,7 @@ def run_batch(
                         record = processor.process(req, trigger, index, note=_library_note(registry, client, req, plan))
                         records.append(record)
                     _record_blog(registry, plan, client, req, record, store, sheet)
+                    _suggest_categories(registry, client, plan)
                     if sched is not None and client is not None and plan is not None:
                         sched.finish(client.client_id, plan.plan_id, record.status, record.request_id,
                                      getattr(plan, "blog_id", ""))

@@ -2582,7 +2582,7 @@ const BLOG_COLUMNS = 'blog_id,client_id,title,focus_keyword,secondary_keywords,s
   + 'generated_at,created_at,status_changed_at,status_changed_by,scheduled_for,published_at';
 // A blog's own page also reads its article, image alt text, internal links and WordPress post.
 const BLOG_PAGE_COLUMNS = `${BLOG_COLUMNS},content_html,featured_image_alt,internal_links,backlink_suggestions,wp_post_id,edited_at,edited_by,`
-  + 'image_base_url,image_settings,image_edited_at,image_edited_by';
+  + 'image_base_url,image_settings,image_edited_at,image_edited_by,wp_categories,wp_category_options,wp_categories_set_by';
 const changedBy = (who) => String(who || '').replace(/^panel:/, '').replace(/^wordpress:/, 'WordPress: ');
 const newTab = { target: '_blank', rel: 'noopener noreferrer' };
 const blogHref = (b) => `#/blog/${b.blog_id}`;
@@ -3002,6 +3002,46 @@ function wordpressReady(c, wpRes) {
   if (wpRes.data === true) return true;   // not an admin: the login exists (its test is checked when sent)
   return Boolean(wpRes.data && typeof wpRes.data === 'object' && wpRes.data.test_ok === true);
 }
+// The categories the post goes in on the client's WordPress site (src/wp_categories.py): chosen by the
+// pipeline from the client's own categories, the way it files similar posts; admins and managers can
+// change them here (set_blog_wp_categories). Never "Uncategorized", never a new category.
+const catList = (v) => (Array.isArray(v) ? v : []).filter((x) => x && Number.isInteger(x.id) && typeof x.name === 'string');
+function categoriesSection(b, lock, reload) {
+  const chosen = catList(b.wp_categories);
+  const options = catList(b.wp_category_options);
+  const box = h('div', { class: 'stack gap-1', id: 'wp-categories' });
+  const editable = can('blogs.review') && !lock && options.length > 0;
+  const show = () => fill(box,
+    h('span', { class: 'field-label' }, 'WordPress categories'),
+    chosen.length ? h('div', { class: 'chips' }, chosen.map((x) => h('span', { class: 'chip' }, x.name)))
+      : h('span', { class: 'text-muted text-sm' }, 'Chosen from the client\'s own WordPress categories when the blog is sent.'),
+    chosen.length ? h('span', { class: 'text-muted text-xs' }, b.wp_categories_set_by === 'team' ? 'Set by the team.'
+      : 'Chosen the way the client files similar posts. Never "Uncategorized".') : null,
+    editable ? button(chosen.length ? 'Change categories' : 'Choose categories', { icon: 'edit', kind: 'btn-sm', id: 'edit-categories', onclick: edit }) : null);
+  function edit() {
+    const picked = new Set(chosen.map((x) => x.id));
+    const boxes = options.map((o) => {
+      const input = h('input', { type: 'checkbox', name: 'wp_category', value: String(o.id), checked: picked.has(o.id) });
+      return h('label', { class: 'choice' }, input, o.name);
+    });
+    const save = button('Save categories', { icon: 'check', kind: 'btn-primary btn-sm', id: 'save-categories' });
+    const cancel = button('Cancel', { kind: 'btn-sm', onclick: show });
+    save.addEventListener('click', () => busy(save, async () => {
+      const ids = [...box.querySelectorAll('input[name=wp_category]')].filter((i) => i.checked).map((i) => Number(i.value));
+      if (!ids.length) return toast('Choose at least one category.', 'error');
+      const { data, error } = await sb.rpc('set_blog_wp_categories', { p_blog_id: b.blog_id, p_ids: ids });
+      if (error) return toast(friendly(error), 'error');
+      if (data && data.code) return toast(friendly(data), 'error');
+      toast(b.draft_url ? 'Categories saved. Send again to put them on the draft.' : 'Categories saved.');
+      await reload();
+    }));
+    fill(box, h('span', { class: 'field-label' }, 'WordPress categories'), h('div', { class: 'stack gap-1' }, boxes),
+      h('div', { class: 'cluster' }, save, cancel));
+  }
+  show();
+  return box;
+}
+
 function sendCard(b, delivery, actions, reload, c = null, wpRes = null) {
   const box = h('div', { class: 'stack', id: 'send-box' });
   const latest = { wordpress_draft: actions.find((a) => a.kind === 'wordpress_draft') };
@@ -3064,6 +3104,7 @@ function sendCard(b, delivery, actions, reload, c = null, wpRes = null) {
         + 'never published, to the client\'s own site.'),
       actionButton('wordpress_draft', wpLabel, 'upload', true, lock),
       lock && lock !== setupWhy ? h('div', { class: 'cell-note' }, lock) : null,
+      categoriesSection(b, textLock(b, delivery, true), reload),
       line(latest.wordpress_draft, 'wordpress_draft'),
       setup);
     if (Object.values(latest).some((a) => a && ACTION_OPEN.has(a.status))) schedule();

@@ -107,10 +107,13 @@ def send_draft(reg, blog_id: str, *, fetch=None) -> Outcome:
                 return Outcome(False, f"Its post on {host} is already {existing['status']}: change it in WordPress. "
                                       "Nothing was sent.", host=host)
             html, featured = client_wordpress.prepare(blog, host, fetch)
+            import wp_categories
+
             sent = wp.send_post(
                 str(blog.get("title") or ""), html, request_id=request_id, status="draft",
                 post_id=int(existing["post_id"]) if existing else None, featured_media=featured,
                 slug=str(blog.get("slug") or ""), excerpt=str(blog.get("meta_description") or ""),
+                categories=wp_categories.for_blog(reg, blog),
             )
             if existing and not str(blog.get("featured_image_url") or "") and existing.get("featured_media"):
                 # The image was removed on the blog's page: the draft loses it too.
