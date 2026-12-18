@@ -166,9 +166,9 @@ def test_the_researched_logo_is_used_before_the_website(monkeypatch):
     assert got is not None and got[0] == f"CL-0015:researched:{url}"
     monkeypatch.setattr(branding, "download_logo_url", lambda u: _png(300, 300))
     assert len(got[1]()) > 0
-    monkeypatch.setattr(branding, "download_logo_url", lambda u: _png(32, 32))
-    with pytest.raises(ValueError, match="32x32"):
-        got[1]()                                   # too small: the usual website lookup runs instead
+    monkeypatch.setattr(branding, "download_logo_url", lambda u: _png(16, 16))
+    with pytest.raises(ValueError, match="16x16"):
+        got[1]()                                   # a 16 px favicon: the usual website lookup runs instead
     assert client_look.client_logo(_ProfileRegistry(""), client) is None
     assert client_look.client_logo(_ProfileRegistry("http://x.example/l.png"), client) is None
 
@@ -195,3 +195,20 @@ def test_the_researched_logo_is_used_without_fetching_the_site(monkeypatch, tmp_
         assert branding.load_logo() is not None
     assert f"CL-0015's researched logo {url}" in caplog.text
     branding.clear_cache()
+
+
+def test_a_favicon_only_client_keeps_its_researched_icon_and_is_told_to_upload_a_larger_one(monkeypatch, caplog):
+    # TK-1585: a client whose site serves only a 32 px favicon. Research already picked the largest icon,
+    # so the site is not read again; the log says the logo will look soft and how to fix it.
+    import logging
+
+    import branding
+    import client_look
+    from client_registry import Client
+
+    client = Client(client_id="CL-0001", name="Bakshi", website_url="https://bakshiandassociates.com")
+    url = "https://bakshiandassociates.com/wp-content/uploads/favicon-32x32-1.png"
+    monkeypatch.setattr(branding, "download_logo_url", lambda u: _png(32, 32))
+    with caplog.at_level(logging.WARNING):
+        assert len(client_look.client_logo(_ProfileRegistry(url), client)[1]()) > 0
+    assert "CL-0001's logo is only 32x32 px" in caplog.text and "Upload a logo of at least 128 px" in caplog.text

@@ -1054,8 +1054,10 @@ def send_discord_approval_request(
 
 
 if __name__ == "__main__":
+    from reliability import install_discord_voice_filter, install_log_redaction, utf8_console
+
+    utf8_console()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-    from reliability import install_discord_voice_filter, install_log_redaction
 
     install_log_redaction()
     install_discord_voice_filter()

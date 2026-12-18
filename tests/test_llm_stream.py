@@ -282,6 +282,51 @@ def test_silent_stream_that_recovers_still_wins(monkeypatch):
     assert len(calls) == 2 and never.closed
 
 
+
+def test_a_racing_attempt_dropped_before_its_headers_is_still_counted(monkeypatch, caplog):
+    # Issue #35: attempt 2 was still waiting for headers when attempt 1 won, so it was
+    # neither priced nor counted as unpriced.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_GAP_SECONDS", "5")
+    monkeypatch.setattr(reliability, "_sleep", lambda s: None)
+    monkeypatch.setattr(llm_client, "_generation_cost", lambda gen_id: None)
+    full = _lines(REPLY, finish="stop", done=True)
+    silent = _BlockingStream(full[:3], full[3:])
+    accepted = threading.Event()
+    sent = []
+
+    def fake_post(url, headers=None, json=None, timeout=None, stream=None):  # noqa: A002
+        sent.append(json["model"])
+        if len(sent) == 1:
+            return silent
+        accepted.wait(10)                 # attempt 2: OpenRouter is slow to open the stream
+        return FakeStream(full)
+
+    monkeypatch.setattr(llm_client.requests, "post", fake_post)
+    llm_client.reset_usage()
+    threading.Timer(6.0, silent.release.set).start()   # attempt 1 recovers after attempt 2 was sent
+    with caplog.at_level(logging.INFO, logger="llm-client"):
+        assert _chat() == REPLY
+        assert llm_client.usage_snapshot()["unpriced_calls"] == 0   # attempt 2 has no headers yet
+        accepted.set()                                             # ...and now OpenRouter accepts it
+        usage = llm_client.usage_snapshot(settle=5)
+    assert len(sent) == 2
+    assert usage["hosted_calls"] == 1 and usage["unpriced_calls"] == 1
+    assert "attempt 2 closed: attempt 1 finished first" in caplog.text
+
+
+def test_an_abandoned_attempt_is_labelled_with_the_model_it_was_sent_with(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    llm_client.reset_usage()
+    gate = threading.Event()
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: gate.wait(5) and FakeStream([]))
+    attempt = llm_client._Attempt(3, {"model": "fallback-m"}, 30, 90, 300, threading.Event(), "blog")
+    attempt.cancel("test")
+    gate.set()
+    attempt.thread.join(5)
+    assert attempt.status == 200
+    assert llm_client.usage_snapshot()["models"] == ["openrouter:fallback-m"]
+
 def test_first_output_counts_from_when_the_request_was_sent(monkeypatch):
     # Audit row 96: headers held 12s, then output 1s later, was logged as "first output after 1.0s".
     lines = _lines(REPLY, finish="stop", done=True)

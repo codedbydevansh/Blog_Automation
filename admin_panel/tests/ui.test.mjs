@@ -1078,6 +1078,21 @@ if (role === 'none') {
     && /Site research has not run for this client yet/.test(text()) && /Not researched yet/.test(text()));
   check('notes rendered as text, not HTML', !document.querySelector('#app img[src="x"]') && /<img src=x onerror/.test(text()));
   check('uploaded logo shown via signed URL', Boolean(document.querySelector('.avatar img[src^="https://proj.supabase.co/sign/"]')));
+  {
+    // TK-1585: a favicon-sized logo (32 px) is flagged; a large one is not.
+    const img = document.querySelector('#client-logo img');
+    const note = $('#logo-small-note');
+    const loaded = (w) => {
+      Object.defineProperty(img, 'naturalWidth', { value: w, configurable: true });
+      Object.defineProperty(img, 'naturalHeight', { value: w, configurable: true });
+      img.dispatchEvent(new window.Event('load'));
+    };
+    loaded(512);
+    const quietWhenLarge = note.hidden;
+    loaded(32);
+    check('a 32 px logo gets the "looks soft, upload a larger one" note', quietWhenLarge && !note.hidden
+      && /only 32×32 px/.test(note.textContent) && /at least 128 px/.test(note.textContent));
+  }
   check('schedule and recent slots on the detail page', /2 a week on Tue, Thu at 10:00 Asia\/Kolkata/.test(text())
     && /Next slot/.test(text()) && /Missed/.test(text()) && /not filled within/.test(text()));
   check('blog status, flag and error shown as text', /In Review/.test(text()) && /Needs review \(quality gate\)/.test(text())

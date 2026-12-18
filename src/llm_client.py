@@ -490,14 +490,16 @@ def openrouter_chat(
             schema_name, use, f", avoiding {', '.join(avoid)}" if avoid else "", started, attempts,
             stall, gap, giveup, timeout,
         )
-        running.append(_Attempt(started, sent, stall, giveup, timeout, changed))
+        running.append(_Attempt(started, sent, stall, giveup, timeout, changed, schema_name))
 
     def drop_others(reason: str) -> None:
         for other in running:
-            other.cancel()
-            if other.status == 200:
-                logger.info("OpenRouter %s attempt %d closed: %s", schema_name, other.number, reason)
-                _record_abandoned(model, schema_name, other.progress)
+            other.cancel(reason)
+            if other.status is None:
+                # Still waiting for OpenRouter's headers: if the request is accepted, the
+                # attempt's own thread accounts for it, and the run's spend waits for that.
+                _pricing.append(other.thread)
+            other.account_abandoned()
         running.clear()
 
     start()
@@ -551,8 +553,7 @@ def openrouter_chat(
                 wait_before_next = False
                 continue
             last_err = a.error or f"HTTP {a.status}: {a.text}"
-            if a.status == 200:
-                _record_abandoned(model, schema_name, a.progress)
+            a.account_abandoned()
             avoid_provider(a)
             logger.warning(
                 "OpenRouter %s attempt %d/%d failed%s: %s%s",
@@ -590,8 +591,11 @@ class _Attempt:
     """One streamed OpenRouter request, read on its own thread so a silent one can be raced."""
 
     def __init__(self, number: int, body: dict, stall: float, giveup: float, total: float,
-                 changed: threading.Event) -> None:
+                 changed: threading.Event, schema_name: str = "response") -> None:
         self.number = number
+        self.model = str(body.get("model") or "")   # what this attempt was sent with (fallback or primary)
+        self.schema_name = schema_name
+        self.epoch = _usage_epoch
         self.started = time.monotonic()
         self.progress: dict[str, Any] = {"chars": 0, "last_activity": self.started}
         self.status: int | None = None
@@ -600,10 +604,31 @@ class _Attempt:
         self.error = ""
         self.finished = False
         self.cancelled = False
+        self.cancel_reason = ""
+        self._accounted = False
+        self._lock = threading.Lock()
         self._resp = None
-        threading.Thread(target=self._run, args=(body, stall, giveup, total, changed), daemon=True).start()
+        self.thread = threading.Thread(target=self._run, args=(body, stall, giveup, total, changed), daemon=True)
+        self.thread.start()
 
-    def cancel(self) -> None:
+    def account_abandoned(self) -> None:
+        """Put this attempt in the run's usage once, if OpenRouter accepted it (HTTP 200).
+
+        Called by whoever drops it, and by its own thread when the headers arrive only after
+        it was cancelled; the lock makes sure only one of them counts it.
+        """
+        with self._lock:
+            if self.status != 200 or self._accounted:
+                return
+            self._accounted = True
+        if self.epoch != _usage_epoch:
+            return   # the run it belonged to has already been logged
+        if self.cancel_reason:
+            logger.info("OpenRouter %s attempt %d closed: %s", self.schema_name, self.number, self.cancel_reason)
+        _record_abandoned(self.model, self.schema_name, self.progress)
+
+    def cancel(self, reason: str = "") -> None:
+        self.cancel_reason = reason
         self.cancelled = True
         resp = self._resp
         if resp is not None:
@@ -627,7 +652,9 @@ class _Attempt:
             self.status = resp.status_code
             try:
                 if self.cancelled:
+                    # Dropped while waiting for headers: OpenRouter accepted it all the same.
                     self.error = "cancelled"
+                    self.account_abandoned()
                 elif resp.status_code == 200:
                     try:
                         self.data = _read_stream(resp, stall=stall, total=total, gap=giveup, progress=self.progress,

@@ -29,17 +29,27 @@ def client_logo(registry: Any, client) -> tuple[str, Any] | None:
         return client.logo_key, lambda: branding.download_logo_url(client.logo_url)
     researched = _researched_logo_url(registry, client)
     if researched:
-        return f"{client.client_id}:researched:{researched}", lambda: _big_enough(branding.download_logo_url(researched))
+        return (f"{client.client_id}:researched:{researched}",
+                lambda: _big_enough(branding.download_logo_url(researched), client.client_id))
     return None
 
 
-MIN_RESEARCHED_LOGO_PX = 128   # a 32px favicon would look blurred as a watermark: the site lookup finds better
+# Research already chose the largest icon the website serves, so a small one is still the best
+# there is: reading the site again finds nothing bigger (TK-1585). Below MIN_ICON_PX (a 16 px
+# favicon) it is not used and the website lookup runs, which may find a wordmark instead.
+SHARP_LOGO_PX = 128   # smaller marks are enlarged on a featured image and look soft
 
 
-def _big_enough(data: bytes) -> bytes:
+def _big_enough(data: bytes, client_id: str = "") -> bytes:
     w, h = branding._image_size(data)
-    if min(w, h) < MIN_RESEARCHED_LOGO_PX:
+    if min(w, h) < branding.MIN_ICON_PX:
         raise ValueError(f"the researched logo is only {w}x{h} pixels")
+    if min(w, h) < SHARP_LOGO_PX:
+        logger.warning(
+            "%s's logo is only %dx%d px, the largest its website serves; it looks soft on featured images. "
+            "Upload a logo of at least %d px on the client's page in the admin panel",
+            client_id or "The client", w, h, SHARP_LOGO_PX,
+        )
     return data
 
 

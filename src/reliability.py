@@ -222,6 +222,26 @@ class RedactingFilter(logging.Filter):
         return True
 
 
+def utf8_console() -> None:
+    """Write the console log (stdout/stderr) as UTF-8, like logs/agent.log (TK-1584).
+
+    On Windows a redirected or captured console uses the ANSI code page (cp1252). The same run's
+    output was then partly UTF-8 (the log file) and partly cp1252, and reading it back one way
+    garbled the other: "Blog · Factual" became "Blog Â· Factual", and characters cp1252 lacks
+    (arrows, emoji) failed with "--- Logging error ---". Characters that still cannot be written
+    are replaced, never raised.
+    """
+    import sys
+
+    for stream in (sys.stdout, sys.stderr):
+        if str(getattr(stream, "encoding", "") or "").lower().replace("-", "") == "utf8":
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):   # not a text stream we can change (e.g. a test capture)
+            pass
+
+
 def install_log_redaction() -> None:
     """Attach the redacting filter to every root-logger handler (safe to call repeatedly)."""
     for handler in logging.getLogger().handlers:

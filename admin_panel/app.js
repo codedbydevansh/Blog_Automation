@@ -1194,6 +1194,9 @@ async function logoSrc(client) {
   return client.logo_url || '';
 }
 
+// Matches SHARP_LOGO_PX in src/client_look.py: a smaller logo is enlarged on featured images.
+const SHARP_LOGO_PX = 128;
+
 function logoImg(src, alt) {
   return src ? h('img', { src, alt, referrerpolicy: 'no-referrer' }) : null;
 }
@@ -2017,9 +2020,20 @@ async function renderClientDetail(clientId, inPlace = false) {
 
   // The logo in the header: the client's own, else the website's, else the initials.
   const logoBox = h('div', { class: 'avatar is-tile', id: 'client-logo' }, initials(c.name));
+  // A site that serves only a favicon (e.g. 32 px) gives a logo that looks soft when enlarged on a
+  // featured image (TK-1585): say so, and how to fix it.
+  const smallLogo = h('p', { class: 'text-muted text-xs', id: 'logo-small-note', hidden: true });
   const showLogo = (src) => {
     if (!src) return;
     const img = logoImg(src, `${c.name} logo`);
+    img.addEventListener('load', () => {
+      const side = Math.min(img.naturalWidth, img.naturalHeight);
+      if (side > 0 && side < SHARP_LOGO_PX) {
+        fill(smallLogo, `The logo on featured images is only ${img.naturalWidth}×${img.naturalHeight} px, so it looks soft when enlarged. `
+          + (can('clients.write') ? `Upload a logo of at least ${SHARP_LOGO_PX} px in Edit settings.` : `A logo of at least ${SHARP_LOGO_PX} px would look sharper.`));
+        smallLogo.hidden = false;
+      }
+    });
     img.addEventListener('error', () => { logoBox.classList.remove('has-logo'); fill(logoBox, initials(c.name)); });
     logoBox.classList.add('has-logo');
     fill(logoBox, img);
@@ -2110,6 +2124,7 @@ async function renderClientDetail(clientId, inPlace = false) {
       })),
     c.status === 'paused' ? alertBox('warning',
       'Paused: research, topic planning and generation skip this client. Its queued rows wait until it is reactivated.') : null,
+    smallLogo,
     failed('Could not load the alerts', alertRes),
     h('div', { class: 'detail' },
       h('div', { class: 'detail-main' },

@@ -58,6 +58,7 @@ from reliability import (
     Trigger,
     install_discord_voice_filter,
     install_log_redaction,
+    utf8_console,
     redact,
     trigger_for_status,
 )
@@ -84,6 +85,7 @@ from wp_publisher import (
     upload_featured_image,
 )
 
+utf8_console()
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
