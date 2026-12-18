@@ -25,9 +25,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # python3 + venv: the skill's own scripts run in a venv it builds at setup.
 # python3-requests: our runner (src/seo_audit.py) and its URL check.
+# libatomic1: Playwright's bundled Node driver needs it (install-deps and PDF printing).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates git python3 python3-venv python3-requests tini fonts-dejavu-core \
+        bash ca-certificates git python3 python3-venv python3-requests tini fonts-dejavu-core libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
@@ -54,8 +55,12 @@ USER root
 RUN /home/seo/.claude/skills/seo/.venv/bin/python -m playwright install-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 
-COPY src/seo_audit.py src/safe_http.py src/client_registry.py src/seo_worker_server.py src/html_to_pdf.py /app/src/
 USER seo
+# The installer may leave Chromium out (its exit 10 above); the skill's screenshots and
+# our PDF report need it, so download it as the app user (~/.cache/ms-playwright).
+RUN /home/seo/.claude/skills/seo/.venv/bin/python -m playwright install chromium
+
+COPY src/seo_audit.py src/safe_http.py src/client_registry.py src/seo_worker_server.py src/html_to_pdf.py /app/src/
 
 # Reports and runs.jsonl go to /data (a volume in docker-compose.yml). PDF_PYTHON: the
 # skill's venv, which has Playwright and Chromium.
