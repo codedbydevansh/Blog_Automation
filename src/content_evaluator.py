@@ -25,11 +25,13 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 from typing import Literal
 from collections.abc import Callable
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+import legal_checks
 import seo
 import style
 import visuals as vis
@@ -778,6 +780,10 @@ def check_seo_meta(pkg: ContentPackage, request: ContentRequest) -> AutoResult:
         score -= 10
         issues.append(f"Meta description is only {len(meta)} characters; use {seo.META_MIN_CHARS}-{seo.META_MAX_CHARS}.")
         sugg.append("Write a fuller, actionable meta description that summarises the article.")
+    if meta and not meta.endswith((".", "!", "?")):
+        score -= 15
+        issues.append(f"Meta description does not end as a full sentence: \"...{meta[-40:]}\".")
+        sugg.append(f"Rewrite the meta description as complete sentence(s) within {seo.META_MAX_CHARS} characters.")
 
     if pkg.slug:
         url_len = seo.post_url_length(pkg.slug)
@@ -879,9 +885,11 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
     m = pkg.meta_description
     long_tail = str(pkg.plan.get("long_tail_keyword") or "").strip()
     lt_ok = not long_tail or contains_keyphrase(long_tail, significant_terms(long_tail), m, 0.6)
-    add(seo.META_MIN_CHARS <= len(m) <= seo.META_MAX_CHARS and contains_keyphrase(kw, terms, m) and lt_ok,
+    m_whole = m.strip().endswith((".", "!", "?"))
+    add(seo.META_MIN_CHARS <= len(m) <= seo.META_MAX_CHARS and contains_keyphrase(kw, terms, m) and lt_ok and m_whole,
         "Meta description",
         f"{len(m)} chars, focus keyword {'included' if contains_keyphrase(kw, terms, m) else 'missing'}"
+        + ("" if m_whole else ", ends mid-sentence: finish it as a full sentence")
         + (f", long-tail '{long_tail}' {'included' if lt_ok else 'missing'}" if long_tail else ""))
     h1 = sum(1 for b in view.blocks if b.is_heading and b.level == 1)
     h2 = [b for b in view.blocks if b.is_heading and b.level == 2]
@@ -918,8 +926,16 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
         ("generic anchors: " + ", ".join(generic) + ". " if generic else "")
         + ("anchor text used twice: " + ", ".join(reused) + ". " if reused else "")
         + ("descriptive and unique" if anchors and not generic and not reused else "" if anchors else "no links"))
-    add(seo.EXTERNAL_LINKS[0] <= len(external) <= seo.EXTERNAL_LINKS[1] + 2, "Trusted sources",
-        ", ".join(sorted({seo.host_of(link['href']) for link in external})) or "none")
+    bad_sources = weak_external_links(external)
+    add(seo.EXTERNAL_LINKS[0] <= len(external) <= seo.EXTERNAL_LINKS[1] + 2 and not bad_sources, "Trusted sources",
+        (", ".join(sorted({seo.host_of(link['href']) for link in external})) or "none")
+        + ("; replace: " + "; ".join(bad_sources) if bad_sources else ""))
+    legal = legal_checks.check([b.text for b in view.blocks])
+    if legal or legal_checks.is_legal(f"{request.topic} {kw}"):
+        add(not legal, "Legal accuracy",
+            "no known misstatements of law" if not legal else
+            "fix each statement in the block where it occurs, keeping the rest: "
+            + " | ".join(f.line() for f in legal))
     if request.experience.strip():
         ok, detail = experience_usage(view.text, request.experience)
         add(ok, "First-hand material", detail)
@@ -960,6 +976,21 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
         "MANUAL · Readability & density · double-check in WordCounter (https://wordcounter.net/)",
         "MANUAL · Plagiarism · SmallSEOTools (https://smallseotools.com/plagiarism-checker/): under 10% passes, 25%+ fails",
     ]
+    return out
+
+
+def weak_external_links(external: list[dict]) -> list[str]:
+    """External links that cannot support a claim: a bare home page, or a host whose old
+    deep links now open its home page (legal_checks.MOVED_HOSTS)."""
+    out: list[str] = []
+    for link in external:
+        href = str(link.get("href") or "")
+        host = seo.host_of(href)
+        path = urlsplit(href).path.strip("/")
+        if host in legal_checks.MOVED_HOSTS:
+            out.append(f"{href} ({legal_checks.MOVED_HOSTS[host]})")
+        elif not path:
+            out.append(f"{href} (a home page: link the page that supports the sentence)")
     return out
 
 
@@ -1155,6 +1186,19 @@ def check_unsupported_claims(view: ArticleView, experience: str = "") -> AutoRes
         else []
     )
     return AutoResult(_clamp(score), issues, sugg)
+
+
+def with_legal_findings(res: AutoResult, view: ArticleView) -> AutoResult:
+    """A wrong statement of law is a factual error: each one costs 25 points, so two put the
+    criterion under the objective-defect line and the AI judge cannot lift it back."""
+    found = legal_checks.check([b.text for b in view.blocks])
+    if not found:
+        return res
+    return AutoResult(
+        _clamp(res.score - 25 * len(found)),
+        [f"misstatement of law: {f.line()}" for f in found] + res.issues,
+        ["Correct each statement of law to the statute's current wording."] + res.suggestions,
+    )
 
 
 def check_intro_conclusion(view: ArticleView) -> AutoResult:
@@ -1452,7 +1496,10 @@ _BLOG_JUDGE_SYSTEM = (
     "Quote any grammar or spelling mistakes as issues.\n"
     "- originality: free of repetition, padding, cliches and generic AI-sounding filler?\n"
     "- factual_accuracy: any false, dubious, fabricated or unsupported claims (invented statistics, "
-    "fake studies, guarantees)? Score low if specific numbers or studies are stated without a source.\n"
+    "fake studies, guarantees)? Score low if specific numbers or studies are stated without a source. "
+    "For an article about the law, check each statement of law: repealed or outdated provisions, wrong section "
+    "numbers, annulment confused with divorce, loose paraphrases of a statutory test, venues or procedures "
+    "overstated (compulsory, always, automatic, wherever you live) and durations given as fixed; quote each one.\n"
     "- intro_conclusion: does the introduction hook and frame the topic, and does the conclusion land a clear takeaway?\n"
     "- human_voice: does it read like a knowledgeable person wrote it (honest point of view, direct address, "
     "varied rhythm, concrete examples), or like generic AI text? Quote any phrase that sounds machine-written, "
@@ -1703,7 +1750,7 @@ def evaluate_content(
         "readability": check_readability(view, request),
         "originality": check_originality(view),
         "human_voice": check_human_voice(view),
-        "factual_accuracy": check_unsupported_claims(view, request.experience),
+        "factual_accuracy": with_legal_findings(check_unsupported_claims(view, request.experience), view),
         "intro_conclusion": check_intro_conclusion(view),
         "depth_usefulness": check_depth(view),
     }

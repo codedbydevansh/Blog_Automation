@@ -148,7 +148,8 @@ class FakeWordPress:
         self.upload_plan: list[str] = []
         self.upload_calls = 0
 
-    def post(self, url, auth=None, headers=None, json: dict | None = None, timeout=None, data=None):  # noqa: A002
+    def post(self, url, auth=None, headers=None, json: dict | None = None, timeout=None, data=None,  # noqa: A002
+             params=None):
         body: dict = json or {}
         if url.endswith("/wp-json/wp/v2/media"):
             self.upload_calls += 1
@@ -160,7 +161,9 @@ class FakeWordPress:
             mid = self.next_id
             self.next_id += 1
             self.media[mid] = {
-                "id": mid, "author": self.AGENT_USER_ID, "title": filename.rsplit(".", 1)[0], "description": "",
+                "id": mid, "author": self.AGENT_USER_ID, "title": filename.rsplit(".", 1)[0],
+                # Like WordPress: a raw-body upload takes its description from the query string.
+                "description": str((params or {}).get("description") or ""),
                 "alt_text": "", "mime": (headers or {}).get("Content-Type", ""), "bytes": len(data or b""),
                 "source_url": f"{SITE}/wp-content/uploads/{filename}",
             }
@@ -171,6 +174,8 @@ class FakeWordPress:
             mid = int(url.rstrip("/").rsplit("/", 1)[-1])
             self.media[mid].update(body)
             return FakeResponse(200, {"id": mid}, url=url)
+        if "/wp-json/rankmath/" in url:
+            return FakeResponse(404, {"code": "rest_no_route"}, url=url)   # a site without Rank Math
         if url.endswith("/wp-json/wp/v2/posts"):
             self.create_calls += 1
             action = self.create_plan.pop(0) if self.create_plan else "ok"

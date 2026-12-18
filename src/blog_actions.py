@@ -114,6 +114,7 @@ def send_draft(reg, blog_id: str, *, fetch=None) -> Outcome:
                 post_id=int(existing["post_id"]) if existing else None, featured_media=featured,
                 slug=str(blog.get("slug") or ""), excerpt=str(blog.get("meta_description") or ""),
                 categories=wp_categories.for_blog(reg, blog),
+                seo_title=str(blog.get("seo_title") or ""), focus_keyword=str(blog.get("focus_keyword") or ""),
             )
             if existing and not str(blog.get("featured_image_url") or "") and existing.get("featured_media"):
                 # The image was removed on the blog's page: the draft loses it too.

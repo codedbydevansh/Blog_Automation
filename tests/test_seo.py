@@ -36,7 +36,10 @@ def _pkg(**kw) -> ContentPackage:
 
 
 def test_slug_is_lowercase_hyphenated_without_stop_words_or_repeats():
-    assert seo.make_slug("Why You Should NOT Use AI in 2027: The AI Reality Check") == "not-use-ai-2027-reality-check"
+    assert seo.make_slug("Why You Should NOT Use AI in 2027: The AI Reality Check") == "not-use-ai-reality-check"
+    # A year or filler never goes into the URL, and slugs stay at 5 words (Bakshi post 1280).
+    assert seo.make_slug("Contested Divorce in India: 2026 Grounds and Court Process Guide") == \
+        "contested-divorce-india-grounds-court"
     assert seo.make_slug("Café & Résumé Tips for the Best CV") == "cafe-resume-tips-best-cv"
     slug = seo.make_slug("one two three four five six seven eight nine ten", max_chars=20)
     assert len(slug) <= 20 and not slug.endswith("-")
@@ -50,7 +53,8 @@ def test_slug_budget_keeps_full_url_under_115_chars():
 
 def test_media_filename_starts_with_keywords_and_has_no_underscores():
     name = media_filename("req_94b5f9617839", "image/jpeg", "abcdef123456", "AI Code Review Guide")
-    assert name == "ai-code-review-guide-94b5f9617839-abcdef123456.jpg"
+    # Keywords only (filler such as "guide" dropped); the request marker rides in the upload's description.
+    assert name == "ai-code-review.jpg"
     assert "_" not in name
 
 

@@ -638,8 +638,12 @@ def upload_featured_image(
     else:
         from seo import make_slug
 
-        filename = f"{make_slug(slug, 50, 6) or 'featured'}-{digest}.{_MEDIA_EXT[mime]}"
+        filename = f"{make_slug(slug, 50, 6) or 'featured'}.{_MEDIA_EXT[mime]}"
     endpoint = f"{site_url}/wp-json/wp/v2/media"
+    # The request marker travels with the upload itself (WordPress reads query parameters
+    # on a raw-body upload), so a retry finds an upload whose response was lost while the
+    # file name stays clean keywords (WordPress adds -1, -2 to a repeated name).
+    upload_params = {"description": _media_marker(request_id, digest)} if request_id else None
     upload_headers = {
         **headers,
         "Content-Type": mime,
@@ -649,7 +653,8 @@ def upload_featured_image(
     resp: requests.Response | None = None
     for attempt in range(1, attempts + 1):
         try:
-            resp = _http().post(endpoint, auth=auth, headers=upload_headers, data=data, timeout=120)
+            resp = _http().post(endpoint, auth=auth, headers=upload_headers, data=data, params=upload_params,
+                                timeout=120)
         except requests.RequestException as exc:
             error = WordPressError(f"WordPress media upload failed: {exc}")
         else:
@@ -714,8 +719,12 @@ def create_wordpress_draft(
     slug: str = "",
     excerpt: str = "",
     table_style: str = "",
+    seo_title: str = "",
+    focus_keyword: str = "",
 ) -> dict:
     """Create the post as a draft, at most once per request_id.
+
+    seo_title / focus_keyword (with excerpt as the description) go to Rank Math: set_seo_meta().
 
     slug sets the post URL (SEO standard: short, lowercase, hyphenated);
     excerpt carries the meta description, which themes and SEO plugins
@@ -745,6 +754,7 @@ def create_wordpress_draft(
     if request_id:
         existing = find_post_by_request_id(request_id)
         if existing:
+            set_seo_meta(int(existing["post_id"]), seo_title, excerpt, focus_keyword)
             return existing
         clean_html = f"{clean_html}\n{request_marker(request_id)}"
 
@@ -815,6 +825,7 @@ def create_wordpress_draft(
             retryable=False,
             kind="wordpress_state",
         )
+    set_seo_meta(post_id, seo_title, excerpt, focus_keyword)
     preview_url = data.get("link") or f"{site_url}/?p={post_id}&preview=true"
     return {
         "post_id": post_id,
@@ -939,6 +950,47 @@ def _save(endpoint: str, payload: dict, what: str, *, retry_lookup=None) -> dict
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+def set_seo_meta(post_id: int, seo_title: str = "", description: str = "", focus_keyword: str = "") -> bool:
+    """Write the post's SEO title, meta description and focus keyword into Rank Math.
+
+    Without this Rank Math shows its default "post title - site name" title (often far
+    over 60 characters) and a description it builds from the excerpt. Uses Rank Math's
+    own REST route (/rankmath/v1/updateMeta, the one its editor sidebar uses). A site
+    without Rank Math, or a login it refuses, is logged and skipped: the draft is still
+    good, and the excerpt carries the description for other SEO plugins.
+    """
+    def plain(text: str) -> str:
+        # Plain text, not HTML: Rank Math escapes on output, so "&" must not arrive as "&amp;".
+        return " ".join(unescape(re.sub(r"<[^>]*>", " ", text or "")).split())[:300]
+
+    meta: dict[str, str] = {}
+    if plain(seo_title):
+        meta["rank_math_title"] = plain(seo_title)
+    if plain(description):
+        meta["rank_math_description"] = plain(description)
+    if plain(focus_keyword):
+        meta["rank_math_focus_keyword"] = plain(focus_keyword).lower()
+    if not meta:
+        return False
+    site_url, auth, headers = _wp_auth_and_url()
+    endpoint = f"{site_url}/wp-json/rankmath/v1/updateMeta"
+    payload = {"objectID": int(post_id), "objectType": "post", "meta": meta}
+    try:
+        resp = _http().post(endpoint, auth=auth, headers=headers, json=payload, timeout=30)
+    except Exception as exc:  # noqa: BLE001 - SEO fields never fail a draft that was saved
+        logger.warning("Rank Math SEO fields not set on post %s: %s", post_id, type(exc).__name__)
+        return False
+    if resp.status_code == 404:
+        logger.info("No Rank Math on %s: SEO title not set on post %s (excerpt carries the description)",
+                    _site_host(), post_id)
+        return False
+    if resp.status_code not in (200, 201):
+        logger.warning("Rank Math refused the SEO fields of post %s (HTTP %s): %s",
+                       post_id, resp.status_code, " ".join(resp.text[:200].split()))
+        return False
+    return True
+
+
 def send_post(
     title: str,
     html_content: str,
@@ -952,6 +1004,8 @@ def send_post(
     excerpt: str = "",
     table_style: str = "",
     categories: list[int] | None = None,
+    seo_title: str = "",
+    focus_keyword: str = "",
 ) -> dict:
     """Create or update the agent's post on the active site as a draft or a scheduled post.
 
@@ -1018,6 +1072,7 @@ def send_post(
         raise WordPressError(
             f"WordPress saved post {saved_id} as {saved_status!r} instead of {status!r}; check the site "
             "for plugins that change a post's status on save.", retryable=False, kind="wordpress_state")
+    set_seo_meta(saved_id, seo_title, excerpt, focus_keyword)
     return {
         "post_id": saved_id,
         "status": saved_status,

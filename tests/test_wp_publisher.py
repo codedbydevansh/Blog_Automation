@@ -57,7 +57,7 @@ def _fake_wp(monkeypatch, responses):
 
     sent = []
 
-    def fake_post(url, auth=None, headers=None, data=None, timeout=None):
+    def fake_post(url, auth=None, headers=None, data=None, timeout=None, params=None):
         sent.append(headers["Content-Type"])
         return responses.pop(0)
 
@@ -85,6 +85,35 @@ def test_other_webp_upload_errors_are_not_converted(monkeypatch):
     with pytest.raises(wp.WordPressError):
         wp.upload_featured_image(_webp_bytes(), "image/webp", "alt", "Title", "req_abc123")
     assert sent == ["image/webp"]
+
+
+def test_seo_fields_go_to_rank_math_and_never_fail_the_draft(monkeypatch):
+    import wp_publisher as wp
+
+    calls = []
+
+    def fake_post(url, auth=None, headers=None, json=None, timeout=None, **kw):
+        calls.append((url, json))
+        return _Resp(200, {"slug": True})
+
+    monkeypatch.setattr(wp, "_wp_auth_and_url", lambda: ("https://blog.example", None, {}))
+    monkeypatch.setattr(wp.requests, "post", fake_post)
+    assert wp.set_seo_meta(1280, "Contested Divorce in India: Grounds & Procedure", "A full sentence.",
+                           "Contested Divorce in India")
+    url, body = calls[0]
+    assert url == "https://blog.example/wp-json/rankmath/v1/updateMeta"
+    assert body == {"objectID": 1280, "objectType": "post", "meta": {
+        "rank_math_title": "Contested Divorce in India: Grounds & Procedure",
+        "rank_math_description": "A full sentence.", "rank_math_focus_keyword": "contested divorce in india"}}
+
+    monkeypatch.setattr(wp.requests, "post", lambda *a, **k: _Resp(404, text='{"code":"rest_no_route"}'))
+    assert wp.set_seo_meta(1, "t", "d") is False          # no Rank Math: skipped
+
+    def boom(*a, **k):
+        raise RuntimeError("network")
+
+    monkeypatch.setattr(wp.requests, "post", boom)
+    assert wp.set_seo_meta(1, "t", "d") is False          # any error: logged, the draft stands
 
 
 if __name__ == "__main__":

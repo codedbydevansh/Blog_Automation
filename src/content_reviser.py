@@ -48,6 +48,7 @@ from content_generator import (
     SocialPosts,
     _ask_ollama,
     _cut,
+    cut_meta,
     normalize_model_text,
     ask_social_fields,
     blog_seo_rules,
@@ -346,7 +347,7 @@ def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: Co
     if seo_title:
         update["seo_title"] = _cut(seo_title, seo.TITLE_MAX_CHARS)
     if meta:
-        update["meta_description"] = _cut(meta, seo.META_MAX_CHARS)
+        update["meta_description"] = cut_meta(meta)
     if lsi:
         update["lsi_keywords"] = lsi
     return pkg.model_copy(update=update)

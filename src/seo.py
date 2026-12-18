@@ -19,7 +19,14 @@ from urllib.parse import urlsplit
 
 # -- URL -----------------------------------------------------------------------
 URL_MAX_CHARS = 115          # full URL, scheme included
-SLUG_MAX_WORDS = 8
+# Short, durable slugs (Rank Math flags long permalinks): at most 5 words / 45 characters,
+# no year (a post's URL outlives the year) and no filler such as "guide" or "complete".
+SLUG_MAX_WORDS = 5
+SLUG_MAX_CHARS = 45
+SLUG_FILLER_WORDS = frozenset(
+    ["guide", "guides", "complete", "ultimate", "definitive", "step", "steps", "explained", "everything", "know"]
+)
+_YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
 # Stop words dropped from slugs ("the", "and", "or", "of", "a", "an", "to", "for", ...).
 SLUG_STOP_WORDS = frozenset(
     ["a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "does", "for", "from", "how", "i", "in", "into", "is", "it", "its", "of", "on", "or", "our", "should", "so", "than", "that", "the", "their", "them", "then", "there", "these", "this", "those", "to", "too", "vs", "was", "we", "what", "when", "where", "which", "who", "why", "will", "with", "you", "your"]
@@ -87,11 +94,11 @@ def topic_terms(text: str) -> set[str]:
     return out
 
 
-def make_slug(text: str, max_chars: int = 75, max_words: int = SLUG_MAX_WORDS) -> str:
-    """lowercase-hyphenated slug: no stop words, no repeated words, cut at a word boundary."""
+def make_slug(text: str, max_chars: int = SLUG_MAX_CHARS, max_words: int = SLUG_MAX_WORDS) -> str:
+    """lowercase-hyphenated slug: no stop words, years, filler or repeated words, cut at a word boundary."""
     words: list[str] = []
     for w in _ascii_words(text):
-        if w in SLUG_STOP_WORDS or w in words:
+        if w in SLUG_STOP_WORDS or w in SLUG_FILLER_WORDS or _YEAR_RE.match(w) or w in words:
             continue
         words.append(w)
     if not words:  # a title made only of stop words still needs a slug
@@ -151,19 +158,17 @@ def post_url_length(slug: str, site: str | None = None) -> int:
 
 def slug_budget(site_url: str) -> int:
     """Characters left for the slug so the full post URL stays under URL_MAX_CHARS."""
-    return max(20, min(75, URL_MAX_CHARS - post_url_length("", site_url)))
+    return max(20, min(SLUG_MAX_CHARS, URL_MAX_CHARS - post_url_length("", site_url)))
 
 
-def media_stem(slug: str, request_id: str, digest: str) -> str:
-    """Image file name: keywords first, hyphen-separated, no underscores.
+def media_stem(slug: str, request_id: str = "", digest: str = "") -> str:
+    """Image file name: the post's keywords only, hyphen-separated, no underscores
+    (e.g. contested-divorce-india-grounds-court-process).
 
-    The request-id and digest suffix keeps the name unique and lets a retry
-    find an upload whose response was lost.
+    No request id or hash in the name: the upload carries the request marker in its
+    description instead (wp_publisher.upload_featured_image), which is how a retry finds it.
     """
-    rid = request_id.removeprefix("req_")
-    keywords = make_slug(slug, max_chars=50, max_words=6)
-    parts = [p for p in (keywords, rid, digest) if p]
-    return "-".join(parts)
+    return make_slug(slug, max_chars=50, max_words=6) or "featured"
 
 
 def keyword_in_first_words(keyword: str, text: str, n: int = TITLE_KEYWORD_WITHIN_WORDS) -> bool:

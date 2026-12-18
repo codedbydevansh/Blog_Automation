@@ -477,6 +477,7 @@ class RequestProcessor:
                 pkg.blog_title, article_html, request_id, media_id,
                 slug=pkg.slug, excerpt=pkg.meta_description,
                 table_style=pkg.design.get("table_style", ""),
+                seo_title=pkg.seo_title, focus_keyword=pkg.focus_keyword,
             )
             if draft.get("reused"):
                 rec.reused_checkpoints.append("wordpress_draft(found by marker)")

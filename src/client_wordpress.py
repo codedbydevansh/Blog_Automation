@@ -418,6 +418,7 @@ def _send_claimed(reg, blog_id: str, row: dict, attempts: int, settle, now: date
                 str(blog.get("title") or ""), html, request_id=request_id, status=status, publish_at=when,
                 post_id=previous, featured_media=featured, slug=str(blog.get("slug") or ""),
                 excerpt=str(blog.get("meta_description") or ""), categories=wp_categories.for_blog(reg, blog),
+                seo_title=str(blog.get("seo_title") or ""), focus_keyword=str(blog.get("focus_keyword") or ""),
             )
     except Exception as exc:  # noqa: BLE001 - recorded and retried; the approval stands
         error = _redact(f"{type(exc).__name__}: {exc}" if not isinstance(exc, wp.WordPressError) else str(exc), login)

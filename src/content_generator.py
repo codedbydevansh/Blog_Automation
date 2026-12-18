@@ -255,10 +255,33 @@ def _cut(text: str, limit: int) -> str:
     return " ".join(words).rstrip(",;:-") or text[:limit]
 
 
+def cut_meta(text: str, limit: int = seo.META_MAX_CHARS) -> str:
+    """A meta description that fits and still reads as a finished sentence.
+
+    A plain word cut left Bakshi's post 1280 ending "... evidence and realistic". When the
+    text is too long and no full sentence fits, cut back to the last clause (comma, colon,
+    semicolon or dash) that keeps at least META_MIN_CHARS, and close it with a full stop.
+    """
+    text = " ".join((text or "").split())
+    if len(text) <= limit:
+        return text
+    cut = _cut(text, limit - 1)          # room for the closing full stop
+    if cut.endswith((".", "!", "?")):
+        return cut
+    ends = [cut.rfind(m) for m in (",", ":", ";", " - ", " – ")]
+    end = max(ends)
+    if end >= seo.META_MIN_CHARS:
+        cut = cut[:end]
+    words = cut.split()
+    while len(words) > 3 and words[-1].lower().strip(",;:-–") in _DANGLING:
+        words.pop()
+    return " ".join(words).rstrip(",;:-– ") + "."
+
+
 def finalize_seo_fields(blog: "BlogDraft", audience: str) -> tuple[str, str]:
     seo_title = _cut(blog.seo_title or blog.blog_title, seo.TITLE_MAX_CHARS)
-    meta_description = _cut(
-        blog.meta_description or f"Practical guide on {blog.blog_title} for {audience}.", seo.META_MAX_CHARS
+    meta_description = cut_meta(
+        blog.meta_description or f"Practical guide on {blog.blog_title} for {audience}."
     )
     return seo_title, meta_description
 
@@ -312,8 +335,9 @@ def blog_seo_rules(
         "paragraph or list of links.",
         f"- External: {seo.EXTERNAL_LINKS[0]}-{seo.EXTERNAL_LINKS[1]} links to trusted, authoritative sources "
         "(official documentation, standards bodies such as OWASP or NIST, government or research sites, major "
-        "publications), placed where you rely on them. Only use URLs you are certain exist; prefer a site's main "
-        "documentation page over a guessed deep link.",
+        "publications), placed where you rely on them. Link the specific page that supports the sentence, never "
+        "a site's bare home page; only use URLs you are certain exist (when a verified list is given below, "
+        "use those exact URLs).",
         FIGURES_RULE,
         "- Image: write image_alt, the scene the featured image is drawn from. It must show the article's main "
         "idea at a glance to someone who has not read it: the specific tool, task, problem or outcome the focus "
@@ -330,6 +354,11 @@ def blog_seo_rules(
         lines += [f"  * {link['title']}: {link['url']}" for link in internal_links]
     else:
         lines.append("- Internal: no related pages are available; do not invent links to this site.")
+    import legal_checks
+
+    legal = legal_checks.writing_rules(f"{topic} {keywords}")
+    if legal:
+        lines.append(legal)
     return "\n".join(lines)
 
 
