@@ -989,6 +989,9 @@ def weak_external_links(external: list[dict]) -> list[str]:
         path = urlsplit(href).path.strip("/")
         if host in legal_checks.MOVED_HOSTS:
             out.append(f"{href} ({legal_checks.MOVED_HOSTS[host]})")
+        elif host in legal_checks.VERIFIED_HOSTS and not legal_checks.is_verified_url(href):
+            out.append(f"{href} (not a checked page: use one of "
+                       + ", ".join(u for _, _, u in legal_checks.OFFICIAL_SOURCES) + ")")
         elif not path:
             out.append(f"{href} (a home page: link the page that supports the sentence)")
     return out

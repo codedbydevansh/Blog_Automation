@@ -78,6 +78,31 @@ RULES: tuple[Rule, ...] = (
         "they live.",
     ),
     Rule(
+        "section19_wife", _DIVORCE_INDIA,
+        re.compile(r"\bsection 19\b", _I),
+        None,
+        re.compile(r"\bwife\b[^.]{0,120}\b(?:resid\w*|lives?|living)\b|\b(?:resid\w*|lives?)\b[^.]{0,60}\bwife\b", _I),
+        "Section 19 also lets a wife who is the petitioner file where she resides on the date of filing "
+        "(Section 19(iiia)); include it when listing where a petition can be filed.",
+    ),
+    Rule(
+        "section19_moved_away", _DIVORCE_INDIA,
+        re.compile(r"\bsection 19\b[^.]*\b(?:moved away|moved out|relocated|left the city)\b", _I),
+        None, None,
+        "Section 19 lets the petitioner file where they live only when the respondent lives outside the "
+        "territories the Act extends to, or has not been heard of as alive for seven years; not because the "
+        "respondent moved away.",
+    ),
+    Rule(
+        "section19_any_petitioner", _DIVORCE_INDIA,
+        re.compile(r"\bsection 19\b[^.]*\b(?:wife or (?:the|a|any) petitioner|any petitioner|either spouse)\b"
+                   r"|\b(?:wife or (?:the|a|any) petitioner|any petitioner)\b[^.]*\bsection 19\b", _I),
+        None, None,
+        "Only a wife who is the petitioner may file where she resides (Section 19(iiia)). Any other petitioner "
+        "can file where they live only if the respondent lives outside the territories the Act extends to or "
+        "has not been heard of as alive for seven years. Do not extend the wife's option to every petitioner.",
+    ),
+    Rule(
         "mediation_compulsory", _LEGAL,
         re.compile(
             # a statement (ends with . or !, not a question) that it is compulsory ...
@@ -231,9 +256,21 @@ OFFICIAL_SOURCES: tuple[tuple[re.Pattern, str, str], ...] = (
 MOVED_HOSTS = {"indiacode.nic.in": "India Code moved to indiacode.gov.in; old indiacode.nic.in links open its home page"}
 
 
+# Hosts whose pages we have checked: a link there must be one of OFFICIAL_SOURCES. A writer
+# that guesses a page number (a test article linked handle 20323, which does not exist) fails.
+VERIFIED_HOSTS = {"indiacode.gov.in"}
+
+
 def official_sources(text: str) -> list[tuple[str, str]]:
-    """(name, url) of the official pages relevant to this topic or article."""
-    return [(name, url) for scope, name, url in OFFICIAL_SOURCES if scope.search(text or "")]
+    """(name, url) of every checked official page when the topic touches any of them: an
+    article often cites an Act its topic does not name, and must not guess that page."""
+    if any(scope.search(text or "") for scope, _, _ in OFFICIAL_SOURCES):
+        return [(name, url) for _, name, url in OFFICIAL_SOURCES]
+    return []
+
+
+def is_verified_url(url: str) -> bool:
+    return any(url.rstrip("/").split("?")[0] == u for _, _, u in OFFICIAL_SOURCES)
 
 
 def writing_rules(text: str) -> str:

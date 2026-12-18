@@ -115,3 +115,37 @@ def test_a_long_meta_description_ends_as_a_sentence():
     out = cut_meta(long_meta)
     assert len(out) <= 155 and out.endswith(".") and not out.endswith("realistic.")
     assert cut_meta("Short and complete.") == "Short and complete."
+
+
+def test_section_19_must_name_the_wife_and_not_invent_a_moved_away_venue():
+    # From the 2026-12-18 test article "Grounds for Divorce in India".
+    wrong = ("Section 19 of the Hindu Marriage Act allows a petition where the marriage was solemnised, where the "
+             "spouses last lived together, where the respondent lives, or where the petitioner lives if the "
+             "respondent is outside India or has moved away.")
+    keys = [f.key for f in legal_checks.check([CONTEXT, wrong])]
+    assert "section19_wife" in keys and "section19_moved_away" in keys
+    right = ("Under Section 19 you can file where the marriage was solemnised, where the respondent lives or where "
+             "you last lived together; a wife who files can also file where she resides.")
+    assert legal_checks.check([CONTEXT, right]) == []
+
+
+def test_a_guessed_india_code_page_is_a_weak_source():
+    weak = weak_external_links([{"href": "https://indiacode.gov.in/handle/123456789/20323"},
+                                {"href": "https://indiacode.gov.in/handle/123456789/496550"}])
+    assert len(weak) == 1 and "20323" in weak[0]
+
+
+def test_every_checked_act_page_is_offered_for_any_family_law_topic():
+    rules = blog_seo_rules("grounds for divorce in india", "Grounds for Divorce in India")
+    for _, _, url in legal_checks.OFFICIAL_SOURCES:
+        assert url in rules
+
+
+def test_the_wifes_venue_is_not_extended_to_every_petitioner():
+    # From the second 2026-12-18 test article.
+    wrong = ("You can file where the marriage took place, where your spouse lives, or, if you're the wife or the "
+             "petitioner under Section 19 of the Hindu Marriage Act, where you live.")
+    assert "section19_any_petitioner" in [f.key for f in legal_checks.check([CONTEXT, wrong])]
+    right = ("Under Section 19 you can file where the marriage took place or where your spouse lives; a wife who "
+             "files can also file where she lives.")
+    assert legal_checks.check([CONTEXT, right]) == []
