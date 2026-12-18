@@ -939,6 +939,66 @@ class ClientRegistry:
                 raise RegistryError("logo file is larger than 5 MB")
         return bytes(data)
 
+    # -- SEO audits (TK-1563, seo_audits.SeoAuditWatch) ----------------------------------
+    def claim_seo_audit(self, worker: str = "") -> dict | None:
+        """Take the oldest queued audit (queued -> running), atomically; None when none waits.
+        Also closes stuck runs, audits nobody took in 6 hours and those of paused clients."""
+        resp = self._request("POST", "/rest/v1/rpc/claim_seo_audit", json={"p_worker": str(worker)[:200]})
+        rows = [r for r in _json_list(resp, "claim_seo_audit") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def claim_seo_audit_pdf(self, worker: str = "") -> dict | None:
+        """Take the oldest PDF report request (queued -> rendering); None when none waits."""
+        resp = self._request("POST", "/rest/v1/rpc/claim_seo_audit_pdf", json={"p_worker": str(worker)[:200]})
+        rows = [r for r in _json_list(resp, "claim_seo_audit_pdf") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def release_seo_audits(self, worker: str) -> int:
+        """Close as failed the audits this pipeline had running when it stopped (and put its
+        unfinished PDFs back in the queue). Returns how many audits were closed."""
+        resp = self._request("POST", "/rest/v1/rpc/release_seo_audits", json={"p_worker": str(worker)[:200]})
+        try:
+            return int(resp.json() or 0)
+        except (ValueError, TypeError):
+            return 0
+
+    def update_seo_audit(self, audit_id: int, fields: dict) -> None:
+        body = {**fields, "updated_at": _utc_iso(datetime.now(UTC))}
+        for key, cap in (("message", 500), ("error", 1000), ("raw_output", 200000), ("pdf_error", 500),
+                         ("score_label", 100), ("pdf_path", 300)):
+            if key in body:
+                body[key] = str(body[key] or "")[:cap]
+        self._request("PATCH", "/rest/v1/seo_audits", params={"audit_id": f"eq.{int(audit_id)}"}, json=body,
+                      headers={"Prefer": "return=minimal"})
+
+    def upload_seo_report(self, path: str, data: bytes) -> None:
+        """Put a PDF report in the private seo-reports bucket (replacing the file at that path)."""
+        if not _SEO_REPORT_PATH_RE.match(path or ""):
+            raise RegistryError(f"not an SEO report path: {path!r}")
+        if not data.startswith(b"%PDF-"):
+            raise RegistryError("an SEO report must be a PDF")
+        url = f"{self.url}/storage/v1/object/{SEO_REPORT_BUCKET}/{quote(path)}"
+        last: Exception | None = None
+        for attempt in range(1, self._attempts + 1):
+            try:
+                resp = self._session.post(url, data=data, timeout=max(self._timeout, 60), allow_redirects=False,
+                                          headers=self._headers({"Content-Type": "application/pdf", "x-upsert": "true"}))
+            except requests.RequestException as exc:
+                last = exc
+            else:
+                if resp.status_code < 300:
+                    return
+                last = RegistryError(f"PDF upload failed ({resp.status_code}): {_error_detail(resp)}")
+                if resp.status_code < 500 and resp.status_code != 429:
+                    raise last
+            if attempt < self._attempts:
+                time.sleep(0.8 * 2 ** (attempt - 1))
+        raise RegistryError(f"PDF upload failed: {type(last).__name__}: {str(last)[:200]}")
+
+
+SEO_REPORT_BUCKET = "seo-reports"
+_SEO_REPORT_PATH_RE = re.compile(r"^CL-\d{4,}/[0-9]+-[0-9]{8}T[0-9]{6}Z\.pdf$")
+
 
 def _utc_iso(dt: datetime) -> str:
     return dt.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")

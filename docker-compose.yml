@@ -7,6 +7,9 @@
 # trigger    POST /run for the Google Sheet (Apps Script), behind caddy
 # caddy      HTTPS with an automatic Let's Encrypt certificate for AUTOMATION_DOMAIN
 # bot        Discord approval buttons
+# seo        SEO audits with Claude SEO for the admin panel (profile "seo", TK-1562/1563):
+#            put COMPOSE_PROFILES=seo, SEO_WORKER_URL=http://seo:8790, SEO_WORKER_TOKEN
+#            and ANTHROPIC_API_KEY in .env to turn it on
 #
 # All app services share one volume for logs/: the run lock there makes the
 # scheduler and a triggered run take turns, never run at once.
@@ -70,6 +73,39 @@ services:
     environment:
       <<: *paths
 
+  # SEO audits (TK-1562/1563): the scheduler sends the admin panel's audits here and
+  # writes the results to Supabase. Started only with the "seo" profile
+  # (COMPOSE_PROFILES=seo in .env). A one-off run from the command line:
+  #   docker compose --profile seo run --rm seo python3 /app/src/seo_audit.py --kind audit --url https://example.com
+  # Its own image and no env_file: the Claude process can run shell commands, so it
+  # gets the Anthropic key and the worker token (read from .env by compose) and nothing
+  # else. No `ports:`: only the scheduler reaches it, on the private compose network.
+  seo:
+    profiles: ["seo"]
+    build:
+      context: .
+      dockerfile: seo_worker/Dockerfile
+    image: blog-automation-seo:latest
+    restart: unless-stopped
+    init: false
+    hostname: seo
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      SEO_WORKER_TOKEN: ${SEO_WORKER_TOKEN:-}
+      SEO_AUDIT_MODEL: ${SEO_AUDIT_MODEL:-sonnet}
+      SEO_AUDIT_MAX_BUDGET_USD: ${SEO_AUDIT_MAX_BUDGET_USD:-}
+      SEO_AUDIT_TIMEOUT_MINUTES: ${SEO_AUDIT_TIMEOUT_MINUTES:-}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    volumes:
+      - seo-data:/data
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
   caddy:
     image: caddy:2
     restart: unless-stopped
@@ -89,3 +125,4 @@ volumes:
   blog-data:
   caddy-data:
   caddy-config:
+  seo-data:

@@ -1,0 +1,627 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sts:seo-audit-report:1.0",
+  "title": "STS SEO audit report",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "audit",
+        "page",
+        "geo",
+        "schema",
+        "local"
+      ]
+    },
+    "url": {
+      "type": "string"
+    },
+    "client_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "score_label": {
+      "type": "string"
+    },
+    "overall_score": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "0-100: the SEO Health Score; null only when the skill gives no score"
+    },
+    "summary": {
+      "type": "string",
+      "description": "Two to four sentences, answer first"
+    },
+    "category_scores": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "score": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "0-100, null when not measured"
+          },
+          "weight": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Weight in the overall score, percent"
+          }
+        },
+        "required": [
+          "name",
+          "score",
+          "weight"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": [
+              "Critical",
+              "High",
+              "Medium",
+              "Low"
+            ],
+            "description": "Critical blocks indexing or risks a penalty; the skill's Info maps to Low"
+          },
+          "category": {
+            "type": "string",
+            "description": "Category this finding belongs to, one of category_scores[].name when possible"
+          },
+          "title": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string",
+            "description": "What was observed: quoted values, counts, status codes. Never invented"
+          },
+          "affected_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The page or file the finding is about; null when site-wide"
+          },
+          "recommended_fix": {
+            "type": "string",
+            "description": "A specific fix someone can carry out"
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "Low",
+              "Medium",
+              "High",
+              null
+            ]
+          }
+        },
+        "required": [
+          "severity",
+          "category",
+          "title",
+          "evidence",
+          "affected_url",
+          "recommended_fix",
+          "effort"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "action_plan": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "priority": {
+            "type": "integer",
+            "description": "1 = do first"
+          },
+          "title": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string",
+            "description": "Expected impact, tied to findings"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "Critical",
+              "High",
+              "Medium",
+              "Low"
+            ]
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "Low",
+              "Medium",
+              "High",
+              null
+            ]
+          },
+          "timeframe": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "e.g. Week 1, Weeks 2-3, Month 2, Ongoing"
+          }
+        },
+        "required": [
+          "priority",
+          "title",
+          "why",
+          "severity",
+          "effort",
+          "timeframe"
+        ],
+        "additionalProperties": false
+      },
+      "description": "Prioritised, most important first"
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "What could not be checked and why"
+    },
+    "details": {
+      "description": "One block, chosen by type",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "business_type": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pages_crawled": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "crawl_complete": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "business_type",
+            "pages_crawled",
+            "crawl_complete"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "The page's <title> text"
+            },
+            "meta_description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "word_count": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "h1_count": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "title",
+            "meta_description",
+            "word_count",
+            "h1_count"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ai_readiness_score": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "0-100, the skill's heuristic checklist score"
+            },
+            "citability_score": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "0-100"
+            },
+            "llms_txt": {
+              "type": "string",
+              "enum": [
+                "Present",
+                "Missing",
+                "Unknown"
+              ]
+            },
+            "crawlers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "e.g. GPTBot, ClaudeBot, PerplexityBot, Google-Extended"
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "allowed",
+                      "blocked",
+                      "unknown"
+                    ]
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "name",
+                  "status",
+                  "note"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "platforms": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "platform": {
+                    "type": "string",
+                    "description": "Google AI Overviews, ChatGPT, Perplexity, ..."
+                  },
+                  "readiness": {
+                    "type": "string",
+                    "description": "Qualitative unless measured"
+                  },
+                  "measured": {
+                    "type": "boolean",
+                    "description": "true only when measured with a tool"
+                  }
+                },
+                "required": [
+                  "platform",
+                  "readiness",
+                  "measured"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "ai_readiness_score",
+            "citability_score",
+            "llms_txt",
+            "crawlers",
+            "platforms"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "detected_types": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Schema.org types found on the page"
+            },
+            "generated_jsonld": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "schema_type": {
+                    "type": "string",
+                    "description": "e.g. Organization, LegalService, BlogPosting"
+                  },
+                  "purpose": {
+                    "type": "string",
+                    "description": "Why to add it and where"
+                  },
+                  "jsonld": {
+                    "type": "string",
+                    "description": "The complete JSON-LD object as JSON text, verified facts only"
+                  },
+                  "to_confirm": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Facts left out because they could not be verified"
+                  }
+                },
+                "required": [
+                  "schema_type",
+                  "purpose",
+                  "jsonld",
+                  "to_confirm"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "detected_types",
+            "generated_jsonld"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "business_type": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "gbp": {
+              "type": "object",
+              "properties": {
+                "found": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "primary_category": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "notes": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "found",
+                "url",
+                "primary_category",
+                "notes"
+              ],
+              "additionalProperties": false,
+              "description": "Google Business Profile"
+            },
+            "nap": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "address": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "phone": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "consistent": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
+                  "description": "Name/address/phone match across the site and listings"
+                },
+                "issues": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "name",
+                "address",
+                "phone",
+                "consistent",
+                "issues"
+              ],
+              "additionalProperties": false
+            },
+            "reviews": {
+              "type": "object",
+              "properties": {
+                "count": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "rating": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "source": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "notes": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "count",
+                "rating",
+                "source",
+                "notes"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "business_type",
+            "gbp",
+            "nap",
+            "reviews"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "run": {
+      "type": "object",
+      "properties": {
+        "started_at": {
+          "type": "string",
+          "description": "UTC, ISO 8601"
+        },
+        "duration_s": {
+          "type": "number"
+        },
+        "cost_usd": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "num_turns": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "cli_version": {
+          "type": "string"
+        },
+        "skill_version": {
+          "type": "string"
+        },
+        "providers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional data providers used; none by default"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "structured_output",
+            "audit-data.json"
+          ]
+        }
+      },
+      "required": [
+        "started_at",
+        "duration_s",
+        "cost_usd",
+        "num_turns",
+        "model",
+        "cli_version",
+        "skill_version",
+        "providers",
+        "source"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "schema_version",
+    "type",
+    "url",
+    "client_id",
+    "score_label",
+    "overall_score",
+    "summary",
+    "category_scores",
+    "findings",
+    "action_plan",
+    "limitations",
+    "details",
+    "run"
+  ],
+  "additionalProperties": false
+}

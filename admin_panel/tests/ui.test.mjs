@@ -9,10 +9,10 @@ import { JSDOM } from 'jsdom';
 const role = process.argv[2] || 'admin';
 // What my_access() answers per role (the database's has_permission(), TK-1530).
 const PERMS = {
-  admin: ['alerts.view', 'blogs.edit', 'blogs.publish', 'blogs.read', 'blogs.review', 'clients.read', 'clients.write', 'credentials.manage', 'schedule.write', 'users.manage'],
-  manager: ['alerts.view', 'blogs.edit', 'blogs.publish', 'blogs.read', 'blogs.review', 'clients.read', 'clients.write', 'schedule.write'],
-  contributor: ['blogs.edit', 'blogs.read', 'clients.read'],
-  viewer: ['alerts.view', 'blogs.read', 'clients.read'],
+  admin: ['alerts.view', 'audits.run', 'audits.view', 'blogs.edit', 'blogs.publish', 'blogs.read', 'blogs.review', 'clients.read', 'clients.write', 'credentials.manage', 'schedule.write', 'users.manage'],
+  manager: ['alerts.view', 'audits.run', 'audits.view', 'blogs.edit', 'blogs.publish', 'blogs.read', 'blogs.review', 'clients.read', 'clients.write', 'schedule.write'],
+  contributor: ['audits.view', 'blogs.edit', 'blogs.read', 'clients.read'],
+  viewer: ['alerts.view', 'audits.view', 'blogs.read', 'clients.read'],
 };
 const signedInRole = PERMS[role] ? role : null;
 const readOnly = role === 'contributor' || role === 'viewer';
@@ -50,6 +50,34 @@ const db = {
   ],
   client_wordpress: [],
   generate_requests: [],
+  seo_audits: [
+    { audit_id: 1, client_id: 'CL-0001', type: 'full', target_url: 'https://bakshiandassociates.com', status: 'completed', message: 'Audit complete', error: '',
+      health_score: 72, score_label: 'SEO Health Score', findings_count: 2, critical_count: 1, cost: 4.2, run_by_email: 'me@team.test',
+      created_at: '2026-12-17T09:00:00Z', started_at: '2026-12-17T09:00:05Z', finished_at: '2026-12-17T09:31:00Z',
+      pdf_status: 'ready', pdf_path: 'CL-0001/1-20261217T093100Z.pdf',
+      category_scores: [{ name: 'Technical SEO', score: 64, weight: 22 }],
+      findings: [],
+      report: { overall_score: 72, score_label: 'SEO Health Score', summary: 'Solid base; <b>fix indexing</b> first.',
+        category_scores: [{ name: 'Technical SEO', score: 64, weight: 22 }, { name: 'Content', score: 81, weight: 23 }],
+        findings: [
+          { severity: 'Low', category: 'Content', title: 'Thin about page', evidence: '180 words', affected_url: null, recommended_fix: 'Expand it', effort: 'Low' },
+          { severity: 'Critical', category: 'Technical SEO', title: '<img src=x onerror=alert(1)> noindex on home', evidence: '<meta name="robots" content="noindex">',
+            affected_url: 'javascript:alert(1)', recommended_fix: 'Remove the noindex tag', effort: 'Low' },
+        ],
+        action_plan: [{ priority: 1, title: 'Remove noindex', why: 'The home page cannot rank', severity: 'Critical', effort: 'Low', timeframe: 'Week 1' },
+          { priority: 2, title: 'Expand the about page', why: 'Trust', severity: 'Low', effort: 'Medium', timeframe: 'Month 2' }],
+        limitations: ['No Search Console data'], details: { business_type: 'Accounting firm', pages_crawled: 42, crawl_complete: true },
+        run: { duration_s: 1850, model: 'sonnet', skill_version: '2.7.1', providers: [] } } },
+    { audit_id: 2, client_id: 'CL-0001', type: 'schema', target_url: 'https://bakshiandassociates.com', status: 'completed', message: '', error: '',
+      health_score: 40, score_label: 'Structured Data Score', findings_count: 0, critical_count: 0, cost: 1.1, run_by_email: 'me@team.test',
+      created_at: '2026-12-18T08:00:00Z', finished_at: '2026-12-18T08:06:00Z', pdf_status: '', pdf_path: '',
+      report: { overall_score: 40, score_label: 'Structured Data Score', summary: 'No Organization markup.', category_scores: [], findings: [], action_plan: [],
+        limitations: [], details: { detected_types: ['WebPage'], generated_jsonld: [{ schema_type: 'Organization', purpose: 'Brand facts',
+          jsonld: '{"@context":"https://schema.org","@type":"Organization","name":"Bakshi"}', to_confirm: ['Phone number'] }] }, run: {} } },
+    { audit_id: 3, client_id: 'CL-0002', type: 'page', target_url: 'https://poshworkplace.com/training/', status: 'failed', message: 'Audit failed',
+      error: 'stopped at the $3.00 spending cap <b>boom</b>', health_score: null, score_label: '', findings_count: 0, critical_count: 0, cost: 3.01,
+      run_by_email: 'writer@team.test', created_at: '2026-12-16T08:00:00Z', finished_at: '2026-12-16T08:09:00Z', pdf_status: '', pdf_path: '', report: null },
+  ],
   blog_actions: [],
   wordpress_deliveries: [{ blog_id: 'CL-0001-tp_bbbbbbbbbb', client_id: 'CL-0001', state: 'sent', wp_status: 'future',
     wp_link: 'https://bakshiandassociates.com/?p=812', wp_date: '2026-12-20T04:30:00Z', last_error: '', attempts: 1 },
@@ -276,6 +304,40 @@ window.supabase = {
         b.featured_image_alt = args.p_alt.trim();
         return { data: { changed: true, blog: b }, error: null };
       }
+      if (name === 'list_seo_audits') {
+        const names = Object.fromEntries(db.clients.map((c) => [c.client_id, c.name]));
+        const q = (args.p_q || '').toLowerCase();
+        let rows = db.seo_audits.filter((a) => (!args.p_client_id || a.client_id === args.p_client_id) && (!args.p_type || a.type === args.p_type)
+          && (!args.p_status || a.status === args.p_status)
+          && (!q || names[a.client_id].toLowerCase().includes(q) || a.target_url.includes(q) || a.run_by_email.includes(q)));
+        const key = { client: (a) => names[a.client_id], health_score: (a) => a.health_score ?? -1, created_at: (a) => a.created_at }[args.p_sort]
+          || ((a) => a[args.p_sort] ?? '');
+        rows = [...rows].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0) * (args.p_desc ? -1 : 1));
+        const page = rows.slice(args.p_offset, args.p_offset + args.p_limit)
+          .map(({ findings, report, raw_output, ...a }) => ({ ...a, client_name: names[a.client_id] }));
+        return { data: { total: rows.length, rows: page, limit: args.p_limit, offset: args.p_offset }, error: null };
+      }
+      if (name === 'request_seo_audit') {
+        const c = db.clients.find((x) => x.client_id === args.p_client_id);
+        if (args.p_type === 'page' && !args.p_target_url.startsWith(c.website_url)) {
+          return { data: null, error: { code: '22023', message: `That page is not on the client's website (${new URL(c.website_url).hostname}).` } };
+        }
+        const row = { audit_id: db.seo_audits.length + 10, client_id: c.client_id, type: args.p_type, target_url: args.p_type === 'page' ? args.p_target_url : c.website_url,
+          status: 'queued', message: 'Waiting for the SEO worker', error: '', health_score: null, run_by_email: 'me@team.test',
+          created_at: new Date().toISOString(), started_at: null, finished_at: null, pdf_status: '', pdf_path: '' };
+        db.seo_audits.push(row);
+        return { data: row, error: null };
+      }
+      if (name === 'cancel_seo_audit') {
+        const a = db.seo_audits.find((x) => x.audit_id === args.p_audit_id);
+        Object.assign(a, { status: 'cancelled', message: 'Cancelled in the admin panel', finished_at: new Date().toISOString() });
+        return { data: a, error: null };
+      }
+      if (name === 'request_seo_audit_pdf') {
+        const a = db.seo_audits.find((x) => x.audit_id === args.p_audit_id);
+        Object.assign(a, { pdf_status: 'ready', pdf_path: `${a.client_id}/${a.audit_id}-20261218T100000Z.pdf` });   // the pipeline is quick here
+        return { data: { audit_id: a.audit_id, pdf_status: 'queued' }, error: null };
+      }
       if (name === 'client_has_wordpress_login') return { data: db.client_wordpress.some((r) => r.client_id === args.p_client_id), error: null };
       if (name === 'team_member_list') return { data: db.team_members, error: null };
       if (name === 'set_team_member_role') {
@@ -346,6 +408,7 @@ window.supabase = {
       createSignedUrl: async (p) => ({ data: { signedUrl: `https://proj.supabase.co/sign/${p}` } }),
       upload: async (p) => { log.push({ upload: p }); return { error: null }; },
       remove: async (p) => { log.push({ remove: p }); return { error: null }; },
+      download: async (p) => { log.push({ download: p }); return { data: new window.Blob(['%PDF-1.7']), error: null }; },
     }) },
   }),
 };
@@ -771,6 +834,117 @@ async function readOnlyScenario() {
   check(`${role}: never called a write`, !log.some((l) => ['insert', 'update', 'delete', 'upsert'].includes(l.op))
     && !log.some((l) => l.rpc && /^(calendar_|set_|remove_|add_|mark_notifications)/.test(l.rpc)));
   await activityScenario();   // marking activity read is personal: allowed for every role
+  await auditsScenario();
+}
+
+// SEO audits, for every role: the sidebar page, filters in the address, the audit page, the PDF,
+// and a client's own audits with "Run SEO audit" for those who may run one.
+const downloads = [];
+window.HTMLAnchorElement.prototype.click = function click() { if (this.hasAttribute('download')) downloads.push(this.getAttribute('download')); };
+async function auditsScenario() {
+  const canRun = role === 'admin' || role === 'manager';
+  const auditRows = (sel = '#audit-history') => [...document.querySelectorAll(`${sel} tr[data-audit]`)].map((r) => r.dataset.audit);
+  const lastList = () => log.filter((l) => l.rpc === 'list_seo_audits').at(-1).args;
+  check(`${role}: SEO Audits in the navigation`, [...document.querySelectorAll('nav a')].some((a) => a.textContent === 'SEO Audits' && a.getAttribute('href') === '#/audits'));
+  await nav('#/audits');
+  await tick();
+  check(`${role}: the history lists every audit of every client, newest first`, JSON.stringify(auditRows()) === '["2","1","3"]'
+    && document.querySelector('nav a[aria-current="page"]').textContent === 'SEO Audits' && /3 audits/.test($('#audits-count').textContent));
+  check(`${role}: a failed audit shows its error as text`, /spending cap <b>boom<\/b>/.test($('#audit-history').textContent) && !$('#audit-history b'));
+  $('#audit_client').value = 'CL-0002'; $('#audit_client').dispatchEvent(new window.Event('change'));
+  await tick();
+  check(`${role}: filter by client, kept in the address`, JSON.stringify(auditRows()) === '["3"]' && lastList().p_client_id === 'CL-0002'
+    && location.hash === '#/audits?client=CL-0002');
+  $('#audit_client').value = ''; $('#audit_client').dispatchEvent(new window.Event('change'));
+  await tick();
+  $('#audit_type').value = 'schema'; $('#audit_type').dispatchEvent(new window.Event('change'));
+  await tick();
+  check(`${role}: filter by type`, JSON.stringify(auditRows()) === '["2"]' && location.hash === '#/audits?type=schema');
+  $('#audit_type').value = ''; $('#audit_type').dispatchEvent(new window.Event('change'));
+  await tick();
+  $('#sort-health_score').click();
+  await tick();
+  check(`${role}: sort by score, highest first`, JSON.stringify(auditRows()) === '["1","2","3"]' && lastList().p_sort === 'health_score'
+    && $('#sort-health_score').closest('th').getAttribute('aria-sort') === 'descending' && location.hash === '#/audits?sort=health_score');
+  const back = location.hash;
+  document.querySelector('#audit-history tr[data-audit="1"] td:last-child').click();
+  await tick(); await tick();
+  check(`${role}: a row opens its audit`, location.hash === '#/audit/1');
+  check(`${role}: the audit page has every section`, ['SEO Health Score', 'Scores by category', 'Prioritised action plan', 'Findings (2)', 'About the crawl',
+    'What could not be checked', 'Accounting firm', 'Remove noindex', 'Week 1'].every((t) => text().includes(t)));
+  check(`${role}: findings most severe first, everything as text, unsafe links dropped`,
+    document.querySelector('.audit-findings tbody tr').dataset.severity === 'Critical' && /<img src=x onerror=alert\(1\)>/.test(text())
+    && !document.querySelector('.audit-findings img') && !document.querySelector('a[href^="javascript"]') && !document.querySelector('.audit-hero b'));
+  [...document.querySelectorAll('.seg button')].find((b) => /^Critical/.test(b.textContent)).click();
+  check(`${role}: findings filtered by severity`, document.querySelectorAll('.audit-findings tbody tr').length === 1);
+  check(`${role}: "Back to history" keeps the filters`, $('#audit-back').getAttribute('href') === back && /Back to history/.test($('#audit-back').textContent));
+  $('#export-pdf').click();
+  await tick(); await tick();
+  check(`${role}: Export PDF downloads the stored report as Client_AuditType_date.pdf`,
+    log.some((l) => l.download === 'CL-0001/1-20261217T093100Z.pdf') && downloads.at(-1) === 'Bakshi_Associates_FullSite_2026-12-17.pdf');
+  await nav('#/audit/2');
+  await tick();
+  check(`${role}: a schema audit shows the JSON-LD laid out, with a copy button`, /"@type": "Organization"/.test($('pre.code-block').textContent)
+    && Boolean($('#copy-jsonld-0')) && /Phone number/.test(text()));
+  $('#copy-jsonld-0 button, #copy-jsonld-0').click();
+  await tick();
+  check(`${role}: Copy JSON-LD puts the script tag on the clipboard`, /^<script type="application\/ld\+json">/.test((clip.at(-1) || {}).text || ''));
+  if (role === 'admin') {
+    $('#export-pdf').click();
+    await new Promise((r) => setTimeout(r, 2800));
+    await tick();
+    check('admin: a PDF not made yet is asked for, then downloaded', log.some((l) => l.rpc === 'request_seo_audit_pdf' && l.args.p_audit_id === 2)
+      && downloads.at(-1) === 'Bakshi_Associates_Schema_2026-12-18.pdf');
+  }
+  await nav('#/audit/3');
+  check(`${role}: a failed audit says why`, /This audit failed: stopped at the \$3.00 spending cap <b>boom<\/b>/.test(text()) && !$('.alert b')
+    && Boolean($('#audit-again')) === (canRun && db.clients[1].status === 'active'));
+  check(`${role}: no PDF before an audit completed`, $('#export-pdf').disabled);
+  await nav('#/audit/999');
+  check(`${role}: an audit that does not exist says so`, /Audit not found/.test(text()));
+
+  await nav('#/clients/CL-0001');
+  await tick();
+  check(`${role}: the client page lists only its own audits`, JSON.stringify(auditRows('#client-audits')) === '["2","1"]'
+    && $('#open-audits').getAttribute('href') === '#/audits?client=CL-0001');
+  check(`${role}: "Run SEO audit" only for admins and managers`, Boolean($('#run-audit')) === canRun);
+  document.querySelector('#client-audits tr[data-audit="1"] td:last-child').click();
+  await tick(); await tick();
+  check(`${role}: from the client page, the audit goes back to the client`, location.hash === '#/audit/1'
+    && $('#audit-back').getAttribute('href') === '#/clients/CL-0001' && /Back to Bakshi/.test($('#audit-back').textContent));
+  if (!canRun) {
+    check(`${role}: never asked to run or cancel an audit`, !log.some((l) => l.rpc === 'request_seo_audit' || l.rpc === 'cancel_seo_audit'));
+    return;
+  }
+  await nav('#/clients/CL-0001');
+  await tick();
+  check('the five audit types', [...document.querySelectorAll('.audit-type input')].map((i) => i.value).join() === 'full,page,geo,schema,local'
+    && $('#audit-type-full').checked && $('#audit_url').closest('.field').hidden);
+  $('#audit-type-page').checked = true; $('#audit-type-page').dispatchEvent(new window.Event('change'));
+  check('a single-page audit asks for the page', !$('#audit_url').closest('.field').hidden && $('#audit_url').value === 'https://bakshiandassociates.com/');
+  $('#audit_url').value = 'https://evil.example/page';
+  $('#audit-run form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick();
+  check('a page on another site is refused before asking', /not on the client's website \(bakshiandassociates.com\)/.test($('#audit_url-err').textContent)
+    && !log.some((l) => l.rpc === 'request_seo_audit'));
+  $('#audit_url').value = 'https://bakshiandassociates.com/services/';
+  $('#audit-run form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick();
+  const asked = log.find((l) => l.rpc === 'request_seo_audit');
+  check('Run SEO audit starts a page audit of that page', asked && asked.args.p_client_id === 'CL-0001' && asked.args.p_type === 'page'
+    && asked.args.p_target_url === 'https://bakshiandassociates.com/services/');
+  const started = db.seo_audits.at(-1);
+  check('its progress is shown, with Cancel', /Single page waiting to start/.test($('#audit-run').textContent) && Boolean($(`#audit-cancel-${started.audit_id}`)));
+  $(`#audit-cancel-${started.audit_id}`).click();
+  await tick(); await tick();
+  check('cancel a queued audit', log.some((l) => l.rpc === 'cancel_seo_audit' && l.args.p_audit_id === started.audit_id) && started.status === 'cancelled'
+    && Boolean($('#run-audit')));
+  $('#audit-type-geo').checked = true; $('#audit-type-geo').dispatchEvent(new window.Event('change'));
+  $('#audit-run form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+  await tick(); await tick();
+  check('a GEO audit uses the client website', log.filter((l) => l.rpc === 'request_seo_audit').at(-1).args.p_type === 'geo'
+    && db.seo_audits.at(-1).target_url === 'https://bakshiandassociates.com');
+  db.seo_audits.at(-1).status = 'cancelled';   // leave nothing open for the checks after this
 }
 
 await import('../app.js');
@@ -960,8 +1134,8 @@ if (role === 'none') {
   {
     const main = [...document.querySelectorAll('.detail-main > section')].map((el) => el.getAttribute('aria-labelledby'));
     const side = [...document.querySelectorAll('.detail-side > section')].map((el) => el.getAttribute('aria-labelledby'));
-    check('client page: header without figures; content profile, create blogs, then the blogs', Boolean(document.querySelector('.client-hero .page-header'))
-      && !document.querySelector('.client-hero .stats') && JSON.stringify(main) === '["h-used","h-create","h-blogs"]'
+    check('client page: header without figures; content profile, create blogs, the blogs, then SEO audits', Boolean(document.querySelector('.client-hero .page-header'))
+      && !document.querySelector('.client-hero .stats') && JSON.stringify(main) === '["h-used","h-create","h-blogs","h-audits"]'
       && Boolean(document.querySelector('.create-grid #generate-box')) && Boolean(document.querySelector('.create-grid #schedule-box')));
     check('client page: website, WordPress and the schedule head the side column', JSON.stringify(side.filter((x) => x !== 'h-wp').slice(0, 3)) === '["h-site","h-sch","h-discord"]'
       && (!side.includes('h-wp') || side.indexOf('h-wp') === 1));
@@ -1454,6 +1628,7 @@ if (role === 'none') {
   } else {
     check('non-admins are sent back from the team page', location.hash === '#/clients');
   }
+  await auditsScenario();
 }
 check('no inline styles (the Content-Security-Policy blocks them)', !/\bstyle:/.test(readFileSync(new URL('../app.js', import.meta.url), 'utf8'))
   && !document.querySelector('[style]'));

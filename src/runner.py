@@ -2073,6 +2073,9 @@ def start_scheduler(mode: str, daily_time: str, interval_minutes: int, run_on_st
             import blog_actions
 
             blog_actions.start_thread(worker_name())
+            import seo_audits
+
+            seo_audits.start_thread(worker_name())
     elif mode == "interval":
         logger.info("Starting interval scheduler every %d minutes.", interval_minutes)
         schedule.every(interval_minutes).minutes.do(run_batch)

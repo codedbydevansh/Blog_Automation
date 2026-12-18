@@ -730,18 +730,19 @@ console.log('roles and permissions (TK-1530)');
   await db.exec(`insert into auth.users (id, email, last_sign_in_at) values
     ('${CONTRIB}', 'writer@team.test', now() - interval '2 hours'), ('${VIEWER}', 'viewer@team.test', null)`);
   const KEYS = ['users.manage', 'credentials.manage', 'clients.read', 'clients.write', 'schedule.write',
-    'blogs.read', 'blogs.edit', 'blogs.review', 'blogs.publish', 'alerts.view'];
+    'blogs.read', 'blogs.edit', 'blogs.review', 'blogs.publish', 'alerts.view', 'audits.run', 'audits.view'];
   const MATRIX = {
     admin: KEYS,
-    manager: ['clients.read', 'clients.write', 'schedule.write', 'blogs.read', 'blogs.edit', 'blogs.review', 'blogs.publish', 'alerts.view'],
-    contributor: ['clients.read', 'blogs.read', 'blogs.edit'],
-    viewer: ['clients.read', 'blogs.read', 'alerts.view'],
+    manager: ['clients.read', 'clients.write', 'schedule.write', 'blogs.read', 'blogs.edit', 'blogs.review', 'blogs.publish', 'alerts.view',
+      'audits.run', 'audits.view'],
+    contributor: ['clients.read', 'blogs.read', 'blogs.edit', 'audits.view'],
+    viewer: ['clients.read', 'blogs.read', 'alerts.view', 'audits.view'],
   };
   {
     const r = (await db.query(`select r, k, public.has_permission(r, k) as yes
       from unnest(array['admin', 'manager', 'contributor', 'viewer', 'member', 'owner']) r, unnest(public.permission_keys()) k`)).rows;
     const wrong = r.filter((x) => x.yes !== (MATRIX[x.r] || []).includes(x.k));
-    wrong.length === 0 && r.length === 60 ? ok('has_permission matches the role table (unknown roles get nothing)') : bad('matrix', JSON.stringify(wrong.slice(0, 3)));
+    wrong.length === 0 && r.length === 72 ? ok('has_permission matches the role table (unknown roles get nothing)') : bad('matrix', JSON.stringify(wrong.slice(0, 3)));
     const unknown = (await db.query(`select public.has_permission('admin', 'everything') as yes`)).rows[0].yes;
     unknown === false ? ok('an unknown permission key is refused, even for admins') : bad('unknown key', String(unknown));
   }
@@ -1275,6 +1276,148 @@ console.log('WordPress categories: chosen by the pipeline, changed in the panel'
     `select public.set_blog_wp_categories('${B}', array[11])`, /published/);
   await as('service_role', '', `delete from public.blogs where blog_id = '${B}'`);
   await as('service_role', '', `delete from public.clients where client_id = '${cid}'`);
+}
+
+console.log('SEO audits (TK-1563)');
+{
+  // Here MEMBER is the only admin, OUTSIDER a manager, CONTRIB a contributor, VIEWER a viewer.
+  const MANAGER = OUTSIDER;
+  const CONTRIB = '00000000-0000-0000-0000-0000000000c1';
+  const VIEWER = '00000000-0000-0000-0000-0000000000c2';
+  const cid = (await as('service_role', '', `insert into public.clients (name, website_url) values ('Audit Co', 'https://www.audit.example') returning client_id`)).rows[0].client_id;
+  const other = (await as('service_role', '', `insert into public.clients (name, website_url) values ('Zeta Other', 'https://zeta.example') returning client_id`)).rows[0].client_id;
+  const run = (sub, type, url = '', id = cid) => as('authenticated', sub, `select public.request_seo_audit($1, $2, $3) as r`, [id, type, url]).then((x) => x.rows[0].r);
+
+  const full = await run(MANAGER, 'full');
+  full && full.status === 'queued' && full.type === 'full' && full.target_url === 'https://www.audit.example' && full.run_by_email === 'outsider@gmail.test'
+    ? ok('a manager starts a full audit: queued, on the client\'s website, with who ran it') : bad('request', JSON.stringify(full));
+  const again = await run(MEMBER, 'full');
+  again.audit_id === full.audit_id ? ok('a second click on the same audit returns it, not a new one') : bad('second click', JSON.stringify(again));
+  await expectError('one open audit per client: another type waits', 'authenticated', MEMBER,
+    `select public.request_seo_audit('${cid}', 'geo')`, /already queued/);
+  await expectDenied('a contributor cannot start an audit', CONTRIB, `select public.request_seo_audit('${cid}', 'geo')`);
+  await expectDenied('a viewer cannot start an audit', VIEWER, `select public.request_seo_audit('${cid}', 'geo')`);
+  const denied = (await db.query(`select permission, attempted from public.rbac_audit_log where action = 'access_denied' and attempted = 'request_seo_audit'`)).rows;
+  denied.length >= 1 && denied[0].permission === 'audits.run' ? ok('a refused audit is in the access log') : bad('denied log', JSON.stringify(denied));
+  await expectError('anon cannot start one', 'anon', '', `select public.request_seo_audit('${cid}', 'full')`, /permission denied/);
+  await expectError('an unknown type is refused', 'authenticated', MEMBER, `select public.request_seo_audit('${other}', 'speed')`, /five audit types/);
+  await expectError('the panel cannot write audits directly', 'authenticated', MEMBER,
+    `insert into public.seo_audits (client_id, type, target_url) values ('${cid}', 'full', 'https://audit.example')`, /permission denied/);
+  await expectError('the panel cannot take an audit', 'authenticated', MEMBER, `select * from public.claim_seo_audit('x')`, /permission denied/);
+  for (const who of [['a contributor', CONTRIB], ['a viewer', VIEWER], ['an admin', MEMBER]]) {
+    await expectRows(`${who[0]} sees the audit`, 'authenticated', who[1], `select * from public.seo_audits where client_id = '${cid}'`, 1);
+  }
+
+  console.log('  page URLs');
+  for (const [label, url, re] of [
+    ['another site', 'https://evil.example/page', /not on the client/],
+    ['a look-alike host', 'https://notaudit.example/', /not on the client/],
+    ['an IP address', 'http://127.0.0.1/', /IP address|public website/],
+    ['a port', 'https://audit.example:8443/', /port/],
+    ['a user name', 'https://me@audit.example/', /user name/],
+    ['ftp', 'ftp://audit.example/', /https/],
+    ['spaces', 'https://audit.example/a b', /spaces/],
+    ['nothing', '', /address of the page/],
+  ]) {
+    await expectError(`a page on ${label} is refused`, 'authenticated', MEMBER, `select public.request_seo_audit('${other}', 'page', '${url}')`, re);
+  }
+  const p1 = (await db.query(`select public.seo_audit_url_problem('https://blog.audit.example/post?x=1', 'https://www.audit.example') as p`)).rows[0].p;
+  const p2 = (await db.query(`select public.seo_audit_url_problem('https://AUDIT.example/Post', 'https://www.audit.example') as p`)).rows[0].p;
+  p1 === '' && p2 === '' ? ok('a page on the client\'s host or a subdomain is allowed') : bad('allowed', JSON.stringify([p1, p2]));
+  const page = await run(MANAGER, 'page', 'https://zeta.example/pricing', other);
+  page.type === 'page' && page.target_url === 'https://zeta.example/pricing' ? ok('a page audit keeps the page URL') : bad('page', JSON.stringify(page));
+
+  console.log('  pipeline');
+  const claimed = (await as('service_role', '', `select * from public.claim_seo_audit('vps-1')`)).rows;
+  claimed.length === 1 && claimed[0].audit_id === full.audit_id && claimed[0].status === 'running' && claimed[0].worker === 'vps-1' && claimed[0].started_at
+    ? ok('the pipeline takes the oldest (queued -> running)') : bad('claim', JSON.stringify(claimed));
+  await expectError('a running audit cannot be cancelled yet', 'authenticated', MEMBER, `select public.cancel_seo_audit(${full.audit_id})`, /running it/);
+  await expectAffected('the pipeline writes the result', 'service_role', '',
+    `update public.seo_audits set status = 'completed', health_score = 72, findings = '[{"severity":"High"}]', findings_count = 1,
+       report = '{"summary":"ok"}', cost = 3.2105, finished_at = now() where audit_id = ${full.audit_id}`, 1);
+  await expectError('a score over 100 is refused', 'service_role', '', `update public.seo_audits set health_score = 101 where audit_id = ${full.audit_id}`, /check constraint/);
+  const geo = await run(MANAGER, 'geo');
+  geo.audit_id !== full.audit_id ? ok('after it finished, the client can start another') : bad('another', JSON.stringify(geo));
+  const cancelled = (await as('authenticated', MANAGER, `select public.cancel_seo_audit(${geo.audit_id}) as r`)).rows[0].r;
+  cancelled.status === 'cancelled' ? ok('a queued audit can be cancelled') : bad('cancel', JSON.stringify(cancelled));
+  await expectDenied('a viewer cannot cancel', VIEWER, `select public.cancel_seo_audit(${page.audit_id})`);
+  const n = (await db.query(`select count(*)::int as n from public.seo_audits where client_id = '${cid}'`)).rows[0].n;
+  n === 2 ? ok('every audit is kept: history is never overwritten') : bad('history', String(n));
+
+  // Paused clients: no new audits, the old ones stay; a queued audit of a client paused meanwhile fails.
+  await as('service_role', '', `update public.clients set status = 'paused' where client_id = '${other}'`);
+  await expectError('a paused client cannot start an audit', 'authenticated', MEMBER, `select public.request_seo_audit('${other}', 'full')`, /paused/);
+  await as('service_role', '', `select * from public.claim_seo_audit('vps-1')`);
+  const pausedRow = (await db.query(`select status, error from public.seo_audits where audit_id = ${page.audit_id}`)).rows[0];
+  pausedRow.status === 'failed' && /paused/.test(pausedRow.error) ? ok('a queued audit of a paused client fails, and stays visible') : bad('paused queued', JSON.stringify(pausedRow));
+  await as('service_role', '', `update public.clients set status = 'active' where client_id = '${other}'`);
+
+  // A run left for 90 minutes is closed; one queued for 6 hours too; a restart frees its own.
+  const stuck = await run(MANAGER, 'schema');
+  await as('service_role', '', `select * from public.claim_seo_audit('vps-1')`);
+  await as('service_role', '', `update public.seo_audits set started_at = now() - interval '2 hours' where audit_id = ${stuck.audit_id}`);
+  await as('service_role', '', `select * from public.claim_seo_audit('vps-1')`);
+  const st = (await db.query(`select status, error from public.seo_audits where audit_id = ${stuck.audit_id}`)).rows[0];
+  st.status === 'failed' && /stopped before it finished/.test(st.error) ? ok('an audit stuck running is closed as failed') : bad('stuck', JSON.stringify(st));
+  const old = await run(MANAGER, 'local');
+  await as('service_role', '', `update public.seo_audits set created_at = now() - interval '7 hours' where audit_id = ${old.audit_id}`);
+  const none = (await as('service_role', '', `select * from public.claim_seo_audit('vps-1')`)).rows;
+  const oq = (await db.query(`select status, error from public.seo_audits where audit_id = ${old.audit_id}`)).rows[0];
+  none.length === 0 && oq.status === 'failed' && /No SEO worker/.test(oq.error) ? ok('an audit nobody took in 6 hours fails with the reason') : bad('old queued', JSON.stringify(oq));
+  const live = await run(MANAGER, 'local');
+  await as('service_role', '', `select * from public.claim_seo_audit('vps-1')`);
+  const notMine = (await as('service_role', '', `select public.release_seo_audits('laptop') as n`)).rows[0].n;
+  const mine = (await as('service_role', '', `select public.release_seo_audits('vps-1') as n`)).rows[0].n;
+  const rel = (await db.query(`select status, error from public.seo_audits where audit_id = ${live.audit_id}`)).rows[0];
+  notMine === 0 && mine === 1 && rel.status === 'failed' && /restarted/.test(rel.error) ? ok('a restarted pipeline frees only its own audits') : bad('release', JSON.stringify({ notMine, mine, rel }));
+
+  console.log('  history list');
+  const list = (sub, args) => as('authenticated', sub, `select public.list_seo_audits(${args}) as r`).then((x) => x.rows[0].r);
+  const all = await list(VIEWER, `p_client_id => '${cid}'`);
+  all.total === 5 && all.rows.length === 5 && all.rows[0].client_name === 'Audit Co' && !('findings' in all.rows[0]) && !('report' in all.rows[0])
+    ? ok('a viewer lists every audit of a client, newest first, without the big columns') : bad('list', JSON.stringify(all).slice(0, 300));
+  const newest = all.rows.map((r) => new Date(r.created_at).getTime());
+  newest.every((t, i) => i === 0 || newest[i - 1] >= t) ? ok('sorted by date, newest first') : bad('order', JSON.stringify(all.rows.map((r) => r.created_at)));
+  const byScore = await list(VIEWER, `p_sort => 'health_score', p_desc => true, p_client_id => '${cid}'`);
+  byScore.rows[0].health_score === 72 ? ok('sorted by score (no score last)') : bad('score sort', JSON.stringify(byScore.rows.map((r) => r.health_score)));
+  const done = await list(VIEWER, `p_status => 'completed'`);
+  done.total === 1 && done.rows[0].audit_id === full.audit_id ? ok('filtered by status') : bad('status filter', JSON.stringify(done));
+  const types = await list(VIEWER, `p_type => 'page'`);
+  types.total === 1 ? ok('filtered by type') : bad('type filter', JSON.stringify(types));
+  const q = await list(VIEWER, `p_q => 'zeta'`);
+  q.total === 1 && q.rows[0].client_id === other ? ok('searched by client name') : bad('search', JSON.stringify(q));
+  const pct = await list(VIEWER, `p_q => '%'`);
+  pct.total === 0 ? ok('a % in the search is a literal, not a wildcard') : bad('like escape', JSON.stringify(pct));
+  const paged = await list(VIEWER, `p_limit => 2, p_offset => 2`);
+  paged.rows.length === 2 && paged.total === 6 ? ok('a page at a time, with the total') : bad('paging', JSON.stringify(paged).slice(0, 200));
+  const future = await list(VIEWER, `p_from => now() + interval '1 day'`);
+  future.total === 0 ? ok('filtered by date') : bad('date filter', JSON.stringify(future));
+  const outsiderList = await as('authenticated', '00000000-0000-0000-0000-00000000dead', `select public.list_seo_audits() as r`).then((x) => x.rows[0].r);
+  outsiderList && outsiderList.code === '42501' ? ok('someone not on the team gets 403') : bad('outsider list', JSON.stringify(outsiderList));
+  await expectRows('someone not on the team reads no audits', 'authenticated', '00000000-0000-0000-0000-00000000dead', `select * from public.seo_audits`, 0);
+
+  console.log('  PDF report');
+  await expectError('no PDF before the audit completed', 'authenticated', VIEWER, `select public.request_seo_audit_pdf(${geo.audit_id})`, /completed/);
+  const pdf = (await as('authenticated', VIEWER, `select public.request_seo_audit_pdf(${full.audit_id}) as r`)).rows[0].r;
+  pdf.pdf_status === 'queued' ? ok('anyone with audits.view asks for the PDF') : bad('pdf request', JSON.stringify(pdf));
+  const take = (await as('service_role', '', `select * from public.claim_seo_audit_pdf('vps-1')`)).rows;
+  take.length === 1 && take[0].pdf_status === 'rendering' ? ok('the pipeline takes the PDF request') : bad('pdf claim', JSON.stringify(take));
+  const twice = (await as('authenticated', VIEWER, `select public.request_seo_audit_pdf(${full.audit_id}) as r`)).rows[0].r;
+  twice.pdf_status === 'rendering' ? ok('asking again while it renders does not queue it twice') : bad('pdf twice', JSON.stringify(twice));
+  await as('service_role', '', `select public.release_seo_audits('vps-1')`);
+  const back = (await db.query(`select pdf_status from public.seo_audits where audit_id = ${full.audit_id}`)).rows[0].pdf_status;
+  back === 'queued' ? ok('a restart puts an unfinished PDF back in the queue') : bad('pdf release', back);
+  const bucket = (await db.query(`select public from storage.buckets where id = 'seo-reports'`)).rows[0];
+  bucket && bucket.public === false ? ok('the PDF bucket is private') : bad('bucket', JSON.stringify(bucket));
+  await db.exec(`insert into storage.objects (bucket_id, name) values ('seo-reports', '${cid}/1.pdf')`);
+  await expectRows('a viewer can read a PDF report', 'authenticated', VIEWER, `select * from storage.objects where bucket_id = 'seo-reports'`, 1);
+  await expectError('the panel cannot upload a PDF report', 'authenticated', MEMBER,
+    `insert into storage.objects (bucket_id, name) values ('seo-reports', '${cid}/2.pdf')`, /row-level security/);
+
+  await as('service_role', '', `delete from public.clients where client_id = '${cid}'`);
+  const gone = (await db.query(`select count(*)::int as n from public.seo_audits where client_id = '${cid}'`)).rows[0].n;
+  gone === 0 ? ok('deleting a client deletes its audits') : bad('cascade', String(gone));
+  await as('service_role', '', `delete from public.clients where client_id = '${other}'`);
 }
 
 console.log(failures ? `\n${failures} FAILED` : '\nall checks passed');

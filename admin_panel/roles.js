@@ -9,9 +9,9 @@ export const ROLE_LABEL = { admin: 'Admin', manager: 'Manager', contributor: 'Co
 
 export const ROLE_HELP = {
   admin: 'Everything, including team members, roles and WordPress logins, and deleting clients.',
-  manager: 'Add and edit clients, schedules and the calendar; review, approve, reject and publish blogs; see and clear alerts.',
-  contributor: 'Read clients and blogs, and send a finished draft for review.',
-  viewer: 'Read only: overview, calendar, clients, blog statuses and alerts.',
+  manager: 'Add and edit clients, schedules and the calendar; review, approve, reject and publish blogs; see and clear alerts; run SEO audits.',
+  contributor: 'Read clients, blogs and SEO audits, and send a finished draft for review.',
+  viewer: 'Read only: overview, calendar, clients, blog statuses, SEO audits and alerts.',
 };
 
 export const AUDIT_LABEL = {
@@ -28,6 +28,7 @@ export const ATTEMPT_LABEL = {
   mark_notifications_read: 'mark alerts read', 'wp-connection-test': 'test a WordPress login', 'team-invite': 'invite someone',
   delete_client_fully: 'delete a client',
   request_blog_generation: 'generate a blog', cancel_blog_generation: 'cancel a blog generation',
+  request_seo_audit: 'run an SEO audit', cancel_seo_audit: 'cancel an SEO audit', request_seo_audit_pdf: 'download an SEO report',
 };
 
 export const can = (perms, key) => Boolean(perms && perms.has(key));

@@ -33,6 +33,7 @@ Design documents: [content workflow](docs/content-workflow.md) · [SEO standard]
 - [Internal Links on Any Platform](#-internal-links-on-any-platform)
 - [WordPress Publishing for WordPress Clients](#-wordpress-publishing-for-wordpress-clients)
 - [Overview and Alerts per Client](#-overview-and-alerts-per-client)
+- [SEO Audits](#-seo-audits)
 - [Roles and Permissions in the Admin Panel](#-roles-and-permissions-in-the-admin-panel)
 - [Tech Stack](#-tech-stack)
 - [Project Structure](#-project-structure)
@@ -355,9 +356,9 @@ The agent loads `.env` at startup and again before each batch. Values in it **ov
 | `IMAGE_STYLE` | editorial photograph | One sentence appended to the prompt, e.g. your brand's visual style. The default asks for a realistic 35mm editorial photo; the prompt also asks for correct hands and faces, sharp focus and no text anywhere in the image. A registry client's own style wins over it (see below) |
 | `IMAGE_STYLE_RESEARCH` | `true` | Learn each client's image style from the featured images already on its blog (once, during client research). Every new featured image is then generated fresh in that style, never copied |
 | `IMAGE_STYLE_MODEL` | `google/gemini-3.5-flash-lite` | OpenRouter vision model that describes the client's blog images, brand colours and headline type (well under $0.01 a client) |
-
 | `IMAGE_ART_DIRECTION` | `true` | Before each featured image an "art director" text call invents one new idea that shows the title at a glance: a random camera view and idea type, a different subject and setting from the client's last 12 images, no stock clichés (gavel, scales, person at laptop), paperwork only as background. It keeps the client's look (colours, light, mood) but not its usual props. The idea becomes the image's alt text. When the call fails, the article's own scene is drawn |
 | `IMAGE_CONCEPT_MODEL` | `google/gemini-3.5-flash-lite` | OpenRouter text model for that art direction (a fraction of a cent an image) |
+
 **Per-client image style.** Client research reads the featured images of the client's newest posts (WordPress REST API, else its `/blog/`, `/blogs/`, `/news/`… page), sends up to 5 of them to `IMAGE_STYLE_MODEL`, and saves a written description of their shared look (palette, lighting, recurring objects, photo or illustration, layout) in `site_profiles.image_style`. The client page in the admin panel shows it with the sample images, and **Edit client → Featured image style** overrides it. **Blog title on images** (Auto / Always / Never) decides whether the blog title is put on the image as a headline; Auto follows what the client's own blog images do. The headline is never drawn by the image model (it misspells words): the model leaves the left side calm and the pipeline sets the exact title there in the client's brand colours and type (serif or sans), inside the area the theme's crops keep, before the logo is stamped. Only the description is used: the client's images are never sent to the image model. `--research-clients` fills in the style for clients researched before; `--refresh-profile` looks again.
 | `IMAGE_MAX_WIDTH` | `2048` | Seedream returns 2560×1440; it is downscaled to 2K (2048×1152) and lightly sharpened (needs Pillow). 2048 is also the ceiling: higher values are ignored and no side is ever over 2048 px. Lower it if you like, but keep it at 1200 or more for Google Discover |
 | `LOGO_WATERMARK` | `true` | Stamps the site logo in a corner of every featured image, on a soft plate that contrasts with the logo. The prompt asks the model to keep that corner plain. No logo found = image published without one and a warning logged |
@@ -386,8 +387,8 @@ How the providers behave:
 | `OLLAMA_NUM_CTX` | `8192` |
 | `OLLAMA_BLOG_NUM_PREDICT` | `8192` |
 | `OLLAMA_SOCIAL_NUM_PREDICT` | `2048` |
-| `OLLAMA_TEMPERATURE` | `0.45` |
 | `OUTLINE_NUM_PREDICT` | `6144` (most tokens the article outline may use; it was cut off at 2048) |
+| `OLLAMA_TEMPERATURE` | `0.45` |
 | `OLLAMA_MIN_BLOG_WORDS` | `400` |
 | `ESTIMATED_AI_COST` | `$0.00 (Local Ollama)` |
  
@@ -814,6 +815,16 @@ Either is posted only if it is still failed a repeat interval later.
 Table changes: [`admin_panel/supabase/migrations/20261220000000_overview_alerts.sql`](admin_panel/supabase/migrations/20261220000000_overview_alerts.sql). Without it the pipeline runs as before: the alert pass reports that the migration is missing, and library rows are synced without the link.
 
 ---
+
+## 🔎 SEO audits
+
+The [Claude SEO](https://github.com/AgriciDaniel/claude-seo) skill pack (v2.7.1) runs headless with the Claude Code CLI for any registered client: full site audit, single page, GEO, schema and local SEO. Each answer is mapped into one report format.
+
+- **Run SEO audit** is on each client's page (admins and managers). The **SEO Audits** sidebar page lists every audit with filters and sorting, and each audit has its own page with an **Export PDF** button. Every role can read audits.
+- The scheduler takes queued audits and sends them to the `seo` container (profile `seo`). That container gets `ANTHROPIC_API_KEY` and the worker token, and no other secret.
+- Each run has a spending cap (`SEO_AUDIT_MAX_BUDGET_USD`). No optional data providers are used.
+
+See [docs/seo-audit.md](docs/seo-audit.md) for the report schema, the mapping per command, security and the time/cost table.
 
 ## 🔐 Roles and permissions in the admin panel
 

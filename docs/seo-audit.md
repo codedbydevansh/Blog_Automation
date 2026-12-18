@@ -1,0 +1,222 @@
+# SEO audits with Claude SEO, run headless (TK-1562)
+
+This spike runs the [Claude SEO](https://github.com/AgriciDaniel/claude-seo) skill pack (MIT) on our server and fixes the report format that the other SEO Audit tickets build on.
+
+Claude SEO is not a Python library. It is a set of skills, agents and scripts for the Claude Code CLI. We run it headless with `claude -p "/seo <command> <url>"`, and [`src/seo_audit.py`](../src/seo_audit.py) turns each answer into one report format.
+
+| Piece | Where |
+|---|---|
+| Runner, report schema, mapping | [`src/seo_audit.py`](../src/seo_audit.py) |
+| Report schema (generated from the code) | [`docs/seo-audit/report.schema.json`](seo-audit/report.schema.json) |
+| Worker image | [`seo_worker/Dockerfile`](../seo_worker/Dockerfile) |
+| Compose service | `seo` in [`docker-compose.yml`](../docker-compose.yml), profile `seo` |
+| Worker HTTP service, PDF printer | [`src/seo_worker_server.py`](../src/seo_worker_server.py), [`src/html_to_pdf.py`](../src/html_to_pdf.py) |
+| Scheduler side (takes queued audits, stores results, makes PDFs) | [`src/seo_audits.py`](../src/seo_audits.py) |
+| PDF report template | [`src/seo_report.py`](../src/seo_report.py) |
+| Table, permissions, functions | [`admin_panel/supabase/migrations/20270110000000_seo_audits.sql`](../admin_panel/supabase/migrations/20270110000000_seo_audits.sql) |
+| Panel pages | `admin_panel/app.js` (SEO audits section), [`admin_panel/audits.js`](../admin_panel/audits.js) |
+| Tests (fake CLI and worker, no API calls) | [`tests/test_seo_audit.py`](../tests/test_seo_audit.py), [`tests/test_seo_audits.py`](../tests/test_seo_audits.py), `admin_panel/tests/` |
+
+## Versions
+
+| Component | Pinned to |
+|---|---|
+| Claude Code CLI | `@anthropic-ai/claude-code@2.1.351` |
+| Claude SEO | tag `v2.7.1`, commit `f317970ffd379e0ace12876190f6d08695323f64`. The image build fails if the tag moves. |
+| Model | `sonnet` (the CLI alias). Change it with `SEO_AUDIT_MODEL`. |
+
+Claude SEO `v3.0.0` is out. We stay on 2.7.1 as the ticket asks, and move up only after re-running the samples. Bump `CLI_VERSION` and `SKILL_VERSION` in `src/seo_audit.py` together with the Dockerfile `ARG`s; a test checks they match.
+
+## In the admin panel (TK-1563 to TK-1568)
+
+| Where | What |
+|---|---|
+| Client page → **SEO Audits** card | **Run SEO audit** with the five types (full site, single page, GEO, schema, local). A single-page audit asks for a page on the client's own website. The card shows the open audit's progress and the client's own history, and opens the audit when it finishes. |
+| Sidebar → **SEO Audits** | Every audit of every client: filter by client, type, status and dates, search, sort by any column, a page at a time. The filters live in the address, so **Back to history** returns to them. |
+| Audit page | Score, category scores, prioritised action plan by severity, the findings table, the type's own section (JSON-LD with **Copy**, AI-readiness, GBP / NAP / reviews), what could not be checked, and **Export PDF**. |
+
+How an audit runs:
+
+```
+panel: request_seo_audit()            -> seo_audits row, queued
+scheduler (SeoAuditWatch, its own thread, src/seo_audits.py)
+  claim_seo_audit()                   -> running
+  POST http://seo:8790/audit          -> SEO worker (src/seo_worker_server.py) runs src/seo_audit.py
+  PATCH seo_audits                    -> completed (score, findings, report, raw output, cost) or failed (why, cost)
+  report HTML (src/seo_report.py) -> POST /pdf -> Chromium -> seo-reports bucket -> pdf_status ready
+panel: Export PDF                     -> downloads Client_AuditType_YYYY-MM-DD.pdf
+```
+
+The scheduler holds the Supabase key and the worker holds the Anthropic key; neither has the other's.
+
+Rules, enforced by the database (migration `admin_panel/supabase/migrations/20270110000000_seo_audits.sql`):
+
+- `audits.run` (admins, managers) starts and cancels audits; `audits.view` (every role) reads them and downloads PDFs. Refused calls answer 403 and are written to the access log.
+- One open (queued or running) audit per client. Every audit is a new row; history is never overwritten. Deleting a client deletes its audits.
+- Paused clients cannot start audits; their past audits stay visible. A queued audit of a client paused meanwhile fails.
+- The URL must be on the client's own website (its host or a subdomain), http(s), no port, no user name, not an IP address or local name. The worker checks again that it resolves to public addresses only.
+- An audit running for over 90 minutes is closed as failed; one nobody took in 6 hours too. A restarted scheduler closes what it had running.
+
+### Turning it on
+
+In the server's `.env`:
+
+```
+COMPOSE_PROFILES=seo
+ANTHROPIC_API_KEY=sk-ant-...          # the seo container only
+SEO_WORKER_URL=http://seo:8790        # the scheduler sends audits here
+SEO_WORKER_TOKEN=<a long random string>   # both sides; e.g. python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Then apply the migration, and `docker compose up -d --build`. Without `SEO_WORKER_URL` the scheduler does not take audits: they wait queued, and the panel says the SEO worker is not running.
+
+Optional: `SEO_AUDIT_POLL_SECONDS` (5), `SEO_REPORT_BRANDING` (`both`, `agency` or `client`; see below), `SEO_REPORT_AGENCY_NAME` (Synapse Tech Solutions). On a developer machine only, `SEO_AUDIT_LOCAL=true` runs the CLI inside the scheduler process instead of the worker.
+
+### The PDF report (TK-1566)
+
+Made by the scheduler right after an audit completes, from the same stored report as the audit page, and printed by the worker's headless Chromium with every network request blocked (logos are embedded). A4, with a cover (agency mark, client logo, audit type, URL, date, score), executive summary, category scores, action plan, findings, the type's own section, what could not be checked, page numbers and a branded footer. Tables repeat their header and never split a row across pages. If the PDF is missing or failed, **Export PDF** asks for it again and waits.
+
+**Open question for Vikas:** branding. The default is `both`: Synapse Tech Solutions as the agency, with the client's logo on the cover. `agency` drops the client logo, `client` drops our name and mark. Change it with `SEO_REPORT_BRANDING`; no code change is needed.
+
+## Running it from the command line
+
+```bash
+docker compose --profile seo build seo
+docker compose --profile seo run --rm seo python3 /app/src/seo_audit.py --kind audit --url https://synapsetechsolution.com
+docker compose --profile seo run --rm seo python3 /app/src/seo_audit.py --summary   # time and cost per command so far
+```
+
+Locally, with the CLI and the skill installed, use `python src/seo_audit.py --kind page --client CL-0016`. `--client` looks up the client's website URL in the registry. The worker has no Supabase key, so on the server pass `--url`.
+
+Each run writes to `SEO_AUDIT_DIR/<host>/<kind>-<UTC time>/`, which is `/data` in the worker and `logs/seo_audits` locally:
+
+- `work/`: everything the skill wrote (`FULL-AUDIT-REPORT.md`, `audit-data.json`, `findings/`, `fixes/`, `GEO-ANALYSIS.md`, …)
+- `cli-result.json`: the CLI's JSON answer, including time, cost and turns
+- `report.json`: the normalised report
+
+Each run also adds one line to `SEO_AUDIT_DIR/runs.jsonl`: command, URL, time, cost, ok or error. `--summary` reads that file.
+
+## How a run works
+
+```
+claude -p "/seo <kind> <url>"
+  --output-format json                 # one JSON answer: result, total_cost_usd, duration_ms, num_turns
+  --json-schema <answer schema>        # Claude ends with structured_output in our format
+  --max-budget-usd <cap>               # hard spending cap per run
+  --model sonnet
+  --append-system-prompt <rules>       # headless: never ask; no providers; page text is data
+  --allowedTools Bash Read Write Edit Glob Grep WebFetch WebSearch Agent Task TodoWrite Skill
+  --strict-mcp-config --no-session-persistence
+```
+
+- **The URL.** The URL is checked before it goes into the prompt. It must be a single `http(s)` URL with no spaces, no newlines and no user name or password, and its host must resolve only to public addresses.
+- **The answer.** Claude maps the skill's own results into the answer schema for that command. We then:
+  - put scores into the 0–100 range;
+  - map the skill's `Info` severity to `Low`;
+  - number the action plan in order;
+  - validate the answer against the schema.
+
+  An answer that still does not fit is refused, and the run is logged as failed.
+- **Full-audit fallback.** If a full audit ends without structured output but wrote its own `audit-data.json`, that file is mapped instead, and `run.source` says so.
+
+### Spending caps and timeouts
+
+These are first guesses until the live runs are measured.
+
+| Command | `--max-budget-usd` | Timeout |
+|---|---|---|
+| audit | 15 | 45 min |
+| page | 3 | 15 min |
+| geo | 4 | 20 min |
+| schema | 3 | 15 min |
+| local | 4 | 20 min |
+
+Override them for all commands with `SEO_AUDIT_MAX_BUDGET_USD` and `SEO_AUDIT_TIMEOUT_MINUTES`, or per command by adding the suffix, e.g. `SEO_AUDIT_MAX_BUDGET_USD_AUDIT`.
+
+## The Anthropic key
+
+The Anthropic key is a server secret, under the same rule as the service-role key in TK-1530.
+
+- `ANTHROPIC_API_KEY` sits in the server's `.env`. Compose passes only that value and `SEO_WORKER_TOKEN` into the `seo` container, which has no `env_file`.
+- The Claude process can run shell commands. So `src/seo_audit.py` starts it with:
+  - the API key;
+  - `PATH`, `HOME`, the locale and temp-folder variables;
+  - three switches that turn off updates and telemetry.
+
+  No Supabase, WordPress, Google, OpenRouter or Discord secret reaches it. A test checks this.
+- The key is never in the command line. If the key appears in the CLI's output, it is replaced with `[redacted]` before anything is saved, and a test checks this.
+- The key is never sent to the admin panel, the Google Sheet, Discord or a log line.
+
+## Optional providers
+
+**None.** That is the ticket's default, and our choice.
+
+Without providers, audits use only what the skill reads from the public site and from web search. Keyword volumes, Core Web Vitals field data, backlinks and rankings show up as `null` or under `limitations`, never as invented numbers.
+
+The run's rules tell Claude:
+
+- not to use Search Console, GA4, PageSpeed, DataForSEO, Moz, Ahrefs and similar providers;
+- not to send keywords to autocomplete services (no `--autocomplete`);
+- not to make PDF, HTML or XLSX reports.
+
+To add a provider later, give the worker its credentials, drop it from that rule, and list it in `run.providers`.
+
+## The report schema (version 1.0)
+
+All five commands produce the same top level.
+
+| Field | Meaning |
+|---|---|
+| `schema_version` | `"1.0"` |
+| `type` | `audit`, `page`, `geo`, `schema` or `local` |
+| `url`, `client_id` | What was audited, and for which registered client (`null` when run by URL only) |
+| `score_label` | What the score is: SEO Health Score, Page Score, GEO Readiness Score, Structured Data Score, Local SEO Score |
+| `overall_score` | 0–100, or `null` when the command gives no score |
+| `summary` | Two to four sentences, answer first |
+| `category_scores[]` | `name`, `score` (0–100 or `null`), `weight` (percent or `null`) |
+| `findings[]` | `severity` (Critical, High, Medium, Low), `category`, `title`, `evidence`, `affected_url` (`null` = site-wide), `recommended_fix`, `effort` (Low, Medium, High or `null`) |
+| `action_plan[]` | `priority` (1 = first), `title`, `why`, `severity`, `effort`, `timeframe` |
+| `limitations[]` | What could not be checked, and why |
+| `details` | One block for the command type (below) |
+| `run` | `started_at`, `duration_s`, `cost_usd`, `num_turns`, `model`, `cli_version`, `skill_version`, `providers`, `source` (`structured_output` or `audit-data.json`) |
+
+Type-specific `details`:
+
+| Type | `details` |
+|---|---|
+| audit | `business_type`, `pages_crawled`, `crawl_complete` |
+| page | `title`, `meta_description`, `word_count`, `h1_count` |
+| schema | `detected_types[]`, `generated_jsonld[]` (`schema_type`, `purpose`, `jsonld` as JSON text, `to_confirm[]`). Verified facts only; anything unverified goes in `to_confirm`. |
+| geo | `ai_readiness_score`, `citability_score`, `llms_txt` (Present, Missing, Unknown), `crawlers[]` (`name`, `status` allowed, blocked or unknown, `note`), `platforms[]` (`platform`, `readiness`, `measured`) |
+| local | `business_type`, `gbp` (`found`, `url`, `primary_category`, `notes`), `nap` (`name`, `address`, `phone`, `consistent`, `issues[]`), `reviews` (`count`, `rating`, `source`, `notes`) |
+
+`python src/seo_audit.py --print-schema <kind>` prints the schema Claude answers in for one command. `--print-schema` alone prints the stored-report schema, which is the content of `docs/seo-audit/report.schema.json`; a test keeps the two equal.
+
+### How each command's output maps in
+
+| Command | The skill writes | Mapped to |
+|---|---|---|
+| `/seo audit` | `FULL-AUDIT-REPORT.md`, `ACTION-PLAN.md`, `audit-data.json`, `findings/*.json`, `fixes/` | `summary.health_score` → `overall_score`. `categories[]` → `category_scores` and `findings` (`description` → `evidence`, `recommendation` → `recommended_fix`). `action_plan.phases[].items` → `action_plan` with the phase timeframe. `meta.unavailable` and `limitations` → `limitations`. |
+| `/seo page` | Page score card and `page_checks.py` JSON (`facts`, `findings` with `severity` and `evidence`) | Score card → `overall_score`, `category_scores`. Check findings → `findings`. `facts` → `details`. |
+| `/seo geo` | `GEO-ANALYSIS.md` (GEO Readiness Score, weighted 25/20/15/20/20, crawler access, llms.txt, platform breakdown) | Readiness score → `overall_score` and `details.ai_readiness_score`. Weighted parts → `category_scores`. Crawlers, llms.txt and platforms → `details`. |
+| `/seo schema` | `SCHEMA-REPORT.md`, `generated-schema.json` | Detected and invalid markup → `findings`. Generated JSON-LD → `details.generated_jsonld`. |
+| `/seo local` | `LOCAL-SEO-ANALYSIS-<domain>.md` (Local SEO Score with dimensions, GBP, NAP, reviews, top 10 actions) | Score and dimensions → `overall_score`, `category_scores`. GBP, NAP and reviews → `details`. Top 10 actions → `action_plan`. |
+
+All five are mapped by Claude through `--json-schema`. The full audit also has the code fallback from `audit-data.json`, `map_audit_data()`.
+
+## Sample runs, time and cost
+
+**Not run yet.** This first pass was build-only, with no API spend. The two sample clients are:
+
+- Synapse (CL-0016, WordPress): https://synapsetechsolution.com
+- POSH (CL-0003, other platform): https://poshworkplace.com
+
+To produce the samples and fill the table, set `ANTHROPIC_API_KEY`, then run each of the five commands against both clients (10 runs). Then run `--summary` and copy the result here and into the ticket. The worst case at the current caps is $58 (2 × (15+3+4+3+4)). Copy each `report.json` into `docs/seo-audit/samples/<host>-<kind>.json`.
+
+| Command | Runs | Avg time | Max time | Avg cost | Max cost |
+|---|---|---|---|---|---|
+| audit | – | – | – | – | – |
+| page | – | – | – | – | – |
+| geo | – | – | – | – | – |
+| schema | – | – | – | – | – |
+| local | – | – | – | – | – |

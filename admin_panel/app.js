@@ -6,7 +6,7 @@
 //
 // Data is always rendered as text (h() below); innerHTML is never used.
 
-import { ICONS } from './icons.js?v=20261217g';   // bump with a new icon: browsers keep modules cached
+import { ICONS } from './icons.js?v=20261218s';   // bump with a new icon: browsers keep modules cached
 import { normalizeLogoUrl, normalizeSiteUrl, splitList } from './urls.js';
 import { DEFAULT_ZONE, calendarWindow, editable, groupByDay, localParts, slotLabel, zonedToUtc } from './calendar.js';
 import { ALERT_KIND, COUNT_COLUMNS, frequency, sortAlerts, total, track } from './overview.js';
@@ -14,6 +14,8 @@ import { ATTEMPT_LABEL, AUDIT_LABEL, ROLES, ROLE_HELP, ROLE_LABEL, can as hasPer
 import { BLOG_ID_RE, SORTS, STAGES, firstRows, groupByClient, inStage, lastChange, matches, readingMinutes, safeUrl, seoChecks,
   sortBlogs, stageCounts } from './blogs.js';
 import { META_BEST, META_MAX, TITLE_MAX, cleanArticle, plainText, textLock, wordCount } from './article.js';
+import { AUDIT_STATUS, AUDIT_TYPES, DEFAULT_FILTERS, OPEN_STATUS, PAGE_SIZE, SEVERITIES, TYPE_LABEL, bySeverity, listArgs, pageCount,
+  pageUrlProblem, prettyJson, readFilters, reportFilename, scoreTone, severityCounts, sortFindings, writeFilters } from './audits.js';
 
 const cfg = window.ADMIN_CONFIG || {};
 const PLATFORMS = [
@@ -71,6 +73,7 @@ const state = {
   blogFilters: { q: '', stage: 'all', sort: 'changed' },
   blogView: null,   // 'list' or 'cards': read from localStorage on the first visit
   overviewPeriod: 'week',
+  auditsBack: null,   // where an audit's page goes back to: the history with its filters, or the client
 };
 let sb = null;
 const app = document.getElementById('app');
@@ -435,6 +438,9 @@ async function route() {
 
   const path = currentPath();
   let m;
+  const [bare, query = ''] = path.split('?');
+  if (bare === '/audits') return can('audits.view') ? renderAudits(new URLSearchParams(query)) : go('/clients');
+  if ((m = bare.match(/^\/audit\/(\d{1,12})$/))) return can('audits.view') ? renderAudit(Number(m[1])) : go('/clients');
   if (path === '/overview') return renderOverview();
   if (path === '/clients') return renderClientList();
   if (path === '/clients/new') return can('clients.write') ? renderClientForm(null) : go('/clients');
@@ -602,6 +608,7 @@ function buildFrame(key) {
       item('/clients', 'Clients', 'clients'),
       item('/calendar', 'Content calendar', 'calendar'),
       can('blogs.read') ? item('/blogs', 'Blogs', 'blogs') : null,
+      can('audits.view') ? item('/audits', 'SEO Audits', 'audit') : null,
       can('users.manage') ? item('/team', 'Team members', 'team') : null),
     h('div', { class: 'user-card' }, me(),
       h('div', { class: 'sidebar-text' }, h('span', { class: 'user-email', title: state.email }, state.email), who()),
@@ -2194,7 +2201,8 @@ async function renderClientDetail(clientId, inPlace = false) {
           blogs.error ? null : h('div', { class: 'table-wrap' }, h('table', { class: 'table is-top' },
             h('thead', {}, h('tr', {}, ['Topic', 'Status', 'Last change', 'Actions'].map((t) => h('th', { scope: 'col' }, t)))),
             h('tbody', {}, blogRows.length ? blogRows
-              : h('tr', { class: 'table-empty' }, h('td', { colspan: COLS }, emptyState('blogs', 'No blogs yet.', 'They appear here after the first planning run.')))))))),
+              : h('tr', { class: 'table-empty' }, h('td', { colspan: COLS }, emptyState('blogs', 'No blogs yet.', 'They appear here after the first planning run.'))))))),
+        can('audits.view') ? clientAuditsCard(c) : null),
       h('aside', { class: 'detail-side', 'aria-label': 'Client settings' },
         card('h-site', 'Website & platform', side, kv([
           ['Research site', sitePill(c.website_url)],
@@ -3851,6 +3859,522 @@ async function renderTeam(inPlace = false) {
       logRes.error ? null : h('div', { class: 'table-wrap' }, h('table', { class: 'table is-top' }, head(['When', 'What', 'Details', 'By']),
         h('tbody', {}, logRows.length ? logRows : h('tr', { class: 'table-empty' }, h('td', { colspan: 4 }, emptyState('history', 'Nothing logged yet.'))))))),
   ]));
+}
+
+// ---------------------------------------------------------------------------
+// SEO audits: "Run SEO audit" on a client's page, the history (sidebar page and a client's own
+// list), the audit page and its PDF report. The pipeline runs each audit with the SEO worker;
+// the rules are in supabase/migrations/20270110000000_seo_audits.sql and audits.js.
+// ---------------------------------------------------------------------------
+const AUDIT_POLL_MS = 4000;
+const AUDIT_SLOW_QUEUE_MS = 2 * 60 * 1000;   // queued this long: the SEO worker is probably not running
+const PDF_POLL_MS = 2500;
+const PDF_WAIT_MS = 3 * 60 * 1000;
+const AUDIT_STATUS_TONE = { queued: 'is-info', running: 'is-info is-live', completed: 'is-success', failed: 'is-danger', cancelled: '' };
+const SEV_TONE = { Critical: 'is-danger', High: 'is-warning', Medium: 'is-info', Low: '' };
+const AUDIT_STEPS = ['Queued', 'Auditing the site', 'Report ready'];
+const AUDIT_TIPS = {
+  queued: ['The pipeline hands it to the SEO worker within seconds…'],
+  running: ['Crawling the pages…', 'Checking titles, headings and meta tags…', 'Reading robots.txt and the sitemap…',
+    'Looking at the structured data…', 'Weighing up content quality…', 'Writing the prioritised action plan…'],
+};
+const auditHref = (a) => `#/audit/${a.audit_id}`;
+const auditPill = (s) => h('span', { class: `pill ${AUDIT_STATUS_TONE[s] || ''}`.trim() }, AUDIT_STATUS[s] || s);
+const sevPill = (s) => h('span', { class: `pill sev ${SEV_TONE[s] || ''}`.trim() }, s);
+const scoreBadge = (score) => h('span', { class: `score-badge is-${scoreTone(score)}`, title: typeof score === 'number' ? `${score} out of 100` : 'No score' },
+  typeof score === 'number' ? String(score) : '–');
+const urlLink = (url) => (safeUrl(url) ? h('a', { href: url, ...newTab, class: 'audit-url' }, url) : h('span', { class: 'text-muted' }, 'Site-wide'));
+const backToHistory = () => state.auditsBack || { href: '#/audits', label: 'Back to history' };
+
+// A score as a ring: decoration plus the number, which is also said in words.
+function scoreRing(score, label) {
+  const r = 42;
+  const circ = 2 * Math.PI * r;
+  const has = typeof score === 'number';
+  return h('div', { class: `score-ring is-${scoreTone(score)}`, role: 'img', 'aria-label': has ? `${label}: ${score} out of 100` : `${label}: no score` },
+    svg('svg', { viewBox: '0 0 100 100', 'aria-hidden': 'true' },
+      svg('circle', { class: 'score-track', cx: 50, cy: 50, r }),
+      svg('circle', { class: 'score-value', cx: 50, cy: 50, r, 'stroke-dasharray': `${(circ * (has ? Math.max(0, Math.min(100, score)) : 0) / 100).toFixed(1)} ${circ.toFixed(1)}`,
+        transform: 'rotate(-90 50 50)' })),
+    h('span', { class: 'score-num', 'aria-hidden': 'true' }, has ? String(score) : '–'));
+}
+
+// The progress of a queued or running audit, with Cancel while it waits.
+function auditTracker(a, { onCancel, compact = false } = {}) {
+  const waited = Date.now() - new Date(a.created_at).getTime();
+  const slow = a.status === 'queued' && waited > AUDIT_SLOW_QUEUE_MS;
+  const what = TYPE_LABEL[a.type] || 'SEO audit';
+  const label = a.status === 'queued'
+    ? (slow ? 'Still waiting: is the SEO worker running? The audit starts as soon as it is.' : `${what} waiting to start…`)
+    : `${what} of ${hostOf(a.target_url)} running. ${a.type === 'full' ? 'A full audit can take up to 45 minutes.' : 'This takes a few minutes.'}`;
+  let cancel = null;
+  if (a.status === 'queued' && can('audits.run') && onCancel) {
+    cancel = button('Cancel', { kind: 'btn-sm btn-ghost', id: `audit-cancel-${a.audit_id}` });
+    cancel.addEventListener('click', () => busy(cancel, async () => {
+      const { data, error } = await sb.rpc('cancel_seo_audit', { p_audit_id: a.audit_id });
+      if (error) return toast(friendly(error), 'error');
+      if (data && data.code) return toast(friendly(data), 'error');
+      toast('SEO audit cancelled.');
+      onCancel(data);
+      return undefined;
+    }));
+  }
+  return tracker({ label, warn: slow, side: cancel, pct: a.status === 'queued' ? 10 : 55, since: a.started_at || a.created_at, compact,
+    barLabel: 'SEO audit progress', tips: AUDIT_TIPS[a.status] || [], steps: AUDIT_STEPS, at: a.status === 'queued' ? 0 : 1 });
+}
+
+// "Run SEO audit" on a client's page: the five types, a page address for the single-page audit,
+// and the progress of the client's open audit. When it finishes, its page opens.
+const AUDIT_ROW_COLUMNS = 'audit_id,client_id,type,target_url,status,message,error,health_score,created_at,started_at,finished_at,run_by_email';
+function runAuditBox(c) {
+  const box = h('div', { class: 'generate-box audit-run', id: 'audit-run', 'aria-live': 'polite' });
+  const active = c.status === 'active';
+  let timer = 0;
+  let seen = null;
+
+  function form() {
+    let type = 'full';
+    const urlIn = h('input', { type: 'url', id: 'audit_url', value: `${c.website_url}/`, autocomplete: 'off', spellcheck: 'false', inputmode: 'url' });
+    const urlField = field('audit_url', 'Page address', urlIn, `A page on ${hostOf(c.website_url)}.`);
+    urlField.hidden = true;
+    const run = button('Run SEO audit', { icon: 'audit', kind: 'btn-primary', id: 'run-audit', type: 'submit', disabled: !active,
+      title: active ? null : 'Reactivate the client to run an SEO audit' });
+    const types = h('fieldset', { class: 'audit-types', disabled: !active },
+      h('legend', { class: 'sr-only' }, 'Audit type'),
+      AUDIT_TYPES.map((t) => h('label', { class: 'audit-type', for: `audit-type-${t.key}` },
+        h('input', { type: 'radio', name: 'audit_type', id: `audit-type-${t.key}`, value: t.key, checked: t.key === type,
+          onchange: () => { type = t.key; urlField.hidden = type !== 'page'; setFieldErr('audit_url', ''); } }),
+        h('span', { class: 'audit-type-text' }, h('strong', {}, t.label), h('span', {}, t.help)))));
+    return h('form', { class: 'stack gap-3', novalidate: true, onsubmit: (e) => {
+      e.preventDefault();
+      const url = type === 'page' ? urlIn.value.trim() : '';
+      if (type === 'page') {
+        const problem = pageUrlProblem(url, c.website_url);
+        setFieldErr('audit_url', problem);
+        if (problem) { urlIn.focus(); return; }
+      }
+      busy(run, async () => {
+        const { data, error } = await sb.rpc('request_seo_audit', { p_client_id: c.client_id, p_type: type, p_target_url: url });
+        if (error) {
+          if (type === 'page' && error.code === '22023') { setFieldErr('audit_url', error.message); urlIn.focus(); return; }
+          toast(friendly(error), 'error');
+          return;
+        }
+        if (data && data.code) { toast(friendly(data), 'error'); return; }
+        toast(`${TYPE_LABEL[type]} started.`);
+        show(data);
+        schedule();
+      });
+    } }, types, urlField, h('div', { class: 'cluster' }, run,
+      h('span', { class: 'text-muted text-xs' }, 'Each audit costs money in AI usage. A full audit costs the most.')));
+  }
+
+  function show(a) {
+    const wasOpen = seen && OPEN_STATUS.has(seen.status);
+    seen = a;
+    if (a && OPEN_STATUS.has(a.status)) {
+      fill(box, auditTracker(a, { onCancel: (row) => show(row) }),
+        h('div', { class: 'cluster' }, linkButton('Open the audit', auditHref(a), { kind: 'btn-sm btn-ghost', icon: 'view' }),
+          a.run_by_email ? h('span', { class: 'text-muted text-xs' }, `Started by ${a.run_by_email} · ${fmtDate(a.created_at)}`) : null));
+      return;
+    }
+    if (wasOpen && a && a.status === 'completed') {   // it finished while this page was open: show it
+      toast(`${TYPE_LABEL[a.type] || 'SEO audit'} finished.`);
+      go(`/audit/${a.audit_id}`);
+      return;
+    }
+    const recent = a && a.finished_at && Date.now() - new Date(a.finished_at).getTime() < 15 * 60 * 1000;
+    fill(box,
+      !active ? alertBox('warning', 'Paused: reactivate the client to run an SEO audit. Its past audits stay listed below.') : null,
+      recent && a.status === 'failed' ? alertBox('danger', [`The last ${TYPE_LABEL[a.type] || 'audit'} failed: `, a.error || a.message || 'unknown error', ' ',
+        h('a', { href: auditHref(a) }, 'Open it')], { role: 'alert' }) : null,
+      form());
+  }
+
+  async function poll() {
+    if (!box.isConnected) return;
+    const { data, error } = await sb.from('seo_audits').select(AUDIT_ROW_COLUMNS).eq('client_id', c.client_id)
+      .order('created_at', { ascending: false }).limit(1).maybeSingle();
+    if (!box.isConnected) return;
+    if (error) { schedule(); return; }
+    show(data);
+    if (data && OPEN_STATUS.has(data.status)) schedule();
+  }
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(poll, AUDIT_POLL_MS);
+  }
+
+  fill(box, h('span', { class: 'spinner', 'aria-hidden': 'true' }));
+  setTimeout(poll, 0);
+  return box;
+}
+
+// The history table: every audit, or one client's. Filters, sort by any column, search and
+// pages; the sidebar page keeps its filters in the address, so "Back to history" returns to them.
+function auditHistory({ clientId = '', clientName = '', clients = [], filters = DEFAULT_FILTERS, sync = false, pageSize = PAGE_SIZE }) {
+  const f = { ...DEFAULT_FILTERS, ...filters, client: clientId || filters.client || '' };
+  const wrap = h('div', { class: 'stack gap-3 audit-history', id: clientId ? 'client-audits' : 'audit-history' });
+  const results = h('div', { class: 'table-wrap' });
+  const count = h('p', { role: 'status', class: 'text-muted text-sm', id: clientId ? 'client-audits-count' : 'audits-count' });
+  const pager = h('div', { class: 'cluster pager' });
+  let timer = 0;
+  let asked = 0;
+  const back = () => (sync
+    ? { href: location.hash.startsWith('#/audits') ? location.hash : '#/audits', label: 'Back to history' }
+    : { href: `#/clients/${clientId}`, label: `Back to ${clientName || 'the client'}` });
+
+  const save = () => {
+    if (!sync) return;
+    const qs = writeFilters(f);
+    const hash = `#/audits${qs ? `?${qs}` : ''}`;
+    if (location.hash !== hash) {
+      history.replaceState(null, '', `${location.pathname}${location.search}${hash}`);
+      shown.path = location.hash;   // the same page, only its filters changed
+    }
+  };
+  const set = (patch) => { Object.assign(f, patch, 'page' in patch ? {} : { page: 1 }); save(); load(); };
+
+  const select = (id, label, value, options, key) => h('select', { class: 'input', id, 'aria-label': label,
+    onchange: (e) => set({ [key]: e.target.value }) }, options.map(([v, text]) => h('option', { value: v, selected: v === value }, text)));
+  let typing = 0;
+  const search = h('input', { class: 'input', type: 'search', id: clientId ? 'client_audit_q' : 'audit_q', value: f.q,
+    'aria-label': 'Search audits', placeholder: clientId ? 'Page address or who ran it' : 'Client, page address or who ran it',
+    oninput: (e) => { clearTimeout(typing); typing = setTimeout(() => set({ q: e.target.value }), 250); } });
+  const day = (id, label, key) => h('input', { class: 'input', type: 'date', id, 'aria-label': label, value: f[key], onchange: (e) => set({ [key]: e.target.value }) });
+  const bar = h('div', { class: 'filter-bar audit-filters' },
+    h('div', { class: 'search' }, icon('search'), search),
+    clientId ? null : select('audit_client', 'Client', f.client, [['', 'All clients'], ...clients.map((c) => [c.client_id, c.name])], 'client'),
+    select(clientId ? 'client_audit_type' : 'audit_type', 'Audit type', f.type, [['', 'All types'], ...AUDIT_TYPES.map((t) => [t.key, t.label])], 'type'),
+    select(clientId ? 'client_audit_status' : 'audit_status', 'Status', f.status, [['', 'Any status'], ...Object.entries(AUDIT_STATUS)], 'status'),
+    clientId ? null : h('div', { class: 'date-range' }, day('audit_from', 'From date', 'from'), h('span', { class: 'text-muted' }, 'to'), day('audit_to', 'To date', 'to')));
+
+  const COLUMNS = [
+    clientId ? null : ['client', 'Client'], ['type', 'Audit'], ['health_score', 'Score'], ['status', 'Status'], ['created_at', 'Date'], ['run_by', 'Run by'],
+  ].filter(Boolean);
+  const head = () => h('tr', {}, COLUMNS.map(([key, label]) => {
+    const on = f.sort === key;
+    return h('th', { scope: 'col', 'aria-sort': on ? (f.desc ? 'descending' : 'ascending') : null },
+      h('button', { type: 'button', class: `th-sort${on ? ' is-on' : ''}`, id: `${clientId ? 'client-' : ''}sort-${key}`,
+        onclick: () => set(on ? { desc: !f.desc } : { sort: key, desc: key === 'created_at' || key === 'health_score' }) },
+      label, h('span', { class: 'th-sort-arrow', 'aria-hidden': 'true' }, on ? (f.desc ? '↓' : '↑') : '↕')));
+  }));
+
+  const row = (a) => {
+    const open = () => { state.auditsBack = back(); };
+    return h('tr', { 'data-audit': String(a.audit_id), class: 'is-clickable', onclick: (e) => {
+      if (e.target.closest('a, button')) return;
+      open();
+      go(`/audit/${a.audit_id}`);
+    } },
+    clientId ? null : h('td', { 'data-label': 'Client' }, h('a', { href: `#/clients/${a.client_id}` }, a.client_name || a.client_id)),
+    h('th', { scope: 'row', 'data-label': 'Audit' }, h('div', { class: 'cell-title' },
+      h('a', { href: auditHref(a), onclick: open }, TYPE_LABEL[a.type] || a.type),
+      note('', a.target_url))),
+    h('td', { 'data-label': 'Score' }, a.status === 'completed' ? scoreBadge(a.health_score) : h('span', { class: 'text-muted' }, '–'),
+      a.status === 'completed' && a.critical_count ? note('is-danger', `${a.critical_count} critical`) : null),
+    h('td', { 'data-label': 'Status' }, auditPill(a.status),
+      a.status === 'failed' && (a.error || a.message) ? note('is-danger', a.error || a.message) : null),
+    h('td', { class: 'text-muted text-sm', 'data-label': 'Date' }, fmtDate(a.created_at)),
+    h('td', { class: 'text-sm', 'data-label': 'Run by' }, a.run_by_email || '–'));
+  };
+
+  async function load() {
+    clearTimeout(timer);
+    const mine = ++asked;
+    const { data, error } = await sb.rpc('list_seo_audits', listArgs(f, pageSize));
+    if (mine !== asked || !wrap.isConnected) return;
+    if (error || (data && data.code)) {
+      fill(results, alertBox('danger', friendly(error || data), { role: 'alert' }));
+      count.textContent = '';
+      fill(pager);
+      return;
+    }
+    const rows = (data && data.rows) || [];
+    const total = (data && data.total) || 0;
+    const pages = pageCount(total, pageSize);
+    if (f.page > pages && total) { set({ page: pages }); return; }
+    const filtered = Boolean(f.q || f.type || f.status || f.from || f.to || (!clientId && f.client));
+    fill(results, h('table', { class: 'table is-top audit-table', 'aria-label': clientId ? `SEO audits of ${clientName}` : 'SEO audits' },
+      h('thead', {}, head()),
+      h('tbody', {}, rows.length ? rows.map(row) : h('tr', { class: 'table-empty' }, h('td', { colspan: COLUMNS.length },
+        filtered ? emptyState('search', 'No audit matches these filters.', null, button('Clear filters', { onclick: () => {
+          search.value = '';
+          bar.querySelectorAll('select, input[type=date]').forEach((el) => { el.value = ''; });
+          set({ q: '', type: '', status: '', from: '', to: '', client: clientId || '' });
+        } }))
+          : emptyState('audit', 'No SEO audits yet.', clientId ? 'Run one above.' : 'Open a client and run one from its page.'))))));
+    count.textContent = total ? `${total} audit${total === 1 ? '' : 's'}${pages > 1 ? ` · page ${f.page} of ${pages}` : ''}` : '';
+    fill(pager, pages > 1 ? [
+      button('Previous', { kind: 'btn-sm', id: `${clientId ? 'client-' : ''}audits-prev`, disabled: f.page <= 1, onclick: () => set({ page: f.page - 1 }) }),
+      h('span', { class: 'text-muted text-sm' }, `Page ${f.page} of ${pages}`),
+      button('Next', { kind: 'btn-sm', id: `${clientId ? 'client-' : ''}audits-next`, disabled: f.page >= pages, onclick: () => set({ page: f.page + 1 }) }),
+    ] : null);
+    if (rows.some((r) => OPEN_STATUS.has(r.status))) timer = setTimeout(() => { if (wrap.isConnected) load(); }, AUDIT_POLL_MS + 1000);
+  }
+
+  fill(wrap, bar, results, h('div', { class: 'cluster blogs-footer' }, count, pager));
+  fill(results, h('div', { class: 'card-body' }, h('span', { class: 'spinner', 'aria-hidden': 'true' })));
+  setTimeout(load, 0);
+  return wrap;
+}
+
+// The "SEO Audits" page in the sidebar: every audit of every client.
+async function renderAudits(params) {
+  const here = stillHere();
+  const filters = readFilters(params);
+  const clientsRes = await sb.from('clients').select('client_id,name,status').order('name');
+  if (!here()) return undefined;
+  state.auditsBack = { href: location.hash, label: 'Back to history' };
+  return render(shell('audits', 'SEO Audits', [
+    pageHeader('SEO Audits', {
+      subtitle: 'Every SEO audit run for any client, newest first. Filter, sort by any column, or open an audit for its report.',
+      actions: button('Refresh', { kind: 'btn-sm', id: 'audits-refresh', onclick: () => route() }),
+    }),
+    clientsRes.error ? alertBox('danger', `Could not load the clients: ${friendly(clientsRes.error)}`, { role: 'alert' }) : null,
+    h('section', { class: 'card', 'aria-label': 'SEO audits' }, h('div', { class: 'card-body' },
+      auditHistory({ clients: clientsRes.data || [], filters, sync: true }))),
+  ]));
+}
+
+// One client's audits on its page.
+function clientAuditsCard(c) {
+  return h('section', { class: 'card', 'aria-labelledby': 'h-audits', id: 'seo-audits' },
+    h('div', { class: 'card-body' },
+      h('div', { class: 'card-header' },
+        h('div', {}, h('h2', { class: 'card-title', id: 'h-audits' }, 'SEO Audits'),
+          h('p', { class: 'card-desc' }, can('audits.run')
+            ? 'Audit the website for search and AI search. The report opens here when it finishes, with a PDF to share with the client.'
+            : 'SEO audits of this client\'s website. Open one for its report and PDF.')),
+        h('div', { class: 'cluster' }, linkButton('Open in SEO Audits', `#/audits?client=${c.client_id}`, { icon: 'audit', kind: 'btn-sm', id: 'open-audits' }))),
+      can('audits.run') ? runAuditBox(c) : null,
+      h('h3', { class: 'profile-group-title' }, 'History'),
+      auditHistory({ clientId: c.client_id, clientName: c.name, pageSize: 10 })));
+}
+
+// The PDF report: made by the pipeline when the audit completed, else asked for now and waited on.
+function pdfButton(a, clientName) {
+  const btn = button('Export PDF', { icon: 'download', kind: 'btn-primary', id: 'export-pdf', disabled: a.status !== 'completed',
+    title: a.status === 'completed' ? null : 'The PDF can be made once the audit has completed' });
+  const said = h('span', { class: 'text-muted text-xs', id: 'pdf-note', role: 'status' });
+  btn.addEventListener('click', () => busy(btn, async () => {
+    let row = a;
+    if (row.pdf_status !== 'ready' || !row.pdf_path) {
+      const { data, error } = await sb.rpc('request_seo_audit_pdf', { p_audit_id: a.audit_id });
+      if (error) return toast(friendly(error), 'error');
+      if (data && data.code) return toast(friendly(data), 'error');
+      said.textContent = 'Preparing the PDF…';
+      const until = Date.now() + PDF_WAIT_MS;
+      while (Date.now() < until && row.pdf_status !== 'ready') {
+        await new Promise((r) => { setTimeout(r, PDF_POLL_MS); });
+        if (!btn.isConnected) return undefined;
+        const res = await sb.from('seo_audits').select('pdf_status,pdf_path,pdf_error').eq('audit_id', a.audit_id).maybeSingle();
+        if (res.data && res.data.pdf_status === 'failed') {
+          said.textContent = '';
+          return toast(`The PDF could not be made: ${res.data.pdf_error || 'unknown error'}. Try again.`, 'error');
+        }
+        if (res.data && res.data.pdf_status === 'ready' && res.data.pdf_path) row = { ...a, ...res.data };
+      }
+      if (row.pdf_status !== 'ready') { said.textContent = 'Still preparing: is the pipeline running? Try again in a minute.'; return undefined; }
+      Object.assign(a, { pdf_status: row.pdf_status, pdf_path: row.pdf_path });
+    }
+    const { data: blob, error } = await sb.storage.from('seo-reports').download(row.pdf_path);
+    if (error || !blob) return toast(error ? friendly(error) : 'The PDF could not be downloaded.', 'error');
+    const href = URL.createObjectURL(blob);
+    const link = h('a', { href, download: reportFilename(clientName, a.type, a), class: 'sr-only' }, 'Download');
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 10000);
+    said.textContent = 'PDF downloaded.';
+    return undefined;
+  }));
+  return h('span', { class: 'stack-xs' }, btn, said);
+}
+
+// The type-specific part of a report.
+function auditDetails(a, report) {
+  const d = report.details && typeof report.details === 'object' ? report.details : {};
+  const shown = (v) => (v === null || v === undefined || v === '' ? h('span', { class: 'text-muted' }, 'Not found') : String(v));
+  const yesNo = (v) => (v === null || v === undefined ? null : v ? 'Yes' : 'No');
+  const list = (v) => (Array.isArray(v) ? v : []);
+  if (a.type === 'schema') {
+    const blocks = list(d.generated_jsonld).filter((g) => g && typeof g === 'object');
+    return card('h-schema', 'Structured data', { desc: 'The JSON-LD to add, with only facts that could be checked. Confirm the listed facts before publishing.' },
+      kv([['Schema types found', list(d.detected_types).length ? h('div', { class: 'chips' }, list(d.detected_types).map((t) => h('span', { class: 'chip' }, String(t)))) : shown('')]]),
+      blocks.length ? blocks.map((g, i) => h('div', { class: 'jsonld-block' },
+        h('div', { class: 'card-header' }, h('div', {}, h('h3', { class: 'profile-group-title' }, g.schema_type || 'JSON-LD'),
+          g.purpose ? h('p', { class: 'text-muted text-sm' }, g.purpose) : null),
+        copyButton('Copy JSON-LD', `copy-jsonld-${i}`, 'JSON-LD', () => {
+          const code = prettyJson(g.jsonld);
+          return { text: `<script type="application/ld+json">\n${code}\n</script>` };
+        })),
+        h('pre', { class: 'code-block' }, h('code', {}, prettyJson(g.jsonld))),
+        list(g.to_confirm).length ? h('div', { class: 'cell-note is-warning' }, 'Confirm before publishing: ', list(g.to_confirm).join('; ')) : null))
+        : h('p', { class: 'text-muted' }, 'No JSON-LD was generated.'));
+  }
+  if (a.type === 'geo') {
+    const crawlers = list(d.crawlers).filter((x) => x && typeof x === 'object');
+    const platforms = list(d.platforms).filter((x) => x && typeof x === 'object');
+    return card('h-geo', 'AI-readiness', { desc: 'How easily AI search engines can find, read and quote the site.' },
+      kv([['AI-readiness score', d.ai_readiness_score != null ? scoreBadge(d.ai_readiness_score) : shown('')],
+        ['Citability score', d.citability_score != null ? scoreBadge(d.citability_score) : shown('')], ['llms.txt', shown(d.llms_txt)]]),
+      crawlers.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'table', 'aria-label': 'AI crawler access' },
+        h('thead', {}, h('tr', {}, ['AI crawler', 'Access', 'Note'].map((t) => h('th', { scope: 'col' }, t)))),
+        h('tbody', {}, crawlers.map((x) => h('tr', {}, h('th', { scope: 'row' }, String(x.name || '')),
+          h('td', {}, pill(String(x.status || 'unknown'), x.status === 'allowed' ? 'completed' : x.status === 'blocked' ? 'failed' : '')),
+          h('td', { class: 'text-sm' }, x.note || '')))))) : null,
+      platforms.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'table', 'aria-label': 'Readiness by platform' },
+        h('thead', {}, h('tr', {}, ['Platform', 'Readiness', 'Basis'].map((t) => h('th', { scope: 'col' }, t)))),
+        h('tbody', {}, platforms.map((p) => h('tr', {}, h('th', { scope: 'row' }, String(p.platform || '')), h('td', {}, String(p.readiness || '')),
+          h('td', { class: 'text-muted text-sm' }, p.measured ? 'Measured' : 'Estimated')))))) : null);
+  }
+  if (a.type === 'local') {
+    const o = (k) => (d[k] && typeof d[k] === 'object' ? d[k] : {});
+    const [gbp, nap, rev] = [o('gbp'), o('nap'), o('reviews')];
+    return card('h-local', 'Google Business Profile, NAP and reviews', {},
+      h('h3', { class: 'profile-group-title' }, 'Google Business Profile'),
+      kv([['Found', shown(yesNo(gbp.found))], ['Profile', safeUrl(gbp.url) ? h('a', { href: gbp.url, ...newTab }, gbp.url) : shown(gbp.url)],
+        ['Primary category', shown(gbp.primary_category)], gbp.notes ? ['Notes', gbp.notes] : null]),
+      h('h3', { class: 'profile-group-title' }, 'Name, address, phone (NAP)'),
+      kv([['Name', shown(nap.name)], ['Address', shown(nap.address)], ['Phone', shown(nap.phone)], ['Consistent everywhere', shown(yesNo(nap.consistent))]]),
+      list(nap.issues).length ? h('ul', { class: 'audit-list' }, list(nap.issues).map((x) => h('li', {}, String(x)))) : null,
+      h('h3', { class: 'profile-group-title' }, 'Reviews'),
+      kv([['Reviews', shown(rev.count)], ['Rating', shown(rev.rating)], ['Source', shown(rev.source)], rev.notes ? ['Notes', rev.notes] : null]));
+  }
+  if (a.type === 'page') {
+    return card('h-page', 'The page', {}, kv([['Title', shown(d.title)], ['Meta description', shown(d.meta_description)],
+      ['Words', shown(d.word_count)], ['H1 headings', shown(d.h1_count)]]));
+  }
+  return card('h-crawl', 'About the crawl', {}, kv([['Business type', shown(d.business_type)], ['Pages crawled', shown(d.pages_crawled)],
+    ['Crawl complete', shown(yesNo(d.crawl_complete))]]));
+}
+
+// One audit's page: header, scores, action plan, findings, the type's own section, and the PDF.
+async function renderAudit(auditId, inPlace = false) {
+  const here = stillHere();
+  const back = backToHistory();
+  const page = { crumbs: [[back.href.startsWith('#/clients/') ? back.label.replace(/^Back to /, '') : 'SEO Audits', back.href.replace(/^#/, '')]] };
+  if (!inPlace) renderLoading('audits', 'SEO audit', 'Loading the audit…', page);
+  const { data: a, error } = await sb.from('seo_audits').select('*').eq('audit_id', auditId).maybeSingle();
+  if (!here()) return undefined;
+  if (error) return renderProblem('audits', 'SEO audit', friendly(error), page);
+  if (!a) return renderProblem('audits', 'Audit not found', 'This audit does not exist, or you cannot see it.', page, false);
+  const { data: c } = await sb.from('clients').select('client_id,name,website_url,status').eq('client_id', a.client_id).maybeSingle();
+  if (!here()) return undefined;
+  const clientName = (c && c.name) || a.client_id;
+  const report = a.report && typeof a.report === 'object' ? a.report : {};
+  const findings = sortFindings(Array.isArray(report.findings) ? report.findings : a.findings);
+  const plan = Array.isArray(report.action_plan) ? report.action_plan.filter((p) => p && typeof p === 'object') : [];
+  const cats = (Array.isArray(report.category_scores) ? report.category_scores : a.category_scores || []).filter((x) => x && typeof x === 'object');
+  const counts = severityCounts(findings);
+  const run = report.run && typeof report.run === 'object' ? report.run : {};
+  const title = `${TYPE_LABEL[a.type] || 'SEO audit'}: ${clientName}`;
+  const redraw = () => renderAudit(auditId, true);
+
+  const header = pageHeader(title, {
+    after: auditPill(a.status),
+    meta: [c ? h('a', { class: 'meta-chip is-client', href: `#/clients/${a.client_id}` }, icon('clients'), clientName) : null,
+      safeUrl(a.target_url) ? sitePill(a.target_url) : null,
+      h('span', {}, fmtDate(a.finished_at || a.created_at)),
+      a.run_by_email ? h('span', {}, `Run by ${a.run_by_email}`) : null],
+    actions: [linkButton(back.label, back.href, { icon: 'history', kind: 'btn-sm', id: 'audit-back' }), pdfButton(a, clientName)],
+  });
+
+  if (OPEN_STATUS.has(a.status)) {
+    const box = h('div', { class: 'generate-box', 'aria-live': 'polite' }, auditTracker(a, { onCancel: redraw }));
+    const poll = async () => {
+      if (!box.isConnected) return;
+      const { data } = await sb.from('seo_audits').select('status,started_at,updated_at').eq('audit_id', auditId).maybeSingle();
+      if (!box.isConnected) return;
+      if (data && data.status !== a.status) { redraw(); return; }
+      setTimeout(poll, AUDIT_POLL_MS);
+    };
+    setTimeout(poll, AUDIT_POLL_MS);
+    return render(shell('audits', title, [header,
+      card('h-progress', 'In progress', { desc: 'The report appears here when the audit finishes. You can leave this page; it carries on.' }, box)], page));
+  }
+  if (a.status !== 'completed') {
+    const again = can('audits.run') && c && c.status === 'active' ? button('Run it again', { icon: 'history', kind: 'btn-primary', id: 'audit-again' }) : null;
+    if (again) {
+      again.addEventListener('click', () => busy(again, async () => {
+        const { data, error: e } = await sb.rpc('request_seo_audit', { p_client_id: a.client_id, p_type: a.type, p_target_url: a.type === 'page' ? a.target_url : '' });
+        if (e) return toast(friendly(e), 'error');
+        if (data && data.code) return toast(friendly(data), 'error');
+        toast('SEO audit started again.');
+        go(`/audit/${data.audit_id}`);
+        return undefined;
+      }));
+    }
+    return render(shell('audits', title, [header,
+      alertBox(a.status === 'failed' ? 'danger' : 'info', [a.status === 'failed' ? 'This audit failed: ' : 'This audit was cancelled. ',
+        a.status === 'failed' ? (a.error || a.message || 'unknown error') : null], { role: a.status === 'failed' ? 'alert' : null }),
+      a.cost != null ? h('p', { class: 'text-muted text-sm' }, `It used $${Number(a.cost).toFixed(2)} of AI usage before it stopped.`) : null,
+      again], page));
+  }
+
+  // Completed: the report.
+  const label = report.score_label || a.score_label || 'Score';
+  const score = typeof report.overall_score === 'number' ? report.overall_score : a.health_score;
+  let sevFilter = 'all';
+  const findingsBody = h('tbody');
+  const drawFindings = () => {
+    const list = sevFilter === 'all' ? findings : findings.filter((f) => f.severity === sevFilter);
+    fill(findingsBody, list.length ? list.map((f) => h('tr', { 'data-severity': f.severity },
+      h('td', { 'data-label': 'Severity' }, sevPill(f.severity)),
+      h('th', { scope: 'row', 'data-label': 'Issue' }, h('div', { class: 'cell-title' }, h('span', {}, f.title || '(untitled)'), f.category ? note('', f.category) : null)),
+      h('td', { class: 'text-sm', 'data-label': 'Evidence' }, h('div', { class: 'prewrap' }, f.evidence || '')),
+      h('td', { class: 'text-sm', 'data-label': 'Affected URL' }, urlLink(f.affected_url)),
+      h('td', { class: 'text-sm', 'data-label': 'Fix' }, h('div', { class: 'prewrap' }, f.recommended_fix || ''),
+        f.effort ? note('', `Effort: ${f.effort}`) : null)))
+      : h('tr', { class: 'table-empty' }, h('td', { colspan: 5 }, emptyState('test', findings.length ? 'No findings of this severity.' : 'No issues were found.'))));
+  };
+  drawFindings();
+  const sevSeg = segmented('Show findings', 'sev', [['all', `All (${findings.length})`], ...SEVERITIES.filter((s) => counts[s]).map((s) => [s, `${s} (${counts[s]})`])],
+    sevFilter, (v) => { sevFilter = v; drawFindings(); });
+
+  return render(shell('audits', title, [header,
+    h('section', { class: 'card audit-hero', 'aria-labelledby': 'h-summary' }, h('div', { class: 'card-body audit-hero-body' },
+      scoreRing(score, label),
+      h('div', { class: 'stack gap-2' },
+        h('h2', { class: 'card-title', id: 'h-summary' }, label),
+        report.summary ? h('p', {}, report.summary) : null,
+        h('div', { class: 'stats audit-counts' }, SEVERITIES.map((s) => statTile(s === 'Critical' ? 'error' : s === 'High' ? 'warning' : 'info',
+          s, counts[s], `finding${counts[s] === 1 ? '' : 's'}`, counts[s] ? (s === 'Critical' ? 'is-danger' : s === 'High' ? 'is-warning' : '') : '')))))),
+    cats.length ? card('h-cats', 'Scores by category', {}, h('div', { class: 'table-wrap' }, h('table', { class: 'table audit-cats' },
+      h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Category'), h('th', { scope: 'col' }, 'Score'), h('th', { scope: 'col', class: 'num' }, 'Weight'))),
+      h('tbody', {}, cats.map((x) => h('tr', {},
+        h('th', { scope: 'row' }, String(x.name || '')),
+        h('td', {}, h('div', { class: 'score-bar' },
+          h('meter', { class: `score-meter is-${scoreTone(x.score)}`, min: 0, max: 100, low: 40, high: 80, optimum: 100,
+            value: typeof x.score === 'number' ? x.score : 0, 'aria-label': `${x.name}: ${typeof x.score === 'number' ? x.score : 'no score'}` }),
+          scoreBadge(x.score))),
+        h('td', { class: 'num text-muted' }, typeof x.weight === 'number' ? `${x.weight}%` : ''))))))) : null,
+    card('h-plan', 'Prioritised action plan', { desc: 'What to do, most important first.' },
+      plan.length ? bySeverity(plan).map(([sev, items]) => h('section', { class: 'plan-group', 'aria-label': `${sev} actions` },
+        h('h3', { class: 'profile-group-title' }, sevPill(sev), ` ${items.length} action${items.length === 1 ? '' : 's'}`),
+        h('ol', { class: 'plan-list' }, items.map((p) => h('li', {},
+          h('span', { class: 'plan-prio', 'aria-hidden': 'true' }, String(p.priority || '')),
+          h('div', { class: 'stack-xs' }, h('strong', {}, p.title || ''), p.why ? h('span', { class: 'text-sm' }, p.why) : null,
+            p.effort || p.timeframe ? note('', [p.effort ? `Effort: ${p.effort}` : '', p.timeframe || ''].filter(Boolean).join(' · ')) : null))))))
+        : h('p', { class: 'text-muted' }, 'No actions were suggested.')),
+    h('section', { class: 'card', 'aria-labelledby': 'h-findings' }, h('div', { class: 'card-body' },
+      h('div', { class: 'card-header' }, h('div', {}, h('h2', { class: 'card-title', id: 'h-findings' }, `Findings (${findings.length})`),
+        h('p', { class: 'card-desc' }, 'Every issue, with what was seen and how to fix it.')), findings.length ? sevSeg : null)),
+    h('div', { class: 'table-wrap' }, h('table', { class: 'table is-top audit-findings' },
+      h('thead', {}, h('tr', {}, ['Severity', 'Issue', 'Evidence', 'Affected URL', 'Recommended fix'].map((t) => h('th', { scope: 'col' }, t)))),
+      findingsBody))),
+    auditDetails(a, report),
+    Array.isArray(report.limitations) && report.limitations.length ? card('h-limits', 'What could not be checked', {},
+      h('ul', { class: 'audit-list' }, report.limitations.map((x) => h('li', {}, String(x))))) : null,
+    h('p', { class: 'text-muted text-xs', id: 'audit-run-facts' }, [
+      a.cost != null ? `AI usage $${Number(a.cost).toFixed(2)}` : null,
+      typeof run.duration_s === 'number' ? `${Math.max(1, Math.round(run.duration_s / 60))} min` : null,
+      run.model ? `model ${run.model}` : null,
+      run.skill_version ? `Claude SEO ${run.skill_version}` : null,
+      Array.isArray(run.providers) && run.providers.length ? `data: ${run.providers.join(', ')}` : 'no paid data providers',
+    ].filter(Boolean).join(' · ')),
+  ], page));
 }
 
 boot().catch((e) => renderFatal(friendly(e)));
