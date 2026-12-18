@@ -151,6 +151,9 @@ class Client:
     hidden_graphics: tuple[str, ...] = ()
     # Approval cards and failure alerts about this client in Discord (admin panel switch).
     discord_notifications: bool = False   # off unless switched on in the admin panel
+    # When a content profile setting (niche, tone, audience, pillars, keywords, website) last
+    # changed in the admin panel: research runs again with the changes (client_research).
+    profile_changed_at: str = ""
     extra: dict = field(default_factory=dict, compare=False, repr=False)
 
     @property
@@ -201,6 +204,7 @@ class Client:
             show_toc=row.get("show_toc") is not False,
             hidden_graphics=tuple(k for k in _strings(row, "hidden_graphics", 9) if k in GRAPHIC_KINDS),
             discord_notifications=row.get("discord_notifications") is True,
+            profile_changed_at=_text(row, "profile_changed_at", 40),
         )
 
 
@@ -299,6 +303,25 @@ class ClientRegistry:
         """Active clients added after `since` (a created_at from the database), oldest first."""
         return self._created_rows({"status": "eq.active", "created_at": f"gt.{since}",
                                    "order": "created_at.asc", "limit": str(limit)})
+
+    # Content profile edits (runner.ProfileWatch): profile_changed_at is set only by the database,
+    # when one of the profile settings changes, so a later stamp always means a newer edit.
+    def _profile_rows(self, params: dict) -> list[dict]:
+        rows = self._request("GET", "/rest/v1/clients", params={
+            "select": "client_id,profile_changed_at", "profile_changed_at": "not.is.null", **params}).json()
+        if not isinstance(rows, list):
+            raise RegistryError("Supabase returned an unexpected reply for /clients")
+        return [r for r in rows if isinstance(r, dict) and r.get("client_id") and r.get("profile_changed_at")]
+
+    def newest_profile_change(self) -> str:
+        """When any client's content profile settings last changed; '' when never."""
+        rows = self._profile_rows({"order": "profile_changed_at.desc", "limit": "1"})
+        return str(rows[0]["profile_changed_at"]) if rows else ""
+
+    def profiles_changed_after(self, since: str, limit: int = 20) -> list[dict]:
+        """Active clients whose profile settings changed after `since`, oldest change first."""
+        return self._profile_rows({"status": "eq.active", "profile_changed_at": f"gt.{since}",
+                                   "order": "profile_changed_at.asc", "limit": str(limit)})
 
     def get_client(self, client_id: str) -> Client | None:
         return next((c for c in self.list_clients() if c.client_id == client_id), None)

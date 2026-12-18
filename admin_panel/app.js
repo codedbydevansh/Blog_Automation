@@ -1374,7 +1374,8 @@ async function renderClientForm(clientId) {
         field('website_url', 'Website URL (research site)', url, urlHint)),
       h('fieldset', { class: 'field' }, h('legend', {}, 'Platform'), platformGroup),
       h('fieldset', { class: 'field' }, h('legend', {}, 'Status'), statusGroup)),
-    card('h-profile', 'Content profile', { desc: 'Used by site research, topic planning and blog generation. Leave any field blank to use what site research detects.' },
+    card('h-profile', 'Content profile', { desc: 'Used by site research, topic planning and blog generation. Leave any field blank to use what site research detects.'
+      + (editing ? ' Saving a change here researches the profile again with your settings, replaces the saved topic ideas, and every blog written after it uses the new tone and audience.' : '') },
       grid2(
         field('niche', 'Niche / industry', niche),
         field('tone', 'Tone of voice', tone),
@@ -1892,10 +1893,19 @@ const RESEARCH_TIPS = [
 ];
 
 // Which research step is still running for this client, or -1 when there is nothing to wait for.
+// A content profile setting changed after the saved profile was built: the pipeline researches it
+// again with the change (clients.profile_changed_at, set by the database). Shown for RESEARCH_WINDOW_MS.
+function profileUpdating(c, site) {
+  if (!c.profile_changed_at || !(site.profile && typeof site.profile === 'object')) return false;
+  const changed = new Date(c.profile_changed_at).getTime();
+  return changed > new Date(site.profile_updated_at || 0).getTime() && Date.now() - changed < RESEARCH_WINDOW_MS;
+}
+
 function researchStep(c, site) {
   if (c.status !== 'active') return -1;
   const found = site.profile && typeof site.profile === 'object';
   if (!found) return Date.now() - new Date(c.created_at).getTime() < RESEARCH_WINDOW_MS ? 0 : -1;
+  if (profileUpdating(c, site)) return 0;
   if (Date.now() - new Date(site.profile_updated_at).getTime() > RESEARCH_STEP_WAIT_MS) return -1;
   // A column missing (older database) or a step that does not run counts as done.
   const logoDone = !('logo_checked_at' in site) || site.logo_checked_at || site.logo_url || c.logo_path || c.logo_url;
@@ -1906,17 +1916,22 @@ function researchStep(c, site) {
 
 function researchLoader(c, site, reload) {
   const box = h('div', { class: 'generate-box', id: 'research-progress', 'aria-live': 'polite' });
+  const updating = profileUpdating(c, site);
+  const since = updating ? c.profile_changed_at : c.created_at;
   const draw = (step) => {
-    const waited = Date.now() - new Date(c.created_at).getTime();
+    const waited = Date.now() - new Date(since).getTime();
     const slow = step === 0 && waited > RESEARCH_SLOW_MS;
     fill(box,
       tracker({
-        label: `Auto-detecting the content profile from ${hostOf(c.website_url) || 'the website'}`,
+        label: updating ? `Updating the content profile with your changes, from ${hostOf(c.website_url) || 'the website'}`
+          : `Auto-detecting the content profile from ${hostOf(c.website_url) || 'the website'}`,
         tips: slow ? ['Still researching… If this takes long, check that the pipeline is running (runner.py --mode scheduler).']
           : RESEARCH_TIPS[step],
-        steps: RESEARCH_STEPS, at: step, pct: [20, 65, 85][step], since: c.created_at, barLabel: 'Site research progress',
+        steps: RESEARCH_STEPS, at: step, pct: [20, 65, 85][step], since, barLabel: 'Site research progress',
       }),
-      h('span', { class: 'text-muted text-xs' }, 'The profile appears here when research finishes. You can leave this page; it carries on.'));
+      h('span', { class: 'text-muted text-xs' }, updating
+        ? 'Your settings are kept as they are; the rest of the profile is researched again to match them. Saved topic ideas made for the old profile were removed. You can leave this page; it carries on.'
+        : 'The profile appears here when research finishes. You can leave this page; it carries on.'));
   };
   async function poll() {
     if (!box.isConnected) return;   // the page was left or redrawn

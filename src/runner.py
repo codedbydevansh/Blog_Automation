@@ -230,6 +230,15 @@ def _generate(req) -> Generated:
         if plan is None:
             logger.warning("Row %d: topic plan %s not found; generating from the row alone", req.row, req.plan_id)
     focus = req.keywords[0] if req.keywords else (plan.focus_keyword if plan is not None else "")
+    # A topic planned before the client's settings were edited is written with them as they are now.
+    client = _writing_for.get()
+    audience, tone = client_voice(client, req.audience, req.tone)
+    if client is not None and (audience, tone) != (req.audience, req.tone):
+        logger.info("Row %d: tone and audience from %s's current settings", req.row, client.client_id)
+        if plan is not None and tone != req.tone:
+            from dataclasses import replace
+
+            plan = replace(plan, site={**(plan.site or {}), "brand_tone": tone})
     # A registry client's article links to the client's own website (TK-1526), from its link pool.
     candidates = link_pool.candidates_for_article(
         title=topic, focus=focus,
@@ -253,8 +262,8 @@ def _generate(req) -> Generated:
             candidates = merge_links(plan_link_candidates(plan, site_host(os.environ.get("WP_SITE_URL", ""))), candidates)
     pkg = generate_content_package(
         topic=topic,
-        audience=req.audience,
-        tone=req.tone,
+        audience=audience,
+        tone=tone,
         keywords=keywords,
         internal_links=candidates,
         brief=brief,
@@ -263,8 +272,8 @@ def _generate(req) -> Generated:
     # Blank audience/tone cells get the defaults the outline stage inferred from the topic.
     request = ContentRequest(
         topic=topic,
-        audience=req.audience or str(pkg.plan.get("audience") or ""),
-        tone=req.tone or str(pkg.plan.get("tone") or ""),
+        audience=audience or str(pkg.plan.get("audience") or ""),
+        tone=tone or str(pkg.plan.get("tone") or ""),
         keywords=keywords,
         internal_links=tuple((c["title"], c["url"]) for c in candidates),
         experience=req.experience,
@@ -307,15 +316,39 @@ def build_services() -> Services:
 _filed_blog: ContextVar[tuple[str, str]] = ContextVar("filed_blog", default=("", ""))
 
 
+# The registry client whose blog is being written (None: not a client). Set around each request in
+# run_batch, so _generate uses the client's settings as they are now, not as they were when its
+# topic was planned.
+_writing_for: ContextVar[Any] = ContextVar("writing_for", default=None)
+
+
+def client_voice(client, audience: str, tone: str) -> tuple[str, str]:
+    """(audience, tone) for an article: the client's current tone of voice replaces the topic's; its
+    target audience leads, with the topic's own, more specific reader kept after it."""
+    if client is None:
+        return audience, tone
+    set_tone = (getattr(client, "tone_of_voice", "") or "").strip()
+    set_audience = (getattr(client, "target_audience", "") or "").strip()
+    if set_tone:
+        tone = set_tone
+    if set_audience:
+        topic = (audience or "").strip()
+        audience = set_audience if not topic or topic.lower() in set_audience.lower() else (
+            f"{set_audience}. This article in particular: {topic}")
+    return audience, tone
+
+
 @contextmanager
 def _filing(client, plan):
     plan_id = str(getattr(plan, "plan_id", "") or "") if plan is not None else ""
     client_id = (str(getattr(plan, "client_id", "") or "") if plan is not None else "") or (
         client.client_id if client is not None else "")
     token = _filed_blog.set((client_id, plan_id))
+    writer = _writing_for.set(client)
     try:
         yield
     finally:
+        _writing_for.reset(writer)
         _filed_blog.reset(token)
 
 
@@ -648,6 +681,10 @@ def _start_generate_job(registry, registry_error: str, real_sheet: bool, sites: 
     if problem:
         job.fail(problem)
         return None
+    # A content profile edited just before the click is researched first, so the topic follows it.
+    import client_research
+
+    client_research.refresh_if_changed(site.client, registry)
     try:
         from topic_planner import SheetsTopicSink, plan_topics, topic_store
 
@@ -1846,14 +1883,18 @@ class NewClientWatch:
             self._failing = False
         if not self._pending:
             return
-        names = ", ".join(self._pending)
+        if self._handle(", ".join(self._pending)):
+            self._pending.clear()
+
+    def _handle(self, names: str) -> bool:
+        """Answer the pending clients; True when done (False: try again on the next poll)."""
         logger.info("%s (%s): running a batch now instead of waiting for the next tick.", self._WHY, names)
         before = _batches_started
         self._run()
         if _batches_started > before:
-            self._pending.clear()
-        else:
-            logger.info("Batch for %s %s did not start (another run is active): trying again shortly.", self._WHAT, names)
+            return True
+        logger.info("Batch for %s %s did not start (another run is active): trying again shortly.", self._WHAT, names)
+        return False
 
     def _mark(self, created_at: str) -> None:
         when = datetime_cls.fromisoformat(created_at.replace("Z", "+00:00"))
@@ -1881,6 +1922,48 @@ class ScheduleWatch(NewClientWatch):
 
     def _after(self, since: str) -> list[dict]:
         return self._registry.schedules_turned_on_after(since)
+
+
+class ProfileWatch(NewClientWatch):
+    """A content profile edited in the admin panel (niche, tone, audience, pillars, keywords or the
+    website) is researched again within seconds, with the new settings as fixed facts, so the next
+    topics and blogs follow it. Only the research runs here, not a batch.
+
+    It watches clients.profile_changed_at, which only the database sets, and only when one of those
+    settings changes. If another run holds the lock, it tries again on the next poll; a batch or a
+    Generate blog click also researches an outdated profile first, so nothing waits on this watch.
+    """
+
+    _STAMP = "profile_changed_at"
+    _CHECK = "Content profile check"
+    _WHY = "Content profile changed"
+    _WHAT = "the content profile of"
+
+    def _newest(self) -> str:
+        return self._registry.newest_profile_change()
+
+    def _after(self, since: str) -> list[dict]:
+        return self._registry.profiles_changed_after(since)
+
+    def _handle(self, names: str) -> bool:
+        import client_research
+
+        try:
+            with run_lock(os.environ.get("LOCK_FILE_PATH", "logs/agent.lock")):
+                self._registry.list_clients(refresh=True)   # the settings as just saved
+                for client_id in list(self._pending):
+                    client = self._registry.get_client(client_id)
+                    if client is not None and client.active:
+                        logger.info("Content profile of %s changed in the admin panel: researching it again now.",
+                                    client_id)
+                        client_research.refresh_if_changed(client, self._registry)
+        except LockHeldError:
+            logger.info("Content profile update for %s waits: another run is active (trying again shortly).", names)
+            return False
+        except (RegistryError, ValueError, TypeError) as exc:
+            logger.warning("Content profile update for %s failed (the next batch tries again): %s",
+                           names, redact(str(exc))[:200])
+        return True
 
 
 class SlotWatch:
@@ -1958,6 +2041,10 @@ def start_scheduler(mode: str, daily_time: str, interval_minutes: int, run_on_st
             sched_watch.poll()   # remembers the newest schedule change; the batch below covers the rest
             schedule.every(poll).seconds.do(sched_watch.poll)
             logger.info("Schedule blogs: a schedule saved in the admin panel is planned within %d seconds.", poll)
+            profile_watch = ProfileWatch()
+            profile_watch.poll()   # remembers the newest edit; the batch below researches older ones first
+            schedule.every(poll).seconds.do(profile_watch.poll)
+            logger.info("Content profile: an edit in the admin panel is researched again within %d seconds.", poll)
             schedule.every(poll).seconds.do(SlotWatch().poll)
             logger.info("Scheduled blogs: a slot's blog starts within %d seconds of its time.", poll)
         if client_registry.configured():

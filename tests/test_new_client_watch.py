@@ -294,3 +294,96 @@ def test_due_slot_query_asks_for_planned_slots_in_the_window():
     params = reg._session.calls[0].params
     assert params["status"] == "eq.planned"
     assert params["and"] == "(planned_at.gte.2026-12-16T10:57:02Z,planned_at.lte.2026-12-16T16:57:02Z)"
+
+
+# -- A content profile edited in the admin panel (runner.ProfileWatch) ---------------------------
+class FakeProfiles:
+    def __init__(self, newest="2026-12-15T09:00:00+00:00"):
+        self.newest = newest
+        self.rows = []
+        self.clients = {}
+        self.refreshed_lists = 0
+
+    def newest_profile_change(self):
+        return self.newest
+
+    def profiles_changed_after(self, since):
+        return [r for r in self.rows if r["profile_changed_at"] > since]
+
+    def list_clients(self, refresh=False):
+        self.refreshed_lists += refresh
+        return list(self.clients.values())
+
+    def get_client(self, client_id):
+        return self.clients.get(client_id)
+
+
+def test_an_edited_profile_is_researched_within_seconds_without_a_batch(monkeypatch, tmp_path):
+    import client_research
+    from client_registry import Client
+
+    monkeypatch.setenv("LOCK_FILE_PATH", str(tmp_path / "agent.lock"))
+    reg, batch, done = FakeProfiles(), FakeBatch(), []
+    monkeypatch.setattr(client_research, "refresh_if_changed", lambda c, r: done.append(c.client_id))
+    watch = runner.ProfileWatch(registry_factory=lambda: reg, run=batch)
+    watch.poll()
+    reg.clients["CL-0001"] = Client(client_id="CL-0001", name="Law", website_url="https://law.example",
+                                    tone_of_voice="Formal", profile_changed_at="2026-12-18T07:01:00+00:00")
+    reg.rows.append({"client_id": "CL-0001", "profile_changed_at": "2026-12-18T07:01:00+00:00"})
+    watch.poll()
+    watch.poll()   # the research's own writes do not move the stamp: nothing more runs
+    assert done == ["CL-0001"] and batch.calls == 0 and reg.refreshed_lists == 1
+
+
+def test_an_edited_profile_waits_while_another_run_holds_the_lock(monkeypatch, tmp_path):
+    import client_research
+    from client_registry import Client
+
+    lock = str(tmp_path / "agent.lock")
+    monkeypatch.setenv("LOCK_FILE_PATH", lock)
+    reg, done = FakeProfiles(), []
+    monkeypatch.setattr(client_research, "refresh_if_changed", lambda c, r: done.append(c.client_id))
+    watch = runner.ProfileWatch(registry_factory=lambda: reg, run=FakeBatch())
+    watch.poll()
+    reg.clients["CL-0001"] = Client(client_id="CL-0001", name="Law", website_url="https://law.example",
+                                    profile_changed_at="2026-12-18T07:01:00+00:00")
+    reg.rows.append({"client_id": "CL-0001", "profile_changed_at": "2026-12-18T07:01:00+00:00"})
+    with runner.run_lock(lock):
+        watch.poll()
+    assert done == []
+    watch.poll()
+    assert done == ["CL-0001"]
+
+
+def test_a_queued_topic_is_written_with_the_clients_current_tone_and_audience():
+    from client_registry import Client
+
+    c = Client(client_id="CL-0001", name="Law", website_url="https://law.example",
+               tone_of_voice="Formal and reassuring", target_audience="Families in Faridabad")
+    assert runner.client_voice(c, "Landlords with a holdover tenant", "Chatty") == (
+        "Families in Faridabad. This article in particular: Landlords with a holdover tenant", "Formal and reassuring")
+    assert runner.client_voice(c, "", "") == ("Families in Faridabad", "Formal and reassuring")
+    blank = Client(client_id="CL-0002", name="X", website_url="https://x.example")
+    assert runner.client_voice(blank, "Landlords", "Chatty") == ("Landlords", "Chatty")   # nothing set: the topic's own
+    assert runner.client_voice(None, "Landlords", "Chatty") == ("Landlords", "Chatty")
+
+
+def test_generation_passes_the_clients_current_tone_and_audience_to_the_writer(monkeypatch):
+    from types import SimpleNamespace
+
+    from client_registry import Client
+
+    seen = {}
+    monkeypatch.setattr(runner.link_pool, "candidates_for_article", lambda **k: [])
+
+    def gen(**k):
+        seen.update(k)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(runner, "generate_content_package", gen)
+    c = Client(client_id="CL-0001", name="Law", website_url="https://law.example", tone_of_voice="Formal")
+    req = SimpleNamespace(keywords=("legal eviction",), title="Legal Eviction Guide", plan_id="", row=2,
+                          audience="Landlords", tone="Chatty, planned before the edit", experience="")
+    with runner._filing(c, None), pytest.raises(RuntimeError, match="stop here"):
+        runner._generate(req)
+    assert seen["tone"] == "Formal" and seen["audience"] == "Landlords"

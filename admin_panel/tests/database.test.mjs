@@ -1218,5 +1218,28 @@ console.log('featured image edits: replace, remove, logo, headline, alt text, pr
   await as('service_role', '', `delete from public.clients where client_id = '${cid}'`);
 }
 
+console.log('editing the content profile researches it again');
+{
+  const cid = (await db.query(`insert into public.clients (name, website_url, tone_of_voice) values ('Profile Co', 'profile-co.example', 'Warm') returning client_id`)).rows[0].client_id;
+  const stamp = async () => (await db.query(`select profile_changed_at from public.clients where client_id = '${cid}'`)).rows[0].profile_changed_at;
+  await as('service_role', '', TP('tp_7000000001', 'backlog', 'Old backlog idea', 'old idea', cid));
+  await as('service_role', '', TP('tp_7000000002', 'queued', 'Queued topic', 'queued topic', cid));
+  await as('authenticated', MEMBER, `update public.clients set notes = 'just a note' where client_id = '${cid}'`);
+  (await stamp()) === null ? ok('a change outside the profile (notes) does not stamp it') : bad('notes stamp', String(await stamp()));
+  await as('authenticated', MEMBER, `update public.clients set tone_of_voice = ' Warm ' where client_id = '${cid}'`);
+  (await stamp()) === null ? ok('the same tone with spaces is no change') : bad('trimmed tone', String(await stamp()));
+  await as('authenticated', MEMBER, `update public.clients set tone_of_voice = 'Formal', content_pillars = array['Divorce'] where client_id = '${cid}'`);
+  const first = await stamp();
+  first ? ok('a changed tone or pillar stamps profile_changed_at') : bad('tone stamp', 'null');
+  const plans = (await db.query(`select plan_id, status from public.topic_plans where client_id = '${cid}' order by plan_id`)).rows;
+  plans[0].status === 'dropped' && plans[1].status === 'queued'
+    ? ok('its backlog ideas are dropped; queued topics are kept') : bad('backlog drop', JSON.stringify(plans));
+  await as('authenticated', MEMBER, `update public.clients set profile_changed_at = null where client_id = '${cid}'`);
+  String(await stamp()) === String(first) ? ok('the panel cannot clear or set the stamp itself') : bad('stamp write', String(await stamp()));
+  await expectError('the stamp trigger function is not callable', 'authenticated', ADMIN, `select public.clients_profile_stamp()`, /permission denied|trigger functions can only be called as triggers/);
+  await as('service_role', '', `delete from public.topic_plans where client_id = '${cid}'`);
+  await as('service_role', '', `delete from public.clients where client_id = '${cid}'`);
+}
+
 console.log(failures ? `\n${failures} FAILED` : '\nall checks passed');
 process.exit(failures ? 1 : 0);

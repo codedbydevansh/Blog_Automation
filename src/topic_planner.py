@@ -805,14 +805,38 @@ def _fill_niche(p: SiteProfile, ask: Ask) -> str:
     return _clean(", ".join(p.offerings[:3]), 100)
 
 
-def build_profile(snap: SiteSnapshot, ask: Ask) -> SiteProfile:
+def team_settings_text(client: Any) -> str:
+    """The content profile settings the team typed in the admin panel, as a prompt block ('' = none)."""
+    if client is None:
+        return ""
+    lines = [
+        f"- Niche / industry: {_clean(client.niche, 100)}" if getattr(client, "niche", "") else "",
+        f"- Target audience: {_clean(client.target_audience, 300)}" if getattr(client, "target_audience", "") else "",
+        f"- Tone of voice: {_clean(client.tone_of_voice, 200)}" if getattr(client, "tone_of_voice", "") else "",
+        ("- Content pillars: " + "; ".join(_clean(p, PILLAR_MAX_CHARS) for p in client.content_pillars[:12]))
+        if getattr(client, "content_pillars", ()) else "",
+        ("- Target keywords: " + "; ".join(_clean(k, 80) for k in client.keywords[:30]))
+        if getattr(client, "keywords", ()) else "",
+    ]
+    body = "\n".join(line for line in lines if line)
+    if not body:
+        return ""
+    return ("\n\nSETTINGS OUR TEAM SET FOR THIS CLIENT (they know the business: treat each as true even where "
+            "the pages say otherwise, use it word for word in the matching field, and make every other field "
+            "(what the business does, offerings, audience segments, the reader's next step, topics to avoid) "
+            "consistent with them):\n" + body)
+
+
+def build_profile(snap: SiteSnapshot, ask: Ask, settings: str = "") -> SiteProfile:
+    """The site profile from one crawl. settings: team_settings_text(client), when the team set any."""
     schema = SiteProfile.model_json_schema()
     # Asked for as required, so the model does not drop it (the model keeps a default, so an
     # old reply without it still validates and _fill_niche names it).
     schema["required"] = sorted(set(schema.get("required", [])) | {"niche"})
     last_err = ""
     for temperature in (0.3, 0.15):
-        data = _parse_json(ask(PROFILE_SYSTEM, _profile_user(snap), schema, {"temperature": temperature, "num_predict": 2048}))
+        data = _parse_json(ask(PROFILE_SYSTEM, _profile_user(snap) + settings, schema,
+                               {"temperature": temperature, "num_predict": 2048}))
         try:
             p = SiteProfile.model_validate(data)
         except ValidationError as exc:

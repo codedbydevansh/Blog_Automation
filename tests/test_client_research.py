@@ -203,3 +203,64 @@ def test_style_saved_before_brand_colours_is_researched_again():
            "image_style": {k: v for k, v in STYLE.items() if k not in ("colors", "font", "version")}}
     assert client_research.image_style_missing(old)
     assert not client_research.image_style_missing({**old, "image_style": STYLE})
+
+
+# -- A content profile edited in the admin panel is researched again with the edits ---------------
+SAVED = {"profile": PROFILE, "profile_version": tp.PROFILE_VERSION, "profile_updated_at": "2026-12-17T10:00:00+00:00",
+         "logo_url": "https://law.example/logo.png", "image_style": STYLE,
+         "crawl_cache": {"publish_host": "law.example"}}
+
+
+def test_an_edited_profile_is_researched_again_with_the_teams_settings():
+    calls, prompts = [], []
+    reg = FakeRegistry({"CL-0001": dict(SAVED)})
+    edited = client(tone_of_voice="Formal and reassuring", content_pillars=("Divorce", "Property"),
+                    profile_changed_at="2026-12-18T07:01:00+00:00")
+    f = fakes(calls)
+    ask = f.pop("ask")
+    f["ask"] = lambda system, user, schema, opts: (prompts.append(user), ask(system, user, schema, opts))[1]
+    out = client_research.research(edited, reg, **f)
+    assert out.error == "" and out.profile == "updated with the new settings"
+    assert out.logo == "kept" and out.image_style == "kept"          # only the profile is redone
+    assert "SETTINGS OUR TEAM SET" in prompts[0] and "Tone of voice: Formal and reassuring" in prompts[0]
+    assert "Content pillars: Divorce; Property" in prompts[0]
+    assert not client_research.profile_outdated(reg.rows["CL-0001"], edited)   # answered: not again
+
+
+def test_a_slow_clock_here_never_makes_the_new_profile_look_outdated(monkeypatch):
+    reg = FakeRegistry({"CL-0001": dict(SAVED)})
+    edited = client(niche="Family law", profile_changed_at="2026-12-18T07:01:00.250000+00:00")
+    monkeypatch.setattr(client_research, "_now", lambda: datetime(2026, 12, 18, 7, 0, tzinfo=timezone.utc))
+    client_research.research(edited, reg, **fakes([]))
+    assert not client_research.profile_outdated(reg.rows["CL-0001"], edited)
+
+
+def test_a_profile_built_after_the_edit_is_kept():
+    reg = FakeRegistry({"CL-0001": dict(SAVED)})
+    older_edit = client(niche="Family law", profile_changed_at="2026-12-16T07:00:00+00:00")
+    assert client_research.refresh_if_changed(older_edit, reg) is None and reg.saves == []
+    assert client_research.refresh_if_changed(client(), reg) is None    # never edited
+
+
+def test_a_changed_website_is_researched_again_in_full():
+    calls = []
+    reg = FakeRegistry({"CL-0001": {**SAVED, "crawl_cache": {"publish_host": "old-site.example"}}})
+    moved = client(profile_changed_at="2026-12-18T07:01:00+00:00")
+    out = client_research.research(moved, reg, **fakes(calls))
+    assert out.profile == "saved" and out.logo == "found" and out.image_style == "found"
+    assert [c[0] for c in calls] == ["crawl", "ask", "logo", "style"]
+
+
+def test_the_batch_researches_an_edited_profile_first():
+    calls = []
+    edited = client(niche="Property law", profile_changed_at="2026-12-18T07:01:00+00:00")
+    reg = FakeRegistry({"CL-0001": dict(SAVED)}, clients=[edited])
+    import client_research as cr
+
+    original = cr.research
+    try:
+        cr.research = lambda c, r, **kw: original(c, r, **fakes(calls))
+        outcomes = cr.research_new_clients(reg)
+    finally:
+        cr.research = original
+    assert [o.profile for o in outcomes] == ["updated with the new settings"]

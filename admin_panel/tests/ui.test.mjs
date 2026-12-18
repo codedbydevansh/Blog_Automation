@@ -999,6 +999,16 @@ if (role === 'none') {
       db.site_profiles.at(-1).image_style_checked_at = new Date().toISOString();
       await nav('#/clients/CL-0001');
       check('the profile shows once research is complete', !$('#research-progress') && /Chartered accountants/.test($('#content-profile').textContent));
+      // A content profile setting edited later: researched again with the change, shown as updating.
+      db.site_profiles.at(-1).profile_updated_at = new Date(Date.now() - 60_000).toISOString();
+      db.clients[0].profile_changed_at = new Date().toISOString();
+      await nav('#/clients/CL-0001');
+      check('an edited profile shows "updating with your changes" until it is researched again', $('#research-progress')
+        && /Updating the content profile with your changes/.test(text()) && /Saved topic ideas made for the old profile were removed/.test(text()));
+      db.site_profiles.at(-1).profile_updated_at = new Date(Date.now() + 1000).toISOString();
+      await nav('#/clients/CL-0001');
+      check('the updated profile shows once research saved it', !$('#research-progress') && Boolean($('#content-profile')));
+      delete db.clients[0].profile_changed_at;
       db.site_profiles.pop();
       delete db.clients[0].created_at;
     }
