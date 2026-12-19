@@ -276,6 +276,7 @@ def test_the_worker_refuses_a_missing_or_wrong_token(worker):
 
 
 def test_the_worker_health_says_whether_the_key_is_set(worker, monkeypatch):
+    monkeypatch.delenv("SEO_AUDIT_PROVIDER", raising=False)   # the real .env may set openrouter
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     with urllib.request.urlopen(worker + "/health", timeout=5) as r:
         h = json.loads(r.read())

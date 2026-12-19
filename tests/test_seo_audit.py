@@ -25,7 +25,8 @@ def _env(monkeypatch, tmp_path):
     monkeypatch.setenv("SEO_AUDIT_DIR", str(tmp_path / "seo"))
     monkeypatch.setenv("SEO_AUDIT_SKIP_DNS_CHECK", "true")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key-123")
-    for name in ("SEO_AUDIT_MODEL", "SEO_AUDIT_MAX_BUDGET_USD", "SEO_AUDIT_MAX_BUDGET_USD_AUDIT",
+    # SEO_AUDIT_PROVIDER too: other modules load the real .env into os.environ on import.
+    for name in ("SEO_AUDIT_PROVIDER", "SEO_AUDIT_MODEL", "SEO_AUDIT_MAX_BUDGET_USD", "SEO_AUDIT_MAX_BUDGET_USD_AUDIT",
                  "SEO_AUDIT_TIMEOUT_MINUTES", "CLAUDE_BIN"):
         monkeypatch.delenv(name, raising=False)
 

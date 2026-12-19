@@ -17,7 +17,13 @@ import client_wordpress as cw  # noqa: E402
 import wp_publisher as wp  # noqa: E402
 
 PW = "abcdEFGH1234ijklMNOP5678"
-NOW = datetime(2026, 12, 14, 10, 0, tzinfo=UTC)
+# Kept ahead of the real clock: wp_publisher refuses a scheduled post less than 5 minutes ahead of
+# the real time, so a fixed past date makes the scheduling tests fail once that date has gone by.
+NOW = (datetime.now(UTC) + timedelta(days=30)).replace(hour=10, minute=0, second=0, microsecond=0)
+
+
+def _gmt(d: datetime) -> str:
+    return d.strftime("%Y-%m-%dT%H:%M:%S")
 CLIENT_SITE = "https://bakshiandassociates.com"
 TEST_IMG = "https://test-site.example/wp-content/uploads/featured-gst.webp"
 FIG_IMG = "https://test-site.example/wp-content/uploads/chart.png"
@@ -65,7 +71,7 @@ class FakeWP:
         return {"id": p["id"], "status": p["status"], "date_gmt": p.get("date_gmt", ""), "author": 7,
                 "link": f"{self.base}/?p={p['id']}" if p["status"] != "publish" else f"{self.base}/{p.get('slug', 'post')}/",
                 "content": {"raw": p.get("content", "")}, "title": {"raw": p.get("title", "")},
-                "modified_gmt": "2026-12-14T10:00:00"}
+                "modified_gmt": _gmt(NOW)}
 
     # -- the REST API
     def get(self, url, auth=None, headers=None, params=None, timeout=None, **kw):
@@ -284,8 +290,8 @@ def test_a_scheduled_blog_goes_as_a_scheduled_post(site):
     reg = FakeRegistry(blog_status_="scheduled", scheduled_for=when.isoformat())
     res = cw.deliver(reg.blog["blog_id"], reg, now=NOW, fetch=fetch)
     (post,) = site.posts.values()
-    assert res.status == "future" and post["status"] == "future" and post["date_gmt"] == "2026-12-16T10:00:00"
-    assert "scheduled on bakshiandassociates.com for 2026-12-16 10:00 UTC" in res.summary()
+    assert res.status == "future" and post["status"] == "future" and post["date_gmt"] == _gmt(when)
+    assert f"scheduled on bakshiandassociates.com for {when:%Y-%m-%d} 10:00 UTC" in res.summary()
 
 
 def test_a_schedule_already_past_is_sent_as_a_draft_and_says_so(site):
@@ -445,12 +451,13 @@ def test_published_in_wordpress_marks_the_blog_published_with_its_live_url(site)
 
 def test_scheduled_and_rescheduled_in_wordpress_are_followed(site):
     reg, post = _sent(site)
-    post.update(status="future", date_gmt="2026-12-20T09:30:00")
+    first, second = _gmt(NOW + timedelta(days=6, minutes=-30)), _gmt(NOW + timedelta(days=8, minutes=-30))
+    post.update(status="future", date_gmt=first)
     cw.sync(reg, now=NOW)
-    assert reg.moves[-1][0] == "scheduled" and reg.moves[-1][1]["scheduled_for"].startswith("2026-12-20T09:30")
-    post.update(date_gmt="2026-12-22T09:30:00")
+    assert reg.moves[-1][0] == "scheduled" and reg.moves[-1][1]["scheduled_for"].startswith(first[:16])
+    post.update(date_gmt=second)
     cw.sync(reg, now=NOW)
-    assert reg.moves[-1][1]["scheduled_for"].startswith("2026-12-22T09:30")
+    assert reg.moves[-1][1]["scheduled_for"].startswith(second[:16])
     post.update(status="draft", date_gmt="")
     cw.sync(reg, now=NOW)
     assert reg.moves[-1][0] == "approved" and "Unscheduled in WordPress" in reg.moves[-1][1]["note"]
@@ -473,7 +480,7 @@ def test_scheduling_in_the_panel_schedules_the_post(site):
     when = NOW + timedelta(days=3)
     reg.blog.update(status="scheduled", scheduled_for=when.isoformat())
     out = cw.sync(reg, now=NOW)
-    assert post["status"] == "future" and post["date_gmt"] == "2026-12-17T10:00:00"
+    assert post["status"] == "future" and post["date_gmt"] == _gmt(when)
     assert reg.moves == [] and "post scheduled" in out[0]
     reg.blog.update(status="approved", scheduled_for=None)
     cw.sync(reg, now=NOW)
@@ -482,7 +489,7 @@ def test_scheduling_in_the_panel_schedules_the_post(site):
 
 def test_a_withdrawn_approval_never_goes_live_by_itself(site):
     reg, post = _sent(site)
-    post.update(status="future", date_gmt="2026-12-20T09:30:00")
+    post.update(status="future", date_gmt=_gmt(NOW + timedelta(days=6, minutes=-30)))
     cw.sync(reg, now=NOW)
     reg.blog.update(status="in_review", scheduled_for=None)   # approval withdrawn in the panel
     cw.sync(reg, now=NOW)
