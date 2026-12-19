@@ -943,6 +943,14 @@ async function auditsScenario() {
   const started = db.seo_audits.at(-1);
   check('its progress is shown, with Cancel', /Single page waiting to start/.test($('#audit-run').textContent) && Boolean($(`#audit-cancel-${started.audit_id}`)));
   check('a running audit opens the SEO Audits dropdown', !$('#seo-audits').hidden && $('#seo-audits-toggle').getAttribute('aria-expanded') === 'true');
+  $('#seo-audits-toggle').click();
+  // The fake ignores order(): put the new audit first so the progress poll finds it, as the real query does.
+  db.seo_audits.unshift(db.seo_audits.pop());
+  await new Promise((r) => setTimeout(r, 4300));   // one progress poll (AUDIT_POLL_MS)
+  check('closed by hand, the dropdown stays closed while the audit runs', $('#seo-audits').hidden
+    && $('#seo-audits-toggle').getAttribute('aria-expanded') === 'false' && /Single page waiting to start/.test($('#audit-run').textContent));
+  db.seo_audits.push(db.seo_audits.shift());
+  $('#seo-audits-toggle').click();
   $(`#audit-cancel-${started.audit_id}`).click();
   await tick(); await tick();
   check('cancel a queued audit', log.some((l) => l.rpc === 'cancel_seo_audit' && l.args.p_audit_id === started.audit_id) && started.status === 'cancelled'

@@ -3920,7 +3920,7 @@ function auditTracker(a, { onCancel, compact = false } = {}) {
 
 // "Run SEO audit" on a client's page: the five types, a page address for the single-page audit,
 // and the progress of the client's open audit. When it finishes, its page opens.
-// onBusy() is called while an audit is queued or running (the client page opens its dropdown).
+// onBusy() is called once when an audit is first seen queued or running (the client page opens its dropdown).
 const AUDIT_ROW_COLUMNS = 'audit_id,client_id,type,target_url,status,message,error,health_score,created_at,started_at,finished_at,run_by_email';
 function runAuditBox(c, { onBusy } = {}) {
   const box = h('div', { class: 'generate-box audit-run', id: 'audit-run', 'aria-live': 'polite' });
@@ -3967,9 +3967,11 @@ function runAuditBox(c, { onBusy } = {}) {
 
   function show(a) {
     const wasOpen = seen && OPEN_STATUS.has(seen.status);
+    const sameAudit = wasOpen && a && seen.audit_id === a.audit_id;
     seen = a;
     if (a && OPEN_STATUS.has(a.status)) {
-      if (onBusy) onBusy();
+      // Once per audit: later polls must not reopen a dropdown the user closed by hand.
+      if (onBusy && !sameAudit) onBusy();
       fill(box, auditTracker(a, { onCancel: (row) => show(row) }),
         h('div', { class: 'cluster' }, linkButton('Open the audit', auditHref(a), { kind: 'btn-sm btn-ghost', icon: 'view' }),
           a.run_by_email ? h('span', { class: 'text-muted text-xs' }, `Started by ${a.run_by_email} · ${fmtDate(a.created_at)}`) : null));
