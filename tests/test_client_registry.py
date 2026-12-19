@@ -414,3 +414,35 @@ def test_calendar_slot_calls_change_only_a_slot_that_is_still_planned():
         reg.record_slot("CL-0001", "2026-12-15T04:30:00Z", "claimed")
     with pytest.raises(cr.RegistryError):
         reg.set_slot_plan(7, "tp_bad")
+
+
+# ---------------------------------------------------------------------------
+# SEO audits (GitHub #41, #42)
+# ---------------------------------------------------------------------------
+def test_an_audit_result_lands_only_on_the_running_audit_this_worker_claimed():
+    reg = registry({("PATCH", "/rest/v1/seo_audits"): [Resp(200, [{"audit_id": 7}]), Resp(200, [])]})
+    assert reg.update_seo_audit(7, {"status": "completed"}, while_running_by="vps-1") is True
+    assert reg.update_seo_audit(7, {"status": "completed"}, while_running_by="vps-1") is False   # closed meanwhile
+    call = reg._session.calls[0]
+    assert call.params == {"audit_id": "eq.7", "status": "eq.running", "worker": "eq.vps-1", "select": "audit_id"}
+    assert call.headers["Prefer"] == "return=representation"
+
+
+def test_pdf_fields_are_written_whatever_the_audit_status():
+    reg = registry({("PATCH", "/rest/v1/seo_audits"): Resp(204)})
+    assert reg.update_seo_audit(7, {"pdf_status": "ready"}) is True
+    assert reg._session.calls[0].params == {"audit_id": "eq.7"}
+
+
+def test_a_busy_worker_puts_the_audit_back_with_requeue():
+    reg = registry({("POST", "/rest/v1/rpc/requeue_seo_audit"): Resp(200, True)})
+    assert reg.requeue_seo_audit(7, "vps-1") is True
+    assert reg._session.calls[0].json == {"p_audit_id": 7, "p_worker": "vps-1"}
+
+
+def test_the_daily_budget_goes_with_the_claim():
+    reg = registry({("POST", "/rest/v1/rpc/claim_seo_audit"): [Resp(200, []), Resp(200, [])]})
+    assert reg.claim_seo_audit("vps-1", 7.5) is None
+    reg.claim_seo_audit("vps-1")
+    assert reg._session.calls[0].json == {"p_worker": "vps-1", "p_daily_budget": 7.5}
+    assert reg._session.calls[1].json == {"p_worker": "vps-1"}

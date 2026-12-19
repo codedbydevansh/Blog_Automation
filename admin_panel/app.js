@@ -14,8 +14,8 @@ import { ATTEMPT_LABEL, AUDIT_LABEL, ROLES, ROLE_HELP, ROLE_LABEL, can as hasPer
 import { BLOG_ID_RE, SORTS, STAGES, firstRows, groupByClient, inStage, lastChange, matches, readingMinutes, safeUrl, seoChecks,
   sortBlogs, stageCounts } from './blogs.js';
 import { META_BEST, META_MAX, TITLE_MAX, cleanArticle, plainText, textLock, wordCount } from './article.js';
-import { AUDIT_STATUS, AUDIT_TYPES, DEFAULT_FILTERS, OPEN_STATUS, PAGE_SIZE, SEVERITIES, TYPE_LABEL, bySeverity, listArgs, pageCount,
-  pageUrlProblem, prettyJson, readFilters, reportFilename, scoreTone, severityCounts, sortFindings, writeFilters } from './audits.js';
+import { AUDIT_STATUS, AUDIT_TYPES, AUDIT_USUAL_MIN, DEFAULT_FILTERS, OPEN_STATUS, PAGE_SIZE, SEVERITIES, TYPE_LABEL, bySeverity, listArgs, pageCount,
+  pageUrlProblem, prettyJson, readFilters, reportFilename, scoreTone, severityCounts, sortFindings, writeFilters } from './audits.js?v=20261219b';
 
 const cfg = window.ADMIN_CONFIG || {};
 const PLATFORMS = [
@@ -685,9 +685,14 @@ const elapsed = (since) => {
   return s < 3600 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 };
 let tipTick = 0;
+// expectMs: how long the run usually takes; the bar then fills with the time so far against it
+// (to 95% at most: it is a guess), and moves on every second.
+const expectedPct = (start, expectMs) => Math.min(95, Math.round(100 * (Date.now() - start) / expectMs));
 function tracker({ label, steps = [], at = 0, pct = null, tips = [], since = null, warn = false, side = null,
-  compact = false, barLabel = 'Progress' }) {
+  compact = false, barLabel = 'Progress', expectMs = 0 }) {
   const start = since ? new Date(since).getTime() : NaN;
+  const timed = expectMs > 0 && !Number.isNaN(start);
+  if (timed) pct = expectedPct(start, expectMs);
   const orb = warn ? h('span', { class: 'tracker-orb is-warn', 'aria-hidden': 'true' }, icon('warning'))
     : h('span', { class: 'tracker-orb', 'aria-hidden': 'true' }, h('span', { class: 'spinner' }));
   const tip = tips.length && !warn ? tips[tipTick % tips.length] : null;
@@ -700,7 +705,8 @@ function tracker({ label, steps = [], at = 0, pct = null, tips = [], since = nul
       Number.isNaN(start) ? null : h('span', { class: 'tracker-clock', 'data-since': String(start), title: 'Time so far' }, elapsed(start)),
       side),
     pct === null ? null : h('div', { class: 'tracker-bar' },
-      h('progress', { class: 'meter', max: 100, value: pct, 'aria-label': barLabel })),
+      h('progress', { class: 'meter', max: 100, value: pct, 'aria-label': barLabel,
+        ...(timed ? { 'data-since': String(start), 'data-expect': String(expectMs) } : {}) })),
     steps.length ? h('ol', { class: 'generate-steps tracker-steps' }, steps.map((s, i) =>
       h('li', { class: i < at ? 'is-done' : i === at ? 'is-current' : null },
         h('span', { class: 'step-dot', 'aria-hidden': 'true' }, i < at ? icon('check') : String(i + 1)),
@@ -709,6 +715,7 @@ function tracker({ label, steps = [], at = 0, pct = null, tips = [], since = nul
 // One clock for every tracker on the page, and the hints moving on every few seconds.
 setInterval(() => {
   for (const el of document.querySelectorAll('.tracker-clock[data-since]')) el.textContent = elapsed(Number(el.dataset.since));
+  for (const el of document.querySelectorAll('progress[data-expect]')) el.value = expectedPct(Number(el.dataset.since), Number(el.dataset.expect));
 }, 1000);
 setInterval(() => {
   tipTick += 1;
@@ -3862,7 +3869,7 @@ async function renderTeam(inPlace = false) {
 // the rules are in supabase/migrations/20270110000000_seo_audits.sql and audits.js.
 // ---------------------------------------------------------------------------
 const AUDIT_POLL_MS = 4000;
-const AUDIT_SLOW_QUEUE_MS = 2 * 60 * 1000;   // queued this long: the SEO worker is probably not running
+const AUDIT_SLOW_QUEUE_MS = 2 * 60 * 1000;   // queued this long with nothing running: the SEO worker is probably not running
 const PDF_POLL_MS = 2500;
 const PDF_WAIT_MS = 3 * 60 * 1000;
 const AUDIT_STATUS_TONE = { queued: 'is-info', running: 'is-info is-live', completed: 'is-success', failed: 'is-danger', cancelled: '' };
@@ -3894,14 +3901,45 @@ function scoreRing(score, label) {
     h('span', { class: 'score-num', 'aria-hidden': 'true' }, has ? String(score) : '–'));
 }
 
-// The progress of a queued or running audit, with Cancel while it waits.
-function auditTracker(a, { onCancel, compact = false } = {}) {
-  const waited = Date.now() - new Date(a.created_at).getTime();
-  const slow = a.status === 'queued' && waited > AUDIT_SLOW_QUEUE_MS;
+// A queued audit's place in line and what the one SEO worker is running now (GitHub #43):
+// {position, ahead, running: {client_name, type, started_at} | null}, or null if unknown.
+async function auditQueue(a) {
+  if (!a || a.status !== 'queued') return null;
+  const { data, error } = await sb.rpc('seo_audit_queue', { p_audit_id: a.audit_id });
+  return error || !data || data.code ? null : data;
+}
+const inLine = (n) => (n === 1 ? 'Next in line' : `${n}${n % 10 === 2 && n % 100 !== 12 ? 'nd' : n % 10 === 3 && n % 100 !== 13 ? 'rd' : n % 10 === 1 && n % 100 !== 11 ? 'st' : 'th'} in line`);
+
+function queuedLabel(a, queue) {
   const what = TYPE_LABEL[a.type] || 'SEO audit';
-  const label = a.status === 'queued'
-    ? (slow ? 'Still waiting: is the SEO worker running? The audit starts as soon as it is.' : `${what} waiting to start…`)
-    : `${what} of ${hostOf(a.target_url)} running. ${a.type === 'full' ? 'A full audit can take up to 45 minutes.' : 'This takes a few minutes.'}`;
+  const message = a.message || '';
+  if (/^Waiting: today's SEO audit budget/.test(message)) return { label: message, warn: true };
+  if (queue && queue.running) {
+    const r = queue.running;
+    const now = `${TYPE_LABEL[r.type] || 'An SEO audit'} of ${r.client_name || 'another client'} is running now`;
+    return { label: `${inLine(queue.position || 1)}. ${now}; this one starts after it.`, warn: false };
+  }
+  if (/^Waiting: the SEO worker is finishing/.test(message)) return { label: `${message}.`, warn: false };
+  // The SEO worker runs one audit at a time: a wait is only odd when nothing is running.
+  if (Date.now() - new Date(a.created_at).getTime() > AUDIT_SLOW_QUEUE_MS) {
+    return { label: 'Still waiting: is the SEO worker running? The audit starts as soon as it is.', warn: true };
+  }
+  return { label: `${what} waiting to start…${queue && queue.position > 1 ? ` ${inLine(queue.position)}.` : ''}`, warn: false };
+}
+
+// The progress of a queued or running audit, with Cancel while it waits. A running audit's bar
+// is its time so far against the usual time for its type (GitHub #46).
+function auditTracker(a, { onCancel, compact = false, queue = null } = {}) {
+  const what = TYPE_LABEL[a.type] || 'SEO audit';
+  const q = a.status === 'queued' ? queuedLabel(a, queue) : null;
+  const slow = Boolean(q && q.warn);
+  const usual = AUDIT_USUAL_MIN[a.type] || 5;
+  const startedMs = a.started_at ? new Date(a.started_at).getTime() : NaN;
+  const late = !Number.isNaN(startedMs) && Date.now() - startedMs > usual * 60 * 1000;
+  const label = q ? q.label
+    : `${what} of ${hostOf(a.target_url)} running. ${late
+      ? `Taking longer than the usual ${usual} minutes; it carries on until it finishes or reaches its time limit.`
+      : `Usually done in about ${usual} minutes.`}`;
   let cancel = null;
   if (a.status === 'queued' && can('audits.run') && onCancel) {
     cancel = button('Cancel', { kind: 'btn-sm btn-ghost', id: `audit-cancel-${a.audit_id}` });
@@ -3914,7 +3952,8 @@ function auditTracker(a, { onCancel, compact = false } = {}) {
       return undefined;
     }));
   }
-  return tracker({ label, warn: slow, side: cancel, pct: a.status === 'queued' ? 10 : 55, since: a.started_at || a.created_at, compact,
+  return tracker({ label, warn: slow, side: cancel, pct: a.status === 'queued' ? 5 : null, since: a.started_at || a.created_at, compact,
+    expectMs: a.status === 'running' ? usual * 60 * 1000 : 0,
     barLabel: 'SEO audit progress', tips: AUDIT_TIPS[a.status] || [], steps: AUDIT_STEPS, at: a.status === 'queued' ? 0 : 1 });
 }
 
@@ -3965,14 +4004,14 @@ function runAuditBox(c, { onBusy } = {}) {
       h('span', { class: 'text-muted text-xs' }, 'Each audit costs money in AI usage. A full audit costs the most.')));
   }
 
-  function show(a) {
+  function show(a, queue = null) {
     const wasOpen = seen && OPEN_STATUS.has(seen.status);
     const sameAudit = wasOpen && a && seen.audit_id === a.audit_id;
     seen = a;
     if (a && OPEN_STATUS.has(a.status)) {
       // Once per audit: later polls must not reopen a dropdown the user closed by hand.
       if (onBusy && !sameAudit) onBusy();
-      fill(box, auditTracker(a, { onCancel: (row) => show(row) }),
+      fill(box, auditTracker(a, { onCancel: (row) => show(row), queue }),
         h('div', { class: 'cluster' }, linkButton('Open the audit', auditHref(a), { kind: 'btn-sm btn-ghost', icon: 'view' }),
           a.run_by_email ? h('span', { class: 'text-muted text-xs' }, `Started by ${a.run_by_email} · ${fmtDate(a.created_at)}`) : null));
       return;
@@ -3996,7 +4035,9 @@ function runAuditBox(c, { onBusy } = {}) {
       .order('created_at', { ascending: false }).limit(1).maybeSingle();
     if (!box.isConnected) return;
     if (error) { schedule(); return; }
-    show(data);
+    const queue = await auditQueue(data);
+    if (!box.isConnected) return;
+    show(data, queue);
     if (data && OPEN_STATUS.has(data.status)) schedule();
   }
   function schedule() {
@@ -4049,7 +4090,8 @@ function auditHistory({ clientId = '', clientName = '', clients = [], filters = 
     clientId ? null : h('div', { class: 'date-range' }, day('audit_from', 'From date', 'from'), h('span', { class: 'text-muted' }, 'to'), day('audit_to', 'To date', 'to')));
 
   const COLUMNS = [
-    clientId ? null : ['client', 'Client'], ['type', 'Audit'], ['health_score', 'Score'], ['status', 'Status'], ['created_at', 'Date'], ['run_by', 'Run by'],
+    clientId ? null : ['client', 'Client'], ['type', 'Audit'], ['target_url', 'Target URL'], ['health_score', 'Score'], ['status', 'Status'],
+    ['created_at', 'Date'], ['run_by', 'Run by'],
   ].filter(Boolean);
   const head = () => h('tr', {}, COLUMNS.map(([key, label]) => {
     const on = f.sort === key;
@@ -4068,8 +4110,8 @@ function auditHistory({ clientId = '', clientName = '', clients = [], filters = 
     } },
     clientId ? null : h('td', { 'data-label': 'Client' }, h('a', { href: `#/clients/${a.client_id}` }, a.client_name || a.client_id)),
     h('th', { scope: 'row', 'data-label': 'Audit' }, h('div', { class: 'cell-title' },
-      h('a', { href: auditHref(a), onclick: open }, TYPE_LABEL[a.type] || a.type),
-      note('', a.target_url))),
+      h('a', { href: auditHref(a), onclick: open }, TYPE_LABEL[a.type] || a.type))),
+    h('td', { class: 'text-sm cell-url', 'data-label': 'Target URL' }, urlLink(a.target_url)),
     h('td', { 'data-label': 'Score' }, a.status === 'completed' ? scoreBadge(a.health_score) : h('span', { class: 'text-muted' }, '–'),
       a.status === 'completed' && a.critical_count ? note('is-danger', `${a.critical_count} critical`) : null),
     h('td', { 'data-label': 'Status' }, auditPill(a.status),
@@ -4268,13 +4310,18 @@ function auditDetails(a, report) {
     ['Crawl complete', shown(yesNo(d.crawl_complete))]]));
 }
 
+// The columns the audit page uses: not raw_output (up to 200 KB of the CLI's answer) or worker.
+const AUDIT_PAGE_COLUMNS = 'audit_id,client_id,type,target_url,status,message,error,health_score,score_label,category_scores,'
+  + 'findings,findings_count,critical_count,report,cost,run_by_email,created_at,started_at,finished_at,'
+  + 'pdf_status,pdf_path,pdf_error,pdf_requested_at,pdf_made_at';
+
 // One audit's page: header, scores, action plan, findings, the type's own section, and the PDF.
 async function renderAudit(auditId, inPlace = false) {
   const here = stillHere();
   const back = backToHistory();
   const page = { crumbs: [[back.href.startsWith('#/clients/') ? back.label.replace(/^Back to /, '') : 'SEO Audits', back.href.replace(/^#/, '')]] };
   if (!inPlace) renderLoading('audits', 'SEO audit', 'Loading the audit…', page);
-  const { data: a, error } = await sb.from('seo_audits').select('*').eq('audit_id', auditId).maybeSingle();
+  const { data: a, error } = await sb.from('seo_audits').select(AUDIT_PAGE_COLUMNS).eq('audit_id', auditId).maybeSingle();
   if (!here()) return undefined;
   if (error) return renderProblem('audits', 'SEO audit', friendly(error), page);
   if (!a) return renderProblem('audits', 'Audit not found', 'This audit does not exist, or you cannot see it.', page, false);
@@ -4300,12 +4347,20 @@ async function renderAudit(auditId, inPlace = false) {
   });
 
   if (OPEN_STATUS.has(a.status)) {
-    const box = h('div', { class: 'generate-box', 'aria-live': 'polite' }, auditTracker(a, { onCancel: redraw }));
+    const queue = await auditQueue(a);
+    if (!here()) return undefined;
+    const box = h('div', { class: 'generate-box', 'aria-live': 'polite' }, auditTracker(a, { onCancel: redraw, queue }));
     const poll = async () => {
       if (!box.isConnected) return;
-      const { data } = await sb.from('seo_audits').select('status,started_at,updated_at').eq('audit_id', auditId).maybeSingle();
+      const { data } = await sb.from('seo_audits').select('status,message,started_at,updated_at').eq('audit_id', auditId).maybeSingle();
       if (!box.isConnected) return;
       if (data && data.status !== a.status) { redraw(); return; }
+      if (data) {   // a queued audit's place in line moves on; a running one's label says when it runs late
+        Object.assign(a, data);
+        const q = await auditQueue(a);
+        if (!box.isConnected) return;
+        fill(box, auditTracker(a, { onCancel: redraw, queue: q }));
+      }
       setTimeout(poll, AUDIT_POLL_MS);
     };
     setTimeout(poll, AUDIT_POLL_MS);

@@ -9,7 +9,8 @@
 # bot        Discord approval buttons
 # seo        SEO audits with Claude SEO for the admin panel (profile "seo", TK-1562/1563):
 #            put COMPOSE_PROFILES=seo, SEO_WORKER_URL=http://seo:8790, SEO_WORKER_TOKEN
-#            and ANTHROPIC_API_KEY in .env to turn it on
+#            and the audit key (ANTHROPIC_API_KEY, or SEO_OPENROUTER_API_KEY with
+#            SEO_AUDIT_PROVIDER=openrouter) in .env to turn it on
 #
 # All app services share one volume for logs/: the run lock there makes the
 # scheduler and a triggered run take turns, never run at once.
@@ -48,6 +49,9 @@ services:
     hostname: blog-scheduler
     environment:
       <<: *paths
+    # default: the internet and the other services; seo-net: the SEO worker, which only
+    # the scheduler may reach (GitHub #39).
+    networks: [default, seo-net]
 
   trigger:
     <<: *app
@@ -77,9 +81,11 @@ services:
   # writes the results to Supabase. Started only with the "seo" profile
   # (COMPOSE_PROFILES=seo in .env). A one-off run from the command line:
   #   docker compose --profile seo run --rm seo python3 /app/src/seo_audit.py --kind audit --url https://example.com
-  # Its own image and no env_file: the Claude process can run shell commands, so it
-  # gets its API key (Anthropic or OpenRouter) and the worker token (read from .env by compose) and nothing
-  # else. No `ports:`: only the scheduler reaches it, on the private compose network.
+  # Its own image and no env_file: the audit agent reads untrusted pages, so the container
+  # gets the audit API key and the worker token (read from .env by compose) and nothing else.
+  # With OpenRouter that is SEO_OPENROUTER_API_KEY, a key of its own with its own credit
+  # limit, never the blog pipeline's OPENROUTER_API_KEY (GitHub #38). No `ports:`, and only
+  # on seo-net: the scheduler reaches it, and it cannot reach trigger, bot or caddy (GitHub #39).
   seo:
     profiles: ["seo"]
     build:
@@ -92,7 +98,7 @@ services:
     environment:
       SEO_AUDIT_PROVIDER: ${SEO_AUDIT_PROVIDER:-anthropic}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      SEO_OPENROUTER_API_KEY: ${SEO_OPENROUTER_API_KEY:-}
       SEO_WORKER_TOKEN: ${SEO_WORKER_TOKEN:-}
       SEO_AUDIT_MODEL: ${SEO_AUDIT_MODEL:-}
       SEO_AUDIT_MAX_BUDGET_USD: ${SEO_AUDIT_MAX_BUDGET_USD:-}
@@ -104,6 +110,7 @@ services:
       retries: 3
     volumes:
       - seo-data:/data
+    networks: [seo-net]
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "5" }
@@ -122,6 +129,11 @@ services:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
+
+networks:
+  # The SEO worker and the scheduler only. Not internal: the worker needs the internet to
+  # audit sites and reach the model API.
+  seo-net:
 
 volumes:
   blog-data:

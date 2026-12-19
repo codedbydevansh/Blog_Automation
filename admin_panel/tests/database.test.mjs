@@ -1361,9 +1361,47 @@ console.log('SEO audits (TK-1563)');
   st.status === 'failed' && /stopped before it finished/.test(st.error) ? ok('an audit stuck running is closed as failed') : bad('stuck', JSON.stringify(st));
   const old = await run(MANAGER, 'local');
   await as('service_role', '', `update public.seo_audits set created_at = now() - interval '7 hours' where audit_id = ${old.audit_id}`);
+  // GitHub #43: the worker started an audit within the last 6 hours, so a long queue is no reason to fail.
+  await as('service_role', '', `update public.seo_audits set started_at = now() - interval '1 hour' where audit_id = ${stuck.audit_id}`);
+  const waits = (await as('service_role', '', `select * from public.claim_seo_audit('vps-1', null)`)).rows;
+  waits.length === 1 && waits[0].audit_id === old.audit_id ? ok('a 7-hour-old audit behind a working worker is still taken (GitHub #43)') : bad('long queue', JSON.stringify(waits));
+  await as('service_role', '', `update public.seo_audits set status = 'queued', started_at = null, worker = '' where audit_id = ${old.audit_id}`);
+  await as('service_role', '', `update public.seo_audits set started_at = started_at - interval '7 hours' where started_at is not null`);
   const none = (await as('service_role', '', `select * from public.claim_seo_audit('vps-1')`)).rows;
   const oq = (await db.query(`select status, error from public.seo_audits where audit_id = ${old.audit_id}`)).rows[0];
-  none.length === 0 && oq.status === 'failed' && /No SEO worker/.test(oq.error) ? ok('an audit nobody took in 6 hours fails with the reason') : bad('old queued', JSON.stringify(oq));
+  none.length === 0 && oq.status === 'failed' && /No SEO worker/.test(oq.error) ? ok('an audit nobody took in 6 hours, with no worker activity either, fails with the reason') : bad('old queued', JSON.stringify(oq));
+
+  // GitHub #41: a busy worker gives the audit busyOne; it keeps its place in the queue.
+  const busyOne = await run(MANAGER, 'geo');
+  await as('service_role', '', `select * from public.claim_seo_audit('vps-1')`);
+  await expectError('the panel cannot requeue an audit', 'authenticated', MEMBER, `select public.requeue_seo_audit(${busyOne.audit_id}, 'vps-1')`, /permission denied/);
+  const notOurs = (await as('service_role', '', `select public.requeue_seo_audit(${busyOne.audit_id}, 'laptop') as r`)).rows[0].r;
+  const requeued = (await as('service_role', '', `select public.requeue_seo_audit(${busyOne.audit_id}, 'vps-1') as r`)).rows[0].r;
+  const bq = (await db.query(`select status, started_at, worker, created_at = '${new Date(busyOne.created_at).toISOString()}'::timestamptz as same_place, message from public.seo_audits where audit_id = ${busyOne.audit_id}`)).rows[0];
+  notOurs === false && requeued === true && bq.status === 'queued' && bq.started_at === null && bq.worker === '' && bq.same_place && /finishing an earlier audit/.test(bq.message)
+    ? ok('a busy worker puts the audit back in the queue, same place, only its own (GitHub #41)') : bad('requeue', JSON.stringify({ notOurs, requeued, bq }));
+
+  // GitHub #43: the panel learns the audit's place in line and what is running.
+  const ahead = await run(MANAGER, 'schema', '', other);
+  await as('service_role', '', `update public.seo_audits set created_at = now() - interval '1 minute' where audit_id = ${busyOne.audit_id}`);
+  const head = (await as('service_role', '', `select * from public.claim_seo_audit('vps-1')`)).rows[0];
+  const third = (await as('service_role', '', `insert into public.clients (name, website_url) values ('Third Co', 'https://third.example') returning client_id`)).rows[0].client_id;
+  const behind = await run(MANAGER, 'geo', '', third);
+  const qinfo = (await as('authenticated', VIEWER, `select public.seo_audit_queue(${behind.audit_id}) as r`)).rows[0].r;
+  head.audit_id === busyOne.audit_id && qinfo.position === 2 && qinfo.ahead === 1 && qinfo.running && qinfo.running.audit_id === busyOne.audit_id && qinfo.running.client_name === 'Audit Co' && qinfo.running.type === 'geo'
+    ? ok('a queued audit knows its place in line and what is running') : bad('queue info', JSON.stringify({ head, qinfo, ahead }));
+  await expectDenied('someone not on the team cannot read the queue', '00000000-0000-0000-0000-00000000dead', `select public.seo_audit_queue(${behind.audit_id})`);
+
+  // GitHub #40: the daily budget. Today's audits cost $1.20; with a $1 budget nothing more starts.
+  await as('service_role', '', `update public.seo_audits set status = 'failed', cost = 1.2, finished_at = now() where audit_id = ${busyOne.audit_id}`);
+  const capped = (await as('service_role', '', `select * from public.claim_seo_audit('vps-1', 1)`)).rows;
+  const msgs = (await db.query(`select message from public.seo_audits where status = 'queued'`)).rows.map((r) => r.message);
+  capped.length === 0 && msgs.length === 2 && msgs.every((m) => /today's SEO audit budget \(\$1\.00\) is spent/.test(m))
+    ? ok('once today\'s audits cost the daily budget, nothing more starts and the queue says why (GitHub #40)') : bad('budget', JSON.stringify({ capped, msgs }));
+  const under = (await as('service_role', '', `select * from public.claim_seo_audit('vps-1', 5)`)).rows;
+  under.length === 1 && under[0].audit_id === ahead.audit_id ? ok('under the budget the queue moves again') : bad('under budget', JSON.stringify(under));
+  await as('service_role', '', `delete from public.seo_audits where audit_id in (${busyOne.audit_id}, ${ahead.audit_id}, ${behind.audit_id})`);
+  await as('service_role', '', `delete from public.clients where client_id = '${third}'`);
   const live = await run(MANAGER, 'local');
   await as('service_role', '', `select * from public.claim_seo_audit('vps-1')`);
   const notMine = (await as('service_role', '', `select public.release_seo_audits('laptop') as n`)).rows[0].n;

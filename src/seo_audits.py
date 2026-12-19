@@ -21,7 +21,9 @@ Where audits run (one at a time):
 Neither set: the watch does not start. Audits wait queued, the panel says so, and the
 database closes any not taken within 6 hours.
 
-Settings: SEO_AUDIT_POLL_SECONDS (default 5, 0 = off).
+Settings: SEO_AUDIT_POLL_SECONDS (default 5, 0 = off); SEO_AUDIT_DAILY_BUDGET_USD (default 5,
+0 = no limit): once the audits started today (UTC) have cost that much, no more start until
+midnight UTC, and the queued ones say so in the panel (GitHub #40).
 """
 from __future__ import annotations
 
@@ -52,12 +54,31 @@ def poll_seconds() -> int:
     return max(0, value)
 
 
+DEFAULT_DAILY_BUDGET_USD = 5.0
+
+
+def daily_budget_usd() -> float | None:
+    """The spend limit for all audits in a UTC day; None = no limit."""
+    raw = os.environ.get("SEO_AUDIT_DAILY_BUDGET_USD", "").strip()
+    try:
+        value = float(raw) if raw else DEFAULT_DAILY_BUDGET_USD
+    except ValueError:
+        logger.warning("SEO_AUDIT_DAILY_BUDGET_USD=%r is not a number; using $%.2f", raw, DEFAULT_DAILY_BUDGET_USD)
+        value = DEFAULT_DAILY_BUDGET_USD
+    return value if value > 0 else None
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 class ExecutorError(RuntimeError):
     """The worker could not be reached or did not answer; the audit fails with this message."""
+
+
+class WorkerBusy(ExecutorError):
+    """The worker is still running an earlier audit (e.g. one cut off by a scheduler restart):
+    the audit goes back in the queue, it does not fail (GitHub #41)."""
 
 
 # -- where audits run ---------------------------------------------------------------------
@@ -83,7 +104,7 @@ class WorkerClient:
         if resp.status_code == 401:
             raise ExecutorError("The SEO worker refused the pipeline: SEO_WORKER_TOKEN differs between the two.")
         if resp.status_code == 409:
-            raise ExecutorError("The SEO worker was busy with another audit.")
+            raise WorkerBusy("The SEO worker was busy with another audit.")
         try:
             body = resp.json()
         except ValueError:
@@ -92,9 +113,19 @@ class WorkerClient:
             raise ExecutorError("The SEO worker gave an unexpected answer.")
         return body
 
-    def pdf(self, html: str, footer: str) -> bytes:
+    def busy(self) -> bool:
+        """Whether the worker is running an audit now (GET /health). Unreachable: False, so the
+        audit is tried and fails with the real reason."""
         try:
-            resp = self._session.post(f"{self.url}/pdf", json={"html": html, "footer": footer}, headers=self._headers(),
+            resp = self._session.get(f"{self.url}/health", timeout=5)
+            return bool(resp.json().get("busy")) if resp.status_code == 200 else False
+        except (requests.RequestException, ValueError, AttributeError):
+            return False
+
+    def pdf(self, html: str, footer: str, header: str = "") -> bytes:
+        try:
+            resp = self._session.post(f"{self.url}/pdf", json={"html": html, "footer": footer, "header": header},
+                                      headers=self._headers(),
                                       timeout=(10, 240))
         except requests.RequestException as exc:
             raise ExecutorError(f"Could not reach the SEO worker to print the PDF ({type(exc).__name__}).") from None
@@ -113,13 +144,23 @@ class LocalExecutor:
     def audit(self, kind: str, url: str, client_id: str) -> dict:
         import seo_worker_server
 
-        return seo_worker_server.run_audit({"kind": kind, "url": url, "client_id": client_id})
+        if not seo_worker_server._audit_lock.acquire(blocking=False):
+            raise WorkerBusy("The SEO worker was busy with another audit.")
+        try:
+            return seo_worker_server.run_audit({"kind": kind, "url": url, "client_id": client_id})
+        finally:
+            seo_worker_server._audit_lock.release()
 
-    def pdf(self, html: str, footer: str) -> bytes:
+    def busy(self) -> bool:
+        import seo_worker_server
+
+        return seo_worker_server._audit_lock.locked()
+
+    def pdf(self, html: str, footer: str, header: str = "") -> bytes:
         import seo_worker_server
 
         try:
-            return seo_worker_server.render_pdf(html, footer)
+            return seo_worker_server.render_pdf(html, footer, header)
         except Exception as exc:  # noqa: BLE001
             raise ExecutorError(f"The PDF could not be printed here: {str(exc)[:300]}") from None
 
@@ -200,7 +241,8 @@ class SeoAuditWatch:
                 self._released = True
                 if closed:
                     logger.warning("Closed %d SEO audit(s) left running when this pipeline last stopped.", closed)
-            audit = reg.claim_seo_audit(self.worker)
+            busy = getattr(self.executor, "busy", None)
+            audit = None if busy is not None and busy() else reg.claim_seo_audit(self.worker, daily_budget_usd())
             if audit:
                 self.run_audit(reg, audit)
             job = reg.claim_seo_audit_pdf(self.worker)
@@ -218,23 +260,39 @@ class SeoAuditWatch:
         logger.info("SEO audit %s (%s) of %s for %s: started", audit_id, audit.get("type"), audit.get("target_url"),
                     audit.get("client_id"))
         if not kind:
-            reg.update_seo_audit(audit_id, failed_fields(f"Unknown audit type {audit.get('type')!r}."))
+            self._finish(reg, audit_id, failed_fields(f"Unknown audit type {audit.get('type')!r}."))
             return
         try:
             answer = self.executor.audit(kind, str(audit.get("target_url") or ""), str(audit.get("client_id") or ""))
+        except WorkerBusy:
+            if reg.requeue_seo_audit(audit_id, self.worker):
+                logger.info("SEO audit %s back in the queue: the SEO worker is finishing an earlier audit", audit_id)
+            return
         except ExecutorError as exc:
             logger.warning("SEO audit %s failed: %s", audit_id, exc)
-            reg.update_seo_audit(audit_id, failed_fields(str(exc)))
+            self._finish(reg, audit_id, failed_fields(str(exc)))
             return
         report = answer.get("report")
         if answer.get("ok") and isinstance(report, dict):
             report["client_id"] = audit.get("client_id")
-            reg.update_seo_audit(audit_id, completed_fields(report, answer))
-            logger.info("SEO audit %s completed: score %s, %d findings, $%s", audit_id, report.get("overall_score"),
-                        len(report.get("findings") or []), answer.get("cost_usd"))
+            if self._finish(reg, audit_id, completed_fields(report, answer)):
+                logger.info("SEO audit %s completed: score %s, %d findings, $%s", audit_id, report.get("overall_score"),
+                            len(report.get("findings") or []), answer.get("cost_usd"))
         else:
-            reg.update_seo_audit(audit_id, failed_fields(str(answer.get("error") or "The audit ended without a report."), answer))
-            logger.warning("SEO audit %s failed: %s", audit_id, str(answer.get("error"))[:300])
+            if self._finish(reg, audit_id, failed_fields(str(answer.get("error") or "The audit ended without a report."), answer)):
+                logger.warning("SEO audit %s failed: %s", audit_id, str(answer.get("error"))[:300])
+
+    def _finish(self, reg: Any, audit_id: int, fields: dict) -> bool:
+        """Write an audit's result only while it is still running under this worker (GitHub
+        #42). If it was closed meanwhile (cancelled, timed out, released on a restart), the
+        late result is dropped and logged; only its cost is recorded."""
+        if reg.update_seo_audit(audit_id, fields, while_running_by=self.worker):
+            return True
+        logger.warning("SEO audit %s was closed before its result came back; the late result (%s) was not saved",
+                       audit_id, fields.get("status"))
+        if fields.get("cost") is not None:   # what the run spent is still recorded (GitHub #40)
+            reg.update_seo_audit(audit_id, {"cost": fields["cost"]})
+        return False
 
     def _client(self, reg: Any, client_id: str) -> tuple[dict, str]:
         """The client's name and website, and its logo as a data: URI ('' when there is none)."""
@@ -275,7 +333,8 @@ class SeoAuditWatch:
         try:
             client, logo = self._client(reg, client_id)
             html = seo_report.report_html(audit, client, client_logo=logo)
-            data = self.executor.pdf(html, seo_report.footer_html(client["name"]))
+            header = seo_report.header_html(audit, client["name"], client_logo=logo)
+            data = self.executor.pdf(html, seo_report.footer_html(client["name"]), header)
             path = seo_report.storage_path(client_id, audit_id)
             reg.upload_seo_report(path, data)
         except Exception as exc:  # noqa: BLE001 - recorded on the audit, the panel offers "try again"

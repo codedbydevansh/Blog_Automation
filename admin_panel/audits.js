@@ -10,6 +10,9 @@ export const AUDIT_TYPES = [
   { key: 'schema', label: 'Schema', short: 'Schema', help: 'Checks the structured data and writes the JSON-LD to add.' },
   { key: 'local', label: 'Local SEO', short: 'Local SEO', help: 'Local search, the Google Business Profile, name/address/phone and reviews.' },
 ];
+// About how long each audit type usually runs, in minutes, for the progress bar (GitHub #46).
+// From the live runs (docs/seo-audit.md, "Sample runs, time and cost"), rounded up.
+export const AUDIT_USUAL_MIN = { full: 5, page: 2, geo: 3, schema: 3, local: 2 };
 export const TYPE_LABEL = Object.fromEntries(AUDIT_TYPES.map((t) => [t.key, t.label]));
 export const TYPE_SHORT = Object.fromEntries(AUDIT_TYPES.map((t) => [t.key, t.short]));
 export const AUDIT_STATUS = { queued: 'Queued', running: 'Running', completed: 'Completed', failed: 'Failed', cancelled: 'Cancelled' };

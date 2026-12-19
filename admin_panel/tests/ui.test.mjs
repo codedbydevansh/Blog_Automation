@@ -191,7 +191,8 @@ let authCb = () => {};
 function builder(table) {
   const q = { table, op: 'select', filters: [], payload: null, single: false };
   const api = {
-    select() { return api; }, order() { return api; }, limit() { return api; },
+    select(cols) { if (table === 'seo_audits') log.push({ from: table, select: cols }); return api; },
+    order() { return api; }, limit() { return api; },
     eq(col, val) {
       // website_host is generated in the database from website_url.
       q.filters.push(col === 'website_host' ? (r) => new URL(r.website_url).hostname.replace(/^www\./, '') === val : [col, val]);
@@ -338,6 +339,7 @@ window.supabase = {
         Object.assign(a, { pdf_status: 'ready', pdf_path: `${a.client_id}/${a.audit_id}-20261218T100000Z.pdf` });   // the pipeline is quick here
         return { data: { audit_id: a.audit_id, pdf_status: 'queued' }, error: null };
       }
+      if (name === 'seo_audit_queue') return { data: db.seo_audit_queue || null, error: null };
       if (name === 'client_has_wordpress_login') return { data: db.client_wordpress.some((r) => r.client_id === args.p_client_id), error: null };
       if (name === 'team_member_list') return { data: db.team_members, error: null };
       if (name === 'set_team_member_role') {
@@ -866,6 +868,15 @@ async function auditsScenario() {
   await tick();
   check(`${role}: sort by score, highest first`, JSON.stringify(auditRows()) === '["1","2","3"]' && lastList().p_sort === 'health_score'
     && $('#sort-health_score').closest('th').getAttribute('aria-sort') === 'descending' && location.hash === '#/audits?sort=health_score');
+  // GitHub #46: the target URL is a column of its own, and sorts.
+  const urlCell = $('#audit-history tr[data-audit="1"] td[data-label="Target URL"]');
+  check(`${role}: the target URL is a column`, Boolean(urlCell) && Boolean($('#sort-target_url')));
+  $('#sort-target_url').click();
+  await tick();
+  check(`${role}: sort by target URL, A to Z`, lastList().p_sort === 'target_url' && lastList().p_desc === false
+    && $('#sort-target_url').closest('th').getAttribute('aria-sort') === 'ascending');
+  $('#sort-health_score').click();
+  await tick();
   const back = location.hash;
   document.querySelector('#audit-history tr[data-audit="1"] td:last-child').click();
   await tick(); await tick();
@@ -946,9 +957,21 @@ async function auditsScenario() {
   $('#seo-audits-toggle').click();
   // The fake ignores order(): put the new audit first so the progress poll finds it, as the real query does.
   db.seo_audits.unshift(db.seo_audits.pop());
+  // GitHub #43: queued for 10 minutes behind another client's full audit is a normal wait, not a warning.
+  started.created_at = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  db.seo_audit_queue = { position: 2, ahead: 1, running: { audit_id: 1, client_id: 'CL-0002', client_name: 'Other Co', type: 'full', started_at: started.created_at } };
   await new Promise((r) => setTimeout(r, 4300));   // one progress poll (AUDIT_POLL_MS)
   check('closed by hand, the dropdown stays closed while the audit runs', $('#seo-audits').hidden
-    && $('#seo-audits-toggle').getAttribute('aria-expanded') === 'false' && /Single page waiting to start/.test($('#audit-run').textContent));
+    && $('#seo-audits-toggle').getAttribute('aria-expanded') === 'false' && Boolean($(`#audit-cancel-${started.audit_id}`)));
+  check('a queued audit shows its place in line and what is running, without the worker warning',
+    /2nd in line\. Full site audit of Other Co is running now; this one starts after it\./.test($('#audit-run').textContent)
+    && !/is the SEO worker running/.test($('#audit-run').textContent) && !$('#audit-run .tracker.is-warn'));
+  db.seo_audit_queue = { position: 1, ahead: 0, running: null };
+  await new Promise((r) => setTimeout(r, 4300));
+  check('the worker warning shows only when nothing is running', /is the SEO worker running\?/.test($('#audit-run').textContent)
+    && Boolean($('#audit-run .tracker.is-warn')));
+  db.seo_audit_queue = null;
+  started.created_at = new Date().toISOString();
   db.seo_audits.push(db.seo_audits.shift());
   $('#seo-audits-toggle').click();
   $(`#audit-cancel-${started.audit_id}`).click();
@@ -1632,6 +1655,8 @@ if (role === 'none') {
   }
   await auditsScenario();
 }
+check('the audit page never loads the raw CLI answer (GitHub #46)', log.filter((l) => l.from === 'seo_audits').every((l) => l.select && l.select !== '*' && !/raw_output/.test(l.select))
+  && (['deactivated', 'none'].includes(role) || log.some((l) => l.from === 'seo_audits')));
 check('no inline styles (the Content-Security-Policy blocks them)', !/\bstyle:/.test(readFileSync(new URL('../app.js', import.meta.url), 'utf8'))
   && !document.querySelector('[style]'));
 check('no ticket numbers or setting names in what people read', !/'[^'\n]*(TK-\d|TOPIC_PLANNER|SSRF|Row Level)[^'\n]*'/.test(readFileSync(new URL('../app.js', import.meta.url), 'utf8')));

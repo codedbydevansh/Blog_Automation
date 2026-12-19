@@ -51,14 +51,26 @@ class FakeRegistry:
         self.released += 1
         return 0
 
-    def claim_seo_audit(self, worker):
+    def claim_seo_audit(self, worker, daily_budget=None):
+        self.budgets = getattr(self, "budgets", []) + [daily_budget]
         return self.audits.pop(0) if self.audits else None
 
     def claim_seo_audit_pdf(self, worker):
         return self.pdfs.pop(0) if self.pdfs else None
 
-    def update_seo_audit(self, audit_id, fields):
+    closed: set = set()          # audits closed meanwhile: a write while_running_by does not land
+    requeued: list = []
+
+    def update_seo_audit(self, audit_id, fields, *, while_running_by=None):
+        if while_running_by is not None and audit_id in self.closed:
+            self.late = getattr(self, "late", []) + [(audit_id, fields)]
+            return False
         self.updates.append((audit_id, fields))
+        return True
+
+    def requeue_seo_audit(self, audit_id, worker):
+        self.requeued = [*self.requeued, (audit_id, worker)]
+        return True
 
     def upload_seo_report(self, path, data):
         self.uploads.append((path, data))
@@ -87,8 +99,9 @@ class FakeExecutor:
             raise seo_audits.ExecutorError(self.error)
         return self.answer
 
-    def pdf(self, html, footer):
+    def pdf(self, html, footer, header=""):
         self.htmls.append(html)
+        self.headers = getattr(self, "headers", []) + [header]
         if isinstance(self.pdf_bytes, Exception):
             raise self.pdf_bytes
         return self.pdf_bytes
@@ -144,6 +157,75 @@ def test_an_unreachable_worker_fails_the_audit_with_a_clear_message():
     assert f["status"] == "failed" and "Could not reach" in f["error"] and "cost" not in f
 
 
+def test_a_late_result_does_not_reopen_a_closed_audit_but_its_cost_is_kept():
+    reg = FakeRegistry([_audit()])
+    reg.closed = {7}        # cancelled / failed by the database while the worker was still running it
+    ex = FakeExecutor({"ok": True, "report": json.loads(json.dumps(REPORT)), "cost_usd": 2.5})
+    seo_audits.SeoAuditWatch("w", ex, registry_factory=lambda: reg).poll()
+    assert reg.late[0][1]["status"] == "completed"           # GitHub #42: not written
+    assert reg.updates == [(7, {"cost": 2.5})]
+
+
+class BusyExecutor(FakeExecutor):
+    def __init__(self, busy_now=False, **kw):
+        super().__init__(**kw)
+        self.busy_now = busy_now
+
+    def busy(self):
+        return self.busy_now
+
+
+def test_a_busy_worker_puts_the_audit_back_in_the_queue_instead_of_failing_it():
+    reg = FakeRegistry([_audit()])
+    ex = FakeExecutor()
+    ex.audit = lambda *a: (_ for _ in ()).throw(seo_audits.WorkerBusy("The SEO worker was busy with another audit."))
+    seo_audits.SeoAuditWatch("vps-1", ex, registry_factory=lambda: reg).poll()
+    assert reg.requeued == [(7, "vps-1")] and reg.updates == []       # GitHub #41
+
+
+def test_nothing_is_claimed_while_the_worker_says_it_is_busy():
+    reg = FakeRegistry([_audit()])
+    ex = BusyExecutor(busy_now=True, answer={"ok": True, "report": dict(REPORT)})
+    seo_audits.SeoAuditWatch("w", ex, registry_factory=lambda: reg).poll()
+    assert ex.calls == [] and len(reg.audits) == 1
+    ex.busy_now = False
+    seo_audits.SeoAuditWatch("w", ex, registry_factory=lambda: reg).poll()
+    assert len(ex.calls) == 1
+
+
+def test_the_worker_client_reads_busy_from_health_and_409_as_busy():
+    class Resp:
+        def __init__(self, status, body):
+            self.status_code, self._body = status, body
+
+        def json(self):
+            return self._body
+
+    class Session:
+        def get(self, url, **kw):
+            assert url.endswith("/health")
+            return Resp(200, {"ok": True, "busy": True})
+
+        def post(self, url, **kw):
+            return Resp(409, {"ok": False})
+
+    client = seo_audits.WorkerClient("http://seo:8790", "t", session=Session())
+    assert client.busy() is True
+    with pytest.raises(seo_audits.WorkerBusy):
+        client.audit("page", "https://x.example", "CL-0001")
+
+
+def test_each_claim_carries_the_daily_budget(monkeypatch):
+    reg = FakeRegistry()
+    monkeypatch.delenv("SEO_AUDIT_DAILY_BUDGET_USD", raising=False)
+    seo_audits.SeoAuditWatch("w", FakeExecutor(), registry_factory=lambda: reg).poll()
+    monkeypatch.setenv("SEO_AUDIT_DAILY_BUDGET_USD", "12.5")
+    seo_audits.SeoAuditWatch("w", FakeExecutor(), registry_factory=lambda: reg).poll()
+    monkeypatch.setenv("SEO_AUDIT_DAILY_BUDGET_USD", "0")
+    seo_audits.SeoAuditWatch("w", FakeExecutor(), registry_factory=lambda: reg).poll()
+    assert reg.budgets == [5.0, 12.5, None]                   # GitHub #40: default $5, 0 = no limit
+
+
 def test_an_unknown_type_is_failed_without_running_anything():
     reg = FakeRegistry([_audit(type="speed")])
     ex = FakeExecutor({"ok": True})
@@ -179,6 +261,9 @@ def test_the_pdf_is_printed_from_the_report_and_uploaded():
     assert f["pdf_status"] == "ready" and f["pdf_path"] == path
     html = ex.htmls[0]
     assert "Bakshi &amp; Associates" in html and "Noindex on home" in html and "data:image/png;base64," in html
+    # GitHub #45: the running head is Chromium's header template (on every page), not page content.
+    assert "Synapse Tech Solutions" in ex.headers[0] and "data:image/png;base64," in ex.headers[0]
+    assert "running-head" not in html
 
 
 def test_a_pdf_that_fails_is_marked_failed_with_the_reason():
@@ -371,6 +456,45 @@ def test_each_type_has_its_own_section(type_, details, words):
 def test_long_tables_break_cleanly_across_pages():
     css = seo_report.CSS
     assert "thead { display: table-header-group; }" in css and "break-inside: avoid" in css and "overflow-wrap: anywhere" in css
+
+
+def test_the_report_prints_in_the_brand_font_and_the_cover_is_its_own_page():
+    css = seo_report.CSS
+    assert css.count('"Urbanist"') >= 1 and '"Inter"' not in css            # GitHub #45
+    assert "@page cover { margin: 0; }" in css and ".cover { page: cover;" in css and "@page :first" not in css
+    # In the templates the font sits inside style="...": a double quote there would end the attribute.
+    for template in (seo_report.footer_html("Bakshi"), seo_report.header_html(_done(), "Bakshi")):
+        assert "'Urbanist'" in template and '"Urbanist"' not in template
+        for style in __import__("re").findall(r'style="([^"]*)"', template):
+            assert "font" not in style or "Urbanist" in style or "max-height" in style or "margin-left" in style
+
+
+def test_the_cover_is_printed_apart_so_page_numbers_start_after_it():
+    import html_to_pdf
+
+    html = seo_report.report_html(_done(), {"name": "Bakshi"})
+    assert html_to_pdf.COVER_MARK in html
+    only, rest = html_to_pdf._with_style(html, html_to_pdf.ONLY_COVER), html_to_pdf._with_style(html, html_to_pdf.NO_COVER)
+    assert only.index(html_to_pdf.ONLY_COVER) < only.index("</head>") and html_to_pdf.NO_COVER in rest
+    pypdf = pytest.importorskip("pypdf")
+    def pdf(n):
+        w = pypdf.PdfWriter()
+        for _ in range(n):
+            w.add_blank_page(width=595, height=842)
+        out = __import__("io").BytesIO()
+        w.write(out)
+        return out.getvalue()
+    joined = pypdf.PdfReader(__import__("io").BytesIO(html_to_pdf._join(pdf(2), pdf(5))))
+    assert len(joined.pages) == 6           # the cover's first page, then every numbered page
+
+
+def test_header_branding_modes(monkeypatch):
+    logo = seo_report.logo_data_uri(b"\x89PNG\r\n\x1a\nxx")
+    monkeypatch.setenv("SEO_REPORT_BRANDING", "agency")
+    assert "Synapse" in seo_report.header_html(_done(), "Bakshi", client_logo=logo) and logo not in seo_report.header_html(_done(), "Bakshi", client_logo=logo)
+    monkeypatch.setenv("SEO_REPORT_BRANDING", "client")
+    head = seo_report.header_html(_done(), "<b>Bakshi</b>", client_logo=logo)
+    assert "Synapse" not in head and logo in head and "<b>Bakshi" not in head
 
 
 def test_branding_modes(monkeypatch):

@@ -940,10 +940,15 @@ class ClientRegistry:
         return bytes(data)
 
     # -- SEO audits (TK-1563, seo_audits.SeoAuditWatch) ----------------------------------
-    def claim_seo_audit(self, worker: str = "") -> dict | None:
+    def claim_seo_audit(self, worker: str = "", daily_budget: float | None = None) -> dict | None:
         """Take the oldest queued audit (queued -> running), atomically; None when none waits.
-        Also closes stuck runs, audits nobody took in 6 hours and those of paused clients."""
-        resp = self._request("POST", "/rest/v1/rpc/claim_seo_audit", json={"p_worker": str(worker)[:200]})
+        Also closes stuck runs, audits nobody took in 6 hours and those of paused clients.
+        daily_budget: once the audits started today (UTC) cost that much, nothing is taken
+        and the queued audits say why (GitHub #40)."""
+        body: dict = {"p_worker": str(worker)[:200]}
+        if daily_budget:
+            body["p_daily_budget"] = round(float(daily_budget), 2)
+        resp = self._request("POST", "/rest/v1/rpc/claim_seo_audit", json=body)
         rows = [r for r in _json_list(resp, "claim_seo_audit") if isinstance(r, dict)]
         return rows[0] if rows else None
 
@@ -962,14 +967,34 @@ class ClientRegistry:
         except (ValueError, TypeError):
             return 0
 
-    def update_seo_audit(self, audit_id: int, fields: dict) -> None:
+    def update_seo_audit(self, audit_id: int, fields: dict, *, while_running_by: str | None = None) -> bool:
+        """Write fields on one audit. while_running_by: only if the audit is still running and
+        was claimed by that worker (GitHub #42), so a late result cannot reopen an audit that
+        was meanwhile closed as failed or cancelled. Returns whether a row was written."""
         body = {**fields, "updated_at": _utc_iso(datetime.now(UTC))}
         for key, cap in (("message", 500), ("error", 1000), ("raw_output", 200000), ("pdf_error", 500),
                          ("score_label", 100), ("pdf_path", 300)):
             if key in body:
                 body[key] = str(body[key] or "")[:cap]
-        self._request("PATCH", "/rest/v1/seo_audits", params={"audit_id": f"eq.{int(audit_id)}"}, json=body,
-                      headers={"Prefer": "return=minimal"})
+        params = {"audit_id": f"eq.{int(audit_id)}"}
+        if while_running_by is None:
+            self._request("PATCH", "/rest/v1/seo_audits", params=params, json=body,
+                          headers={"Prefer": "return=minimal"})
+            return True
+        params.update({"status": "eq.running", "worker": f"eq.{str(while_running_by)[:200]}", "select": "audit_id"})
+        resp = self._request("PATCH", "/rest/v1/seo_audits", params=params, json=body,
+                             headers={"Prefer": "return=representation"})
+        return bool(_json_list(resp, "update_seo_audit"))
+
+    def requeue_seo_audit(self, audit_id: int, worker: str) -> bool:
+        """Put an audit this worker claimed back in the queue, keeping its place (GitHub #41):
+        the SEO worker was still busy with an earlier one. False if it was no longer ours."""
+        resp = self._request("POST", "/rest/v1/rpc/requeue_seo_audit",
+                             json={"p_audit_id": int(audit_id), "p_worker": str(worker)[:200]})
+        try:
+            return bool(resp.json())
+        except ValueError:
+            return False
 
     def upload_seo_report(self, path: str, data: bytes) -> None:
         """Put a PDF report in the private seo-reports bucket (replacing the file at that path)."""

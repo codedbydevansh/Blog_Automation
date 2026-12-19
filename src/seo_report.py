@@ -255,12 +255,17 @@ def _details(audit_type: str, report: dict) -> tuple[str, str]:
                                    ("Crawl complete", _yes_no(d.get("crawl_complete")))])
 
 
+# The brand font (the admin panel's), installed in the SEO worker image (seo_worker/fonts) so
+# the offline printer finds it (GitHub #45). The rest are fallbacks for a developer machine.
+FONT = '"Urbanist", "Segoe UI", "Helvetica Neue", Arial, "DejaVu Sans", sans-serif'
+FONT_ATTR = FONT.replace('"', "'")   # inside a style="..." attribute (the header and footer templates)
+
 CSS = f"""
-@page {{ size: A4; margin: 18mm 16mm 20mm 16mm; }}
-@page :first {{ margin: 0; }}
+@page {{ size: A4; margin: 20mm 16mm 20mm 16mm; }}
+@page cover {{ margin: 0; }}
 * {{ box-sizing: border-box; }}
 html {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
-body {{ margin: 0; font: 10pt/1.5 "Inter", "Segoe UI", "Helvetica Neue", Arial, "DejaVu Sans", sans-serif; color: #1d2433; }}
+body {{ margin: 0; font: 10pt/1.5 {FONT}; color: #1d2433; }}
 h1, h2, h3 {{ color: {BRAND_INK}; line-height: 1.25; margin: 0 0 6pt; }}
 h2 {{ font-size: 15pt; padding-bottom: 4pt; border-bottom: 2pt solid {BRAND_BLUE}; margin-top: 4pt; break-after: avoid; }}
 h3 {{ font-size: 11pt; margin-top: 10pt; break-after: avoid; }}
@@ -268,7 +273,7 @@ p {{ margin: 0 0 6pt; }}
 .muted {{ color: #6b7385; }}
 .meta {{ color: #6b7385; font-size: 8.5pt; }}
 .url {{ overflow-wrap: anywhere; word-break: break-word; font-size: 8.5pt; color: #2b4f9e; }}
-.cover {{ height: 297mm; padding: 26mm 22mm; display: flex; flex-direction: column; color: #fff;
+.cover {{ page: cover; height: 297mm; padding: 26mm 22mm; display: flex; flex-direction: column; color: #fff;
   background: radial-gradient(120% 90% at 100% 0%, #3a74f2 0%, #22357a 45%, {BRAND_INK} 100%); break-after: page; position: relative; }}
 .cover .brand {{ display: flex; align-items: center; gap: 10pt; font-weight: 600; letter-spacing: .04em; }}
 .cover .brand .mark {{ height: 34pt; }}
@@ -325,10 +330,6 @@ pre {{ white-space: pre-wrap; overflow-wrap: anywhere; font: 8pt/1.4 "DejaVu San
   border: .6pt solid #e1e5ee; border-radius: 4pt; padding: 6pt; }}
 .tag {{ font-size: 8pt; border-radius: 4pt; padding: 0 5pt; background: #edf0f6; }}
 .tag.allowed {{ background: #e3f5ea; color: #17663b; }} .tag.blocked {{ background: #fbe5e5; color: #9c2121; }}
-.running-head {{ display: flex; justify-content: space-between; align-items: center; color: #6b7385; font-size: 8.5pt;
-  border-bottom: .6pt solid #e4e7ee; padding-bottom: 5pt; margin-bottom: 12pt; }}
-.running-head img {{ max-height: 18pt; max-width: 90pt; }}
-.running-head .mark {{ height: 18pt; }}
 """
 
 
@@ -359,10 +360,6 @@ def report_html(audit: dict, client: dict, *, client_logo: str = "", now: dateti
              f'<h1>{_t(name)}</h1><div class="type">{_t(TYPE_LABEL.get(audit_type, "SEO audit"))}</div>{client_html}'
              f'<div class="score">{_ring(score, 170)}<div class="label">{_t(label)}</div></div>'
              f'<div class="foot">{when:%d %B %Y}{f" · Prepared by {_t(agency)}" if show_agency else ""}</div></section>')
-    head_left = agency_mark(18) + f" {_t(agency)}" if show_agency else _t(name)
-    head_right = f'<img src="{client_logo}" alt="">' if show_client_logo else _t(TYPE_LABEL.get(audit_type, ""))
-    running = f'<div class="running-head"><span>{head_left}</span><span>{head_right}</span></div>'
-
     summary = (f'<div class="summary">{_ring(score, 120)}<div class="text"><p><strong>{_t(label)}:</strong> '
                f'{_t(score if score is not None else "not scored")}{" / 100" if score is not None else ""}</p>'
                f'<p>{_t(report.get("summary") or "")}</p>'
@@ -371,7 +368,7 @@ def report_html(audit: dict, client: dict, *, client_logo: str = "", now: dateti
                  ("Date", f"{when:%d %B %Y}"), ("Run by", audit.get("run_by_email") or None),
                  ("Data sources", "The public website and web search (no paid data providers)"
                   if not run.get("providers") else ", ".join(str(p) for p in run.get("providers")))])
-    body = (running + _section("Executive summary", summary + about)
+    body = (_section("Executive summary", summary + about)
             + _section("Scores by category", _categories(report))
             + _section("Prioritised action plan", _plan(report))
             + _section(f"Findings ({len(findings)})", _findings(report))
@@ -383,10 +380,26 @@ def report_html(audit: dict, client: dict, *, client_logo: str = "", now: dateti
             f'<style>{CSS}</style></head><body>{cover}{body}</body></html>')
 
 
+def header_html(audit: dict, client_name: str, *, client_logo: str = "") -> str:
+    """Chromium's header template: the running head on every page but the cover (GitHub #45).
+    The agency's mark and name (or the client's name) on the left, the client's logo (or the
+    audit type) on the right. Inline styles only: a template does not see the report's CSS."""
+    brand = branding()
+    show_client_logo = brand in ("both", "client") and client_logo.startswith("data:image/")
+    left = (agency_mark(16) + f'<span style="margin-left:5pt">{_t(agency_name())}</span>' if brand in ("both", "agency")
+            else f"<span>{_t(client_name)}</span>")
+    right = (f'<img src="{client_logo}" alt="" style="max-height:16pt;max-width:90pt">' if show_client_logo
+             else f"<span>{_t(TYPE_LABEL.get(str(audit.get('type') or ''), ''))}</span>")
+    return (f'<div style="width:100%;margin:0 16mm;padding-bottom:4pt;border-bottom:.6pt solid #e4e7ee;'
+            f'font:8pt {FONT_ATTR};color:#6b7385;display:flex;justify-content:space-between;align-items:center">'
+            f'<span style="display:flex;align-items:center">{left}</span>{right}</div>')
+
+
 def footer_html(client_name: str) -> str:
-    """Chromium's footer template: the branded line and page X of Y on every page but the cover."""
+    """Chromium's footer template: the branded line and page X of Y. The cover is printed on
+    its own (html_to_pdf.py), so the first page after it is page 1."""
     who = agency_name() if branding() in ("both", "agency") else client_name
-    return ('<div style="width:100%;font:7.5pt Arial,sans-serif;color:#6b7385;padding:0 16mm;display:flex;'
+    return (f'<div style="width:100%;font:7.5pt {FONT_ATTR};color:#6b7385;padding:0 16mm;display:flex;'
             'justify-content:space-between"><span>'
             f'{_t(who)} · SEO audit report · {_t(client_name)}</span>'
             '<span>Page <span class="pageNumber"></span> of <span class="totalPages"></span></span></div>')

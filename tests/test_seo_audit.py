@@ -15,6 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import seo_audit as sa
+import seo_relay as sa_relay
 
 ROOT = Path(__file__).resolve().parent.parent
 URL = "https://example.com"
@@ -26,7 +27,8 @@ def _env(monkeypatch, tmp_path):
     monkeypatch.setenv("SEO_AUDIT_SKIP_DNS_CHECK", "true")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key-123")
     # SEO_AUDIT_PROVIDER too: other modules load the real .env into os.environ on import.
-    for name in ("SEO_AUDIT_PROVIDER", "SEO_AUDIT_MODEL", "SEO_AUDIT_MAX_BUDGET_USD", "SEO_AUDIT_MAX_BUDGET_USD_AUDIT",
+    for name in ("SEO_AUDIT_PROVIDER", "SEO_AUDIT_MODEL", "SEO_CLI_USER", "SEO_CLI_HOME", "SEO_CLI_GROUP",
+                 "SEO_SKILL_LAUNCHER", "SEO_AUDIT_MAX_BUDGET_USD", "SEO_AUDIT_MAX_BUDGET_USD_AUDIT",
                  "SEO_AUDIT_TIMEOUT_MINUTES", "CLAUDE_BIN"):
         monkeypatch.delenv(name, raising=False)
 
@@ -132,17 +134,43 @@ def test_the_command_is_headless_capped_and_carries_no_secret():
     assert kw["timeout"] == 45 * 60
 
 
-def test_the_claude_process_gets_the_api_key_and_no_other_secret(monkeypatch):
-    for name in ("SUPABASE_SERVICE_ROLE_KEY", "WP_APP_PASSWORD", "DISCORD_BOT_TOKEN", "OPENROUTER_API_KEY"):
+def test_the_claude_process_gets_no_api_key_and_no_other_secret(monkeypatch):
+    for name in ("SUPABASE_SERVICE_ROLE_KEY", "WP_APP_PASSWORD", "DISCORD_BOT_TOKEN", "OPENROUTER_API_KEY",
+                 "SEO_WORKER_TOKEN"):
         monkeypatch.setenv(name, "secret-" + name)
     fake = FakeCLI(_result(ANSWERS["page"]))
     sa.run("page", URL, runner=fake, now=_now)
     env = fake.calls[0][1]["env"]
 
-    assert env["ANTHROPIC_API_KEY"] == "sk-ant-test-key-123"
+    assert "sk-ant-test-key-123" not in env.values()      # the relay holds the key (GitHub #37)
+    assert env["ANTHROPIC_API_KEY"] == ""
+    assert env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:")
+    assert env["ANTHROPIC_AUTH_TOKEN"].startswith("relay-")
     assert not any(v.startswith("secret-") for v in env.values())
-    assert set(env) <= set(sa._PASS_ENV) | {"ANTHROPIC_API_KEY", "DISABLE_AUTOUPDATER",
-                                           "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY"}
+    assert set(env) <= set(sa._PASS_ENV) | set(sa._CLI_ENV_NAMES)
+
+
+def test_the_shell_is_limited_to_the_skill_launcher_and_edits_to_the_work_folder():
+    argv = sa.build_command("audit", URL)
+    tools = argv[argv.index("--allowedTools") + 1:argv.index("--strict-mcp-config")]
+    assert "Bash" not in tools and "Write" not in tools and "Edit" not in tools
+    bash = [t for t in tools if t.startswith("Bash")]
+    assert bash and all(t.startswith("Bash(") and f"{sa.SKILL_LAUNCHER} run " in t for t in bash)
+    assert "Edit(./**)" in tools and "Write(./**)" in tools
+    assert sa.SKILL_LAUNCHER in argv[argv.index("--append-system-prompt") + 1]
+
+
+def test_in_the_worker_image_the_cli_runs_as_its_own_user(monkeypatch):
+    monkeypatch.setenv("SEO_CLI_USER", "seo")
+    monkeypatch.setenv("SEO_CLI_HOME", "/home/seo")
+    fake = FakeCLI(_result(ANSWERS["page"]))
+    sa.run("page", URL, runner=fake, now=_now)
+    argv, kw = fake.calls[0]
+    assert argv[:4] == ["sudo", "-n", "-u", "seo"]
+    kept = argv[4].removeprefix("--preserve-env=").split(",")
+    assert argv[5] == "--" and argv[6].endswith("claude")
+    assert "ANTHROPIC_AUTH_TOKEN" in kept and "SEO_WORKER_TOKEN" not in kept
+    assert kw["env"]["HOME"] == "/home/seo"
 
 
 def test_no_api_key_stops_before_anything_runs(monkeypatch):
@@ -153,38 +181,46 @@ def test_no_api_key_stops_before_anything_runs(monkeypatch):
     assert fake.calls == []
 
 
-def test_openrouter_runs_every_agent_on_the_chosen_model(monkeypatch):
+def test_openrouter_runs_every_agent_on_the_chosen_model_with_its_own_key(monkeypatch):
     monkeypatch.setenv("SEO_AUDIT_PROVIDER", "openrouter")
     monkeypatch.setenv("SEO_AUDIT_MODEL", "anthropic/claude-haiku-5.5")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key-456")
+    monkeypatch.setenv("SEO_OPENROUTER_API_KEY", "sk-or-seo-key-456")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-blog-key-789")
     for name in ("SUPABASE_SERVICE_ROLE_KEY", "DISCORD_BOT_TOKEN"):
         monkeypatch.setenv(name, "secret-" + name)
+    made = []
+
+    def relay(provider, key, **kw):
+        made.append((provider, key))
+        return sa_relay.ModelRelay(provider, key, **kw)
+
     fake = FakeCLI(_result(ANSWERS["page"]))
-    sa.run("page", URL, runner=fake, now=_now)
+    sa.run("page", URL, runner=fake, now=_now, relay_factory=relay)
     argv, kw = fake.calls[0]
     env = kw["env"]
 
-    assert env["ANTHROPIC_BASE_URL"] == "https://openrouter.ai/api"
-    assert env["ANTHROPIC_AUTH_TOKEN"] == "sk-or-test-key-456"
+    assert made == [("openrouter", "sk-or-seo-key-456")]   # never the blog pipeline's key (GitHub #38)
+    assert env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:")
     assert env["ANTHROPIC_API_KEY"] == ""
     for alias in ("OPUS", "SONNET", "HAIKU"):
         assert env[f"ANTHROPIC_DEFAULT_{alias}_MODEL"] == "anthropic/claude-haiku-5.5"
     assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == "anthropic/claude-haiku-5.5"
     assert argv[argv.index("--model") + 1] == "anthropic/claude-haiku-5.5"
-    assert not any(v.startswith("secret-") for v in env.values())
-    assert "sk-or-test-key-456" not in " ".join(argv)
+    assert not any(v.startswith(("secret-", "sk-or-")) for v in env.values())
+    assert "sk-or-" not in " ".join(argv)
 
 
-def test_openrouter_needs_its_key_and_a_full_model_id(monkeypatch):
+def test_openrouter_needs_its_own_key_and_a_full_model_id(monkeypatch):
     monkeypatch.setenv("SEO_AUDIT_PROVIDER", "openrouter")
     monkeypatch.setenv("SEO_AUDIT_MODEL", "sonnet")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key-456")
+    monkeypatch.setenv("SEO_OPENROUTER_API_KEY", "sk-or-seo-key-456")
     fake = FakeCLI(_result(ANSWERS["page"]))
     with pytest.raises(sa.SeoAuditError, match="OpenRouter model id"):
         sa.run("page", URL, runner=fake)
     monkeypatch.setenv("SEO_AUDIT_MODEL", "anthropic/claude-haiku-5.5")
-    monkeypatch.delenv("OPENROUTER_API_KEY")
-    with pytest.raises(sa.SeoAuditError, match="OPENROUTER_API_KEY"):
+    monkeypatch.delenv("SEO_OPENROUTER_API_KEY")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-blog-key-789")   # the blog key does not count
+    with pytest.raises(sa.SeoAuditError, match="SEO_OPENROUTER_API_KEY"):
         sa.run("page", URL, runner=fake)
     assert fake.calls == []
     assert sa.key_ready() is False
@@ -193,13 +229,13 @@ def test_openrouter_needs_its_key_and_a_full_model_id(monkeypatch):
 def test_an_unknown_provider_is_refused(monkeypatch):
     monkeypatch.setenv("SEO_AUDIT_PROVIDER", "gemini")
     with pytest.raises(sa.SeoAuditError, match="SEO_AUDIT_PROVIDER"):
-        sa.claude_env()
+        sa.api_key()
 
 
 def test_the_openrouter_key_never_lands_in_the_saved_files(monkeypatch):
     monkeypatch.setenv("SEO_AUDIT_PROVIDER", "openrouter")
     monkeypatch.setenv("SEO_AUDIT_MODEL", "anthropic/claude-haiku-5.5")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key-456")
+    monkeypatch.setenv("SEO_OPENROUTER_API_KEY", "sk-or-test-key-456")
     fake = FakeCLI(_result(ANSWERS["page"], result="key is sk-or-test-key-456"), stderr="debug sk-or-test-key-456")
     sa.run("page", URL, runner=fake, now=_now)
     out = Path(fake.calls[0][1]["cwd"]).parent
@@ -256,6 +292,55 @@ def test_a_timeout_is_reported():
     fake = FakeCLI(raise_exc=subprocess.TimeoutExpired("claude", 900))
     with pytest.raises(sa.SeoAuditError, match="timed out"):
         sa.run("page", URL, runner=fake, now=_now)
+
+
+class SpentRelay:
+    """A relay that has already seen the run spend $0.42 through OpenRouter."""
+
+    def __init__(self, provider, key, **kw):
+        self.token, self.base_url = "relay-x", "http://127.0.0.1:9"
+        self.usage = sa_relay.Usage()
+        self.usage.add(cost=0.42, input_tokens=1000, output_tokens=200, gen_id="gen-1")
+        self.provider = provider
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def settle(self):
+        pass
+
+    def spent(self):
+        return 0.42 if self.provider == "openrouter" else None
+
+    def over_budget(self):
+        return False
+
+
+def test_a_timed_out_run_still_records_what_it_spent(monkeypatch):
+    monkeypatch.setenv("SEO_AUDIT_PROVIDER", "openrouter")
+    monkeypatch.setenv("SEO_AUDIT_MODEL", "anthropic/claude-haiku-5.5")
+    monkeypatch.setenv("SEO_OPENROUTER_API_KEY", "sk-or-seo-key-456")
+    details = {}
+    fake = FakeCLI(raise_exc=subprocess.TimeoutExpired("claude", 900))
+    with pytest.raises(sa.SeoAuditError, match="timed out"):
+        sa.run("page", URL, runner=fake, now=_now, details=details, relay_factory=SpentRelay)
+    assert details["entry"]["cost_usd"] == 0.42 and details["entry"]["relay_calls"] == 1   # GitHub #40
+    entry = json.loads((sa.audit_dir() / "runs.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert entry["cost_usd"] == 0.42 and entry["ok"] is False
+
+
+def test_the_relays_real_spend_replaces_the_clis_estimate(monkeypatch):
+    monkeypatch.setenv("SEO_AUDIT_PROVIDER", "openrouter")
+    monkeypatch.setenv("SEO_AUDIT_MODEL", "anthropic/claude-haiku-5.5")
+    monkeypatch.setenv("SEO_OPENROUTER_API_KEY", "sk-or-seo-key-456")
+    fake = FakeCLI(_result(ANSWERS["page"], total_cost_usd=0.05))
+    details = {}
+    report = sa.run("page", URL, runner=fake, now=_now, details=details, relay_factory=SpentRelay)
+    assert report["run"]["cost_usd"] == 0.42
+    assert details["entry"]["cli_cost_usd"] == 0.05
 
 
 def test_a_missing_cli_says_where_to_run():
@@ -343,7 +428,7 @@ def test_summary_gives_time_and_cost_per_command():
         sa.run("geo", URL, runner=FakeCLI(_result(None, subtype="error_max_budget_usd", total_cost_usd=4)), now=_now)
     rows = {r["kind"]: r for r in sa.summary()}
     assert rows["page"]["runs"] == 2 and rows["page"]["ok"] == 2
-    assert rows["page"]["avg_cost_usd"] == 1.98 and rows["page"]["max_cost_usd"] == 2.45
+    assert rows["page"]["avg_cost_usd"] == 1.9756 and rows["page"]["max_cost_usd"] == 2.4512   # to the cent is too coarse
     assert rows["geo"]["ok"] == 0 and rows["geo"]["avg_cost_usd"] == 4
     assert rows["audit"]["runs"] == 0 and rows["audit"]["avg_minutes"] is None
 

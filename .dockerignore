@@ -1,7 +1,8 @@
-# Only src/ and requirements.txt go into the image.
+# Only src/ and requirements.txt go into the images, and the SEO report's font (seo_worker/Dockerfile).
 *
 !requirements.txt
 !src/
+!seo_worker/fonts/
 src/**/__pycache__
 src/**/.mypy_cache
 src/**/*.pyc

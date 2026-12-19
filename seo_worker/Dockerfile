@@ -6,9 +6,15 @@
 #   docker compose --profile seo up -d --build seo
 #   docker compose --profile seo run --rm seo /opt/app/bin/python /app/src/seo_audit.py --kind audit --url https://example.com
 #
-# Kept apart from the blog services on purpose: the Claude process can run shell
-# commands, so this container gets ANTHROPIC_API_KEY and the worker token, nothing else
-# (no Supabase, WordPress, Google or Discord secrets). See docs/seo-audit.md.
+# Kept apart from the blog services on purpose: the Claude process reads untrusted pages,
+# so this container gets the audit API key and the worker token, nothing else (no Supabase,
+# WordPress, Google or Discord secrets). Inside it (GitHub #37):
+#   * the worker (src/seo_worker_server.py) runs as `worker` and holds those two secrets;
+#   * the Claude process runs as `seo`, through one sudoers rule, with no secret at all: it
+#     reaches the model through a relay in the worker (src/seo_relay.py) with a one-run token,
+#     so it cannot read the key or the worker token from any environment or file;
+#   * the skill, its scripts and its Python are owned by root, so a run cannot change them
+#     for the next one. See docs/seo-audit.md.
 FROM node:22-bookworm-slim
 
 # Pinned versions. Bump them together with CLI_VERSION / SKILL_VERSION in src/seo_audit.py.
@@ -27,7 +33,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # libatomic1: Playwright's bundled Node driver needs it (install-deps and PDF printing).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates git python3 python3-venv tini fonts-dejavu-core libatomic1 \
+        bash ca-certificates git python3 python3-venv tini fonts-dejavu-core libatomic1 sudo \
     && rm -rf /var/lib/apt/lists/*
 
 # Our own code (src/seo_audit.py, safe_http.py) runs in its own venv with the versions the
@@ -39,10 +45,14 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm cache clean --force \
     && claude --version
 
-# Fixed non-root user; the skill installs under its home (~/.claude).
+# Two fixed non-root users. `seo` runs the Claude process (the skill installs under its
+# home, ~/.claude); `worker` runs the HTTP service and owns /data. worker is in the seo group,
+# so it can hand a run's work folder to seo (seo_audit._share_with_cli_user); seo cannot read
+# worker's environment or files.
 RUN useradd --uid 10002 --create-home --home-dir /home/seo --shell /bin/bash seo \
+    && useradd --uid 10003 --create-home --home-dir /home/worker --shell /usr/sbin/nologin --groups seo worker \
     && mkdir -p /app /data \
-    && chown seo:seo /data
+    && chown worker:worker /data && chmod 0755 /data
 USER seo
 WORKDIR /home/seo
 
@@ -64,14 +74,44 @@ USER seo
 # our PDF report need it, so download it as the app user (~/.cache/ms-playwright).
 RUN /home/seo/.claude/skills/seo/.venv/bin/python -m playwright install chromium
 
-COPY src/seo_audit.py src/safe_http.py src/client_registry.py src/seo_worker_server.py src/html_to_pdf.py /app/src/
+USER root
+# The PDF report (GitHub #45): the brand font (Urbanist, SIL Open Font License, the admin
+# panel's font; seo_worker/fonts/OFL.txt) for Chromium through fontconfig, as the printer
+# blocks every network request; and pypdf, to put the cover in front of the numbered pages.
+COPY seo_worker/fonts/ /usr/local/share/fonts/urbanist/
+RUN fc-cache -f \
+    && fc-list | grep -q Urbanist \
+    && /home/seo/.claude/skills/seo/.venv/bin/python -m pip install --no-cache-dir "pypdf==6.21.4"
+
+# The skill, its agents, its Python and Chromium belong to root from here: a run (as seo)
+# can use them but not edit them in place.
+# The sudoers rules: worker may start the Claude CLI as seo with the variables
+# seo_audit.as_cli_user() names (SETENV), and print a PDF as seo (seo_worker_server.render_pdf),
+# so the worker itself never runs code from seo's home. Nothing else.
+RUN chown -R root:root /home/seo/.claude/skills /home/seo/.claude/agents /home/seo/.cache/ms-playwright \
+    && chmod -R go-w /home/seo/.claude/skills /home/seo/.claude/agents /home/seo/.cache/ms-playwright \
+    && printf '%s\n' \
+        'Defaults:worker !requiretty, !lecture' \
+        'worker ALL=(seo) NOPASSWD:SETENV: /usr/local/bin/claude' \
+        'worker ALL=(seo) NOPASSWD:SETENV: /home/seo/.claude/skills/seo/.venv/bin/python /app/src/html_to_pdf.py *' \
+        > /etc/sudoers.d/seo-cli \
+    && chmod 0440 /etc/sudoers.d/seo-cli && visudo -c -f /etc/sudoers.d/seo-cli
+
+COPY src/seo_audit.py src/seo_relay.py src/safe_http.py src/client_registry.py src/seo_worker_server.py src/html_to_pdf.py /app/src/
 
 # Reports and runs.jsonl go to /data (a volume in docker-compose.yml). PDF_PYTHON: the
 # skill's venv, which has Playwright and Chromium.
 ENV SEO_AUDIT_DIR=/data \
     CLAUDE_BIN=/usr/local/bin/claude \
     PDF_PYTHON=/home/seo/.claude/skills/seo/.venv/bin/python \
+    PLAYWRIGHT_BROWSERS_PATH=/home/seo/.cache/ms-playwright \
+    SEO_CLI_USER=seo \
+    SEO_CLI_GROUP=seo \
+    SEO_CLI_HOME=/home/seo \
     SEO_WORKER_PORT=8790
+
+USER worker
+WORKDIR /home/worker
 
 EXPOSE 8790
 ENTRYPOINT ["/usr/bin/tini", "--"]

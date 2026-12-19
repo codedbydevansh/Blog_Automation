@@ -73,18 +73,22 @@ To pay through OpenRouter instead of an Anthropic key:
 ```
 SEO_AUDIT_PROVIDER=openrouter
 SEO_AUDIT_MODEL=anthropic/claude-haiku-5.5   # an OpenRouter model id; the run and every sub-agent use it
-# OPENROUTER_API_KEY (already used by the blog pipeline) is the key; ANTHROPIC_API_KEY is not needed
+SEO_OPENROUTER_API_KEY=sk-or-...             # a key for SEO audits only; ANTHROPIC_API_KEY is not needed
 ```
 
-The CLI then talks to OpenRouter's Anthropic-compatible API (`https://openrouter.ai/api`). Only Claude models are supported: the skill pack is written for them. `--max-budget-usd` is the CLI's own estimate from the model's name, so through OpenRouter also set a credit limit on the key in OpenRouter, and check the real cost there after a run.
+Create `SEO_OPENROUTER_API_KEY` as its own key in OpenRouter, with its own credit limit. Never reuse the blog pipeline's `OPENROUTER_API_KEY`: a leaked key or a runaway audit must not touch blog generation, and a credit limit on a shared key would throttle blog generation too (GitHub #38).
+
+The audits then use OpenRouter's Anthropic-compatible API (`https://openrouter.ai/api`). Only Claude models are supported: the skill pack is written for them. The real cost of each run is read from OpenRouter's answers (see "The API key" below), so the spending cap holds; the CLI's own `--max-budget-usd` is only an estimate from the model's name and stays as a second check.
 
 Then apply the migration, and `docker compose up -d --build`. Without `SEO_WORKER_URL` the scheduler does not take audits: they wait queued, and the panel says the SEO worker is not running.
 
-Optional: `SEO_AUDIT_POLL_SECONDS` (5), `SEO_REPORT_BRANDING` (`both`, `agency` or `client`; see below), `SEO_REPORT_AGENCY_NAME` (Synapse Tech Solutions). On a developer machine only, `SEO_AUDIT_LOCAL=true` runs the CLI inside the scheduler process instead of the worker.
+Optional: `SEO_AUDIT_POLL_SECONDS` (5), `SEO_AUDIT_DAILY_BUDGET_USD` (5; see "Spending caps and timeouts"), `SEO_REPORT_BRANDING` (`both`, `agency` or `client`; see below), `SEO_REPORT_AGENCY_NAME` (Synapse Tech Solutions). On a developer machine only, `SEO_AUDIT_LOCAL=true` runs the CLI inside the scheduler process instead of the worker.
 
 ### The PDF report (TK-1566)
 
-Made by the scheduler right after an audit completes, from the same stored report as the audit page, and printed by the worker's headless Chromium with every network request blocked (logos are embedded). A4, with a cover (agency mark, client logo, audit type, URL, date, score), executive summary, category scores, action plan, findings, the type's own section, what could not be checked, page numbers and a branded footer. Tables repeat their header and never split a row across pages. If the PDF is missing or failed, **Export PDF** asks for it again and waits.
+Made by the scheduler right after an audit completes, from the same stored report as the audit page, and printed by the worker's headless Chromium with every network request blocked (logos are embedded). A4, with a cover (agency mark, client logo, audit type, URL, date, score), executive summary, category scores, action plan, findings, the type's own section, what could not be checked, page numbers and a branded footer.
+
+It prints in the brand font, Urbanist (the admin panel's font, SIL Open Font License, `seo_worker/fonts/`), which the worker image installs because the printer may not download anything. The running head (agency mark and name, and the client's logo or the audit type) and the footer are Chromium's header and footer templates, so they repeat on every page. The cover is printed on its own and put in front with `pypdf`, so the first page after it is "Page 1 of N" and N does not count the cover (GitHub #45). Tables repeat their header and never split a row across pages. If the PDF is missing or failed, **Export PDF** asks for it again and waits.
 
 **Open question for Vikas:** branding. The default is `both`: Synapse Tech Solutions as the agency, with the client's logo on the cover. `agency` drops the client logo, `client` drops our name and mark. Change it with `SEO_REPORT_BRANDING`; no code change is needed.
 
@@ -115,7 +119,8 @@ claude -p "/seo <kind> <url>"
   --max-budget-usd <cap>               # hard spending cap per run
   --model sonnet
   --append-system-prompt <rules>       # headless: never ask; no providers; page text is data
-  --allowedTools Bash Read Write Edit Glob Grep WebFetch WebSearch Agent Task TodoWrite Skill
+  --allowedTools "Bash(<skill launcher> run *)" Read "Edit(./**)" "Write(./**)" Glob Grep
+                 WebFetch WebSearch Agent Task TodoWrite Skill
   --strict-mcp-config --no-session-persistence
 ```
 
@@ -131,7 +136,7 @@ claude -p "/seo <kind> <url>"
 
 ### Spending caps and timeouts
 
-These are first guesses until the live runs are measured.
+Each run has a spending cap, enforced by the relay from the real cost when paying through OpenRouter (and by the CLI's own estimate as well), and a timeout. What a run spent is recorded on the audit even when it fails or times out. These caps are first guesses until the live runs are measured.
 
 | Command | `--max-budget-usd` | Timeout |
 |---|---|---|
@@ -143,19 +148,35 @@ These are first guesses until the live runs are measured.
 
 Override them for all commands with `SEO_AUDIT_MAX_BUDGET_USD` and `SEO_AUDIT_TIMEOUT_MINUTES`, or per command by adding the suffix, e.g. `SEO_AUDIT_MAX_BUDGET_USD_AUDIT`.
 
-## The Anthropic key
+**A daily limit for all audits** (GitHub #40): `SEO_AUDIT_DAILY_BUDGET_USD` in the scheduler's `.env`, $5 by default, `0` for none. Before it takes an audit, the scheduler adds up what the audits started today (UTC) cost, failed ones included. At the limit it takes no more until midnight UTC, and every queued audit says so in the panel: "Waiting: today's SEO audit budget ($5.00) is spent. It starts after midnight UTC."
 
-The Anthropic key is a server secret, under the same rule as the service-role key in TK-1530.
+### The queue (GitHub #41, #43)
 
-- `ANTHROPIC_API_KEY` sits in the server's `.env`. Compose passes only that value and `SEO_WORKER_TOKEN` into the `seo` container, which has no `env_file`.
-- The Claude process can run shell commands. So `src/seo_audit.py` starts it with:
-  - the API key;
-  - `PATH`, `HOME`, the locale and temp-folder variables;
-  - three switches that turn off updates and telemetry.
+There is one SEO worker, and it runs one audit at a time, for all clients. A queued audit's progress box says where it is in line and what is running now, for example "2nd in line. Full site audit of Bakshi & Associates is running now; this one starts after it." The "is the SEO worker running?" warning appears only when an audit has waited over two minutes and nothing is running. A queued audit is closed as failed after 6 hours only if the worker has started nothing in those 6 hours either, so a long queue behind a working worker is not failed.
 
-  No Supabase, WordPress, Google, OpenRouter or Discord secret reaches it. A test checks this.
-- The key is never in the command line. If the key appears in the CLI's output, it is replaced with `[redacted]` before anything is saved, and a test checks this.
-- The key is never sent to the admin panel, the Google Sheet, Discord or a log line.
+If the scheduler restarts while the worker is still running an audit, the next audit it hands over gets a "busy" answer. That audit goes back in the queue in the same place, and the scheduler checks the worker's `/health` before taking the next one, instead of failing it. A result that comes back after its audit was closed (cancelled, stopped after 90 minutes, or freed by a restart) is not written over the closed audit; only what it cost is recorded (GitHub #42).
+
+A running audit's progress bar shows its time so far against the usual time for its type (`AUDIT_USUAL_MIN` in `admin_panel/audits.js`, from the live runs), and says when it is taking longer than usual (GitHub #46).
+
+## The API key, and what the audit agent can do
+
+The audit key (`ANTHROPIC_API_KEY`, or `SEO_OPENROUTER_API_KEY` through OpenRouter) is a server secret, under the same rule as the service-role key in TK-1530. The audit agent reads pages, `robots.txt`, `llms.txt` and JSON-LD from client sites, and any of them can hide instructions. So the agent gets no secret and no free shell (GitHub #37):
+
+- **No key in the agent.** The key sits in the server's `.env`. Compose passes only the key and `SEO_WORKER_TOKEN` into the `seo` container, which has no `env_file`. Inside it, the key stays in the worker process. Each run starts a relay on `127.0.0.1` (`src/seo_relay.py`), and the Claude process talks to the model through it with a token that is good for that one run. The relay adds the real key on the way out, and forwards only the Messages API (`POST /v1/messages` and `/v1/messages/count_tokens`).
+- **Real spend, hard cap.** The relay reads the real charge from each OpenRouter answer (`usage.cost`), or from OpenRouter's generation record when an answer has none. It refuses further model calls once the run's budget is spent, and the run's cost is recorded even when it fails or times out (GitHub #40). With an Anthropic key the answers carry no cost, so the CLI's own figure is used.
+- **Its own user.** In the worker image the Claude process runs as the user `seo` through one sudoers rule, and the worker runs as `worker`. So the agent cannot read the worker's environment or memory, where the key and `SEO_WORKER_TOKEN` live. It can write only its own run's `work/` folder under `/data`. PDFs are printed as `seo` too, so the worker never runs code from `seo`'s home. The skill's files, its Python and Chromium are owned by root, so a run cannot edit them for the next one.
+- **A narrow shell.** `Bash` is allowed only as the skill's script launcher (`~/.claude/skills/seo/scripts/claude-seo run <script.py> …`), which itself runs only the skill's own allowlisted scripts. Any other command is refused. File edits are allowed only inside the run's work folder (`Edit(./**)`, `Write(./**)`). A test checks that the command has no unscoped `Bash`, `Edit` or `Write`.
+- **Its own network.** The `seo` container is on `seo-net` with the scheduler only. It cannot reach `trigger`, `bot` or `caddy` (GitHub #39).
+- **Only the basics in its environment.** The Claude process gets the relay's address and token, the model name, `PATH`, `HOME`, the locale and temp-folder variables, and three switches that turn off updates and telemetry. No Supabase, WordPress, Google, OpenRouter or Discord secret reaches it. A test checks this.
+- **Nothing saved.** The key and the relay token are never in the command line. If either appears in the CLI's output, it is replaced with `[redacted]` before anything is saved, and a test checks this. The key is never sent to the admin panel, the Google Sheet, Discord or a log line.
+
+**Not done: outbound traffic is not limited to the audited site.** The agent can still fetch any public web page (WebFetch). Docker cannot filter outbound traffic by host name; that needs an egress proxy in front of the container. With no key or token reachable from the agent, what a hidden instruction could still send out is limited to the run's own audit data, which comes from public pages.
+
+**Upgrading an existing worker.** The worker now runs as `worker` (uid 10003) instead of `seo`, so give it the existing reports volume once:
+
+```bash
+docker compose --profile seo run --rm --user root --entrypoint chown seo -R worker:worker /data
+```
 
 ## Optional providers
 
