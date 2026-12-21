@@ -22,6 +22,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, ValidationError
 
 import fact_check
+import grounding
 import humanizer
 import seo
 import seo_autofix
@@ -29,13 +30,17 @@ import style
 import visuals as vis
 from content_evaluator import (
     MAX_REVISIONS_HARD_CAP,
+    SOURCE_ACCURACY,
     AttemptSummary,
     ContentRequest,
     QualityReport,
     QualitySettings,
     _section_fails,
+    _section_score,
     _split_keywords,
+    apply_fact_check,
     evaluate_content,
+    flag_prompt_leaks,
     load_settings,
 )
 from content_generator import (
@@ -268,6 +273,17 @@ def apply_block_edits(blocks: list[str], edits: list[BlockEdit]) -> tuple[list[s
     return out, len(replace) + len(delete) + sum(len(v) for v in after.values())
 
 
+def fact_blocks(report: QualityReport, blocks: list[str]) -> set[int] | None:
+    """When flagged facts are the only problem: the blocks that hold a flagged claim. None = no limit
+    (SEO rules to fix too, nothing flagged, or no claim found in any block)."""
+    if report.seo_failures() or not report.fact_problems() or report.fact_check is None:
+        return None
+    keys = [fact_check.squash(c.claim)[:80] for c in report.fact_check.flagged()]
+    found = {i for i, b in enumerate(blocks)
+             if any(k and k in fact_check.squash(plain_text(b)) for k in keys)}
+    return found or None
+
+
 def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: ContentRequest) -> ContentPackage:
     """Fix the listed problems by changing only the blocks they concern. Raises when nothing usable comes back."""
     cfg = ollama_settings()
@@ -277,7 +293,7 @@ def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: Co
     numbered = "\n".join(f"[{i}] {b}" for i, b in enumerate(blocks))
     # Only the unmet rules: the article itself already scores well, and the judge's general
     # suggestions ("add a next-steps section") lead a small fix to restructure what was fine.
-    problems = [f"Not met: {f}" for f in report.seo_failures()]
+    problems = report.fact_problems() + [f"Not met: {f}" for f in report.seo_failures()]
     text = " ".join(humanizer._body_paragraphs(pkg.blog_html)).lower()
     missing_lsi = [k for k in pkg.lsi_keywords if k.lower() not in text]
     if any(f.startswith("LSI variations") for f in report.seo_failures()) and missing_lsi:
@@ -313,7 +329,7 @@ def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: Co
         + f"Topic: {request.topic}\nAudience: {request.audience}\nTone: {request.tone}\n"
         f"Focus keyword: {pkg.focus_keyword or request.keywords or request.topic}\n"
         f"Current LSI keywords: {', '.join(pkg.lsi_keywords) or 'none'}\n\n"
-        f"PROBLEMS TO FIX (SEO standard rules the article does not meet yet):\n"
+        f"PROBLEMS TO FIX (facts the sources do not back, and SEO standard rules not met yet):\n"
         f"{_feedback_block(problems)}\n\n"
         f"CURRENT TITLE: {pkg.blog_title}\nCURRENT SEO TITLE: {pkg.seo_title}\n"
         f"CURRENT META DESCRIPTION: {pkg.meta_description}\n\n"
@@ -338,6 +354,15 @@ def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: Co
         raise RuntimeError(f"Targeted revision returned invalid JSON: {str(exc)[:200]}") from exc
     for edit in edits.edits:
         edit.html = normalize_model_text(edit.html)
+    allowed = fact_blocks(report, blocks)
+    if allowed is not None:
+        # Only flagged facts to fix: an edit anywhere else is an unrequested rewrite (the model
+        # sometimes echoes the whole article back as "edits"), and could cut the real fix.
+        kept = [e for e in edits.edits if e.block in allowed]
+        if len(kept) < len(edits.edits):
+            logger.info("Targeted revision: %d edit(s) outside the flagged blocks %s dropped",
+                        len(edits.edits) - len(kept), sorted(allowed))
+        edits.edits = kept
     new_blocks, applied = apply_block_edits(blocks, edits.edits)
     title = " ".join(normalize_model_text(edits.blog_title).split())
     seo_title = " ".join(normalize_model_text(edits.seo_title).split())
@@ -372,8 +397,13 @@ def targeted_enabled() -> bool:
 def revise_blog_auto(pkg: ContentPackage, report: QualityReport, request: ContentRequest) -> ContentPackage:
     """Targeted edits when only SEO-standard rules fail; a full rewrite when the article itself is weak,
     or when the targeted edit fails."""
-    article_ok = not _section_fails(report.blog, report.threshold, report.criterion_floor)
-    if targeted_enabled() and article_ok and report.seo_failures():
+    # A flagged fact is a sentence to fix, not a weak article: judge the article without it.
+    blog = report.blog
+    if any(c.key == SOURCE_ACCURACY.key for c in blog.criteria):
+        criteria = [c for c in blog.criteria if c.key != SOURCE_ACCURACY.key]
+        blog = blog.model_copy(update={"criteria": criteria, "score": _section_score(criteria)})
+    article_ok = not _section_fails(blog, report.threshold, report.criterion_floor)
+    if targeted_enabled() and article_ok and (report.seo_failures() or report.fact_problems()):
         try:
             return revise_blog_targeted(pkg, report, request)
         except Exception as exc:  # noqa: BLE001 - the full rewrite is the fallback
@@ -419,7 +449,9 @@ def revise_social(pkg: ContentPackage, report: QualityReport, request: ContentRe
 
 def _is_better(a: QualityReport, b: QualityReport) -> bool:
     # Meeting more SEO-standard rules beats a slightly higher score.
-    return (a.passed, -len(a.seo_failures()), a.overall_score) > (b.passed, -len(b.seo_failures()), b.overall_score)
+    # Fewer facts the sources contradict or do not back comes next.
+    return ((a.passed, -a.fact_penalty(), -len(a.seo_failures()), a.overall_score)
+            > (b.passed, -b.fact_penalty(), -len(b.seo_failures()), b.overall_score))
 
 
 def _summary(attempt: int, revised: list[str], report: QualityReport | None, error: str = "") -> AttemptSummary:
@@ -508,9 +540,8 @@ def run_quality_gate(
             return rep
         fc = checker(p, request)
         if fc is not None:
-            fc = fc.model_copy(update={"rewrite_changes": undone})
-            rep = rep.model_copy(update={"fact_check": fc})
-        return rep
+            rep = apply_fact_check(rep, fc.model_copy(update={"rewrite_changes": undone}), settings)
+        return flag_prompt_leaks(rep, grounding.prompt_leaks(p.blog_title, p.meta_description, p.blog_html))
 
     pkg, undone = _autofixed(pkg, request, 0)
     report = evaluate_and_check(pkg, undone)

@@ -254,7 +254,8 @@ class QualityReport(BaseModel):
             # Without the judge the failure is not about the content.
             return []
         targets: list[str] = []
-        if _section_fails(self.blog, self.threshold, self.criterion_floor) or self.seo_failures():
+        if (_section_fails(self.blog, self.threshold, self.criterion_floor) or self.seo_failures()
+                or self.fact_problems()):
             targets.append("blog")
         if any(
             _section_fails(sec, self.threshold, self.criterion_floor)
@@ -267,6 +268,33 @@ class QualityReport(BaseModel):
         """SEO-standard rules this content does not meet (hard requirements)."""
         return [line.split(" · ", 1)[1] for line in self.seo_checklist if line.startswith("FAIL · ")]
 
+    def fact_problems(self, limit: int = 12) -> list[str]:
+        """Claims the fact check flagged, each with what to do: contradicted first, then unsupported."""
+        fc = self.fact_check
+        if fc is None or not fc.checked:
+            return []
+        out: list[str] = []
+        for c in sorted(fc.flagged(), key=lambda c: (c.verdict != "contradicted", not c.is_legal)):
+            where = f" ({c.where})" if c.where and not c.where.isdigit() else ""
+            if c.verdict == "contradicted":
+                says = f' Source {c.source_id} says: "{c.evidence}"' + (f" ({c.note})" if c.note else "") + "."
+                out.append(f'[Fact check] Contradicted{where}: "{c.claim}".{says} Fix: state it exactly as the '
+                           "source does, or remove it.")
+            else:
+                out.append(f'[Fact check] Unsupported{where}: "{c.claim}". No research source states this. Fix: '
+                           "remove it, or say it in general words (no number, date, section or name) unless a "
+                           "research-pack fact states it.")
+            if len(out) >= limit:
+                break
+        return out
+
+    def fact_penalty(self) -> int:
+        """Fewer is better when comparing attempts: a contradiction weighs three unsupported claims."""
+        fc = self.fact_check
+        if fc is None or not fc.checked:
+            return 0
+        return 3 * fc.count("contradicted") + fc.count("unsupported")
+
     def feedback_for(self, section: str, limit: int = 12) -> list[str]:
         """Issues and suggestions for one section, weakest criteria first."""
         if section == "blog":
@@ -275,7 +303,8 @@ class QualityReport(BaseModel):
             sections = [(PLATFORMS[k] + ": ", v) for k, v in self.social_platforms.items()]
         rows: list[tuple[int, str]] = []
         if section == "blog":
-            # Unmet SEO rules come first: they are hard requirements.
+            # Facts that contradict the sources come first, then unmet SEO rules: hard requirements.
+            rows += [(-2, line) for line in self.fact_problems()]
             rows += [(-1, f"[SEO standard] Not met: {f}") for f in self.seo_failures()]
         for prefix, sec in sections:
             for c in sec.criteria:
@@ -1877,6 +1906,74 @@ def evaluate_content(
         seo_checklist=checklist,
         evaluated_at=datetime.now(timezone.utc).isoformat(),
     )
+
+
+SOURCE_ACCURACY = CriterionSpec("source_accuracy", "Source accuracy (fact check)", 15, 0.0)
+UNSUPPORTED_COST = 10          # points per unsupported claim
+UNSUPPORTED_LEGAL_COST = 20    # per unsupported claim about the law, a date, an amount or an authority
+
+
+def apply_fact_check(report: QualityReport, fc: FactCheckReport, settings: QualitySettings) -> QualityReport:
+    """The report with the fact check scored as the "Source accuracy" criterion and its hard rules applied:
+    any contradicted claim fails the article; on a sensitive topic (legal, tax, financial, medical,
+    government) so does any unsupported legal claim; a check that could not run fails it too, so a
+    person checks the facts."""
+    reasons = [r for r in report.failure_reasons if not r.startswith("Overall score ")]
+    issues: list[str] = []
+    if not fc.checked:
+        score = None
+        issues = [f"The fact check did not run: {fc.error or 'unknown error'}"]
+        reasons.append(f"Fact check did not run ({fc.error or 'unknown error'}); a person must check the facts.")
+    else:
+        contradicted = fc.count("contradicted")
+        unsupported = [c for c in fc.claims if c.verdict == "unsupported"]
+        legal = fc.unsupported_legal()
+        score = 0 if contradicted else _clamp(100 - UNSUPPORTED_COST * (len(unsupported) - len(legal))
+                                              - UNSUPPORTED_LEGAL_COST * len(legal))
+        issues = [f'{c.verdict}: "{_excerpt(c.claim, 140)}"' for c in fc.flagged()][:12]
+        if contradicted:
+            reasons.append(f"Fact check: {contradicted} claim(s) contradict the research sources.")
+        if fc.sensitive and legal:
+            reasons.append(f"Fact check: {len(legal)} unsupported legal claim(s) on a "
+                           f"{'/'.join(fc.categories) or 'sensitive'} topic; none are allowed.")
+        if score < settings.criterion_floor and not contradicted:
+            reasons.append(f"Blog · {SOURCE_ACCURACY.label} scored {score} (minimum {settings.criterion_floor}).")
+    crit = CriterionResult(key=SOURCE_ACCURACY.key, label=SOURCE_ACCURACY.label, weight=SOURCE_ACCURACY.weight,
+                           score=score, issues=issues,
+                           suggestions=["Keep every fact to what the research sources say."] if issues else [])
+    criteria = [c for c in report.blog.criteria if c.key != SOURCE_ACCURACY.key] + [crit]
+    blog = report.blog.model_copy(update={"criteria": criteria, "score": _section_score(criteria)})
+    if blog.score is not None and report.social.score is not None:
+        overall = _clamp(settings.blog_weight * blog.score + (1 - settings.blog_weight) * report.social.score)
+    else:
+        overall = blog.score if blog.score is not None else report.overall_score
+    if overall < settings.threshold:
+        reasons.insert(0, f"Overall score {overall} is below the {settings.threshold} threshold.")
+    passed = not reasons
+    return report.model_copy(update={
+        "blog": blog, "overall_score": overall, "failure_reasons": reasons, "passed": passed,
+        "status": "PASSED" if passed else "NEEDS_REVIEW", "fact_check": fc,
+        "issues": [f"[Blog · {crit.label}] {i}" for i in issues] + [
+            i for i in report.issues if not i.startswith(f"[Blog · {crit.label}]")],
+    })
+
+
+PROMPT_WORDING_RULE = "No prompt wording"
+
+
+def flag_prompt_leaks(report: QualityReport, leaks: list[str]) -> QualityReport:
+    """A failed rule for each sentence that tells the reader about the writing instructions; the
+    targeted reviser gets it as an unmet rule (seo_failures) and rewrites that sentence."""
+    checklist = [line for line in report.seo_checklist if f" · {PROMPT_WORDING_RULE} · " not in line]
+    reasons = [r for r in report.failure_reasons if not r.startswith(f"{PROMPT_WORDING_RULE}:")]
+    if leaks:
+        quoted = "; ".join(f'"{_excerpt(s, 120)}"' for s in leaks[:3])
+        checklist.append(f"FAIL · {PROMPT_WORDING_RULE} · the article talks about its research notes: {quoted}. "
+                         "Rewrite each as a writer would, or remove it.")
+        reasons.append(f"{PROMPT_WORDING_RULE}: {len(leaks)} sentence(s) mention the research notes.")
+    passed = not reasons
+    return report.model_copy(update={"seo_checklist": checklist, "failure_reasons": reasons, "passed": passed,
+                                     "status": "PASSED" if passed else "NEEDS_REVIEW"})
 
 
 # ---------------------------------------------------------------------------

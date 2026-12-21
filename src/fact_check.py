@@ -24,6 +24,7 @@ sensitive topic may have no unsupported legal claim).
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import logging
@@ -244,7 +245,8 @@ def default_ask() -> Ask:
     return ask
 
 
-def _squash(text: str) -> str:
+def squash(text: str) -> str:
+    """Lower case, plain quotes and dashes, single spaces: for comparing quotes with page text."""
     text = (text or "").lower()
     for a, b in (("’", "'"), ("‘", "'"), ("“", '"'), ("”", '"'), ("–", "-"), ("—", "-"), ("\u00a0", " ")):
         text = text.replace(a, b)
@@ -296,9 +298,38 @@ def _json_object(raw: str | None) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+EVIDENCE_MIN_RATIO = 0.9   # scanned PDFs: OCR turns "by" into "bv" and "gov" into "qov"
+
+
+# Standalone figures only: a digit inside a word ("welfare1", OCR'd "welfarel") is part of a name.
+_FIGURE_RE = re.compile(r"(?<![a-z\d])\d+(?:[.,]\d+)*(?![a-z\d])")
+
+
+def _figures(text: str) -> Counter:
+    return Counter(_num(n) for n in _FIGURE_RE.findall(text))
+
+
+def on_page(evidence: str, page: str) -> bool:
+    """The (squashed) evidence is on the (squashed) page: word for word, or at least 90% the same as the
+    stretch of page it lines up with (OCR errors, or a checker that tidied them while quoting)."""
+    if evidence in page:
+        return True
+    matcher = difflib.SequenceMatcher(None, page, evidence, autojunk=False)
+    m = matcher.find_longest_match(0, len(page), 0, len(evidence))
+    if m.size < 12:
+        return False
+    start = max(0, m.a - m.b)
+    window = page[max(0, start - 10):start + len(evidence) + 10]
+    if difflib.SequenceMatcher(None, page[start:start + len(evidence)], evidence,
+                               autojunk=False).ratio() < EVIDENCE_MIN_RATIO:
+        return False
+    # Near enough in wording, but the figures must be the page's own: "60 days" is not "90 days".
+    return not (_figures(evidence) - _figures(window))
+
+
 def verify(raw_claims: list[dict], texts: dict[str, str]) -> list[Claim]:
     """Claims from the checker, with every evidence quote checked against its source text."""
-    squashed = {k: _squash(v) for k, v in texts.items()}
+    squashed = {k: squash(v) for k, v in texts.items()}
     out: list[Claim] = []
     seen: set[tuple[str, str]] = set()
     for item in raw_claims:
@@ -312,8 +343,11 @@ def verify(raw_claims: list[dict], texts: dict[str, str]) -> list[Claim]:
         seen.add((c.claim.lower(), c.where))
         if c.verdict in ("supported", "contradicted"):
             src = c.source_id.strip().upper()
-            ev = _squash(c.evidence)
-            if src not in squashed or len(ev) < 6 or ev not in squashed[src]:
+            ev = squash(c.evidence)
+            if len(ev) >= 6 and (src not in squashed or not on_page(ev, squashed[src])):
+                # The checker sometimes names the wrong source: the quote counts where it really is.
+                src = next((k for k, page in squashed.items() if on_page(ev, page)), src)
+            if src not in squashed or len(ev) < 6 or not on_page(ev, squashed[src]):
                 c.note = (f"checker said {c.verdict}, but its evidence is not on source {src or '(none)'}; "
                           + c.note).strip("; ")
                 c.verdict, c.evidence, c.source_id = "unsupported", "", ""

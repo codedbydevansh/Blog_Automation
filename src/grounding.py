@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import html as html_lib
 import logging
+import re
 from datetime import date
 
 import legal_checks
@@ -100,6 +101,9 @@ def prompt_block(pack: dict, max_chars: int = 24000) -> str:
         "\"cited above\", \"linked above\" or \"per the source\".\n"
         "- When sources disagree, follow the most recent official one. Say \"as of <month year>\" or the date a "
         "rule applies from when the pack gives it.\n"
+        "- Never mention the research pack, its fact ids, \"the sources\" or these rules in the article. When the "
+        "pack does not cover something, write as a writer would (\"the Act does not say\", \"ask your District "
+        "Officer\") or leave it out.\n"
         "- Do not add a sources list or a disclaimer: they are added after writing."
     )
 
@@ -111,6 +115,21 @@ def url_key(url: str) -> str:
 
     key = normalize_url(url or "").split("://", 1)[-1]
     return key.removeprefix("www.")
+
+
+_LEAK_RE = re.compile(r"\bresearch[- ]pack\b|\bpack facts?\b|\bsource rules\b|\b(?:provided|given) (?:sources|documents)\b|"
+                      r"\bS\d{1,2}-F\d{1,2}\b|\[S\d{1,2}\]", re.IGNORECASE)
+
+
+def prompt_leaks(*texts: str) -> list[str]:
+    """Sentences that repeat the writing instructions to the reader ("The research pack doesn't...")."""
+    out: list[str] = []
+    for text in texts:
+        plain = re.sub(r"<[^>]+>", " ", text or "")
+        for sentence in re.split(r"(?<=[.!?])\s+", " ".join(plain.split())):
+            if _LEAK_RE.search(sentence) and sentence not in out:
+                out.append(sentence)
+    return out
 
 
 def pack_urls(pack: dict | None) -> set[str]:
