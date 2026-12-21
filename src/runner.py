@@ -210,6 +210,9 @@ def preflight_errors() -> list[str]:
         errors.append(str(exc))
     if featured_image_enabled() and not os.environ.get("OPENROUTER_API_KEY", "").strip():
         errors.append("FEATURED_IMAGE_ENABLED is on but OPENROUTER_API_KEY is not set")
+    import research
+
+    errors.extend(research.startup_problems())
     return errors
 
 

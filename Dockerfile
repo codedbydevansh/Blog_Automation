@@ -20,6 +20,7 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 COPY src/ src/
+COPY config/ config/
 
 # Runs as a fixed non-root user. logs/ holds the run lock, request checkpoints,
 # topic plans and decision logs: docker-compose.yml mounts a volume over it.

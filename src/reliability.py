@@ -179,6 +179,8 @@ _SECRET_PATTERNS = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.DOTALL), "[PRIVATE KEY REDACTED]"),
     # OpenRouter / OpenAI-style keys
     (re.compile(r"sk-[A-Za-z0-9_\-]{8,}"), "sk-***"),
+    # Tavily search keys
+    (re.compile(r"tvly-[A-Za-z0-9_\-]{8,}"), "tvly-***"),
     # Discord bot tokens: <base64 user id>.<timestamp>.<hmac>
     (re.compile(r"\b[MNO][A-Za-z\d_-]{23,27}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,40}\b"), "[DISCORD TOKEN REDACTED]"),
     # Authorization header values
