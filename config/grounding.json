@@ -1,6 +1,6 @@
 {
   "_about": "Research settings: every post is written from sources fetched in the same run (src/research.py). The search API key is TAVILY_API_KEY in .env, never here.",
-  "enabled": false,
+  "enabled": true,
   "provider": "tavily",
   "search_depth": "basic",
   "searches_per_topic": 4,

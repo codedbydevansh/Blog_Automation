@@ -48,10 +48,10 @@ def cfg():
 
 
 # -- settings ---------------------------------------------------------------
-def test_shipped_config_loads_and_is_off_until_wired(cfg):
+def test_shipped_config_loads_with_research_on(cfg):
     assert cfg.provider == "tavily"
     assert cfg.max_age_months == 12
-    assert not cfg.enabled
+    assert cfg.enabled
     assert "legal" in cfg.sensitive_keywords
 
 
