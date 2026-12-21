@@ -12,7 +12,7 @@ import { DEFAULT_ZONE, calendarWindow, editable, groupByDay, localParts, slotLab
 import { ALERT_KIND, COUNT_COLUMNS, frequency, sortAlerts, total, track } from './overview.js';
 import { ATTEMPT_LABEL, AUDIT_LABEL, ROLES, ROLE_HELP, ROLE_LABEL, can as hasPerm, teamMoves } from './roles.js';
 import { BLOG_ID_RE, SORTS, STAGES, factCheckView, firstRows, groupByClient, inStage, lastChange, matches, readingMinutes, safeUrl, seoChecks,
-  sortBlogs, stageCounts } from './blogs.js?v=20261221a';   // bump with a change: browsers keep modules cached
+  sortBlogs, stageCounts } from './blogs.js?v=20261221c';   // bump with a change: browsers keep modules cached
 import { META_BEST, META_MAX, TITLE_MAX, cleanArticle, plainText, textLock, wordCount } from './article.js';
 import { AUDIT_STATUS, AUDIT_TYPES, AUDIT_USUAL_MIN, DEFAULT_FILTERS, OPEN_STATUS, PAGE_SIZE, SEVERITIES, TYPE_LABEL, bySeverity, listArgs, pageCount,
   pageUrlProblem, prettyJson, readFilters, reportFilename, scoreTone, severityCounts, sortFindings, writeFilters } from './audits.js?v=20261219b';

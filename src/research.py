@@ -49,6 +49,8 @@ logger = logging.getLogger("research")
 
 _ROOT = Path(__file__).resolve().parent.parent
 TAVILY_URL = "https://api.tavily.com/search"
+EXA_URL = "https://api.exa.ai/search"
+JINA_READER_URL = "https://r.jina.ai/"
 PACK_VERSION = 1
 
 
@@ -85,6 +87,11 @@ class GroundingConfig:
     blocked_domains: tuple[str, ...] = ()
     sensitive_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
     historical_keywords: tuple[str, ...] = ()
+    # Jina Reader (r.jina.ai) for the full text of a PDF or an unreadable page; "none" turns it off.
+    reader: str = "none"
+    reader_min_chars: int = 1500
+    # A second search API for when every search on the first fails ("" = none). Needs its key in .env.
+    fallback_provider: str = ""
 
     def max_age_for(self, categories: list[str]) -> int:
         """The strictest age limit of the topic's categories."""
@@ -93,6 +100,8 @@ class GroundingConfig:
 
 
 _PROVIDERS = ("tavily",)
+_FALLBACKS = ("", "exa")
+_READERS = ("none", "jina")
 _DEPTHS = ("basic", "advanced", "fast")
 _INT_RANGES = {
     "searches_per_topic": (3, 5),
@@ -103,6 +112,7 @@ _INT_RANGES = {
     "max_age_months": (1, 240),
     "max_source_chars": (1000, 60000),
     "max_facts_per_source": (1, 20),
+    "reader_min_chars": (0, 20000),
 }
 
 
@@ -147,6 +157,14 @@ def parse_config(data: dict) -> GroundingConfig:
     if depth not in _DEPTHS:
         errors.append(f"search_depth must be one of: {', '.join(_DEPTHS)}")
     vals["search_depth"] = depth
+    reader = str(data.get("reader", "none")).strip().lower()
+    if reader not in _READERS:
+        errors.append(f"reader must be one of: {', '.join(_READERS)}")
+    vals["reader"] = reader
+    fallback = str(data.get("fallback_provider", "") or "").strip().lower()
+    if fallback not in _FALLBACKS or fallback == provider:
+        errors.append("fallback_provider must be \"\" or exa, and not the provider itself")
+    vals["fallback_provider"] = fallback
     vals["country"] = str(data.get("country", "") or "").strip().lower()
     for key in ("official_domain_suffixes", "official_domains", "trusted_domains", "blocked_domains",
                 "historical_keywords"):
@@ -188,6 +206,10 @@ def load_config(path: Path | None = None) -> GroundingConfig:
 def api_key() -> str:
     """TAVILY_API_KEY; TAVILY is accepted too (the name first used in .env)."""
     return (os.environ.get("TAVILY_API_KEY", "") or os.environ.get("TAVILY", "")).strip()
+
+
+def exa_key() -> str:
+    return os.environ.get("EXA_API_KEY", "").strip()
 
 
 def startup_problems() -> list[str]:
@@ -467,6 +489,73 @@ class TavilyProvider:
         return hits
 
 
+class ExaProvider:
+    """POST https://api.exa.ai/search (exa.ai/docs/reference/search, read 2026-12-21): the backup when every
+    Tavily search fails. Page text comes in the same call (contents.text)."""
+
+    name = "exa"
+
+    def __init__(self, key: str, timeout: float = 30.0):
+        if not key:
+            raise ConfigError("EXA_API_KEY is not set")
+        self._key = key
+        self.timeout = timeout
+        self.credits = 0
+
+    def search(self, query: str, *, include_domains: list[str] | None, max_results: int) -> list[SearchHit]:
+        body: dict[str, Any] = {"query": query, "type": "auto", "numResults": max_results,
+                                "contents": {"text": {"maxCharacters": 20000}}}
+        if include_domains:
+            body["includeDomains"] = include_domains[:1200]
+        resp = requests.post(EXA_URL, json=body, timeout=self.timeout, headers={"x-api-key": self._key})
+        if resp.status_code >= 400:
+            raise requests.HTTPError(f"Exa search HTTP {resp.status_code}: {resp.text[:200]}", response=resp)
+        hits = []
+        for r in (resp.json() or {}).get("results") or []:
+            url = str(r.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                continue
+            text = str(r.get("text") or "")
+            hits.append(SearchHit(url=url, title=str(r.get("title") or "").strip(), content=text[:500],
+                                  raw_content=text, score=float(r.get("score") or 0.5),
+                                  published=str(r.get("publishedDate") or ""), query=query))
+        return hits
+
+
+Read = Callable[[str], "str | None"]   # url -> the page's full text, or None
+
+
+def _reader_body(raw: str) -> str:
+    """Jina Reader's default reply: "Title: ...", "URL Source: ...", other header lines, then
+    "Markdown Content:" and the text. Only the text."""
+    if "Markdown Content:" in raw:
+        return raw.split("Markdown Content:", 1)[1].strip()
+    lines = raw.splitlines()
+    while lines and re.match(r"^(?:Title|URL Source|Published Time|Warning|Number of Pages):", lines[0]):
+        lines.pop(0)
+    return "\n".join(lines).strip()
+
+
+def jina_read(url: str, timeout: float = 45.0) -> str | None:
+    """The full text of a public page or PDF through Jina Reader (r.jina.ai, read 2026-12-21). JINA_API_KEY
+    is optional (without it the rate limit is lower). Only the source's URL is sent. None on any failure."""
+    if not url.startswith(("http://", "https://")):
+        return None
+    headers = {"x-timeout": "30"}
+    key = os.environ.get("JINA_API_KEY", "").strip()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        resp = requests.get(JINA_READER_URL + url, headers=headers, timeout=timeout)
+    except requests.RequestException as exc:
+        logger.info("Jina Reader could not read %s: %s", url[:120], one_line(exc, 160))
+        return None
+    if resp.status_code >= 400:
+        logger.info("Jina Reader could not read %s: HTTP %d", url[:120], resp.status_code)
+        return None
+    return _reader_body(resp.text) or None
+
+
 def build_queries(topic: str, keywords: list[str], categories: list[str], today: date, n: int) -> list[str]:
     """n (3-5) different searches; the year steers results to current material."""
     year = today.year
@@ -669,6 +758,8 @@ def research_topic(
     fetch: Fetch | None = None,
     today: date | None = None,
     retry_attempts: int = 3,
+    read: Read | None = None,
+    fallback: SearchProvider | None = None,
 ) -> ResearchPack:
     """Search, filter, fetch and extract facts. Raises ResearchError when too few usable sources remain."""
     cfg = cfg or load_config()
@@ -682,6 +773,10 @@ def research_topic(
     max_age = cfg.max_age_for(categories)
     if provider is None:
         provider = TavilyProvider(api_key(), depth=cfg.search_depth, country=cfg.country)
+        if fallback is None and cfg.fallback_provider == "exa" and exa_key():
+            fallback = ExaProvider(exa_key())
+    if read is None and cfg.reader == "jina":
+        read = jina_read
     ask = ask or default_ask()
     fetch = fetch or default_fetch
     queries = build_queries(topic, keywords, categories, today, cfg.searches_per_topic)
@@ -691,18 +786,28 @@ def research_topic(
 
     # -- search ---------------------------------------------------------------
     include = allowed_search_domains(cfg) if sensitive else None
-    hits: list[SearchHit] = []
-    errors: list[BaseException] = []
-    for q in queries:
-        try:
-            found = retry_call(lambda q=q: provider.search(q, include_domains=include, max_results=cfg.results_per_search),
-                               attempts=retry_attempts, base_delay=2.0, label=f"search {q[:60]!r}")
-        except Exception as exc:  # noqa: BLE001 - one failed search does not sink the others
-            logger.warning("Search %r failed: %s", q[:80], one_line(exc))
-            errors.append(exc)
-            continue
-        logger.info("Search %r: %d results", q[:80], len(found))
-        hits.extend(found)
+
+    def run(engine: SearchProvider) -> tuple[list[SearchHit], list[BaseException]]:
+        found_all: list[SearchHit] = []
+        failed: list[BaseException] = []
+        for q in queries:
+            try:
+                found = retry_call(lambda q=q: engine.search(q, include_domains=include, max_results=cfg.results_per_search),
+                                   attempts=retry_attempts, base_delay=2.0, label=f"search {q[:60]!r}")
+            except Exception as exc:  # noqa: BLE001 - one failed search does not sink the others
+                logger.warning("Search %r failed (%s): %s", q[:80], getattr(engine, "name", "search"), one_line(exc))
+                failed.append(exc)
+                continue
+            logger.info("Search %r: %d results", q[:80], len(found))
+            found_all.extend(found)
+        return found_all, failed
+
+    hits, errors = run(provider)
+    if errors and len(errors) == len(queries) and fallback is not None:
+        logger.warning("Every %s search failed; trying %s", getattr(provider, "name", "search"),
+                       getattr(fallback, "name", "the backup"))
+        hits, errors = run(fallback)
+        provider = fallback
     credits = int(getattr(provider, "credits", 0) or 0)
     if errors and len(errors) == len(queries):
         info = classify_error(errors[-1])
@@ -756,6 +861,12 @@ def research_topic(
                         published, updated, found_in = p or published, u, where
                     if len(text) < 400:
                         text = html_to_text(html)
+        if read is not None and len(text) < cfg.reader_min_chars and (is_pdf or len(text) < 400):
+            # A PDF the search API returned little of, or a page we could not read: Jina Reader.
+            full = read(hit.url)
+            if full and len(full) > len(text):
+                logger.info("%s: %d characters from Jina Reader (had %d)", c.host, len(full), len(text))
+                text = full
         if not (published or updated):
             published = url_date(hit.url, today)
             found_in = "URL (month)" if published else ""

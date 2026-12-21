@@ -96,13 +96,16 @@ def print_summary(data: dict) -> None:
         for s in fc["sources"]:
             when = f"updated {long_date(s['updated'])}" if s["updated"] else long_date(s["published"]) or "no date shown"
             print(f"  {s['id']:<4} {s['kind']:<8} {when:<26} {'cited' if s['cited'] else '     '}  {s['url']}")
+        if fc.get("stale"):
+            print(f"  Warning: {fc['stale']}")
         if fc["checked"]:
-            print(f"\nFact check: {fc['supported']} supported · {fc['unsupported']} unsupported · {fc['contradicted']} contradicted")
+            print(f"\nFact check: {fc['supported']} supported · {fc['unsupported']} unsupported · {fc['contradicted']} contradicted"
+                  + (f" · {fc['outdated']} outdated" if fc.get("outdated") else ""))
         else:
             print(f"\nFact check did not run: {fc['error']}")
         for c in fc["flagged"]:
             line = f"  [{c['verdict']}{', legal' if c['legal'] else ''}] {c['claim'][:150]}"
-            if c["verdict"] == "contradicted":
+            if c["verdict"] in ("contradicted", "outdated"):
                 line += f"\n      {c['source_id']} says: {(c['note'] or c['evidence'])[:150]}"
             print(line)
     print(f"\nAI cost:  ${data['ai_cost_usd']:.4f} over {data['ai_calls']} call(s)")

@@ -158,3 +158,32 @@ def test_an_oversized_summary_is_cut_to_fit_the_column():
     out = client_registry._fact_check_summary(data)
     assert len(json.dumps(out, ensure_ascii=False)) <= client_registry.FACT_CHECK_MAX_CHARS
     assert out["flagged_cut"] is True and out["flagged"] and out["sources"]
+
+
+# -- a warning when the sources are old --------------------------------------------------------
+def _dated(*dates, limit=6):
+    refs = [SourceRef(id=f"S{i}", url=f"https://a.gov.in/{i}", published=d) for i, d in enumerate(dates, 1)]
+    return _fc(sources=refs, max_age_months=limit, as_of="2026-12-21")
+
+
+def test_old_sources_are_flagged_with_the_newest_date():
+    warn = _dated("2025-01-10", "2026-03-01").stale_warning()
+    assert warn.startswith("The newest dated source is from 2026-03-01 (9 months old; the limit for this topic is 6)")
+    assert _dated("2025-01-10", "2026-11-01").stale_warning() == ""
+    assert _dated("", "").stale_warning().startswith("No source shows a date")
+    assert _fc(sources=[]).stale_warning() == ""
+
+
+def test_the_warning_reaches_the_card_the_report_and_the_panel():
+    fc = _dated("2025-06-01")
+    _, fields = _card(_report(fc))
+    assert "🕰️ The newest dated source is from 2025-06-01" in fields["🔎 Fact Check"]
+    assert "**Source dates:** The newest dated source" in report_to_markdown(_report(fc))
+    assert fc.panel_summary()["stale"].startswith("The newest dated source")
+
+
+def test_an_outdated_claim_on_the_card():
+    old = Claim(claim="File under the Income-tax Act, 1961", kind="law", verdict="outdated", source_id="S1",
+                evidence="x", note="the 2025 Act applies from 1 April 2026")
+    _, fields = _card(_report(_fc(claims=[old])))
+    assert "🕰️ Outdated (legal): “File under the Income-tax Act, 1961” — S1 says “the 2025 Act applies" in fields["🔎 Fact Check"]

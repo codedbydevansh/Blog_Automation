@@ -220,7 +220,7 @@ def _add_quality_fields(embed: discord.Embed, report: "QualityReport") -> None:
 
 SOURCES_FIELD = "📚 Sources"
 FACT_FIELD = "🔎 Fact Check"
-_VERDICT_MARK = {"contradicted": "❌ Contradicted", "unsupported": "❓ Unsupported"}
+_VERDICT_MARK = {"contradicted": "❌ Contradicted", "outdated": "🕰️ Outdated", "unsupported": "❓ Unsupported"}
 
 
 def _fit_lines(lines: list[str], limit_chars: int, what: str) -> str:
@@ -267,12 +267,15 @@ def _add_fact_fields(embed: discord.Embed, fc) -> None:
         lines = []
         for c in fc.flagged_first():
             line = f"{_VERDICT_MARK.get(c.verdict, c.verdict)}{' (legal)' if c.is_legal else ''}: “{_md(c.claim)[:160]}”"
-            if c.verdict == "contradicted" and c.source_id:
+            if c.verdict in ("contradicted", "outdated") and c.source_id:
                 line += f" — {c.source_id} says “{_md(c.note or c.evidence)[:140]}”"
             lines.append(line)
         value = f"**{fc.summary_line()}**"
         if lines:
             value += "\n" + _fit_lines(lines, 1000 - len(value) - 1, "claims")
+    stale = fc.stale_warning()
+    if stale and len(value) < 850:
+        value += f"\n🕰️ {_md(stale)[:170]}"
     if fc.rewrite_changes and len(value) < 900:
         value += f"\n↩️ A humanizer pass changed facts or links and was undone ({len(fc.rewrite_changes)} change(s))."
     embed.add_field(name=FACT_FIELD, value=value[:1024], inline=False)

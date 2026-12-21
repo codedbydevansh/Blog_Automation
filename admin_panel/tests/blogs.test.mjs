@@ -150,3 +150,17 @@ test('the fact check: clean, not run, and edited after the check', () => {
   assert.ok(edited.notes.includes('The article was edited after this check; the edits were not checked.'));
   assert.ok(!factCheckView(FC, '2026-12-20T09:00:00Z').notes.some((n) => n.includes('edited after')));
 });
+
+test('the fact check: an old-sources warning is shown as a note', () => {
+  const v = factCheckView({ ...FC, stale: 'The newest dated source is from 2025-06-01 (18 months old; the limit for this topic is 6).' });
+  assert.ok(v.notes.some((n) => n.startsWith('The newest dated source is from 2025-06-01')));
+});
+
+test('the fact check: an outdated claim is its own label and fails like a contradiction', () => {
+  const v = factCheckView({ ...FC, contradicted: 0, outdated: 1, flagged: [
+    { claim: 'Under the Income-tax Act, 1961, file by 31 July', verdict: 'outdated', kind: 'law', legal: true, source_id: 'S2', evidence: 'x', note: 'Income-tax Act, 2025 applies from 1 April 2026' }] });
+  assert.equal(v.tone, 'is-danger');
+  assert.equal(v.headline, '1 claim states a rule the sources say was replaced');
+  assert.deepEqual([v.flagged[0].verdict, v.flagged[0].label], ['outdated', 'A newer rule applies · legal']);
+  assert.ok(v.summary.endsWith('· 1 outdated'));
+});

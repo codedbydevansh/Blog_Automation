@@ -126,7 +126,7 @@ export const longDate = (iso) => {
   return m && Number(m[2]) >= 1 && Number(m[2]) <= 12 ? `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]} ${m[1]}` : '';
 };
 const KIND_LABEL = { official: 'Official', trusted: 'Trusted', web: 'Web' };
-const VERDICT_LABEL = { contradicted: 'Contradicts the source', unsupported: 'No source backs it' };
+const VERDICT_LABEL = { contradicted: 'Contradicts the source', outdated: 'A newer rule applies', unsupported: 'No source backs it' };
 const count = (n) => (Number.isInteger(n) && n >= 0 ? n : 0);
 
 export function factCheckView(fc, editedAt = '') {
@@ -144,12 +144,12 @@ export function factCheckView(fc, editedAt = '') {
   }));
   const flagged = (Array.isArray(fc.flagged) ? fc.flagged : []).filter((c) => c && typeof c.claim === 'string').map((c) => ({
     claim: c.claim,
-    verdict: c.verdict === 'contradicted' ? 'contradicted' : 'unsupported',
+    verdict: c.verdict === 'contradicted' || c.verdict === 'outdated' ? c.verdict : 'unsupported',
     label: `${VERDICT_LABEL[c.verdict] || VERDICT_LABEL.unsupported}${c.legal ? ' · legal' : ''}`,
     source: typeof c.source_id === 'string' ? c.source_id : '',
     says: String(c.note || c.evidence || ''),
   }));
-  const n = { supported: count(fc.supported), unsupported: count(fc.unsupported), contradicted: count(fc.contradicted) };
+  const n = { supported: count(fc.supported), unsupported: count(fc.unsupported), contradicted: count(fc.contradicted), outdated: count(fc.outdated) };
   const legalGaps = flagged.filter((c) => c.verdict === 'unsupported' && c.label.endsWith('legal')).length;
   let tone = 'is-success';
   let headline = `All ${n.supported} checked claims match the sources`;
@@ -159,6 +159,9 @@ export function factCheckView(fc, editedAt = '') {
   } else if (n.contradicted) {
     tone = 'is-danger';
     headline = `${n.contradicted} claim${n.contradicted === 1 ? '' : 's'} contradict${n.contradicted === 1 ? 's' : ''} the sources`;
+  } else if (n.outdated) {
+    tone = 'is-danger';
+    headline = `${n.outdated} claim${n.outdated === 1 ? ' states a rule' : 's state rules'} the sources say ${n.outdated === 1 ? 'was' : 'were'} replaced`;
   } else if (n.unsupported) {
     tone = 'is-warning';
     headline = `${n.unsupported} claim${n.unsupported === 1 ? ' has' : 's have'} no source behind ${n.unsupported === 1 ? 'it' : 'them'}`;
@@ -166,6 +169,7 @@ export function factCheckView(fc, editedAt = '') {
   const notes = [];
   if (!fc.checked && fc.error) notes.push(`Reason: ${fc.error}`);
   if (fc.sensitive && legalGaps) notes.push('A legal or government topic: every legal claim needs a source before this is approved.');
+  if (typeof fc.stale === 'string' && fc.stale) notes.push(fc.stale);
   if (fc.flagged_cut) notes.push('Some flagged claims are left out here; the full list is in the Discord report.');
   if (Array.isArray(fc.rewrite_changes) && fc.rewrite_changes.length) {
     notes.push('A humanizer pass changed facts or links, so it was undone.');
@@ -177,7 +181,7 @@ export function factCheckView(fc, editedAt = '') {
   return {
     tone, headline, notes, sources, flagged,
     counts: n,
-    summary: fc.checked ? `${n.supported} supported · ${n.unsupported} unsupported · ${n.contradicted} contradicted` : '',
+    summary: fc.checked ? `${n.supported} supported · ${n.unsupported} unsupported · ${n.contradicted} contradicted${n.outdated ? ` · ${n.outdated} outdated` : ''}` : '',
     categories: Array.isArray(fc.categories) ? fc.categories.filter((x) => typeof x === 'string') : [],
     sensitive: fc.sensitive === true,
     checkedAt,

@@ -36,7 +36,7 @@ import seo
 import style
 import visuals as vis
 from content_generator import ContentPackage
-from fact_check import FactCheckReport
+from fact_check import WRONG_VERDICTS, FactCheckReport
 from reliability import env_float
 
 logger = logging.getLogger("content-evaluator")
@@ -269,17 +269,18 @@ class QualityReport(BaseModel):
         return [line.split(" · ", 1)[1] for line in self.seo_checklist if line.startswith("FAIL · ")]
 
     def fact_problems(self, limit: int = 12) -> list[str]:
-        """Claims the fact check flagged, each with what to do: contradicted first, then unsupported."""
+        """Claims the fact check flagged, each with what to do: contradicted and outdated first, then unsupported."""
         fc = self.fact_check
         if fc is None or not fc.checked:
             return []
         out: list[str] = []
-        for c in sorted(fc.flagged(), key=lambda c: (c.verdict != "contradicted", not c.is_legal)):
+        for c in fc.flagged_first():
             where = f" ({c.where})" if c.where and not c.where.isdigit() else ""
-            if c.verdict == "contradicted":
+            if c.verdict in WRONG_VERDICTS:
                 says = f' Source {c.source_id} says: "{c.evidence}"' + (f" ({c.note})" if c.note else "") + "."
-                out.append(f'[Fact check] Contradicted{where}: "{c.claim}".{says} Fix: state it exactly as the '
-                           "source does, or remove it.")
+                fix = ("state the current rule as the source does, naming the new law or figure"
+                       if c.verdict == "outdated" else "state it exactly as the source does, or remove it")
+                out.append(f'[Fact check] {c.verdict.capitalize()}{where}: "{c.claim}".{says} Fix: {fix}.')
             else:
                 out.append(f'[Fact check] Unsupported{where}: "{c.claim}". No research source states this. Fix: '
                            "remove it, or say it in general words (no number, date, section or name) unless a "
@@ -289,11 +290,11 @@ class QualityReport(BaseModel):
         return out
 
     def fact_penalty(self) -> int:
-        """Fewer is better when comparing attempts: a contradiction weighs three unsupported claims."""
+        """Fewer is better when comparing attempts: a contradicted or outdated claim weighs three unsupported."""
         fc = self.fact_check
         if fc is None or not fc.checked:
             return 0
-        return 3 * fc.count("contradicted") + fc.count("unsupported")
+        return 3 * fc.wrong() + fc.count("unsupported")
 
     def feedback_for(self, section: str, limit: int = 12) -> list[str]:
         """Issues and suggestions for one section, weakest criteria first."""
@@ -1941,7 +1942,7 @@ def _grounded_factual_accuracy(criteria: list[CriterionResult]) -> list[Criterio
 
 def apply_fact_check(report: QualityReport, fc: FactCheckReport, settings: QualitySettings) -> QualityReport:
     """The report with the fact check scored as the "Source accuracy" criterion and its hard rules applied:
-    any contradicted claim fails the article; on a sensitive topic (legal, tax, financial, medical,
+    any contradicted or outdated claim fails the article; on a sensitive topic (legal, tax, financial, medical,
     government) so does any unsupported legal claim; a check that could not run fails it too, so a
     person checks the facts. Other unsupported claims only lower the score."""
     criteria = [c for c in report.blog.criteria if c.key != SOURCE_ACCURACY.key]
@@ -1960,12 +1961,15 @@ def apply_fact_check(report: QualityReport, fc: FactCheckReport, settings: Quali
         reasons.append(f"Fact check did not run ({fc.error or 'unknown error'}); a person must check the facts.")
     else:
         contradicted = fc.count("contradicted")
+        outdated = fc.count("outdated")
         unsupported = [c for c in fc.claims if c.verdict == "unsupported"]
         legal = fc.unsupported_legal()
-        score = 0 if contradicted else _clamp(100 - sum(_unsupported_cost(c) for c in unsupported))
+        score = 0 if contradicted or outdated else _clamp(100 - sum(_unsupported_cost(c) for c in unsupported))
         issues = [f'{c.verdict}: "{_excerpt(c.claim, 140)}"' for c in fc.flagged()][:12]
         if contradicted:
             reasons.append(f"Fact check: {contradicted} claim(s) contradict the research sources.")
+        if outdated:
+            reasons.append(f"Fact check: {outdated} claim(s) state a rule or figure the sources say was replaced.")
         if fc.sensitive and legal:
             reasons.append(f"Fact check: {len(legal)} unsupported legal claim(s) on a "
                            f"{'/'.join(fc.categories) or 'sensitive'} topic; none are allowed.")
@@ -2022,6 +2026,8 @@ def _fact_check_markdown(fc: FactCheckReport) -> list[str]:
     out = ["## Fact check", "", f"- Result: {fc.summary_line()}",
            f"- Checked by: {fc.model or 'unknown'}{f' at {fc.checked_at}' if fc.checked_at else ''}",
            f"- Topic: {', '.join(fc.categories) + ' (sensitive)' if fc.sensitive else 'general'}"]
+    if fc.stale_warning():
+        out.append(f"- **Source dates:** {fc.stale_warning()}")
     if fc.rewrite_changes:
         out.append(f"- Humanizer pass undone, it changed: {', '.join(fc.rewrite_changes[:10])}")
     out.append("")

@@ -2188,6 +2188,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--keywords", default="", help="With --dry-run-topic: keywords, comma separated (first = focus)")
     parser.add_argument("--audience", default="", help="With --dry-run-topic: the audience (default: inferred)")
     parser.add_argument("--tone", default="", help="With --dry-run-topic: the tone (default: inferred)")
+    parser.add_argument("--recheck-published", action="store_true",
+                        help="Research again and fact-check published legal, tax and government blogs (all clients, "
+                             "or --client); writes reports under logs/rechecks and changes nothing, then exit")
+    parser.add_argument("--limit", type=int, default=10, help="With --recheck-published: most blogs to check (1-50)")
     parser.add_argument("--migrate-statuses", action="store_true",
                         help="TK-1525: fill Sheet1's Blog Status column and move library blogs to the status "
                              "their rows imply (with --dry-run: print only), then exit")
@@ -2220,6 +2224,24 @@ def _cli_dry_run_topic(topic: str, keywords: str, audience: str, tone: str) -> i
     code, data = dry_run.run(topic.strip(), [k for k in keywords.split(",") if k.strip()], generate=_generate,
                              audience=audience.strip(), tone=tone.strip())
     dry_run.print_summary(data)
+    return code
+
+
+def _cli_recheck_published(client_ids: list[str], limit: int) -> int:
+    import recheck
+    import research
+
+    if not client_registry.configured():
+        print("error: --recheck-published needs the client registry (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)")
+        return 1
+    if not research.api_key():
+        print("error: TAVILY_API_KEY is not set")
+        return 1
+    if not 1 <= limit <= 50:
+        print("error: --limit must be from 1 to 50")
+        return 1
+    code, results, folder = recheck.run(ClientRegistry(), client_ids, limit)
+    recheck.print_results(results, folder)
     return code
 
 
@@ -2259,6 +2281,8 @@ if __name__ == "__main__":
             raise SystemExit("error: --client needs the client registry (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)")
         _cli_clients[:] = list(dict.fromkeys(c.strip().upper() for c in args.client))
         print("Client(s) for this run: " + ", ".join(_cli_clients))
+    if args.recheck_published:
+        raise SystemExit(_cli_recheck_published(list(_cli_clients), args.limit))
     if args.dry_run_topic:
         raise SystemExit(_cli_dry_run_topic(args.dry_run_topic, args.keywords, args.audience, args.tone))
     if args.import_sites:

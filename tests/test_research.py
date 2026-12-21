@@ -190,7 +190,8 @@ def quoting_ask(system, user, schema):
 
 def _cfg(**over):
     base = load_config()
-    return GroundingConfig(**{**base.__dict__, **over})
+    # Jina Reader off: these tests never reach the network (the reader tests switch it on with a fake).
+    return GroundingConfig(**{**base.__dict__, "reader": "none", **over})
 
 
 def test_sensitive_topic_keeps_only_allowed_sites_and_exempts_old_official_pages():
@@ -373,3 +374,57 @@ def test_asp_net_pages_wrapped_in_a_form_keep_their_text():
     text = html_to_text(html)
     assert "Body." in text and "menu" not in text
     assert page_dates(html, TODAY)[0] == date(2026, 4, 1)
+
+
+# -- Jina Reader for PDFs and unreadable pages, and the Exa backup ---------------------------
+def test_reader_reply_is_reduced_to_the_text():
+    from research import _reader_body
+    raw = "Title: TDS\nURL Source: https://a.gov.in/x.pdf\nNumber of Pages: 3\n\nMarkdown Content:\nSection 393 applies."
+    assert _reader_body(raw) == "Section 393 applies."
+    assert _reader_body("Title: T\nURL Source: u\nBody text") == "Body text"
+
+
+def test_a_thin_pdf_is_read_in_full_by_the_reader():
+    long_text = LONG * 3
+    hits = [{"url": "https://labour.gov.in/posh.pdf", "title": "POSH rules", "content": "", "raw_content": "POSH rules (scan)",
+                 "score": 0.9, "published": "2026-11-01"},
+            {"url": "https://wcd.gov.in/a", "title": "A", "content": "", "raw_content": long_text, "score": 0.8,
+                 "published": "2026-11-01"},
+            {"url": "https://pib.gov.in/b", "title": "B", "content": "", "raw_content": long_text, "score": 0.7,
+                 "published": "2026-11-01"}]
+    read_urls = []
+
+    def read(url):
+        read_urls.append(url)
+        return long_text
+
+    pack = research_topic("POSH Act compliance for employers", ["posh act"], cfg=_cfg(reader="jina"),
+                          provider=FakeSearch(hits), ask=quoting_ask, fetch=lambda u: None, read=read,
+                          today=date(2026, 12, 21))
+    assert read_urls == ["https://labour.gov.in/posh.pdf"]          # the full pages were not sent
+    assert any(s.url.endswith("posh.pdf") and len(s.text) > 1000 for s in pack.sources)
+
+
+def test_reader_off_reads_nothing():
+    assert parse_config({"reader": "none"}).reader == "none"
+    with pytest.raises(ConfigError):
+        parse_config({"reader": "browser"})
+    with pytest.raises(ConfigError):
+        parse_config({"fallback_provider": "tavily"})
+
+
+def test_when_every_tavily_search_fails_the_backup_searches():
+    class Down:
+        name = "tavily"
+
+        def search(self, *a, **k):
+            raise requests.ConnectionError("down")
+
+    good = LONG * 2
+    hits = [{"url": f"https://site{i}.example/p", "title": f"P{i}", "content": "", "raw_content": good, "score": 0.8,
+                 "published": "2026-11-01"} for i in range(4)]
+    backup = FakeSearch(hits)
+    backup.name = "exa"
+    pack = research_topic("Remote team productivity tips", cfg=_cfg(), provider=Down(), fallback=backup,
+                          ask=quoting_ask, fetch=lambda u: None, today=date(2026, 12, 21), retry_attempts=1)
+    assert pack.provider == "exa" and len(pack.sources) >= 3

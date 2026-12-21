@@ -486,3 +486,26 @@ def test_a_claim_the_article_never_makes_is_dropped():
 def test_in_article(claim, ok):
     article = fact_check.squash("Employers with 10 or more staff need an Internal Committee. Members serve up to 5 years.")
     assert fact_check.in_article(claim, article) is ok
+
+
+# -- outdated: the sources say the rule was replaced -------------------------------------------
+OLD = {"claim": "Returns are filed under the Income-tax Act, 1961", "kind": "law", "verdict": "outdated",
+       "source_id": "S1", "evidence": "the Income-tax Act, 2025 applies from 1 April 2026", "note": "new Act"}
+
+
+def test_an_outdated_claim_fails_like_a_contradiction():
+    rep = apply_fact_check(_scored_report(95), _fc(OK, OLD), SETTINGS)
+    assert not rep.passed and rep.blog.criterion("source_accuracy").score == 0
+    assert "Fact check: 1 claim(s) state a rule or figure the sources say was replaced." in rep.failure_reasons
+    assert rep.fact_problems()[0].startswith('[Fact check] Outdated: "Returns are filed under the Income-tax Act, 1961".')
+    assert "naming the new law or figure" in rep.fact_problems()[0]
+    assert rep.fact_check.summary_line() == "1 supported · 0 unsupported · 0 contradicted · 1 outdated"
+    assert rep.fact_penalty() == 3
+
+
+def test_an_outdated_verdict_needs_evidence_on_the_page_too():
+    texts = {"S1": "From 1 April 2026 the Income-tax Act, 2025 applies."}
+    ok = fact_check.verify([dict(OLD, evidence="the Income-tax Act, 2025 applies")], texts)
+    bad = fact_check.verify([dict(OLD, evidence="the 1961 Act was repealed in 2019")], texts)
+    assert ok[0].verdict == "outdated" and ok[0].source_id == "S1"
+    assert bad[0].verdict == "unsupported"

@@ -11,14 +11,15 @@ Two parts:
   OpenRouter, a different model from the writer). It lists every checkable claim in the title,
   meta description, image alt text and body and labels it against the research pack:
     supported     a source states it
-    contradicted  a source states something different (another number, date, section, or that
-                  the rule was replaced or repealed)
+    contradicted  a source states something different (another number, date, section or name)
+    outdated      a source says the rule the claim states was replaced, amended or repealed, or
+                  gives a newer figure for it (the article wrote from older law)
     unsupported   no source states it
   The checker must quote its evidence word for word; a quote that is not on the source page
   turns the verdict into "unsupported" (the checker can be wrong too). The site owner's own
   notes (sheet column U) count as a source, id OWN.
 
-The quality gate scores the result (contradicted = fail; unsupported lowers the score; a
+The quality gate scores the result (contradicted or outdated = fail; unsupported lowers the score; a
 sensitive topic may have no unsupported legal claim).
 """
 
@@ -32,7 +33,7 @@ import os
 import re
 from collections import Counter
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -140,7 +141,8 @@ def rewrite_changes(before_html: str, after_html: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # The report
 # ---------------------------------------------------------------------------
-Verdict = Literal["supported", "unsupported", "contradicted"]
+Verdict = Literal["supported", "unsupported", "contradicted", "outdated"]
+WRONG_VERDICTS = ("contradicted", "outdated")   # the sources say otherwise: the article fails
 ClaimKind = Literal["law", "date", "amount", "statistic", "authority", "event", "other"]
 LEGAL_KINDS = frozenset({"law", "date", "amount", "authority"})
 
@@ -202,6 +204,8 @@ class FactCheckReport(BaseModel):
     sensitive: bool = False
     categories: list[str] = Field(default_factory=list)
     sources: list[SourceRef] = Field(default_factory=list)
+    max_age_months: int = 0          # the research step's age limit for this topic (0: unknown)
+    as_of: str = ""                  # the research date (ISO)
     claims: list[Claim] = Field(default_factory=list)
     # Facts or links the humanizer changed; that humanizer pass was undone (src/content_reviser.py).
     rewrite_changes: list[str] = Field(default_factory=list)
@@ -219,12 +223,37 @@ class FactCheckReport(BaseModel):
     def summary_line(self) -> str:
         if not self.checked:
             return f"fact check did not run: {self.error or 'unknown error'}"
-        return (f"{self.count('supported')} supported · {self.count('unsupported')} unsupported · "
+        line = (f"{self.count('supported')} supported · {self.count('unsupported')} unsupported · "
                 f"{self.count('contradicted')} contradicted")
+        return line + (f" · {self.count('outdated')} outdated" if self.count("outdated") else "")
+
+    def wrong(self) -> int:
+        """Claims the sources say otherwise about: contradicted or outdated."""
+        return sum(self.count(v) for v in WRONG_VERDICTS)
+
+    def stale_warning(self) -> str:
+        """A warning when no source shows a date, or the newest dated one is older than the topic's age
+        limit (official sources are kept past it, so a reviewer should know). "" when the sources are recent."""
+        if not self.sources:
+            return ""
+        dated = sorted(s.date for s in self.sources if s.date)
+        if not dated:
+            return "No source shows a date: check that the rules quoted are still current."
+        newest = dated[-1]
+        try:
+            as_of = date.fromisoformat((self.as_of or self.checked_at or "")[:10])
+            then = date.fromisoformat(newest[:10])
+        except ValueError:
+            return ""
+        months = (as_of.year - then.year) * 12 + as_of.month - then.month - (as_of.day < then.day)
+        if self.max_age_months and months > self.max_age_months:
+            return (f"The newest dated source is from {newest} ({months} months old; the limit for this topic is "
+                    f"{self.max_age_months}): check that nothing has changed since.")
+        return ""
 
     def flagged_first(self) -> list[Claim]:
-        """Flagged claims, the worst first: contradicted, then unsupported legal, then the rest."""
-        rank = {"contradicted": 0, "unsupported": 1}
+        """Flagged claims, the worst first: contradicted and outdated, then unsupported legal, then the rest."""
+        rank = {"contradicted": 0, "outdated": 0, "unsupported": 1}
         return sorted(self.flagged(), key=lambda c: (rank.get(c.verdict, 2), not c.is_legal))
 
     def panel_summary(self, max_claims: int = 40) -> dict:
@@ -235,12 +264,13 @@ class FactCheckReport(BaseModel):
             "checked": self.checked, "error": self.error[:300], "checked_at": self.checked_at,
             "sensitive": self.sensitive, "categories": self.categories[:6],
             "supported": self.count("supported"), "unsupported": self.count("unsupported"),
-            "contradicted": self.count("contradicted"),
+            "contradicted": self.count("contradicted"), "outdated": self.count("outdated"),
             "sources": [s.model_dump() for s in self.sources[:20]],
             "flagged": [{"claim": c.claim[:400], "verdict": c.verdict, "kind": c.kind, "legal": c.is_legal,
                          "source_id": c.source_id, "evidence": c.evidence[:300], "note": c.note[:300]}
                         for c in flagged[:max_claims]],
             "rewrite_changes": self.rewrite_changes[:10],
+            "stale": self.stale_warning(),
         }
 
 
@@ -254,7 +284,7 @@ class _ClaimOut(BaseModel):
     verdict: Verdict
     source_id: str = Field(default="", description="S1, S2... or OWN; empty when unsupported")
     evidence: str = Field(default="", description="Exact words from that source that support or contradict it")
-    note: str = Field(default="", description="For contradicted: what the source says instead")
+    note: str = Field(default="", description="For contradicted or outdated: what the source says instead")
 
 
 class _ChecksOut(BaseModel):
@@ -273,11 +303,13 @@ SYSTEM = (
     "2. Copy each claim word for word from the article (a sentence or the part of it that states the fact).\n"
     "3. Label it against the sources ONLY, never your own knowledge:\n"
     "   - supported: a source states the same fact (same number, date, section, name).\n"
-    "   - contradicted: a source states something different (another number, date or section, or that the rule "
-    "was replaced, amended or repealed).\n"
+    "   - contradicted: a source states something different (another number, date, section or name).\n"
+    "   - outdated: a source says the rule, section, rate or figure the claim states was replaced, amended, "
+    "repealed or revised (e.g. the article names an old Act or an old rate the source says no longer applies).\n"
     "   - unsupported: no source states it, even if you believe it is true.\n"
-    "4. For supported and contradicted give source_id and evidence: the exact words from that source, copied "
-    "character for character (one sentence or less). For contradicted, say in note what the source says.\n"
+    "4. For supported, contradicted and outdated give source_id and evidence: the exact words from that source, "
+    "copied character for character (one sentence or less). For contradicted and outdated, say in note what the "
+    "source says instead.\n"
     "5. kind: law (Acts, sections, rules, legal requirements, rights, penalties, rulings), date (dates, "
     "deadlines, time limits), amount (money, fees, rates, percentages), statistic (counts and survey figures), "
     "authority (named bodies, officials, courts, portals, schemes), event, other.\n"
@@ -399,7 +431,7 @@ def verify(raw_claims: list[dict], texts: dict[str, str]) -> list[Claim]:
         if not c.claim or (c.claim.lower(), c.where) in seen:
             continue
         seen.add((c.claim.lower(), c.where))
-        if c.verdict in ("supported", "contradicted"):
+        if c.verdict in ("supported", *WRONG_VERDICTS):
             src = c.source_id.strip().upper()
             ev = squash(c.evidence)
             if len(ev) >= 6 and (src not in squashed or not on_page(ev, squashed[src])):
@@ -445,7 +477,8 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
     """Check pkg (a ContentPackage) against pack. Never raises: a failed check comes back with
     checked=False and the error, which the gate treats as "needs review"."""
     base = {"sensitive": bool(pack.get("sensitive")), "categories": list(pack.get("categories") or []),
-            "model": model() if ask is None else "custom", "sources": source_refs(pack, pkg.blog_html)}
+            "model": model() if ask is None else "custom", "sources": source_refs(pack, pkg.blog_html),
+            "max_age_months": int(pack.get("max_age_months") or 0), "as_of": str(pack.get("today") or "")}
     key = hashlib.sha256(json.dumps([pkg.blog_title, pkg.meta_description, getattr(pkg, "image_alt", ""),
                                      pkg.blog_html, pack.get("created_at"), experience]).encode()).hexdigest()
     if key in _cache:
