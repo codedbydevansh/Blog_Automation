@@ -262,7 +262,7 @@ class DuplicateIndex:
         for other in sorted(self.claims.values(), key=lambda c: c.row):
             if other.row == req.row or other.fingerprint != req.fingerprint:
                 continue
-            if other.status == "FAILED":
+            if other.status in ("FAILED", "NEEDS_RESEARCH"):
                 continue
             if other.request_id and other.request_id == request_id:
                 continue

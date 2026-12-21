@@ -216,8 +216,25 @@ def preflight_errors() -> list[str]:
     return errors
 
 
-def _generate(req) -> Generated:
-    """Generation + quality gate for one request."""
+def _research(req) -> dict | None:
+    """The research pack for a request (research.ResearchPack.to_dict()), or None when research
+    is off (config/grounding.json). Raises research.ResearchError when too few usable sources exist."""
+    import research
+
+    if not research.load_config().enabled:
+        return None
+    pack = research.research_topic(req.title or ", ".join(req.keywords), list(req.keywords))
+    path = research.save_pack(pack)
+    logger.info("Row %d research: %s (%s)", req.row, pack.summary_line(), path.name)
+    return pack.to_dict()
+
+
+def _generate(req, research: dict | None = None) -> Generated:
+    """Generation + quality gate for one request.
+
+    research: the request's research pack; facts, citations and the Sources list come from it."""
+    import grounding
+
     # Only the keywords actually typed in the sheet: when there are none, the
     # outline stage chooses a focus keyword (keywords_text would substitute the title).
     keywords = ", ".join(req.keywords)
@@ -271,6 +288,7 @@ def _generate(req) -> Generated:
         internal_links=candidates,
         brief=brief,
         experience=req.experience,
+        research=research,
     )
     # Blank audience/tone cells get the defaults the outline stage inferred from the topic.
     request = ContentRequest(
@@ -280,18 +298,27 @@ def _generate(req) -> Generated:
         keywords=keywords,
         internal_links=tuple((c["title"], c["url"]) for c in candidates),
         experience=req.experience,
+        research_text=grounding.prompt_block(research) if research else "",
+        citation_urls=frozenset(grounding.pack_urls(research)),
     )
     # Quality gate: evaluate, revise a limited number of times, and flag
     # anything that still fails. A human approves either way.
     outcome = run_quality_gate(pkg, request)
     logger.info("Row %d quality: %s", req.row, outcome.report.summary_line())
-    return Generated(package=outcome.package, report=outcome.report)
+    pkg = outcome.package
+    if research:
+        # After the gate, so revisions never rewrite them: links outside the pack go, then the
+        # "Last updated" line, the disclaimer and the Sources list are added from the pack.
+        html = grounding.finish_article(grounding.keep_pack_links(pkg.blog_html, research), research)
+        pkg = pkg.model_copy(update={"blog_html": html})
+    return Generated(package=pkg, report=outcome.report)
 
 
 def build_services() -> Services:
     images = featured_image_enabled()
     return Services(
         generate=_generate,
+        research=_research,
         create_draft=lambda title, html, request_id, featured_media, **seo_fields: create_wordpress_draft(
             title, html, request_id=request_id, featured_media=featured_media, **seo_fields
         ),
@@ -1834,7 +1861,7 @@ def list_failed() -> list[dict[str, str]]:
         row = rows[row_idx - 1]
         get = lambda k, row=row: row[COLUMNS[k]].strip() if COLUMNS[k] < len(row) else ""  # noqa: E731
         status = get("status").upper()
-        if status in {Status.FAILED.value, Status.RETRY_REQUIRED.value, "RETRY"}:
+        if status in {Status.FAILED.value, Status.NEEDS_RESEARCH.value, Status.RETRY_REQUIRED.value, "RETRY"}:
             out.append({
                 "row": str(row_idx),
                 "status": status,

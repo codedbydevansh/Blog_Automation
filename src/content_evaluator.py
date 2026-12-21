@@ -165,6 +165,10 @@ class ContentRequest:
     internal_links: tuple[tuple[str, str], ...] = ()
     # The site owner's first-hand results, data and opinions (sheet column U).
     experience: str = ""
+    # Written from a research pack (src/grounding.py): the prompt block for revisions, and the
+    # pack's source URLs (grounding.url_key), whose links are citations rather than extra external links.
+    research_text: str = ""
+    citation_urls: frozenset[str] = frozenset()
 
     def internal_link_dicts(self) -> list[dict]:
         return [{"title": t, "url": u} for t, u in self.internal_links]
@@ -800,6 +804,15 @@ def check_seo_meta(pkg: ContentPackage, request: ContentRequest) -> AutoResult:
     return AutoResult(_clamp(score), issues, sugg)
 
 
+def uncited_external(external: list[dict], request: ContentRequest) -> list[dict]:
+    """External links that are not research-pack citations: the 1-2 link standard counts only these."""
+    if not request.citation_urls:
+        return external
+    import grounding
+
+    return [link for link in external if grounding.url_key(link["href"]) not in request.citation_urls]
+
+
 def check_contextual_links(view: ArticleView, pkg: ContentPackage, request: ContentRequest) -> AutoResult:
     """Internal / external link counts, anchor quality and spread (src/seo.py)."""
     internal, external = seo.split_links(view.html, seo.link_host())
@@ -830,9 +843,9 @@ def check_contextual_links(view: ArticleView, pkg: ContentPackage, request: Cont
         score -= 15
         issues.append("No external link to a trusted source.")
         sugg.append("Cite 1-2 authoritative sources (official docs, standards bodies, research).")
-    elif len(external) > ehi + 2:
+    elif len(uncited_external(external, request)) > ehi + 2:
         score -= 10
-        issues.append(f"{len(external)} external links; the standard suggests {elo}-{ehi}.")
+        issues.append(f"{len(uncited_external(external, request))} external links; the standard suggests {elo}-{ehi}.")
 
     anchors = [link["anchor"].lower().strip(" .,:;") for link in links]
     generic = [a for a in anchors if a in seo.GENERIC_ANCHORS or len(a.split()) < 1]
@@ -927,7 +940,8 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
         + ("anchor text used twice: " + ", ".join(reused) + ". " if reused else "")
         + ("descriptive and unique" if anchors and not generic and not reused else "" if anchors else "no links"))
     bad_sources = weak_external_links(external)
-    add(seo.EXTERNAL_LINKS[0] <= len(external) <= seo.EXTERNAL_LINKS[1] + 2 and not bad_sources, "Trusted sources",
+    add(seo.EXTERNAL_LINKS[0] <= len(external) and len(uncited_external(external, request)) <= seo.EXTERNAL_LINKS[1] + 2
+        and not bad_sources, "Trusted sources",
         (", ".join(sorted({seo.host_of(link['href']) for link in external})) or "none")
         + ("; replace: " + "; ".join(bad_sources) if bad_sources else ""))
     legal = legal_checks.check([b.text for b in view.blocks])

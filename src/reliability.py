@@ -69,6 +69,9 @@ class Status(str, Enum):
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     RETRY_REQUIRED = "RETRY_REQUIRED"
+    # Research found too few current sources (src/research.py): the post was not written, and a
+    # person must act (add trusted sites, change the topic), then set RETRY. Treated like FAILED.
+    NEEDS_RESEARCH = "NEEDS_RESEARCH"
     # Its topic left the queue before it started (the client's schedule was switched off).
     CANCELLED = "CANCELLED"
 
@@ -104,7 +107,7 @@ def trigger_for_status(raw_status: str) -> Trigger | None:
         return Trigger.MANUAL_RETRY
     if status in IN_FLIGHT:
         return Trigger.RESUME
-    return None  # COMPLETED, FAILED, and legacy approval statuses
+    return None  # COMPLETED, FAILED, NEEDS_RESEARCH, and legacy approval statuses
 
 
 # ---------------------------------------------------------------------------

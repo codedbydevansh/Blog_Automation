@@ -297,9 +297,13 @@ def post_slug(blog_title: str) -> str:
 
 
 def blog_seo_rules(
-    keywords: str, topic: str, internal_links: "list[dict] | None" = None, long_tail: str = ""
+    keywords: str, topic: str, internal_links: "list[dict] | None" = None, long_tail: str = "",
+    grounded: bool = False,
 ) -> str:
-    """The SEO standard as prompt rules, shared by first drafts and revisions."""
+    """The SEO standard as prompt rules, shared by first drafts and revisions.
+
+    grounded: the article is written from a research pack, whose SOURCE RULES set the external links.
+    """
     kw = primary_keyword(keywords, "")
     year = seo.current_year()
     if kw:
@@ -333,11 +337,13 @@ def blog_seo_rules(
         "(never 'click here' or 'read more'); every anchor different; spread across the article "
         f"(max {seo.MAX_LINKS_PER_BLOCK} per paragraph). Never add a 'further reading' or 'for more on' "
         "paragraph or list of links.",
-        f"- External: {seo.EXTERNAL_LINKS[0]}-{seo.EXTERNAL_LINKS[1]} links to trusted, authoritative sources "
-        "(official documentation, standards bodies such as OWASP or NIST, government or research sites, major "
-        "publications), placed where you rely on them. Link the specific page that supports the sentence, never "
-        "a site's bare home page; only use URLs you are certain exist (when a verified list is given below, "
-        "use those exact URLs).",
+        ("- External: link the research-pack sources as the SOURCE RULES say, and no other external pages."
+         if grounded else
+         f"- External: {seo.EXTERNAL_LINKS[0]}-{seo.EXTERNAL_LINKS[1]} links to trusted, authoritative sources "
+         "(official documentation, standards bodies such as OWASP or NIST, government or research sites, major "
+         "publications), placed where you rely on them. Link the specific page that supports the sentence, never "
+         "a site's bare home page; only use URLs you are certain exist (when a verified list is given below, "
+         "use those exact URLs)."),
         FIGURES_RULE,
         "- Image: write image_alt, the scene the featured image is drawn from. It must show the article's main "
         "idea at a glance to someone who has not read it: the specific tool, task, problem or outcome the focus "
@@ -612,15 +618,18 @@ PLAN_SYSTEM_PROMPT = (
 
 def plan_article(
     topic: str, audience: str, tone: str, keywords: str, model: str, opts: dict, variety: str = "",
-    brief: str = "", experience: str = "",
+    brief: str = "", experience: str = "", research: str = "",
 ) -> "ArticlePlan | None":
     """Outline stage. Returns None when the plan cannot be produced; drafting then works from the brief alone.
 
     brief: the topic planner's brief for the row (search intent, outline, brand voice), if any.
     experience: the site owner's first-hand material (sheet column U); the angle and sections use it.
+    research: grounding.prompt_block() of the research pack; sections are planned around what it covers.
     """
     user = (
-        f"Topic: {topic or '(none: infer it from the keywords)'}\n"
+        (f"{research}\nPlan sections the research pack can support; leave out what it does not cover.\n\n"
+         if research else "")
+        + f"Topic: {topic or '(none: infer it from the keywords)'}\n"
         f"Audience: {audience or '(not given: infer)'}\nTone: {tone or '(not given: infer)'}\n"
         f"Keywords: {keywords or '(none given: choose)'}"
         + (f"\n\n{brief}" if brief else "")
@@ -709,12 +718,17 @@ def generate_content_package(
     internal_links: "list[dict] | None" = None,
     brief: str = "",
     experience: str = "",
+    research: "dict | None" = None,
 ) -> ContentPackage:
     """internal_links: published posts/pages on the site ([{"title", "url"}]) the article may link to.
 
     brief: the topic planner's brief (topic_planner.brief_text) when the row was planned from the website.
     experience: the site owner's first-hand results, data and opinions (sheet column U), if any.
+    research: the research pack (research.ResearchPack.to_dict()); facts come only from it.
     """
+    import grounding
+
+    research_text = grounding.prompt_block(research) if research else ""
     cfg = ollama_settings()
     model = cfg["model"]
     num_ctx = cfg["num_ctx"]
@@ -736,6 +750,7 @@ def generate_content_package(
         variety,
         brief,
         experience,
+        research_text,
     )
     if plan is not None:
         keywords = keywords or plan.focus_keyword
@@ -746,7 +761,8 @@ def generate_content_package(
     tone = tone or "clear, friendly and practical"
 
     # -- stage: draft ------------------------------------------------------------------------------
-    rules = blog_seo_rules(keywords, topic, internal_links, plan.long_tail_keyword if plan else "")
+    rules = blog_seo_rules(keywords, topic, internal_links, plan.long_tail_keyword if plan else "",
+                           grounded=bool(research))
     blog_system = (
         "You are an experienced practitioner and professional blog writer. You write well-structured, scannable "
         "blog posts that explain things clearly to a smart reader, and you have opinions.\n"
@@ -758,7 +774,8 @@ def generate_content_package(
         f"{NO_EM_DASH_RULE}\n{style.voice_rules()}\n{style.structure_rules()}\n{rules}\n{visual_rules()}"
     )
     blog_user = (
-        f"Topic: {topic}\nAudience: {audience}\nTone: {tone}\nKeywords: {keywords or '(none given)'}\n"
+        (f"{research_text}\n\n" if research_text else "")
+        + f"Topic: {topic}\nAudience: {audience}\nTone: {tone}\nKeywords: {keywords or '(none given)'}\n"
         + (f"\n{outline_block(plan)}\n\n" if plan else (f"\n{brief}\n\n" if brief else ""))
         + (f"\n{style.experience_block(experience)}\n\n" if experience.strip() else "")
         + f"\n{variety}\n\n"
@@ -829,7 +846,8 @@ def generate_content_package(
     if words < min_words:
         raise ValueError(f"Generated blog_html too short ({words} words); expected {style.length_rule()}.")
 
-    html, visual_specs = settle_visuals(finalize_links(blog.blog_html, internal_links), blog.visuals)
+    html = grounding.keep_pack_links(finalize_links(blog.blog_html, internal_links), research)
+    html, visual_specs = settle_visuals(html, blog.visuals)
     blog = blog.model_copy(update={"blog_html": html})
     article_text = plain_text(vis.strip_placeholders(blog.blog_html))
     seo_title, meta_description = finalize_seo_fields(blog, audience)

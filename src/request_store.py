@@ -4,6 +4,7 @@ One JSON file per Request ID under REQUEST_STATE_DIR (default logs/requests/).
 After each stage succeeds its result is saved here, so a retried or resumed
 execution skips stages that already happened instead of repeating them:
 
+    research    research pack (sources + facts)       -> no second search
     content     generated package + quality report  -> no second LLM run
     image       featured image file (assets/)         -> no second image
     media       Media Library attachment id           -> no second upload

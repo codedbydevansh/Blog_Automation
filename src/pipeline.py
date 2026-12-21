@@ -132,7 +132,7 @@ class Services:
     """Everything the pipeline talks to. The runner wires the real ones;
     the reliability tests wire in-memory fakes."""
 
-    generate: Callable[[RequestInput], Generated]
+    generate: Callable[..., Generated]                     # req[, research=pack] -> Generated
     create_draft: Callable[..., dict]  # title, html, request_id, featured_media, *, slug, excerpt -> {post_id, preview_url, featured_media, reused}
     get_audit: Callable[[str], Any]                        # approval_id -> record | None
     create_audit: Callable[..., None]
@@ -161,6 +161,9 @@ class Services:
     discord_on: Callable[[], bool] = lambda: True
     # Where the card links when there is no draft yet: the blog's page in the admin panel ('' = none).
     panel_link: Callable[[str], str] = lambda request_id: ""   # request_id -> URL
+    # Research pack before writing (src/research.py): req -> pack dict, or None when research is
+    # off. Raises research.ResearchError (kind "research") when too few usable sources exist.
+    research: Callable[[RequestInput], dict | None] | None = None
 
 
 def _calls_breakdown(usage: dict) -> str:
@@ -307,6 +310,7 @@ class RequestProcessor:
                 if state.get("content") and state.get("fingerprint") and state["fingerprint"] != fingerprint:
                     logger.info("[%s] inputs changed since content was generated; regenerating", rec.execution_id)
                     state["content"] = None
+                    state["research"] = None
                     state["image"] = None
                     state["media"] = None
             elif state.get("fingerprint") and state["fingerprint"] != fingerprint:
@@ -359,6 +363,22 @@ class RequestProcessor:
             self.store.save(state)
             index.update(req.row, fingerprint, request_id, Status.READY.value)
 
+            # -- research -------------------------------------------------------
+            # Current, dated sources before writing; kept as a checkpoint so a retry of the
+            # writing never searches again. Not enough sources: the post is not written.
+            pack: dict | None = None
+            if not state.get("content") and self.s.research is not None:
+                if state.get("research"):
+                    rec.reused_checkpoints.append("research")
+                    pack = state["research"]
+                else:
+                    enter("research")
+                    self._sheet(req.row, {"status": Status.PROCESSING.value, "updated_at": _now_iso()})
+                    pack = self.s.research(req)
+                    if pack:
+                        state["research"] = pack
+                        self.store.save(state)
+
             # -- content --------------------------------------------------------
             enter("content_generation")
             if state.get("content"):
@@ -370,7 +390,7 @@ class RequestProcessor:
             else:
                 self._sheet(req.row, {"status": Status.PROCESSING.value, "updated_at": _now_iso()})
                 gen = retry_call(
-                    lambda: self.s.generate(req),
+                    lambda: self.s.generate(req, research=pack) if pack else self.s.generate(req),
                     attempts=self.cfg.generation_attempts,
                     base_delay=5.0,
                     label=f"content generation for {request_id}",
@@ -765,7 +785,12 @@ class RequestProcessor:
     ) -> None:
         info: ErrorInfo = classify_error(exc)
         attempts = rec.attempt or 1
-        if not info.retryable:
+        if info.kind == "research" and not info.retryable:
+            # Too few current sources: never written from memory instead. A person adds sources
+            # or changes the topic, then sets the row to RETRY.
+            final = Status.NEEDS_RESEARCH.value
+            reason = "Research found too few usable sources, so the post was not written."
+        elif not info.retryable:
             final = Status.FAILED.value
             reason = {
                 "validation": "The request failed validation.",

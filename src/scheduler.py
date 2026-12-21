@@ -467,7 +467,7 @@ class ScheduleRun:
         """Mark the slot of this topic filled (COMPLETED) or failed (FAILED). Other statuses: still running."""
         if not plan_id or client_id not in self.schedules:
             return
-        outcome = {"COMPLETED": "filled", "FAILED": "failed"}.get((status or "").upper())
+        outcome = {"COMPLETED": "filled", "FAILED": "failed", "NEEDS_RESEARCH": "failed"}.get((status or "").upper())
         if outcome is None:
             return
         try:

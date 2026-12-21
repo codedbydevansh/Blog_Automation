@@ -51,6 +51,8 @@ def discord_on() -> bool:
 
 _GUIDANCE = {
     "validation": "Fix the fields listed above in the sheet row, then set Status (column D) to RETRY.",
+    "research": ("Research found too few current sources, so the post was not written. Add trusted sites to "
+                 "config/grounding.json or make the topic more specific, then set Status (column D) to RETRY."),
     "duplicate": "This asks for content that already exists. Delete the row, or change it and set Status to RETRY.",
     "auth": "Credentials were rejected. Check WP_USERNAME / WP_APP_PASSWORD or OPENROUTER_API_KEY in .env, then retry.",
     "billing": "The LLM account is out of credit. Top it up, then retry.",

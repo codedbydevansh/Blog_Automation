@@ -348,7 +348,7 @@ def find_row_by_request_id(worksheet: Worksheet, request_id: str) -> tuple[int, 
     return None
 
 
-RETRYABLE_BY_PERSON = {"FAILED", "RETRY_REQUIRED", "ERROR"}
+RETRYABLE_BY_PERSON = {"FAILED", "RETRY_REQUIRED", "NEEDS_RESEARCH", "ERROR"}
 
 
 def request_retry(identifier: str, requested_by: str = "manual") -> tuple[int, str, str]:
@@ -375,7 +375,7 @@ def request_retry(identifier: str, requested_by: str = "manual") -> tuple[int, s
     status = row[status_idx].strip().upper() if status_idx < len(row) else ""
     request_id = row[rid_idx].strip() if rid_idx < len(row) else ""
     if status not in RETRYABLE_BY_PERSON:
-        raise ValueError(f"Row {row_idx} is {status or 'empty'}; only FAILED or RETRY_REQUIRED requests can be retried")
+        raise ValueError(f"Row {row_idx} is {status or 'empty'}; only FAILED, NEEDS_RESEARCH or RETRY_REQUIRED requests can be retried")
     update_row_fields(
         ws,
         row_idx,

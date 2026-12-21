@@ -81,6 +81,15 @@ def _feedback_block(lines: list[str]) -> str:
     return "\n".join(f"{i}. {line}" for i, line in enumerate(lines, 1)) or "1. Improve overall quality."
 
 
+def _research_part(request: ContentRequest) -> str:
+    """The research pack and its source rules: a revision may not add facts the pack does not hold."""
+    text = getattr(request, "research_text", "")
+    if not text:
+        return ""
+    return (f"{text}\nA fix that needs a fact or a source uses the research pack; never add "
+            "a fact or link that is not in it.\n\n")
+
+
 def revise_blog(pkg: ContentPackage, report: QualityReport, request: ContentRequest) -> ContentPackage:
     cfg = ollama_settings()
     feedback = report.feedback_for("blog")
@@ -102,13 +111,14 @@ def revise_blog(pkg: ContentPackage, report: QualityReport, request: ContentRequ
         f"{style.voice_rules()}\n"
         f"{style.structure_rules()}\n"
         # Keep the focus keyword chosen for the first draft so revisions do not drift to another one.
-        f"{blog_seo_rules(request.keywords or pkg.focus_keyword, request.topic, request.internal_link_dicts(), pkg.plan.get('long_tail_keyword', ''))}\n"
+        f"{blog_seo_rules(request.keywords or pkg.focus_keyword, request.topic, request.internal_link_dicts(), pkg.plan.get('long_tail_keyword', ''), grounded=bool(getattr(request, 'research_text', '')))}\n"
         f"{visual_rules()}\n"
         "Return the complete revised article as JSON with blog_title, seo_title, meta_description, "
         "blog_html, lsi_keywords, focus_keyword, image_alt, image_caption and visuals."
     )
     user = (
-        f"Topic: {request.topic}\nAudience: {request.audience}\nTone: {request.tone}\n"
+        _research_part(request)
+        + f"Topic: {request.topic}\nAudience: {request.audience}\nTone: {request.tone}\n"
         f"Keywords: {request.keywords or pkg.focus_keyword or request.topic}\n\n"
         + (f"{style.experience_block(request.experience)}\nKeep every use of this material.\n\n"
            if request.experience.strip() else "")
@@ -295,11 +305,12 @@ def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: Co
         "full lsi_keywords list.\n"
         f"- {NO_EM_DASH_RULE}\n"
         f"{style.voice_rules()}\n"
-        f"{blog_seo_rules(request.keywords or pkg.focus_keyword, request.topic, request.internal_link_dicts(), pkg.plan.get('long_tail_keyword', ''))}\n"
+        f"{blog_seo_rules(request.keywords or pkg.focus_keyword, request.topic, request.internal_link_dicts(), pkg.plan.get('long_tail_keyword', ''), grounded=bool(getattr(request, 'research_text', '')))}\n"
         "Leave blog_title, seo_title and meta_description empty unless a problem is about them."
     )
     user = (
-        f"Topic: {request.topic}\nAudience: {request.audience}\nTone: {request.tone}\n"
+        _research_part(request)
+        + f"Topic: {request.topic}\nAudience: {request.audience}\nTone: {request.tone}\n"
         f"Focus keyword: {pkg.focus_keyword or request.keywords or request.topic}\n"
         f"Current LSI keywords: {', '.join(pkg.lsi_keywords) or 'none'}\n\n"
         f"PROBLEMS TO FIX (SEO standard rules the article does not meet yet):\n"

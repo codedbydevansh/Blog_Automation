@@ -73,6 +73,7 @@ _FROM_LIFECYCLE = {
     "WP_DRAFT_CREATED": "draft",
     "COMPLETED": "in_review",
     "FAILED": "failed",
+    "NEEDS_RESEARCH": "failed",   # too few current sources; the error says so
     "RETRY_REQUIRED": "failed",   # waiting for its automatic retry
     "RETRY": "failed",            # a person asked for a retry; the next run picks it up
 }
@@ -135,7 +136,7 @@ def pipeline_target(record: Any, state: dict | None = None) -> tuple[str, dict]:
         report = ((state or {}).get("content") or {}).get("report") if isinstance(state, dict) else None
         passed = not (isinstance(report, dict) and str(report.get("status") or "").upper() == "NEEDS_REVIEW")
         return "in_review", {"flag": "" if passed else "needs_review"}
-    if status in ("FAILED", "RETRY_REQUIRED"):
+    if status in ("FAILED", "RETRY_REQUIRED", "NEEDS_RESEARCH"):
         stage = str(getattr(record, "error_stage", "") or "")
         msg = str(getattr(record, "error_message", "") or getattr(record, "error_kind", "") or "unknown error")
         prefix = f"{stage}: " if stage else ""
