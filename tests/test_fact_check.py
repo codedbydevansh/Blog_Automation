@@ -393,3 +393,96 @@ def test_a_quote_named_against_the_wrong_source_counts_where_it_is():
     claims = fact_check.verify([{"claim": "Report due 31 January", "kind": "date", "verdict": "supported",
                                  "source_id": "S1", "evidence": "The annual report is due by 31 January"}], texts)
     assert (claims[0].verdict, claims[0].source_id) == ("supported", "S2")
+
+
+# -- general topics: unsupported claims lower the score, they do not fail the post -----------
+ADVICE = {"claim": "Start with three pillars", "kind": "other", "verdict": "unsupported"}
+
+
+def test_unsupported_advice_on_a_general_topic_costs_little():
+    rep = apply_fact_check(_scored_report(85), _fc(OK, *[ADVICE] * 6), SETTINGS)
+    assert rep.blog.criterion("source_accuracy").score == 100 - 6 * 3
+    assert rep.passed
+
+
+def test_many_unsupported_figures_lower_the_score_without_a_floor_failure():
+    rep = apply_fact_check(_scored_report(90), _fc(OK, *[UNSUP_STAT] * 8), SETTINGS)
+    assert rep.blog.criterion("source_accuracy").score == 20
+    assert not any("Source accuracy" in r for r in rep.failure_reasons)
+    assert rep.overall_score < 90
+
+
+def _judged_report(ai=29, auto=90):
+    crit = [CriterionResult(key="relevance", label="Relevance", weight=75, score=90),
+            CriterionResult(key="factual_accuracy", label="Factual accuracy & unsupported claims", weight=10,
+                            score=round(0.6 * ai + 0.4 * auto), auto_score=auto, ai_score=ai)]
+    blog = SectionResult(name="Blog", score=85, criteria=crit)
+    return QualityReport(overall_score=85, threshold=75, criterion_floor=50, passed=False, status="NEEDS_REVIEW",
+                         blog=blog, social=SectionResult(name="Social"), social_platforms={},
+                         failure_reasons=["Blog · Factual accuracy & unsupported claims scored 53 (minimum 50)."])
+
+
+def test_with_a_fact_check_the_judge_memory_does_not_score_factual_accuracy():
+    rep = apply_fact_check(_judged_report(ai=10, auto=90), _fc(OK), SETTINGS)
+    assert rep.blog.criterion("factual_accuracy").score == 90
+    assert rep.passed and rep.failure_reasons == []
+    # the rule-based part still fails it on its own (unsourced figures, wrong law)
+    low = apply_fact_check(_judged_report(ai=90, auto=30), _fc(OK), SETTINGS)
+    assert not low.passed and "Factual accuracy & unsupported claims scored 30" in low.failure_reasons[-1]
+
+
+def test_without_a_fact_check_the_judge_still_counts():
+    rep = apply_fact_check(_judged_report(ai=10, auto=90), _fc(checked=False), SETTINGS)
+    assert rep.blog.criterion("factual_accuracy").ai_score == 10
+    assert rep.blog.criterion("factual_accuracy").score == round(0.6 * 10 + 0.4 * 90)
+
+
+def test_evidence_quoting_a_verified_fact_statement_counts():
+    pack = {"sources": [{"id": "S1", "url": "https://a.gov.in", "text": "Rates and thresholds remain the same.",
+                         "facts": [{"fact": "TDS rates and monetary thresholds for all categories are retained",
+                                    "quote": "Rates and thresholds remain the same."}]}]}
+    _, texts = fact_check._sources_block(pack, "", 80000)
+    claims = fact_check.verify([{"claim": "Rates were kept", "kind": "law", "verdict": "supported", "source_id": "S1",
+                                 "evidence": "TDS rates and monetary thresholds for all categories are retained"}], texts)
+    assert claims[0].verdict == "supported"
+
+
+def test_a_rejected_quote_is_kept_in_the_note():
+    claims = fact_check.verify([{"claim": "x", "kind": "law", "verdict": "supported", "source_id": "S1",
+                                 "evidence": "words that are nowhere at all"}], {"S1": "other text entirely"})
+    assert claims[0].verdict == "unsupported" and 'it quoted: "words that are nowhere at all"' in claims[0].note
+
+
+def test_a_grounded_article_leaves_its_figures_to_the_fact_check():
+    from content_evaluator import ArticleView, check_unsupported_claims
+    view = ArticleView.from_html("<p>In 2026, 65% of small businesses use one, up from 45% in 2024.</p>"
+                                 "<p>This approach is guaranteed to work every time.</p>")
+    plain = check_unsupported_claims(view)
+    grounded = check_unsupported_claims(view, grounded=True)
+    assert any("statistic without a source" in i for i in plain.issues)
+    assert not any("statistic without a source" in i for i in grounded.issues)
+    assert any("absolute" in i for i in grounded.issues)        # the other rules still apply
+    assert grounded.score > plain.score
+
+
+def test_a_claim_the_article_never_makes_is_dropped():
+    ask, _ = _ask([
+        {"claim": "Members serve up to 5 years", "kind": "law", "verdict": "unsupported"},
+        {"claim": "Editorial calendars date back to the 1930s, when newspapers used paper", "kind": "event",
+         "verdict": "unsupported", "note": "Claim not present in article body"},
+        {"claim": "Employers with ten or more staff must set up an Internal Committee", "kind": "law",
+         "verdict": "unsupported"},   # reworded a little: still the article's claim
+    ])
+    rep = check_article(ARTICLE, PACK, ask=ask)
+    assert [c.claim[:20] for c in rep.claims] == ["Members serve up to ", "Employers with ten o"]
+
+
+@pytest.mark.parametrize("claim,ok", [
+    ("members serve up to 5 years", True),
+    ("members serve up to 7 years", False),                       # a figure the article does not have
+    ("editorial calendars began with newspaper publishers", False),
+    ("members serve up to 5 years on the committee (article states past tense)", True),   # checker's own remark
+])
+def test_in_article(claim, ok):
+    article = fact_check.squash("Employers with 10 or more staff need an Internal Committee. Members serve up to 5 years.")
+    assert fact_check.in_article(claim, article) is ok

@@ -38,6 +38,10 @@ _DIVORCE_INDIA = re.compile(
     r"crpc|bnss|family court)\b", _I)
 _CRIMINAL = re.compile(
     r"\b(?:fir|bnss|crpc|charge ?sheet|bail|arrest\w*|police|investigating officer|cognizable)\b", _I)
+_TAX = re.compile(r"\b(?:income[- ]?tax|itr|tds|tax year|assessment year|cbdt|tax return)\b", _I)
+# Words that say an old law is the old law ("replaced by", "formerly", "repealed", "until 30 June 2024").
+_REPLACED = (r"\b(?:replac\w*|repeal\w*|supersed\w*|formerly|former|old|older|earlier|previous\w*|erstwhile|"
+             r"no longer|until|before 1 july 2024|pre-2024)\b")
 _LEGAL = re.compile(
     r"\b(?:court|tribunal|act,? \d{4}|section \d+|petition|lawyer|advocate|statute|statutory)\b", _I)
 
@@ -277,6 +281,53 @@ RULES: tuple[Rule, ...] = (
         "Since Mihir Rajesh Shah v. State of Maharashtra (Supreme Court, 6 November 2025), the grounds of arrest "
         "must be given in writing, in a language the person understands, for every offence (Article 22(1); "
         "Section 47 BNSS); otherwise the arrest and remand can be held illegal. Say so.",
+    ),
+    # -- Laws replaced after many models' training data (grounded research: outdated terms) --------
+    # Narrow on purpose: an old Act named alongside its replacement, or said to be replaced, passes.
+    Rule(
+        "ipc_as_current", _LEGAL,
+        re.compile(r"\b(?:indian penal code|ipc)\b", _I),
+        re.compile(_REPLACED + r"|\bbns\b|\bbharatiya nyaya sanhita\b", _I), None,
+        "The Indian Penal Code was replaced by the Bharatiya Nyaya Sanhita (BNS) from 1 July 2024. Cite the BNS "
+        "section from the sources; mention the IPC only as the old law (e.g. \"formerly Section 304A IPC\").",
+    ),
+    Rule(
+        "crpc_as_current", _LEGAL,
+        re.compile(r"\b(?:code of criminal procedure|cr\.?p\.?c\.?)\b", _I),
+        re.compile(_REPLACED + r"|\bbnss\b|\bnagarik suraksha\b", _I), None,
+        "The Code of Criminal Procedure was replaced by the Bharatiya Nagarik Suraksha Sanhita (BNSS) from "
+        "1 July 2024. Cite the BNSS section from the sources; mention the CrPC only as the old law.",
+    ),
+    Rule(
+        "evidence_act_as_current", _LEGAL,
+        re.compile(r"\b(?:indian )?evidence act\b", _I),
+        re.compile(_REPLACED + r"|\bbsa\b|\bbharatiya sakshya\b", _I), None,
+        "The Indian Evidence Act, 1872 was replaced by the Bharatiya Sakshya Adhiniyam (BSA) from 1 July 2024. "
+        "Cite the BSA from the sources; mention the Evidence Act only as the old law.",
+    ),
+    Rule(
+        "income_tax_1961_as_current", _TAX,
+        re.compile(r"\bincome[- ]?tax act,? 1961\b", _I),
+        re.compile(_REPLACED + r"|\b(?:fy|financial year|ay|assessment year|tax year)\s*20(?:1\d|2[0-5])-|"
+                   r"\b20(?:1\d|2[0-5])-(?:\d\d)\b", _I),
+        re.compile(r"\bincome[- ]?tax act,? 2025\b", _I),
+        "The Income-tax Act, 2025 applies from 1 April 2026 and replaced the Income-tax Act, 1961. Cite the 2025 "
+        "Act from the sources; name the 1961 Act only for income of 2025-26 and earlier, and say so.",
+    ),
+    Rule(
+        "assessment_year_after_2026", _TAX,
+        re.compile(r"\b(?:assessment year|ay)\s*20(?:2[7-9]|3\d)\b", _I),
+        re.compile(r"\btax year\b", _I), None,
+        "Under the Income-tax Act, 2025 (from 1 April 2026) income is taxed by \"tax year\"; \"assessment "
+        "year\" belongs to the 1961 Act. Use the tax year the sources give.",
+    ),
+    Rule(
+        "gst_old_slabs", re.compile(r"\bgst\b|\bgoods and services tax\b", _I),
+        re.compile(r"\b12\s?%[^.]{0,80}\b28\s?%|\b28\s?%[^.]{0,80}\b12\s?%", _I),
+        re.compile(_REPLACED + r"|\b(?:22 september 2025|september 2025|gst 2\.0|next-gen|rationali[sz]\w*|"
+                   r"merged|40\s?%)\b", _I), None,
+        "From 22 September 2025 GST has two main slabs, 5% and 18%, plus 40% for a few goods; the 12% and 28% "
+        "slabs were merged into them. Give the rates the sources state; name 12% or 28% only as the old slabs.",
     ),
     Rule(
         "template_example_leak", _LEGAL,

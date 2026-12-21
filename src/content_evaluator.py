@@ -1212,8 +1212,10 @@ def check_human_voice(view: ArticleView) -> AutoResult:
     return AutoResult(_clamp(score), issues, sugg)
 
 
-def check_unsupported_claims(view: ArticleView, experience: str = "") -> AutoResult:
-    """experience: the site owner's notes; a sentence whose figures all come from them is first-hand, not unsourced."""
+def check_unsupported_claims(view: ArticleView, experience: str = "", grounded: bool = False) -> AutoResult:
+    """experience: the site owner's notes; a sentence whose figures all come from them is first-hand, not unsourced.
+    grounded: written from a research pack, whose fact check checks every figure against the sources (a figure
+    from a source cited earlier in the article has no link of its own), so figures are not counted here."""
     issues: list[str] = []
     flagged: list[str] = []
     claim_count = 0
@@ -1228,7 +1230,7 @@ def check_unsupported_claims(view: ArticleView, experience: str = "") -> AutoRes
                 kinds.append("vague authority claim")
             if _ABSOLUTE_RE.search(s):
                 kinds.append("absolute/guaranteed claim")
-            if (_STAT_RE.search(s) or _MONEY_RE.search(s)) and not sourced:
+            if (_STAT_RE.search(s) or _MONEY_RE.search(s)) and not sourced and not grounded:
                 kinds.append("statistic without a source")
             if kinds:
                 flagged.append(f"{' + '.join(kinds)}: \"{_excerpt(s, 100)}\"")
@@ -1805,7 +1807,8 @@ def evaluate_content(
         "readability": check_readability(view, request),
         "originality": check_originality(view),
         "human_voice": check_human_voice(view),
-        "factual_accuracy": with_legal_findings(check_unsupported_claims(view, request.experience), view),
+        "factual_accuracy": with_legal_findings(
+            check_unsupported_claims(view, request.experience, grounded=bool(request.research_text)), view),
         "intro_conclusion": check_intro_conclusion(view),
         "depth_usefulness": check_depth(view),
     }
@@ -1913,16 +1916,43 @@ def evaluate_content(
 
 
 SOURCE_ACCURACY = CriterionSpec("source_accuracy", "Source accuracy (fact check)", 15, 0.0)
-UNSUPPORTED_COST = 10          # points per unsupported claim
+UNSUPPORTED_COST = 10          # points per unsupported statistic or event
 UNSUPPORTED_LEGAL_COST = 20    # per unsupported claim about the law, a date, an amount or an authority
+UNSUPPORTED_OTHER_COST = 3     # per unsupported "other" claim: mostly advice the checker listed anyway
+
+
+def _unsupported_cost(claim) -> int:
+    if claim.is_legal:
+        return UNSUPPORTED_LEGAL_COST
+    return UNSUPPORTED_OTHER_COST if claim.kind == "other" else UNSUPPORTED_COST
+
+
+def _grounded_factual_accuracy(criteria: list[CriterionResult]) -> list[CriterionResult]:
+    """With a fact check against the sources, "Factual accuracy" is scored by its rule-based part
+    (unsourced statistics, absolute claims, the legal rules) alone: the AI judge never sees the
+    sources and judges the law from its own, possibly older, memory. Its notes stay as advice."""
+    out = []
+    for c in criteria:
+        if c.key == "factual_accuracy" and c.auto_score is not None and c.ai_score is not None:
+            c = c.model_copy(update={"score": c.auto_score})
+        out.append(c)
+    return out
 
 
 def apply_fact_check(report: QualityReport, fc: FactCheckReport, settings: QualitySettings) -> QualityReport:
     """The report with the fact check scored as the "Source accuracy" criterion and its hard rules applied:
     any contradicted claim fails the article; on a sensitive topic (legal, tax, financial, medical,
     government) so does any unsupported legal claim; a check that could not run fails it too, so a
-    person checks the facts."""
-    reasons = [r for r in report.failure_reasons if not r.startswith("Overall score ")]
+    person checks the facts. Other unsupported claims only lower the score."""
+    criteria = [c for c in report.blog.criteria if c.key != SOURCE_ACCURACY.key]
+    if fc.checked:
+        criteria = _grounded_factual_accuracy(criteria)
+    floor_lines = {f"Blog · {c.label} scored " for c in report.blog.criteria if c.key in ("factual_accuracy", SOURCE_ACCURACY.key)}
+    reasons = [r for r in report.failure_reasons
+               if not r.startswith("Overall score ") and not any(r.startswith(x) for x in floor_lines)]
+    for c in criteria:
+        if c.key == "factual_accuracy" and c.score is not None and c.score < settings.criterion_floor:
+            reasons.append(f"Blog · {c.label} scored {c.score} (minimum {settings.criterion_floor}).")
     issues: list[str] = []
     if not fc.checked:
         score = None
@@ -1932,20 +1962,17 @@ def apply_fact_check(report: QualityReport, fc: FactCheckReport, settings: Quali
         contradicted = fc.count("contradicted")
         unsupported = [c for c in fc.claims if c.verdict == "unsupported"]
         legal = fc.unsupported_legal()
-        score = 0 if contradicted else _clamp(100 - UNSUPPORTED_COST * (len(unsupported) - len(legal))
-                                              - UNSUPPORTED_LEGAL_COST * len(legal))
+        score = 0 if contradicted else _clamp(100 - sum(_unsupported_cost(c) for c in unsupported))
         issues = [f'{c.verdict}: "{_excerpt(c.claim, 140)}"' for c in fc.flagged()][:12]
         if contradicted:
             reasons.append(f"Fact check: {contradicted} claim(s) contradict the research sources.")
         if fc.sensitive and legal:
             reasons.append(f"Fact check: {len(legal)} unsupported legal claim(s) on a "
                            f"{'/'.join(fc.categories) or 'sensitive'} topic; none are allowed.")
-        if score < settings.criterion_floor and not contradicted:
-            reasons.append(f"Blog · {SOURCE_ACCURACY.label} scored {score} (minimum {settings.criterion_floor}).")
     crit = CriterionResult(key=SOURCE_ACCURACY.key, label=SOURCE_ACCURACY.label, weight=SOURCE_ACCURACY.weight,
                            score=score, issues=issues,
                            suggestions=["Keep every fact to what the research sources say."] if issues else [])
-    criteria = [c for c in report.blog.criteria if c.key != SOURCE_ACCURACY.key] + [crit]
+    criteria = [*criteria, crit]
     blog = report.blog.model_copy(update={"criteria": criteria, "score": _section_score(criteria)})
     if blog.score is not None and report.social.score is not None:
         overall = _clamp(settings.blog_weight * blog.score + (1 - settings.blog_weight) * report.social.score)

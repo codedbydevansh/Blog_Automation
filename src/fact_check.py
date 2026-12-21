@@ -311,13 +311,14 @@ def squash(text: str) -> str:
 
 
 def _sources_block(pack: dict, experience: str, max_chars: int) -> tuple[str, dict[str, str]]:
-    """The <sources> prompt block and each source's checkable text (page text + fact quotes)."""
+    """The <sources> prompt block and each source's checkable text: page text, fact quotes and the fact
+    statements themselves (the checker often quotes those; each was kept only because its quote is on the page)."""
     sources = pack.get("sources") or []
     per = max(2000, max_chars // max(1, len(sources)))
     texts: dict[str, str] = {}
     parts = []
     for s in sources:
-        quotes = "\n".join(f.get("quote", "") for f in s.get("facts") or [])
+        quotes = "\n".join(f"{f.get('quote', '')}\n{f.get('fact', '')}" for f in s.get("facts") or [])
         page = (s.get("text") or "")[:per]
         texts[s["id"]] = f"{page}\n{quotes}"
         date = s.get("updated_date") or s.get("published_date") or "no date shown"
@@ -405,8 +406,8 @@ def verify(raw_claims: list[dict], texts: dict[str, str]) -> list[Claim]:
                 # The checker sometimes names the wrong source: the quote counts where it really is.
                 src = next((k for k, page in squashed.items() if on_page(ev, page)), src)
             if src not in squashed or len(ev) < 6 or not on_page(ev, squashed[src]):
-                c.note = (f"checker said {c.verdict}, but its evidence is not on source {src or '(none)'}; "
-                          + c.note).strip("; ")
+                c.note = (f"checker said {c.verdict}, but its evidence is not on source {src or '(none)'} "
+                          f"(it quoted: \"{c.evidence[:160]}\"); " + c.note).strip("; ")
                 c.verdict, c.evidence, c.source_id = "unsupported", "", ""
             else:
                 c.source_id = src
@@ -414,6 +415,26 @@ def verify(raw_claims: list[dict], texts: dict[str, str]) -> list[Claim]:
             c.source_id, c.evidence = "", ""
         out.append(c)
     return out
+
+
+CLAIM_MIN_WORD_SHARE = 0.6   # a claim shares at least this much of its wording with the article
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", text) if len(w) > 3}
+
+
+def in_article(claim: str, article: str) -> bool:
+    """The (squashed) claim is in the (squashed) article: its figures all appear there and most of its
+    words do. The checker now and then lists a claim the article never makes."""
+    if claim in article:
+        return True
+    # The checker sometimes appends its own remark: "... a content calendar (article states past tense)".
+    claim = re.sub(r"\s*[(\[][^()\[\]]*[)\]]\s*$", "", claim).strip() or claim
+    if _figures(claim) - _figures(article):
+        return False
+    words = _words(claim)
+    return not words or len(words & _words(article)) / len(words) >= CLAIM_MIN_WORD_SHARE
 
 
 _cache: dict[str, FactCheckReport] = {}
@@ -440,6 +461,12 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
         if "claims" not in data:
             raise ValueError("the fact checker returned no claims list")
         claims = verify([c for c in data["claims"] if isinstance(c, dict)], texts)
+        whole = squash(" ".join([pkg.blog_title, pkg.meta_description, getattr(pkg, "image_alt", "") or "",
+                                 article_text(pkg.blog_html)]))
+        extra = [c for c in claims if not in_article(squash(c.claim), whole)]
+        for c in extra:
+            logger.info("Fact check: dropped a claim the article does not make: %s", c.claim[:140])
+        claims = [c for c in claims if c not in extra]
     except Exception as exc:  # noqa: BLE001 - reported, never raised: the gate flags the article
         logger.warning("Fact check failed: %s", one_line(exc))
         return FactCheckReport(checked=False, error=one_line(exc, 300), **base)

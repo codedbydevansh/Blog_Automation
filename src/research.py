@@ -254,12 +254,19 @@ def allowed_search_domains(cfg: GroundingConfig) -> list[str]:
     return list(dict.fromkeys([*suffixes, *cfg.official_domains, *cfg.trusted_domains]))
 
 
-_TRACKING = re.compile(r"^(?:utm_\w+|fbclid|gclid|ref|mc_\w+)$", re.IGNORECASE)
+_TRACKING = re.compile(r"^(?:utm_\w+|fbclid|gclid|ref|mc_\w+|lang|language|hl)$", re.IGNORECASE)
+# Parameters that only pick a site's region or display, per host: the page is the same without them
+# (pib.gov.in/PressReleasePage.aspx?PRID=2228130&reg=3&lang=1 is press release 2228130).
+_SAME_PAGE_PARAMS = {"pib.gov.in": frozenset({"reg"})}
 
 
 def normalize_url(url: str) -> str:
+    """The URL with tracking and display-only parameters dropped: one key per page."""
     parts = urlsplit(url.strip())
-    query = urlencode([(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not _TRACKING.match(k)])
+    host = (parts.hostname or "").lower()
+    same = _SAME_PAGE_PARAMS.get(host.removeprefix("www."), frozenset())
+    query = urlencode([(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                       if not _TRACKING.match(k) and k.lower() not in same])
     path = parts.path.rstrip("/") or "/"
     return urlunsplit((parts.scheme.lower(), (parts.hostname or "").lower(), path, query, ""))
 

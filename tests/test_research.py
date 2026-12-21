@@ -109,6 +109,14 @@ def test_normalize_url_drops_tracking_and_fragment():
     assert normalize_url("https://Site.gov.in/a/?utm_source=x&id=2#top") == "https://site.gov.in/a?id=2"
 
 
+def test_one_press_release_is_one_source_whatever_its_display_parameters():
+    a = normalize_url("https://www.pib.gov.in/PressReleasePage.aspx?PRID=2228130")
+    assert normalize_url("https://www.pib.gov.in/PressReleasePage.aspx?PRID=2228130&reg=3&lang=1") == a
+    assert normalize_url("https://www.pib.gov.in/PressReleasePage.aspx?PRID=2228131") != a
+    # reg is only display-only on PIB; elsewhere it may name the page
+    assert normalize_url("https://site.example/p?reg=3") == "https://site.example/p?reg=3"
+
+
 def test_queries_carry_the_year_and_are_distinct(cfg):
     qs = build_queries("POSH Act compliance", ["posh act", "internal committee"], ["legal"], TODAY, 4)
     assert len(qs) == 4
