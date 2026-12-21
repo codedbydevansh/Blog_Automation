@@ -11,8 +11,8 @@ import { normalizeLogoUrl, normalizeSiteUrl, splitList } from './urls.js';
 import { DEFAULT_ZONE, calendarWindow, editable, groupByDay, localParts, slotLabel, zonedToUtc } from './calendar.js';
 import { ALERT_KIND, COUNT_COLUMNS, frequency, sortAlerts, total, track } from './overview.js';
 import { ATTEMPT_LABEL, AUDIT_LABEL, ROLES, ROLE_HELP, ROLE_LABEL, can as hasPerm, teamMoves } from './roles.js';
-import { BLOG_ID_RE, SORTS, STAGES, firstRows, groupByClient, inStage, lastChange, matches, readingMinutes, safeUrl, seoChecks,
-  sortBlogs, stageCounts } from './blogs.js';
+import { BLOG_ID_RE, SORTS, STAGES, factCheckView, firstRows, groupByClient, inStage, lastChange, matches, readingMinutes, safeUrl, seoChecks,
+  sortBlogs, stageCounts } from './blogs.js?v=20261221a';   // bump with a change: browsers keep modules cached
 import { META_BEST, META_MAX, TITLE_MAX, cleanArticle, plainText, textLock, wordCount } from './article.js';
 import { AUDIT_STATUS, AUDIT_TYPES, AUDIT_USUAL_MIN, DEFAULT_FILTERS, OPEN_STATUS, PAGE_SIZE, SEVERITIES, TYPE_LABEL, bySeverity, listArgs, pageCount,
   pageUrlProblem, prettyJson, readFilters, reportFilename, scoreTone, severityCounts, sortFindings, writeFilters } from './audits.js?v=20261219b';
@@ -2592,7 +2592,7 @@ const BLOG_COLUMNS = 'blog_id,client_id,title,focus_keyword,secondary_keywords,s
   + 'generated_at,created_at,status_changed_at,status_changed_by,scheduled_for,published_at';
 // A blog's own page also reads its article, image alt text, internal links and WordPress post.
 const BLOG_PAGE_COLUMNS = `${BLOG_COLUMNS},content_html,featured_image_alt,internal_links,backlink_suggestions,wp_post_id,edited_at,edited_by,`
-  + 'image_base_url,image_settings,image_edited_at,image_edited_by,wp_categories,wp_category_options,wp_categories_set_by';
+  + 'image_base_url,image_settings,image_edited_at,image_edited_by,wp_categories,wp_category_options,wp_categories_set_by,fact_check';
 const changedBy = (who) => String(who || '').replace(/^panel:/, '').replace(/^wordpress:/, 'WordPress: ');
 const newTab = { target: '_blank', rel: 'noopener noreferrer' };
 const blogHref = (b) => `#/blog/${b.blog_id}`;
@@ -3337,6 +3337,35 @@ function imageEditor(b, c, actions, reload) {
   return box;
 }
 
+// Grounded research: the sources the article was written from, with their dates, and the
+// fact check of its claims against them (blogs.fact_check, written by the pipeline). All text.
+function factCheckCard(v) {
+  if (!v) return null;
+  const flagged = v.flagged.length ? [
+    h('h3', { class: 'profile-group-title' }, 'Flagged claims'),
+    h('ul', { class: 'check-list', id: 'fact-flagged', 'aria-label': 'Flagged claims' }, v.flagged.map((c) => h('li', { class: 'is-warn', 'data-verdict': c.verdict },
+      icon('warning'),
+      h('div', {}, h('span', {}, `“${c.claim}”`),
+        c.says ? h('p', { class: 'cell-note' }, c.source ? `${c.source} says: ${c.says}` : c.says) : null),
+      h('span', { class: 'check-detail' }, c.label)))),
+  ] : null;
+  const sources = v.sources.length ? [
+    h('h3', { class: 'profile-group-title' }, `Sources (${v.sources.length})`),
+    h('ol', { class: 'link-table', id: 'fact-sources' }, v.sources.map((s) => h('li', { 'data-source': s.id },
+      s.url ? h('a', { href: s.url, ...newTab }, s.name) : h('strong', {}, s.name),
+      s.domain ? h('span', { class: 'mono text-muted text-xs break' }, `${s.id} · ${s.domain}`) : null,
+      h('div', { class: 'chips' }, h('span', { class: `chip${s.official ? ' is-accent' : ''}` }, s.kind), h('span', { class: 'chip' }, s.when),
+        s.cited ? h('span', { class: 'chip' }, 'Cited in the article') : null, s.read ? h('span', { class: 'chip' }, `Read ${s.read}`) : null)))),
+  ] : null;
+  const desc = v.sensitive ? `A sensitive topic (${v.categories.join(', ')}): every legal claim must come from a source.`
+    : 'Every factual claim in the article, checked against the sources it was written from.';
+  return card('h-facts', 'Sources & fact check', { desc },
+    h('p', {}, h('span', { class: `pill ${v.tone}`, id: 'fact-headline' }, v.headline),
+      v.summary ? h('span', { class: 'text-muted text-xs' }, ` ${v.summary}${v.checkedAt ? ` · checked ${fmtDate(v.checkedAt)}` : ''}`) : null),
+    v.notes.map((n) => h('p', { class: 'cell-note' }, n)),
+    flagged, sources);
+}
+
 // One blog: its picture, Google search preview with SEO checks, the article, links and history.
 async function renderBlog(blogId, inPlace = false, editing = false) {
   const here = stillHere();
@@ -3466,6 +3495,7 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
       imageOpen && !editLock ? imageEditor(b, c, actionRes.data || [], (focusId) => redraw('image', focusId)) : null));
   }
 
+  const factCard = factCheckCard(factCheckView(b.fact_check, b.edited_at));
   const internal = Array.isArray(b.internal_links) ? b.internal_links.filter((l) => l && safeUrl(l.url)) : [];
   // TK-1526: older posts on the client's site that should link here (added by hand). Only https links, as text.
   const backlinks = (Array.isArray(b.backlink_suggestions) ? b.backlink_suggestions : [])
@@ -3490,6 +3520,7 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
         imageCard,
         seoCard,
         articleCard,
+        factCard,
         card('h-links', 'Internal links in the article', { desc: 'Links to the client\'s own pages and posts, as found in the article.' },
           internal.length ? h('ol', { class: 'link-table' }, internal.map((l) => h('li', {},
             h('a', { href: l.url, ...newTab }, l.text || l.url), h('span', { class: 'mono text-muted text-xs break' }, l.url))))

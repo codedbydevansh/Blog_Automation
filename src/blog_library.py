@@ -144,4 +144,13 @@ def blog_record(state: dict | None, *, client_id: str, plan_id: str, request_id:
         rec["generated_at"] = str(content["generated_at"])
     if isinstance(wp.get("post_id"), int):
         rec["wp_post_id"] = wp["post_id"]
+    fc = report.get("fact_check") if isinstance(report, dict) else None
+    if isinstance(fc, dict):
+        # Sources with dates, the counts and the flagged claims, for the blog's page.
+        from fact_check import FactCheckReport
+
+        try:
+            rec["fact_check"] = FactCheckReport.model_validate(fc).panel_summary()
+        except ValueError as exc:
+            logger.warning("Blog %s: the saved fact check could not be read: %s", request_id, exc)
     return rec

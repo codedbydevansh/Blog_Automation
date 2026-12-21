@@ -117,3 +117,69 @@ export function seoChecks(b, opening = '') {
   }
   return out;
 }
+
+// Grounded research (step 8): blogs.fact_check, as the blog's page shows it. null when the blog was
+// not written from research. `editedAt`: the team's last text edit, which the check did not see.
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+export const longDate = (iso) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || ''));
+  return m && Number(m[2]) >= 1 && Number(m[2]) <= 12 ? `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]} ${m[1]}` : '';
+};
+const KIND_LABEL = { official: 'Official', trusted: 'Trusted', web: 'Web' };
+const VERDICT_LABEL = { contradicted: 'Contradicts the source', unsupported: 'No source backs it' };
+const count = (n) => (Number.isInteger(n) && n >= 0 ? n : 0);
+
+export function factCheckView(fc, editedAt = '') {
+  if (!fc || typeof fc !== 'object' || (!fc.checked && !fc.error && !(Array.isArray(fc.sources) && fc.sources.length))) return null;
+  const sources = (Array.isArray(fc.sources) ? fc.sources : []).filter((s) => s && typeof s.id === 'string').map((s) => ({
+    id: s.id,
+    name: String(s.title || s.domain || s.url || s.id),
+    domain: String(s.domain || ''),
+    url: safeUrl(s.url),
+    when: s.updated ? `Updated ${longDate(s.updated)}` : s.published ? longDate(s.published) : 'No date shown',
+    read: longDate(s.fetched),
+    kind: KIND_LABEL[s.kind] || 'Web',
+    official: s.kind === 'official',
+    cited: s.cited === true,
+  }));
+  const flagged = (Array.isArray(fc.flagged) ? fc.flagged : []).filter((c) => c && typeof c.claim === 'string').map((c) => ({
+    claim: c.claim,
+    verdict: c.verdict === 'contradicted' ? 'contradicted' : 'unsupported',
+    label: `${VERDICT_LABEL[c.verdict] || VERDICT_LABEL.unsupported}${c.legal ? ' · legal' : ''}`,
+    source: typeof c.source_id === 'string' ? c.source_id : '',
+    says: String(c.note || c.evidence || ''),
+  }));
+  const n = { supported: count(fc.supported), unsupported: count(fc.unsupported), contradicted: count(fc.contradicted) };
+  const legalGaps = flagged.filter((c) => c.verdict === 'unsupported' && c.label.endsWith('legal')).length;
+  let tone = 'is-success';
+  let headline = `All ${n.supported} checked claims match the sources`;
+  if (!fc.checked) {
+    tone = 'is-danger';
+    headline = 'The fact check did not run';
+  } else if (n.contradicted) {
+    tone = 'is-danger';
+    headline = `${n.contradicted} claim${n.contradicted === 1 ? '' : 's'} contradict${n.contradicted === 1 ? 's' : ''} the sources`;
+  } else if (n.unsupported) {
+    tone = 'is-warning';
+    headline = `${n.unsupported} claim${n.unsupported === 1 ? ' has' : 's have'} no source behind ${n.unsupported === 1 ? 'it' : 'them'}`;
+  }
+  const notes = [];
+  if (!fc.checked && fc.error) notes.push(`Reason: ${fc.error}`);
+  if (fc.sensitive && legalGaps) notes.push('A legal or government topic: every legal claim needs a source before this is approved.');
+  if (fc.flagged_cut) notes.push('Some flagged claims are left out here; the full list is in the Discord report.');
+  if (Array.isArray(fc.rewrite_changes) && fc.rewrite_changes.length) {
+    notes.push('A humanizer pass changed facts or links, so it was undone.');
+  }
+  const checkedAt = typeof fc.checked_at === 'string' ? fc.checked_at : '';
+  if (editedAt && checkedAt && Date.parse(editedAt) > Date.parse(checkedAt)) {
+    notes.push('The article was edited after this check; the edits were not checked.');
+  }
+  return {
+    tone, headline, notes, sources, flagged,
+    counts: n,
+    summary: fc.checked ? `${n.supported} supported · ${n.unsupported} unsupported · ${n.contradicted} contradicted` : '',
+    categories: Array.isArray(fc.categories) ? fc.categories.filter((x) => typeof x === 'string') : [],
+    sensitive: fc.sensitive === true,
+    checkedAt,
+  };
+}

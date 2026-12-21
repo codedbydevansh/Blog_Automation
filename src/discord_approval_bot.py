@@ -214,6 +214,68 @@ def _add_quality_fields(embed: discord.Embed, report: "QualityReport") -> None:
     )
     if report.failure_reasons:
         embed.add_field(name="Why It Was Flagged", value=_bullet_list(report.failure_reasons, 700), inline=False)
+    if report.fact_check is not None:
+        _add_fact_fields(embed, report.fact_check)
+
+
+SOURCES_FIELD = "📚 Sources"
+FACT_FIELD = "🔎 Fact Check"
+_VERDICT_MARK = {"contradicted": "❌ Contradicted", "unsupported": "❓ Unsupported"}
+
+
+def _fit_lines(lines: list[str], limit_chars: int, what: str) -> str:
+    """Lines that fit one embed field, with a count of the ones left out."""
+    out: list[str] = []
+    used = 0
+    for i, line in enumerate(lines):
+        more = len(lines) - i - 1
+        reserve = len(f"\n…and {more} more {what} (see attached report)") if more else 0
+        if used + len(line) + 1 + reserve > limit_chars:
+            out.append(f"…and {len(lines) - i} more {what} (see attached report)")
+            break
+        out.append(line)
+        used += len(line) + 1
+    return "\n".join(out)
+
+
+def _source_line(src) -> str:
+    from grounding import long_date
+
+    name = _md(src.domain or src.title or src.id)[:80]
+    link = f"[{name}]({src.url})" if _PLAIN_URL_RE.match(src.url or "") else name
+    when = (f"updated {long_date(src.updated)}" if src.updated
+            else long_date(src.published) if src.published else "no date shown")
+    tags = [src.kind] if src.kind != "web" else []
+    if src.cited:
+        tags.append("cited")
+    return f"`{src.id}` {link} · {when}" + (f" · {', '.join(tags)}" if tags else "")
+
+
+def _add_fact_fields(embed: discord.Embed, fc) -> None:
+    """The research sources with their dates, and the fact check's counts and flagged claims."""
+    if fc.sources:
+        official = sum(1 for s in fc.sources if s.kind == "official")
+        cited = sum(1 for s in fc.sources if s.cited)
+        embed.add_field(
+            name=f"{SOURCES_FIELD} ({len(fc.sources)} · {official} official · {cited} cited)",
+            value=_fit_lines([_source_line(s) for s in fc.sources], 1000, "sources"),
+            inline=False,
+        )
+    if not fc.checked:
+        value = f"⚠️ Did not run: {_md(fc.error or 'unknown error')[:300]}"
+    else:
+        lines = []
+        for c in fc.flagged_first():
+            line = f"{_VERDICT_MARK.get(c.verdict, c.verdict)}{' (legal)' if c.is_legal else ''}: “{_md(c.claim)[:160]}”"
+            if c.verdict == "contradicted" and c.source_id:
+                line += f" — {c.source_id} says “{_md(c.note or c.evidence)[:140]}”"
+            lines.append(line)
+        value = f"**{fc.summary_line()}**"
+        if lines:
+            value += "\n" + _fit_lines(lines, 1000 - len(value) - 1, "claims")
+    if fc.rewrite_changes and len(value) < 900:
+        value += f"\n↩️ A humanizer pass changed facts or links and was undone ({len(fc.rewrite_changes)} change(s))."
+    embed.add_field(name=FACT_FIELD, value=value[:1024], inline=False)
 
 
 EMBED_BUDGET = 5700
@@ -293,11 +355,12 @@ def build_approval_embed(
     # Discord rejects embeds over 6,000 characters in total. Trim free-text
     # fields to EMBED_BUDGET, which leaves room for the "Approval Decision"
     # field the approve/reject handlers append later.
-    for name in ("Why It Was Flagged", "Meta Description", "External Links in Article", "🖼️ Featured Image"):
+    for name in ("Why It Was Flagged", "Meta Description", "External Links in Article", SOURCES_FIELD, FACT_FIELD,
+                 "🖼️ Featured Image"):
         if len(embed) <= EMBED_BUDGET:
             break
         for i, field in enumerate(embed.fields):
-            if field.name == name and field.value:
+            if (field.name or "").startswith(name) and field.value:
                 over = len(embed) - EMBED_BUDGET
                 keep = max(20, len(field.value) - over - 2)
                 embed.set_field_at(i, name=field.name, value=field.value[:keep] + "…", inline=field.inline)

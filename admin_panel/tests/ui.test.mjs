@@ -178,6 +178,10 @@ db.blogs.push({ blog_id: 'CL-0002-tp_eeeeeeeeee', client_id: 'CL-0002', title: '
   library_row_url: 'https://docs.google.com/spreadsheets/d/sheet1/edit#gid=5&range=A9',   // left over from the removed sheet: not shown
   backlink_suggestions: [{ source_url: 'https://poshworkplace.com/blog/ic-guide/', source_title: 'IC guide <b>', anchors: ['posh compliance audit'] },
     { source_url: 'javascript:alert(3)', source_title: 'bad', anchors: [] }],
+  fact_check: { checked: true, checked_at: '2026-12-05T09:00:00Z', sensitive: true, categories: ['legal'], supported: 12, unsupported: 0, contradicted: 1,
+    sources: [{ id: 'S1', title: 'POSH <b>Handbook</b>', url: 'https://wcd.gov.in/posh.pdf', domain: 'wcd.gov.in', kind: 'official', published: '2026-11-02', updated: '', fetched: '2026-12-05', cited: true },
+      { id: 'S2', title: 'Bad', url: 'javascript:alert(4)', domain: 'bad.test', kind: 'web', published: '', updated: '', fetched: '', cited: false }],
+    flagged: [{ claim: 'Members serve <i>5</i> years', verdict: 'contradicted', kind: 'law', legal: true, source_id: 'S1', evidence: 'not exceeding 3 years', note: '' }] },
   content_html: '<p>Every POSH policy needs a committee.<script>window.hacked = 1</script><a href="javascript:alert(2)">bad link</a></p>'
     + '<h2>Who is covered</h2><p onclick="window.hacked = 2">Staff <img src="http://insecure.test/x.png" alt="x"> and '
     + '<a href="https://poshworkplace.com/committee/" onclick="x()">committee guide</a></p>'
@@ -487,7 +491,14 @@ async function blogsScenario() {
     && [...document.querySelectorAll('#backlinks .chip')].map((c) => c.textContent).join() === 'posh compliance audit');
   check(`${role}: Google search preview with its checks`, $('.serp-title').textContent === 'POSH policy guide for small offices in India'
     && /poshworkplace.com › posh-policy-guide/.test($('.serp-url').textContent)
-    && document.querySelectorAll('.check-list > li').length === 6 && /6 of 6 checks pass/.test($('#seo-score').textContent));
+    && document.querySelectorAll('.check-list[aria-label="SEO checks"] > li').length === 6 && /6 of 6 checks pass/.test($('#seo-score').textContent));
+  check(`${role}: sources with dates and the flagged claims, as text, https only`, $('#fact-headline').textContent === '1 claim contradicts the sources'
+    && document.querySelectorAll('#fact-sources > li').length === 2
+    && Boolean(document.querySelector('#fact-sources a[href="https://wcd.gov.in/posh.pdf"][target="_blank"]'))
+    && !document.querySelector('#fact-sources a[href^="javascript"]') && /POSH <b>Handbook<\/b>/.test($('#fact-sources').textContent)
+    && /2 November 2026/.test($('#fact-sources').textContent) && /Cited in the article/.test($('#fact-sources').textContent)
+    && /Members serve <i>5<\/i> years/.test($('#fact-flagged').textContent) && /S1 says: not exceeding 3 years/.test($('#fact-flagged').textContent)
+    && !document.querySelector('#fact-flagged i, #fact-sources b'));
   check(`${role}: the article is rebuilt safely`, /Every POSH policy needs a committee/.test(art.textContent)
     && !art.querySelector('script, iframe, img, [onclick]') && !document.querySelector('a[href^="javascript"]')
     && Boolean(art.querySelector('a[href="https://poshworkplace.com/committee/"][rel="noopener noreferrer"]'))

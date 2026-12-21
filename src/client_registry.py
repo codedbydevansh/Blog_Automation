@@ -22,6 +22,7 @@ IDs
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -1105,7 +1106,24 @@ def _blog_row(r: dict) -> dict:
         row["image_base_url"] = url if re.match(r"^https://\S+$", url) else ""
     if isinstance(r.get("image_settings"), dict):
         row["image_settings"] = clean_image_settings(r["image_settings"])
+    if isinstance(r.get("fact_check"), dict):
+        row["fact_check"] = _fact_check_summary(r["fact_check"])
     return row
+
+
+FACT_CHECK_MAX_CHARS = 60000   # the column allows 100 kB; JSON text is a little larger than jsonb
+
+
+def _fact_check_summary(raw: dict) -> dict:
+    """blogs.fact_check as the panel reads it (fact_check.FactCheckReport.panel_summary()), kept
+    under the column's size limit by dropping flagged claims from the end."""
+    data = json.loads(json.dumps(raw, ensure_ascii=False, default=str))
+    while len(json.dumps(data, ensure_ascii=False)) > FACT_CHECK_MAX_CHARS and data.get("flagged"):
+        data["flagged"] = data["flagged"][: len(data["flagged"]) // 2]
+        data["flagged_cut"] = True
+    if len(json.dumps(data, ensure_ascii=False)) > FACT_CHECK_MAX_CHARS:
+        data["sources"] = []
+    return data
 
 
 _CORNERS = ("top-left", "top-right", "bottom-left", "bottom-right")

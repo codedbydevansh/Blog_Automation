@@ -160,12 +160,48 @@ class Claim(BaseModel):
         return self.kind in LEGAL_KINDS
 
 
+class SourceRef(BaseModel):
+    """One research source as the reviewer sees it (Discord card, report, admin panel)."""
+    id: str
+    title: str = ""
+    url: str = ""
+    domain: str = ""
+    kind: Literal["official", "trusted", "web"] = "web"
+    published: str = ""              # ISO dates from the page, "" when it shows none
+    updated: str = ""
+    fetched: str = ""                # when the research step read it
+    cited: bool = False              # the article links to it
+
+    @property
+    def date(self) -> str:
+        return self.updated or self.published
+
+
+def source_refs(pack: dict, html: str = "") -> list[SourceRef]:
+    """The pack's sources, each marked cited when the article links to it."""
+    import grounding
+
+    linked = {grounding.url_key(href) for href in link_targets(html)} if html else set()
+    out = []
+    for s in pack.get("sources") or []:
+        if not isinstance(s, dict) or not s.get("id"):
+            continue
+        out.append(SourceRef(
+            id=str(s["id"]), title=" ".join(str(s.get("title") or "").split())[:200], url=str(s.get("url") or ""),
+            domain=str(s.get("domain") or ""),
+            kind="official" if s.get("official") else "trusted" if s.get("trusted") else "web",
+            published=str(s.get("published_date") or "")[:10], updated=str(s.get("updated_date") or "")[:10],
+            fetched=str(s.get("fetched_at") or "")[:10], cited=bool(s.get("url")) and grounding.url_key(s["url"]) in linked))
+    return out
+
+
 class FactCheckReport(BaseModel):
     checked: bool = False            # False: the check could not run (see error)
     error: str = ""
     model: str = ""
     sensitive: bool = False
     categories: list[str] = Field(default_factory=list)
+    sources: list[SourceRef] = Field(default_factory=list)
     claims: list[Claim] = Field(default_factory=list)
     # Facts or links the humanizer changed; that humanizer pass was undone (src/content_reviser.py).
     rewrite_changes: list[str] = Field(default_factory=list)
@@ -185,6 +221,27 @@ class FactCheckReport(BaseModel):
             return f"fact check did not run: {self.error or 'unknown error'}"
         return (f"{self.count('supported')} supported · {self.count('unsupported')} unsupported · "
                 f"{self.count('contradicted')} contradicted")
+
+    def flagged_first(self) -> list[Claim]:
+        """Flagged claims, the worst first: contradicted, then unsupported legal, then the rest."""
+        rank = {"contradicted": 0, "unsupported": 1}
+        return sorted(self.flagged(), key=lambda c: (rank.get(c.verdict, 2), not c.is_legal))
+
+    def panel_summary(self, max_claims: int = 40) -> dict:
+        """What the admin panel's blog page shows (blogs.fact_check): sources with dates, the counts and
+        the flagged claims. Supported claims are counted, not listed."""
+        flagged = self.flagged_first()
+        return {
+            "checked": self.checked, "error": self.error[:300], "checked_at": self.checked_at,
+            "sensitive": self.sensitive, "categories": self.categories[:6],
+            "supported": self.count("supported"), "unsupported": self.count("unsupported"),
+            "contradicted": self.count("contradicted"),
+            "sources": [s.model_dump() for s in self.sources[:20]],
+            "flagged": [{"claim": c.claim[:400], "verdict": c.verdict, "kind": c.kind, "legal": c.is_legal,
+                         "source_id": c.source_id, "evidence": c.evidence[:300], "note": c.note[:300]}
+                        for c in flagged[:max_claims]],
+            "rewrite_changes": self.rewrite_changes[:10],
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -367,7 +424,7 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
     """Check pkg (a ContentPackage) against pack. Never raises: a failed check comes back with
     checked=False and the error, which the gate treats as "needs review"."""
     base = {"sensitive": bool(pack.get("sensitive")), "categories": list(pack.get("categories") or []),
-            "model": model() if ask is None else "custom"}
+            "model": model() if ask is None else "custom", "sources": source_refs(pack, pkg.blog_html)}
     key = hashlib.sha256(json.dumps([pkg.blog_title, pkg.meta_description, getattr(pkg, "image_alt", ""),
                                      pkg.blog_html, pack.get("created_at"), experience]).encode()).hexdigest()
     if key in _cache:

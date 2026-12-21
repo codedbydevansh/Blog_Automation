@@ -339,6 +339,10 @@ class QualityReport(BaseModel):
                 c["issues"] = c["issues"][:2]
         data["issues"] = data["issues"][:15]
         data["suggestions"] = data["suggestions"][:10]
+        fc = data.get("fact_check")
+        if isinstance(fc, dict):
+            # Supported claims are counted in the summary; the flagged ones are what a reviewer needs.
+            fc["claims"] = [c for c in fc.get("claims") or [] if c.get("verdict") != "supported"][:40]
         text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         return text[:max_chars]
 
@@ -1979,6 +1983,39 @@ def flag_prompt_leaks(report: QualityReport, leaks: list[str]) -> QualityReport:
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
+def _cell(text: str) -> str:
+    """Text for one markdown table cell."""
+    return " ".join(str(text).split()).replace("|", "/")
+
+
+def _fact_check_markdown(fc: FactCheckReport) -> list[str]:
+    """The research sources with their dates and every checked claim, flagged ones first."""
+    from grounding import long_date
+
+    out = ["## Fact check", "", f"- Result: {fc.summary_line()}",
+           f"- Checked by: {fc.model or 'unknown'}{f' at {fc.checked_at}' if fc.checked_at else ''}",
+           f"- Topic: {', '.join(fc.categories) + ' (sensitive)' if fc.sensitive else 'general'}"]
+    if fc.rewrite_changes:
+        out.append(f"- Humanizer pass undone, it changed: {', '.join(fc.rewrite_changes[:10])}")
+    out.append("")
+    if fc.sources:
+        out += ["### Sources", "", "| ID | Source | Date | Kind | Cited | Read on |", "|---|---|---|---|---|---|"]
+        for s in fc.sources:
+            when = f"updated {long_date(s.updated)}" if s.updated else long_date(s.published) or "no date shown"
+            name = (s.title or s.domain or s.url).replace("|", "/")
+            out.append(f"| {s.id} | [{name}]({s.url}) | {when} | {s.kind} | {'yes' if s.cited else 'no'} | "
+                       f"{long_date(s.fetched) or '—'} |")
+        out.append("")
+    if fc.claims:
+        flagged = fc.flagged_first()
+        out += ["### Claims", "", "| Verdict | Kind | Claim | Source | Evidence / note |", "|---|---|---|---|---|"]
+        for c in flagged + [c for c in fc.claims if c.verdict == "supported"]:
+            out.append(f"| {c.verdict} | {c.kind} | {_cell(c.claim)} | {c.source_id or '—'} | "
+                       f"{_cell('; '.join(x for x in (c.evidence, c.note) if x)) or '—'} |")
+        out.append("")
+    return out
+
+
 def report_to_markdown(report: QualityReport, title: str = "", approval_id: str = "") -> str:
     verdict = "✅ PASSED" if report.passed else "⚠️ NEEDS MANUAL REVIEW"
     out = [f"# Content Quality Report{': ' + title if title else ''}", ""]
@@ -2010,6 +2047,8 @@ def report_to_markdown(report: QualityReport, title: str = "", approval_id: str 
         return rows
 
     out += [f"## Blog — {report.blog.score}/100", ""] + table(report.blog) + [""]
+    if report.fact_check is not None:
+        out += _fact_check_markdown(report.fact_check)
     for p in report.social_platforms.values():
         out += [f"## {p.name} — {p.score}/100", ""] + table(p) + [""]
     if report.stats:

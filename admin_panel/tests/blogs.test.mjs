@@ -1,7 +1,7 @@
 // npm run test:blogs : the Blogs page's rules (blogs.js).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { STAGES, firstRows, groupByClient, inStage, matches, needsAttention, safeUrl, sortBlogs, stageCounts } from '../blogs.js';
+import { STAGES, factCheckView, firstRows, groupByClient, inStage, longDate, matches, needsAttention, safeUrl, sortBlogs, stageCounts } from '../blogs.js';
 
 const blog = (blog_id, status, extra = {}) => ({ blog_id, client_id: blog_id.slice(0, 7), title: '', status, review_flag: '',
   created_at: '2026-12-01T00:00:00Z', status_changed_at: null, ...extra });
@@ -93,4 +93,60 @@ test('SEO checks: lengths and the focus keyword, nothing before it is written', 
   assert.ok(!l.meta_length.ok && /short/.test(l.meta_length.detail) && !l.kw_slug.ok && !l.kw_title.ok);
   assert.ok(!('kw_opening' in l), 'no opening paragraph given: not checked');
   assert.equal(seoChecks({ ...b, focus_keyword: '' }).length, 2);
+});
+
+// -- grounded research: the fact check on the blog's page --------------------------------
+const FC = {
+  checked: true, error: '', checked_at: '2026-12-21T10:00:00+00:00', sensitive: true, categories: ['legal'],
+  supported: 30, unsupported: 1, contradicted: 1,
+  sources: [
+    { id: 'S1', title: 'Handbook on POSH', url: 'https://wcd.gov.in/posh.pdf', domain: 'wcd.gov.in', kind: 'official',
+      published: '2026-11-02', updated: '', fetched: '2026-12-21', cited: true },
+    { id: 'S2', title: '', url: 'javascript:alert(1)', domain: 'example.com', kind: 'odd', published: '', updated: '2026-12-01', fetched: '', cited: false },
+  ],
+  flagged: [
+    { claim: 'Write to posh-grg@gov.in', verdict: 'contradicted', kind: 'authority', legal: true, source_id: 'S3', evidence: 'x', note: 'posh-grg.rev@gov.in' },
+    { claim: 'Fine of Rs 50,000', verdict: 'unsupported', kind: 'amount', legal: true, source_id: '', evidence: '', note: '' },
+  ],
+  rewrite_changes: [],
+};
+
+test('long dates', () => {
+  assert.equal(longDate('2026-12-01'), '1 December 2026');
+  assert.equal(longDate('2026-13-01'), '');
+  assert.equal(longDate(''), '');
+});
+
+test('no fact check: no card', () => {
+  assert.equal(factCheckView({}), null);
+  assert.equal(factCheckView(null), null);
+  assert.equal(factCheckView('oops'), null);
+});
+
+test('the fact check: worst first, sources with dates, unsafe links dropped', () => {
+  const v = factCheckView(FC);
+  assert.equal(v.tone, 'is-danger');
+  assert.equal(v.headline, '1 claim contradicts the sources');
+  assert.equal(v.summary, '30 supported · 1 unsupported · 1 contradicted');
+  assert.deepEqual(v.flagged.map((c) => [c.verdict, c.label, c.says]), [
+    ['contradicted', 'Contradicts the source · legal', 'posh-grg.rev@gov.in'],
+    ['unsupported', 'No source backs it · legal', ''],
+  ]);
+  assert.ok(v.notes.some((n) => n.includes('every legal claim needs a source')));
+  const [s1, s2] = v.sources;
+  assert.deepEqual([s1.name, s1.when, s1.kind, s1.cited, s1.read, s1.url], ['Handbook on POSH', '2 November 2026', 'Official', true, '21 December 2026', 'https://wcd.gov.in/posh.pdf']);
+  assert.deepEqual([s2.name, s2.when, s2.kind, s2.url], ['example.com', 'Updated 1 December 2026', 'Web', '']);
+});
+
+test('the fact check: clean, not run, and edited after the check', () => {
+  const clean = factCheckView({ ...FC, unsupported: 0, contradicted: 0, flagged: [] });
+  assert.deepEqual([clean.tone, clean.headline, clean.notes], ['is-success', 'All 30 checked claims match the sources', []]);
+  const gaps = factCheckView({ ...FC, contradicted: 0, flagged: FC.flagged.slice(1), sensitive: false });
+  assert.deepEqual([gaps.tone, gaps.headline], ['is-warning', '1 claim has no source behind it']);
+  const down = factCheckView({ checked: false, error: 'timed out', sources: [] });
+  assert.equal(down.headline, 'The fact check did not run');
+  assert.deepEqual(down.notes, ['Reason: timed out']);
+  const edited = factCheckView(FC, '2026-12-22T09:00:00Z');
+  assert.ok(edited.notes.includes('The article was edited after this check; the edits were not checked.'));
+  assert.ok(!factCheckView(FC, '2026-12-20T09:00:00Z').notes.some((n) => n.includes('edited after')));
 });
