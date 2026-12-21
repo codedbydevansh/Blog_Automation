@@ -229,10 +229,12 @@ def _research(req) -> dict | None:
     return pack.to_dict()
 
 
-def _generate(req, research: dict | None = None) -> Generated:
+def _generate(req, research: dict | None = None, internal_links: list[dict] | None = None) -> Generated:
     """Generation + quality gate for one request.
 
-    research: the request's research pack; facts, citations and the Sources list come from it."""
+    research: the request's research pack; facts, citations and the Sources list come from it.
+    internal_links: given (even empty), used as the link candidates instead of asking the client's
+    link pool or the WordPress site (a dry run reads and writes nothing outside this machine)."""
     import grounding
 
     # Only the keywords actually typed in the sheet: when there are none, the
@@ -260,11 +262,13 @@ def _generate(req, research: dict | None = None) -> Generated:
 
             plan = replace(plan, site={**(plan.site or {}), "brand_tone": tone})
     # A registry client's article links to the client's own website (TK-1526), from its link pool.
-    candidates = link_pool.candidates_for_article(
+    candidates = None if internal_links is not None else link_pool.candidates_for_article(
         title=topic, focus=focus,
         secondary=list(plan.secondary_keywords) if plan is not None else list(req.keywords[1:]),
         pillar=plan.pillar if plan is not None else "")
-    if candidates is not None:
+    if internal_links is not None:
+        candidates = list(internal_links)
+    elif candidates is not None:
         if plan is not None:
             from dataclasses import replace
 
@@ -2178,6 +2182,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--check-alerts", action="store_true",
                         help="TK-1529: check every client for alerts (missed slots, failures, long reviews, low "
                              "topic queues, behind schedule), post the due ones to Discord, then exit")
+    parser.add_argument("--dry-run-topic", metavar="TOPIC",
+                        help="Research, write and fact-check one topic, save it under logs/dry_runs, then exit. "
+                             "Writes nothing to the sheet, WordPress, the admin panel or Discord; no image")
+    parser.add_argument("--keywords", default="", help="With --dry-run-topic: keywords, comma separated (first = focus)")
+    parser.add_argument("--audience", default="", help="With --dry-run-topic: the audience (default: inferred)")
+    parser.add_argument("--tone", default="", help="With --dry-run-topic: the tone (default: inferred)")
     parser.add_argument("--migrate-statuses", action="store_true",
                         help="TK-1525: fill Sheet1's Blog Status column and move library blogs to the status "
                              "their rows imply (with --dry-run: print only), then exit")
@@ -2197,6 +2207,20 @@ def _cli_interlink(dry_run: bool) -> int:
         print(f"{link['source_title'][:60]!r} -> {link['target_title'][:60]!r}  anchor: {link['anchor']!r}")
     print(f"{len(links)} internal link(s) {'would be added (dry run)' if dry_run else 'added'}")
     return 0
+
+
+def _cli_dry_run_topic(topic: str, keywords: str, audience: str, tone: str) -> int:
+    import dry_run
+    import research
+
+    problems = research.startup_problems() or ([] if research.api_key() else ["TAVILY_API_KEY is not set"])
+    if problems:
+        print("error: " + "; ".join(problems))
+        return 1
+    code, data = dry_run.run(topic.strip(), [k for k in keywords.split(",") if k.strip()], generate=_generate,
+                             audience=audience.strip(), tone=tone.strip())
+    dry_run.print_summary(data)
+    return code
 
 
 def _cli_retry(identifiers: list[str]) -> int:
@@ -2235,6 +2259,8 @@ if __name__ == "__main__":
             raise SystemExit("error: --client needs the client registry (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)")
         _cli_clients[:] = list(dict.fromkeys(c.strip().upper() for c in args.client))
         print("Client(s) for this run: " + ", ".join(_cli_clients))
+    if args.dry_run_topic:
+        raise SystemExit(_cli_dry_run_topic(args.dry_run_topic, args.keywords, args.audience, args.tone))
     if args.import_sites:
         raise SystemExit(_cli_import_sites())
     if args.add_site:
