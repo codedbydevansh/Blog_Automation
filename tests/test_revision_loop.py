@@ -18,7 +18,7 @@ def _report(score, seo_fails=()):
 
 
 def _run(monkeypatch, scores, max_revisions=3):
-    monkeypatch.setattr(content_reviser, "_autofixed", lambda pkg, request, attempt, humanize=True, changed_from="": pkg)
+    monkeypatch.setattr(content_reviser, "_autofixed", lambda pkg, request, attempt, humanize=True, changed_from="": (pkg, []))
     reports = iter(scores)
     revised = []
 
@@ -48,7 +48,7 @@ def test_keeps_revising_while_it_improves(monkeypatch):
 
 def test_failed_revisions_are_counted_apart_from_the_ones_that_ran(monkeypatch):
     # Audit row 96: "2 revisions" was reported when both rewrite requests errored.
-    monkeypatch.setattr(content_reviser, "_autofixed", lambda pkg, request, attempt, humanize=True, changed_from="": pkg)
+    monkeypatch.setattr(content_reviser, "_autofixed", lambda pkg, request, attempt, humanize=True, changed_from="": (pkg, []))
 
     def broken(pkg, report, request):
         raise RuntimeError("OpenRouter call failed after retries\n(stalled)")

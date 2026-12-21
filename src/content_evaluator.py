@@ -22,12 +22,12 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
 from typing import Literal
-from collections.abc import Callable
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
@@ -36,6 +36,7 @@ import seo
 import style
 import visuals as vis
 from content_generator import ContentPackage
+from fact_check import FactCheckReport
 from reliability import env_float
 
 logger = logging.getLogger("content-evaluator")
@@ -169,6 +170,8 @@ class ContentRequest:
     # pack's source URLs (grounding.url_key), whose links are citations rather than extra external links.
     research_text: str = ""
     citation_urls: frozenset[str] = frozenset()
+    # The research pack itself (research.ResearchPack.to_dict()), for the fact check.
+    research_pack: dict | None = field(default=None, compare=False, hash=False)
 
     def internal_link_dicts(self) -> list[dict]:
         return [{"title": t, "url": u} for t, u in self.internal_links]
@@ -229,6 +232,8 @@ class QualityReport(BaseModel):
     # One line per SEO-standard rule: "PASS|FAIL|MANUAL · rule · detail" (docs/seo-standard.md).
     seo_checklist: list[str] = Field(default_factory=list)
     evaluated_at: str = ""
+    # Claim-by-claim check against the research pack (src/fact_check.py); None = written without one.
+    fact_check: FactCheckReport | None = None
 
     # -- convenience --------------------------------------------------------
     def summary_line(self) -> str:

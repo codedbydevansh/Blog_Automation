@@ -29,6 +29,7 @@ from typing import Any
 
 from pydantic import AliasChoices, BaseModel, Field, ValidationError, field_validator
 
+import fact_check
 import style
 import visuals as vis
 from content_generator import normalize_model_text
@@ -162,8 +163,8 @@ def _acceptable(original: str, rewrite: str, keyword: str) -> bool:
     n_old, n_new = len(original.split()), len(rewrite.split())
     if not (0.5 * n_old - 2 <= n_new <= 1.8 * n_old + 6):
         return False
-    if _numbers(rewrite) - _numbers(original):
-        return False  # no new figures: invented data is worse than a stiff sentence
+    if not fact_check.same_facts(original, rewrite):
+        return False  # every number, section, Act, month and money word kept: no fact may change
     if keyword and keyword.lower() in original.lower() and keyword.lower() not in rewrite.lower():
         return False
     if len(style.repeated_phrases(rewrite)) > len(style.repeated_phrases(original)):
@@ -350,8 +351,8 @@ def _voice_ok(original: str, rewrite: str, n_tokens: int, keyword: str) -> bool:
     n_old, n_new = len(original.split()), len(rewrite.split())
     if not (0.7 * n_old <= n_new <= 1.45 * n_old + 4):
         return False
-    if _numbers(rewrite) != _numbers(original):
-        return False  # every figure kept, none invented
+    if _numbers(rewrite) != _numbers(original) or not fact_check.same_facts(original, rewrite):
+        return False  # every figure, section, Act, month and money word kept, none invented
     if len(style.repeated_phrases(rewrite)) > len(style.repeated_phrases(original)):
         return False  # padding a paragraph by restating a clause (seen in a published post)
     kw = keyword.lower().strip()

@@ -15,19 +15,18 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+import fact_check
 import humanizer
 import seo
 import seo_autofix
 import style
 import visuals as vis
-from reliability import env_flag, one_line
-
 from content_evaluator import (
     MAX_REVISIONS_HARD_CAP,
     AttemptSummary,
@@ -40,30 +39,31 @@ from content_evaluator import (
     load_settings,
 )
 from content_generator import (
+    NO_EM_DASH_RULE,
     SOCIAL_FIELDS,
     SOCIAL_SYSTEM_PROMPT,
-    NO_EM_DASH_RULE,
     BlogDraft,
     ContentPackage,
     SocialPosts,
     _ask_ollama,
     _cut,
-    cut_meta,
-    normalize_model_text,
     ask_social_fields,
     blog_seo_rules,
     clean_lsi,
     count_words,
+    cut_meta,
     finalize_links,
-    image_and_keyword_fields,
-    post_slug,
-    settle_visuals,
-    visual_rules,
     finalize_seo_fields,
+    image_and_keyword_fields,
+    normalize_model_text,
     ollama_settings,
     plain_text,
+    post_slug,
+    settle_visuals,
     trim_x_post,
+    visual_rules,
 )
+from reliability import env_flag, one_line
 
 logger = logging.getLogger("content-reviser")
 
@@ -437,13 +437,16 @@ def _summary(attempt: int, revised: list[str], report: QualityReport | None, err
 
 
 def _autofixed(pkg: ContentPackage, request: ContentRequest, attempt: int, humanize: bool = True,
-               changed_from: str = "") -> ContentPackage:
+               changed_from: str = "") -> tuple[ContentPackage, list[str]]:
     """Humanize machine-cadence sentences (when the blog text is new), then SEO placement fixes. Never raises.
 
     changed_from: the article before this revision. Paragraphs it already had were humanized then,
     so only new or changed ones get the (slow) whole-paragraph voice rewrite again.
+    Returns (package, fact changes the humanizer made and that were undone).
     """
+    undone: list[str] = []
     if humanize:
+        before = pkg
         try:
             pkg, rewritten = humanizer.humanize(pkg, _split_keywords(request, pkg)[0], changed_from=changed_from)
             logger.info("Humanizer (attempt %d): %d sentence(s) rewritten", attempt, len(rewritten))
@@ -451,14 +454,28 @@ def _autofixed(pkg: ContentPackage, request: ContentRequest, attempt: int, human
                 logger.debug("Humanizer: %s", change)
         except Exception as exc:  # noqa: BLE001 - a failed rewrite must not sink the gate
             logger.warning("Humanizer skipped on attempt %d: %s", attempt, exc)
+        # The humanizer may change wording, never facts: a pass that changed a number, section, Act,
+        # date or link is undone whole (each rewrite is checked too; this catches the rest).
+        undone = fact_check.rewrite_changes(before.blog_html, pkg.blog_html)
+        if undone:
+            logger.warning("Humanizer (attempt %d) changed facts, so its rewrite was undone: %s", attempt,
+                           "; ".join(undone[:6]))
+            pkg = before
     try:
         fixed, changes = seo_autofix.autofix(pkg, request)
     except Exception as exc:  # noqa: BLE001 - a failed fix must not sink the gate
         logger.warning("SEO autofix skipped on attempt %d: %s", attempt, exc)
-        return pkg
+        return pkg, undone
     for change in changes:
         logger.info("SEO autofix (attempt %d): %s", attempt, change)
-    return fixed
+    return fixed, undone
+
+
+FactCheckFn = Callable[[ContentPackage, ContentRequest], "fact_check.FactCheckReport | None"]
+
+
+def _check_against_pack(pkg: ContentPackage, request: ContentRequest) -> fact_check.FactCheckReport:
+    return fact_check.check_article(pkg, request.research_pack or {}, request.experience)
 
 
 def _log_reasons(report: QualityReport) -> None:
@@ -474,13 +491,29 @@ def run_quality_gate(
     evaluate: EvaluateFn = evaluate_content,
     blog_reviser: ReviseFn = revise_blog_auto,
     social_reviser: ReviseFn = revise_social,
+    fact_checker: FactCheckFn | None = None,
 ) -> QualityOutcome:
-    """Evaluate a package and run the bounded revision cycle if it fails."""
+    """Evaluate a package and run the bounded revision cycle if it fails.
+
+    fact_checker: (package, request) -> FactCheckReport; default fact_check.check_article when the
+    request carries a research pack. Its report is attached to each attempt's quality report.
+    """
     settings = settings or load_settings()
     max_revisions = max(0, min(settings.max_revisions, MAX_REVISIONS_HARD_CAP))
 
-    pkg = _autofixed(pkg, request, 0)
-    report = evaluate(pkg, request, settings)
+    def evaluate_and_check(p: ContentPackage, undone: list[str]) -> QualityReport:
+        rep = evaluate(p, request, settings)
+        checker = fact_checker or (_check_against_pack if getattr(request, "research_pack", None) else None)
+        if checker is None:
+            return rep
+        fc = checker(p, request)
+        if fc is not None:
+            fc = fc.model_copy(update={"rewrite_changes": undone})
+            rep = rep.model_copy(update={"fact_check": fc})
+        return rep
+
+    pkg, undone = _autofixed(pkg, request, 0)
+    report = evaluate_and_check(pkg, undone)
     history = [_summary(0, [], report)]
     best_pkg, best_report, best_attempt = pkg, report, 0
     logger.info("Quality attempt 0: %s", report.summary_line())
@@ -508,9 +541,9 @@ def run_quality_gate(
             continue
 
         # A social-only revision leaves the already-humanized blog as it was: don't rewrite it again.
-        candidate = _autofixed(candidate, request, revisions, humanize="blog" in targets,
-                               changed_from=getattr(best_pkg, "blog_html", ""))
-        new_report = evaluate(candidate, request, settings)
+        candidate, undone = _autofixed(candidate, request, revisions, humanize="blog" in targets,
+                                       changed_from=getattr(best_pkg, "blog_html", ""))
+        new_report = evaluate_and_check(candidate, undone)
         note = ""
         if _is_better(new_report, best_report):
             best_pkg, best_report, best_attempt = candidate, new_report, revisions

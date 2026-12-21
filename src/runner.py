@@ -300,6 +300,7 @@ def _generate(req, research: dict | None = None) -> Generated:
         experience=req.experience,
         research_text=grounding.prompt_block(research) if research else "",
         citation_urls=frozenset(grounding.pack_urls(research)),
+        research_pack=research,
     )
     # Quality gate: evaluate, revise a limited number of times, and flag
     # anything that still fails. A human approves either way.
