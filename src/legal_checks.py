@@ -36,6 +36,8 @@ class Rule:
 _DIVORCE_INDIA = re.compile(
     r"\b(?:hindu marriage act|special marriage act|family courts? act|divorce in india|indian divorce|"
     r"crpc|bnss|family court)\b", _I)
+_CRIMINAL = re.compile(
+    r"\b(?:fir|bnss|crpc|charge ?sheet|bail|arrest\w*|police|investigating officer|cognizable)\b", _I)
 _LEGAL = re.compile(
     r"\b(?:court|tribunal|act,? \d{4}|section \d+|petition|lawyer|advocate|statute|statutory)\b", _I)
 
@@ -169,6 +171,120 @@ RULES: tuple[Rule, ...] = (
         "Present the timeline as a practical estimate that varies by court and case, not as a fixed or "
         "statutory period.",
     ),
+    # Criminal procedure: reviewer findings on Bakshi post 1340 ("What Happens After FIR Is
+    # Filed", 2026-12-21).
+    Rule(
+        "investigation_deadline", _CRIMINAL,
+        re.compile(
+            r"\b(?:complete|finish|conclude)\w*\b[^.]{0,40}\binvestigation\b[^.]{0,40}\bwithin\s+(?:60|90|sixty|ninety)\b"
+            r"|\binvestigation\b[^.]{0,60}\bwithin\s+(?:60|90|sixty|ninety)\s+days\b"
+            r"|\b(?:60|90|sixty|ninety) days\b[^.]{0,40}\b(?:from|of|after)\b[^.]{0,30}\b(?:fir|registration|registered)\b"
+            r"|\bsection 193\b[^.]{0,100}\b(?:60|90|sixty|ninety)\s+days\b", _I),
+        re.compile(r"\brape\b|\bpocso\b|\bsexual\b|\bprogress\w*\b|\binform\w*\b", _I), None,
+        "There is no general 60/90-day deadline for an investigation: Section 193 of the BNSS only requires it to "
+        "be completed without unnecessary delay (two months for rape and certain child sexual offences, Section "
+        "193(2)). The 60 and 90 days are the custody limits in Section 187(3): counted from the first remand, not "
+        "from the FIR, after which an accused in custody gets default bail if no charge sheet is filed.",
+    ),
+    Rule(
+        "adultery_offence", _LEGAL,
+        re.compile(r"\badultery\b[^.]{0,120}\b(?:compound\w*|offences?|crim\w*|section 359|section 320)\b"
+                   r"|\b(?:compound\w*|offences?|section 359|section 320)\b[^.]{0,120}\badultery\b", _I),
+        re.compile(r"\bdecriminali\w*|\bstruck down\b|\bjoseph shine\b|\bno longer\b|\bnot an offence\b", _I), None,
+        "Adultery is no longer an offence: the Supreme Court struck down Section 497 IPC in Joseph Shine (2018) "
+        "and the BNS does not have it. Never list it as a compoundable offence (defamation and criminal "
+        "trespass are correct examples).",
+    ),
+    Rule(
+        "fir_copy_accused", _CRIMINAL,
+        re.compile(r"\baccused\b[^.]{0,40}\b(?:gets?|receives?|is given|can get|obtains?)\b[^.]{0,40}"
+                   r"\b(?:only )?(?:after|when|once|on|until)\b[^.]{0,30}\b(?:arrest\w*|summon\w*)", _I),
+        re.compile(r"\bwebsite\b|\bonline\b|\bapply\b|\bcertified\b|\byouth bar\b|\b24 hours\b", _I), None,
+        "The accused does not have to wait for arrest or summons to see the FIR: FIRs are generally uploaded "
+        "online within 24 hours unless sensitive (Youth Bar Association of India, 2016) and the accused can apply "
+        "to the Magistrate for a certified copy. Section 230 of the BNSS then requires the Magistrate to supply "
+        "the FIR and the prosecution documents free, within 14 days of production or appearance.",
+    ),
+    Rule(
+        "section230_supply", _CRIMINAL,
+        re.compile(r"\baccused\b[^.]{0,80}\b(?:copy|copies)\b[^.]{0,60}\b(?:fir|charge ?sheet|police report|documents?)\b"
+                   r"|\b(?:copy|copies) of the (?:fir|charge ?sheet|police report)\b[^.]{0,80}\baccused\b", _I),
+        None,
+        re.compile(r"^(?=[\s\S]*\bsection 230\b)"
+                   r"(?=[\s\S]*\b(?:14|fourteen) days\b[^.]{0,80}\b(?:production|appearance|appears?|produced)\b)"
+                   r"(?=[\s\S]*\bvictim\b[^.]{0,80}\b(?:advocate|lawyer)\b)", _I),
+        "Explain the statutory document supply: under Section 230 of the BNSS the Magistrate, without delay and in "
+        "no case beyond 14 days from the production or appearance of the accused, gives the accused free copies of "
+        "the police report, the FIR recorded under Section 173, statements under Section 180(3), confessions and "
+        "statements under Section 183 and other documents forwarded with the report; the victim gets them too if "
+        "represented by an advocate.",
+    ),
+    Rule(
+        "police_statement_use", _CRIMINAL,
+        re.compile(r"\b(?:section 180|section 161|witness statements?|police statements?)\b[\s\S]{0,250}?"
+                   r"\bused\b[^.]{0,40}\b(?:verify|prove|as evidence|corroborat\w*|establish)", _I),
+        re.compile(r"\bcontradict\w*\b|\bsection 181\b", _I), None,
+        "Statements recorded by the police under Section 180 of the BNSS are not evidence at trial: under "
+        "Section 181 they can be used only to contradict the witness. Do not say they verify or prove facts.",
+    ),
+    Rule(
+        "witness_statement_copy", _CRIMINAL,
+        re.compile(r"\bwitness\b[^.]{0,60}\b(?:ask|apply|request)\w*\b[^.]{0,20}\bcopy of (?:your|their|his|her|the) "
+                   r"statement\b", _I),
+        re.compile(r"\bno right\b|\bnot entitled\b|\bcan't\b|\bcannot\b", _I), None,
+        "A witness has no right to a copy of their police statement; the accused receives copies with the "
+        "police report under Section 230 of the BNSS.",
+    ),
+    Rule(
+        "magistrate_site_visit", _CRIMINAL,
+        re.compile(r"\bmagistrate\b[^.]{0,60}\b(?:visit|inspect)\w*\b[^.]{0,40}\b(?:site|scene)\b", _I),
+        re.compile(r"\bsection 176\b|\bforensic (?:expert|team)s?\b[^.]{0,60}\b(?:visit|scene)", _I), None,
+        "Under Section 176(3) of the BNSS, for offences punishable with seven years or more, a forensic expert "
+        "must visit the crime scene to collect evidence and the process is video-recorded. Do not describe a "
+        "routine magistrate site visit.",
+    ),
+    Rule(
+        "fir_refusal_order", _CRIMINAL,
+        re.compile(r"\b(?:section 173\s*\(4\)|superintendent of police|\bSP\b)[^.]{0,200}\bor\b[^.]{0,80}"
+                   r"\b(?:section 175\s*\(3\)|magistrate)\b", _I),
+        re.compile(r"\bthen\b|\bafter\b|\bfirst\b|\baffidavit\b", _I), None,
+        "When the police refuse to register an FIR, the informant first applies to the Superintendent of Police "
+        "under Section 173(4) of the BNSS and only then to the Magistrate under Section 175(3), with an affidavit "
+        "and a copy of the SP application. They are steps in order, not alternatives.",
+    ),
+    Rule(
+        "section35_seven_years", _CRIMINAL,
+        re.compile(r"\b(?:less than|below|under) (?:7|seven) years\b", _I),
+        re.compile(r"\bup to\b|\bextend\w* to\b|\bor (?:7|seven) years\b", _I), None,
+        "Section 35 of the BNSS covers offences punishable with imprisonment for less than seven years or "
+        "extending to seven years (i.e. up to seven years). Say 'up to seven years'.",
+    ),
+    Rule(
+        "lawyer_present_throughout", _CRIMINAL,
+        re.compile(r"\b(?:won't|will not|refuse to|hold off)\s+answer\w*[^.]{0,60}\buntil\b[^.]{0,30}\blawyer\b"
+                   r"[^.]{0,20}\bpresent\b|\bsay nothing\b[^.]{0,80}\bwithout (?:your|a) lawyer present\b", _I),
+        re.compile(r"\bsection 38\b|\bnot throughout\b", _I), None,
+        "There is no right to have a lawyer present throughout police questioning: Section 38 of the BNSS lets "
+        "an arrested person meet a lawyer of their choice during interrogation, though not throughout it. The "
+        "right to silence (Article 20(3)) covers questions whose answers would incriminate the person.",
+    ),
+    Rule(
+        "grounds_of_arrest_writing", _CRIMINAL,
+        re.compile(r"\bgrounds? (?:of|for) (?:the |your )?arrest\b|\bwhy you(?:'re| are) being arrested\b", _I),
+        None,
+        re.compile(r"\bmihir rajesh shah\b|\b(?:all|every) offences?\b[^.]{0,100}\b(?:in writing|written)\b"
+                   r"|\b(?:in writing|written)\b[^.]{0,120}\b(?:all|every) offences?\b", _I),
+        "Since Mihir Rajesh Shah v. State of Maharashtra (Supreme Court, 6 November 2025), the grounds of arrest "
+        "must be given in writing, in a language the person understands, for every offence (Article 22(1); "
+        "Section 47 BNSS); otherwise the arrest and remand can be held illegal. Say so.",
+    ),
+    Rule(
+        "template_example_leak", _LEGAL,
+        re.compile(r"\b\d+-page (?:local )?(?:business )?(?:site|website)\b", _I),
+        None, None,
+        "This example comes from an SEO template, not the topic. Write the example about the reader's own "
+        "legal situation.",
+    ),
 )
 
 
@@ -234,6 +350,15 @@ WRITING_RULES = (
     "- Durations are practical estimates that vary by court and case, never fixed or statutory periods, unless "
     "the statute sets them.\n"
     "- When citing maintenance, name every relevant provision (e.g. HMA Sections 24 and 25 and BNSS Section 144).\n"
+    "- Criminal procedure (BNSS): there is no general 60/90-day investigation deadline; those are Section 187(3) "
+    "custody limits before default bail, counted from the first remand. Section 193 says 'without unnecessary "
+    "delay' (two months for rape/POCSO). Police statements (Section 180) only contradict a witness (Section 181). "
+    "If the police refuse an FIR: SP under Section 173(4) first, then the Magistrate under Section 175(3). "
+    "Section 35 covers offences punishable with up to seven years. Grounds of arrest must be given in writing "
+    "for every offence (Mihir Rajesh Shah, 2025). The accused can get the FIR before arrest (online upload, "
+    "certified copy); under Section 230 the Magistrate supplies the FIR and prosecution documents free within 14 days "
+    "of production or appearance, also to a victim represented by an advocate. Adultery is not an offence.\n"
+    "- Examples are about the reader's own legal situation, never a website or SEO scenario.\n"
     "- Each paragraph and FAQ stays on its section's subject; an unrelated question goes elsewhere or out.\n"
     "- Link a legal provision to the Act's own official page, never to a site's home page."
 )

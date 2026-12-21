@@ -149,3 +149,86 @@ def test_the_wifes_venue_is_not_extended_to_every_petitioner():
     right = ("Under Section 19 you can file where the marriage took place or where your spouse lives; a wife who "
              "files can also file where she lives.")
     assert legal_checks.check([CONTEXT, right]) == []
+
+
+# Reviewer findings on Bakshi post 1340 ("What Happens After FIR Is Filed", 2026-12-21).
+FIR_CONTEXT = "What happens after an FIR is filed under the BNSS: police investigation, arrest and bail."
+
+FIR_WRONG = {
+    "investigation_deadline": [("The police must complete investigation within 60 days for most offences and 90 days "
+                                "for offences punishable with death, life imprisonment, or imprisonment of 10 years "
+                                "or more."),
+                               ("Section 193 of the BNSS sets the clock at 60 days from the date the FIR is "
+                                "registered, or 90 days for serious offences.")],
+    "adultery_offence": [("Compounding covers certain offences listed in Section 359 of the BNSS, like adultery and "
+                          "defamation, along with criminal trespass.")],
+    "fir_copy_accused": ["Accused gets it only after arrest or when summoned by court."],
+    "section230_supply": [("As an accused, you'll get a copy of the charge sheet once it's filed in court.")],
+    "police_statement_use": [("Witness statements get recorded under Section 180 of the BNSS. Witnesses don't sign "
+                              "them; they're used to verify facts at trial.")],
+    "witness_statement_copy": [("As a witness you can ask for a copy of your statement, though nobody hands it over "
+                                "automatically.")],
+    "magistrate_site_visit": [("The IO may visit the scene of the crime, collect physical evidence, and send it for "
+                               "forensic examination. For serious offences, a magistrate may visit the site.")],
+    "fir_refusal_order": [("If the police refuse to register your FIR, you can approach the Superintendent of Police "
+                           "under Section 173(4) of the BNSS, or file a complaint before the Magistrate under "
+                           "Section 175(3).")],
+    "section35_seven_years": [("For offences punishable with less than 7 years, the police must follow the procedure "
+                               "under Section 35 of the BNSS.")],
+    "lawyer_present_throughout": ["Say clearly that you won't answer until your lawyer is present.",
+                                  "Beyond your name and address, say nothing to the police without your lawyer present."],
+    "grounds_of_arrest_writing": ["Right to be informed of grounds of arrest: police must tell you why you're being arrested."],
+    "template_example_leak": [("Take a 200-page local business site owner in Palwal who receives a notice under "
+                               "Section 35 of the BNSS.")],
+}
+
+FIR_RIGHT = {
+    "investigation_deadline": [("Section 193 of the BNSS says the investigation must be completed without unnecessary "
+                                "delay. The 60- and 90-day periods in Section 187(3) count from the first remand."),
+                               ("The police must tell the informant how the investigation is progressing within 90 "
+                                "days (Section 193(3)).")],
+    "adultery_offence": [("Compounding covers only the offences listed in Section 359 of the BNSS, such as defamation "
+                          "and criminal trespass.")],
+    "fir_copy_accused": [("The accused can apply to the court for a certified copy; FIRs are generally uploaded online "
+                          "within 24 hours.")],
+    "section230_supply": [("Under Section 230 of the BNSS, the Magistrate must give the accused free copies of the "
+                           "charge sheet and the FIR, within 14 days of the accused's production or appearance. A "
+                           "victim represented by an advocate is entitled to the same copies.")],
+    "police_statement_use": [("The police record witness statements under Section 180 of the BNSS; under Section 181 "
+                              "they can only be used to contradict a witness.")],
+    "witness_statement_copy": ["The accused receives copies of these statements with the police report."],
+    "magistrate_site_visit": [("For offences punishable with seven years or more, a forensic expert must visit the "
+                               "scene (Section 176(3)).")],
+    "fir_refusal_order": [("First send your complaint to the Superintendent of Police under Section 173(4); then you "
+                           "can apply to the Magistrate under Section 175(3), with an affidavit.")],
+    "section35_seven_years": [("For offences punishable with imprisonment of up to seven years, Section 35 requires "
+                               "the police to record reasons.")],
+    "lawyer_present_throughout": [("Under Section 38 you can meet your lawyer during interrogation, though not "
+                                   "throughout it.")],
+    "grounds_of_arrest_writing": [("Police must give you the grounds of arrest in writing for every offence "
+                                   "(Mihir Rajesh Shah, 2025).")],
+    "template_example_leak": [("Someone in Palwal receives a notice under Section 35(3) of the BNSS to appear in a "
+                               "cheating complaint.")],
+}
+
+
+@pytest.mark.parametrize("key", sorted(FIR_WRONG))
+def test_each_fir_misstatement_is_caught(key):
+    for line in FIR_WRONG[key]:
+        found = legal_checks.check([FIR_CONTEXT, line])
+        assert key in [f.key for f in found], line
+
+
+@pytest.mark.parametrize("key", sorted(FIR_RIGHT))
+def test_the_corrected_fir_wording_passes(key):
+    found = legal_checks.check([FIR_CONTEXT, *FIR_RIGHT[key]])
+    assert key not in [f.key for f in found]
+
+
+def test_adultery_as_a_divorce_ground_is_not_flagged():
+    assert "adultery_offence" not in [f.key for f in legal_checks.check(
+        [CONTEXT, "Adultery: your spouse had voluntary sexual intercourse with another person."])]
+
+
+def test_criminal_procedure_rules_reach_the_writer():
+    assert "Section 187(3)" in legal_checks.writing_rules("what happens after fir is filed")
