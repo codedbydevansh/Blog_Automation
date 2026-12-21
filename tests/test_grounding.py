@@ -98,22 +98,25 @@ BODY = ('<p>Intro.</p><h2>Rules</h2><p>Set up a committee <a href="https://labou
         'handbook</a>.</p>')
 
 
-def test_sensitive_article_gets_last_updated_disclaimer_and_cited_sources():
+def test_sensitive_article_gets_last_updated_and_disclaimer_but_no_sources_list():
     out = grounding.finish_article(BODY, PACK)
     assert out.startswith("<p><em>Last updated: 21 December 2026</em></p>")
-    assert "not legal advice" in out
-    sources = out.split("<h2>Sources</h2>")[1]
-    assert "labour.gov.in/posh.pdf" in sources and "livelaw" not in sources   # only what the article cites
-    assert "(official site, 1 December 2026)" in sources
-    assert "POSH &lt;handbook&gt;" in sources
-    assert grounding.finish_article(out, PACK) == out                          # never added twice
+    assert out.endswith("qualified lawyer.</em></p>")
+    assert "<h2>Sources</h2>" not in out and "<li>" not in out
+    assert 'href="https://labour.gov.in/posh.pdf"' in out                       # the inline citation stays
+    assert grounding.finish_article(out, PACK) == out                           # never added twice
 
 
-def test_ordinary_article_gets_only_the_sources_list():
+def test_ordinary_article_is_left_as_written():
     pack = {**PACK, "sensitive": False, "categories": []}
-    out = grounding.finish_article("<p>No links here.</p>", pack)
-    assert "Last updated" not in out and "advice" not in out
-    assert out.count("<li>") == 3                                                # nothing cited: all sources
+    assert grounding.finish_article("<p>No links here.</p>", pack) == "<p>No links here.</p>"
+
+
+def test_a_sources_list_from_an_earlier_finish_is_removed():
+    old = (BODY + '\n<h2>Sources</h2>\n<ul>\n<li><a href="https://labour.gov.in/posh.pdf">POSH</a> '
+           "(official site, 1 December 2026)</li>\n</ul>")
+    out = grounding.finish_article(old, {**PACK, "sensitive": False, "categories": []})
+    assert out == BODY
 
 
 def test_no_pack_changes_nothing():

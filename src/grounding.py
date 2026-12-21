@@ -7,8 +7,9 @@ that pack into what the writer is told, and finishes the article from it:
   and recent events come only from the pack, each cited inline by a link to its source.
 * keep_pack_links(): external links must be pack sources (or the checked official pages in
   legal_checks); the model cannot invent a URL. The anchor words stay; only the link goes.
-* finish_article(): for a sensitive topic a "Last updated" line and a short disclaimer; for
-  every grounded article a Sources list with each source's date, built from the pack itself.
+* finish_article(): for a sensitive topic a "Last updated" line and a short disclaimer. The
+  article has no Sources list: it cites inline, and the dated sources show on the Discord card
+  and the blog's page.
 
 A pack is the dict of research.ResearchPack.to_dict() (it is stored in the request's checkpoint).
 """
@@ -104,7 +105,8 @@ def prompt_block(pack: dict, max_chars: int = 24000) -> str:
         "- Never mention the research pack, its fact ids, \"the sources\" or these rules in the article. When the "
         "pack does not cover something, write as a writer would (\"the Act does not say\", \"ask your District "
         "Officer\") or leave it out.\n"
-        "- Do not add a sources list or a disclaimer: they are added after writing."
+        "- Do not add a sources, references or further-reading list, or a disclaimer: the inline links are the "
+        "citations, and any disclaimer is added after writing."
     )
 
 
@@ -163,38 +165,29 @@ def keep_pack_links(html: str, pack: dict | None) -> str:
     return html
 
 
-def cited_sources(html: str, pack: dict) -> list[dict]:
-    linked = {url_key(link["href"]) for link in seo.extract_links(html)}
-    return [s for s in pack.get("sources") or [] if url_key(s["url"]) in linked]
-
-
 def disclaimer_for(categories: list[str]) -> str:
     cats = set(categories or [])
     return next((text for cat, text in DISCLAIMERS if cat in cats), "")
 
 
-SOURCES_HEADING = "Sources"
+# The Sources list once added at the end of the article (the user dropped it: the sources show
+# on the Discord card and the blog's page, and the article cites them inline).
+_OLD_SOURCES_LIST_RE = re.compile(r"\s*<h2>Sources</h2>\s*<ul>.*?</ul>\s*$", re.DOTALL)
+_LAST_UPDATED = "<p><em>Last updated:"
 
 
 def finish_article(html: str, pack: dict | None) -> str:
-    """Add the "Last updated" line and disclaimer (sensitive topics) and the Sources list.
-    Run once, after the quality gate. No pack: nothing changes."""
+    """Add the "Last updated" line and the disclaimer for a sensitive topic. No Sources list in the
+    article: the inline links are its citations. Run once, after the quality gate. No pack: nothing
+    changes."""
     if not pack or not pack.get("sources"):
         return html
-    if f"<h2>{SOURCES_HEADING}</h2>" in html:
-        return html   # already finished (a resumed request)
-    sources = cited_sources(html, pack) or list(pack["sources"])
-    items = []
-    for s in sources:
-        kind = "official site" if s.get("official") else s.get("domain", "")
-        items.append(f'<li><a href="{_attr(s["url"])}">{html_lib.escape(s.get("title") or s["domain"])}</a> '
-                     f'({html_lib.escape(kind)}, {html_lib.escape(_source_date(s))})</li>')
-    out = html.rstrip()
-    if pack.get("sensitive"):
-        updated = long_date(pack.get("today", ""))
-        out = f"<p><em>Last updated: {updated}</em></p>\n{out}"
-        note = disclaimer_for(pack.get("categories") or [])
-        if note:
-            out += f"\n<p><em>{html_lib.escape(note)}</em></p>"
-    out += f"\n<h2>{SOURCES_HEADING}</h2>\n<ul>\n" + "\n".join(items) + "\n</ul>"
+    out = _OLD_SOURCES_LIST_RE.sub("", html).rstrip()   # a request finished before the list was dropped
+    if not pack.get("sensitive") or out.startswith(_LAST_UPDATED):
+        return out
+    updated = long_date(pack.get("today", ""))
+    out = f"{_LAST_UPDATED} {updated}</em></p>\n{out}"
+    note = disclaimer_for(pack.get("categories") or [])
+    if note:
+        out += f"\n<p><em>{html_lib.escape(note)}</em></p>"
     return out

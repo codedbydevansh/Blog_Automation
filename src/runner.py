@@ -232,7 +232,7 @@ def _research(req) -> dict | None:
 def _generate(req, research: dict | None = None, internal_links: list[dict] | None = None) -> Generated:
     """Generation + quality gate for one request.
 
-    research: the request's research pack; facts, citations and the Sources list come from it.
+    research: the request's research pack; facts and citations come from it.
     internal_links: given (even empty), used as the link candidates instead of asking the client's
     link pool or the WordPress site (a dry run reads and writes nothing outside this machine)."""
     import grounding
@@ -313,7 +313,7 @@ def _generate(req, research: dict | None = None, internal_links: list[dict] | No
     pkg = outcome.package
     if research:
         # After the gate, so revisions never rewrite them: links outside the pack go, then the
-        # "Last updated" line, the disclaimer and the Sources list are added from the pack.
+        # "Last updated" line and the disclaimer are added from the pack.
         html = grounding.finish_article(grounding.keep_pack_links(pkg.blog_html, research), research)
         pkg = pkg.model_copy(update={"blog_html": html})
     return Generated(package=pkg, report=outcome.report)
