@@ -82,6 +82,10 @@ def test_a_dry_run_keeps_the_article_report_and_research(tmp_path, capsys):
     assert data["fact_check"]["unsupported"] == 1 and data["fact_check"]["sources"][0]["cited"] is True
 
     files = {k: Path(v).read_text(encoding="utf-8") for k, v in data["files"].items()}
+    card = json.loads(files["approval"])
+    fields = {f["name"]: f["value"] for f in card["fields"]}
+    assert "Quality Check Failed" in card["title"] and "drawn by code" in fields["🖼️ Featured Image"]
+    assert (Path(data["files"]["article"]).parent / "featured.webp").stat().st_size > 1000
     assert "<h1>POSH &lt;checklist&gt;</h1>" in files["article"] and "Dry run: not sent" in files["article"]
     assert "## Fact check" in files["report"] and "Fine of Rs 50,000" in files["report"]
     assert json.loads(files["research"])["sources"][0]["id"] == "S1"

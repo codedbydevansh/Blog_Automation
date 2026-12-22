@@ -145,3 +145,22 @@ Console; 0 when there is no data). Fewer than three is normal.
 The message has the edit link, the sentence, the words to link and the reason. **Link added** and
 **Dismiss** set the status here and in the sheet: `pending`, `done` or `dismissed`. A pair of posts is
 suggested once only. A client with Discord off gets the sheet rows only.
+
+## Commands and environment variables
+
+| | |
+|---|---|
+| `python src/runner.py --seo-jobs` | One pass now: checks after publishing, index, Search Console, rewrites |
+| `python src/runner.py --rollback-rewrite ID` | Put back the version before a rewrite |
+| `--dry-run-topic "..."` | Now also saves the graphics, a drawn featured image and `approval.json` |
+| `SEO_JOBS_HOURS` | How often the scheduler runs the pass (6; 0 = off) |
+| `SEO_DB_PATH` | Where the state is kept (`logs/seo.sqlite`) |
+| `IMAGE_FALLBACK_MODEL` | Second OpenRouter image model (empty = none) |
+| `GOOGLE_LINK_SUGGESTIONS_WORKSHEET_NAME` | Sheet tab for link suggestions (`Link_Suggestions`) |
+
+## Known limits
+
+- An approved rewrite changes the live post, not the copy in the admin panel's blog library.
+- Changing a post's author in WordPress takes it out of the agent's hands: it is then never edited.
+- Held topics and rewrites are decided in Discord only, also for clients with Discord notifications off.
+- A different embedding model needs new thresholds; until `calibrated_for` is updated every topic is held.

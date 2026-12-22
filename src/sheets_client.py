@@ -435,7 +435,8 @@ def set_link_suggestion_status(suggestion_id: int, status: str, actor: str) -> N
         raise ValueError(f"suggestion {suggestion_id} is not in the sheet")
     row = ids.index(str(suggestion_id)) + 1
     for name, value in (("Status", status), ("Decided By", actor[:200])):
-        _retry_sheets(lambda col=HEADERS.index(name) + 1, v=value: ws.update_cell(row, col, v))
+        column = HEADERS.index(name) + 1
+        _retry_sheets(lambda col=column, v=value: ws.update_cell(row, col, v))
 
 
 def append_execution_log(record: dict) -> None:

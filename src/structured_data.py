@@ -60,7 +60,7 @@ def _resolve(value: Any, by_id: dict[str, dict]) -> dict:
 
 def _date(value: Any) -> datetime | None:
     try:
-        d = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        d = datetime.fromisoformat(str(value))
     except ValueError:
         return None
     return d if d.tzinfo else d.astimezone()
