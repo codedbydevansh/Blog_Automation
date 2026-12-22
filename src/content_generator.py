@@ -876,6 +876,10 @@ def generate_content_package(
     tone = tone or "clear, friendly and practical"
 
     # -- stage: draft ------------------------------------------------------------------------------
+    import legal_checks
+
+    # Legal, tax, financial, medical or government: no first-person advice ("I'd file...").
+    sensitive = bool(research and research.get("sensitive")) or legal_checks.is_legal(f"{topic} {keywords}")
     rules = blog_seo_rules(keywords, topic, internal_links, plan.long_tail_keyword if plan else "",
                            grounded=bool(research))
     blog_system = (
@@ -886,7 +890,7 @@ def generate_content_package(
         "The blog_title is the page's only H1. Cover one clear search intent; include concrete examples, "
         "actionable fixes and a strong takeaway. Correct grammar, readable sentences, original wording "
         "(never copy or closely paraphrase existing articles).\n"
-        f"{NO_EM_DASH_RULE}\n{style.voice_rules()}\n{style.structure_rules()}\n{rules}\n{visual_rules()}"
+        f"{NO_EM_DASH_RULE}\n{style.voice_rules(sensitive)}\n{style.structure_rules()}\n{rules}\n{visual_rules()}"
     )
     blog_user = (
         (f"{research_text}\n\n" if research_text else "")

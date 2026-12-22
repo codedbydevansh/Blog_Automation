@@ -76,6 +76,7 @@ Rules for every rewrite:
 - Keep roughly the same length (it may be a little longer or shorter). Return one rewrite per id."""
 
 
+_VOICE_FIRST_PERSON = '4. Sound like one experienced person talking to the reader ("you"). At most one first-person opinion per paragraph ("I\'d...", "I think..."), and only in some paragraphs; never invent something you did, saw or measured.'
 VOICE_PROMPT = """Rewrite this blog post so it reads like an experienced practitioner wrote it.
 - Vary sentence length; mix short punchy lines with longer ones.
 - Cut filler: "In today's world", "delve", "crucial", "it's important to note", "In conclusion", "landscape", "unlock".
@@ -156,9 +157,14 @@ def _variants(text: str) -> list[str]:
     return out
 
 
-def _acceptable(original: str, rewrite: str, keyword: str) -> bool:
+def _adds_first_person(original: str, rewrite: str) -> bool:
+    """The rewrite gives more first-person advice ("I'd file...") than the original did."""
+    return len(style.FIRST_PERSON_ADVICE_RE.findall(rewrite)) > len(style.FIRST_PERSON_ADVICE_RE.findall(original))
+
+
+def _acceptable(original: str, rewrite: str, keyword: str, sensitive: bool = False) -> bool:
     rewrite = rewrite.strip()
-    if not rewrite:
+    if not rewrite or (sensitive and _adds_first_person(original, rewrite)):
         return False
     n_old, n_new = len(original.split()), len(rewrite.split())
     if not (0.5 * n_old - 2 <= n_new <= 1.8 * n_old + 6):
@@ -180,7 +186,7 @@ def _context(paragraphs: list[str], sentence: str) -> str:
     return ""
 
 
-def humanize_html(html: str, keyword: str = "", ask=None) -> tuple[str, list[str]]:
+def humanize_html(html: str, keyword: str = "", ask=None, sensitive: bool = False) -> tuple[str, list[str]]:
     """Rewrite the flagged sentences in html. Returns (html, changes). ask: LLM call (for tests)."""
     paragraphs = _body_paragraphs(html)
     flagged = style.ai_patterns(paragraphs)
@@ -201,7 +207,7 @@ def humanize_html(html: str, keyword: str = "", ask=None) -> tuple[str, list[str
     for item in items:
         original = item["sentence"]
         new = by_id.get(item["id"], "")
-        if _same_text(original, new) or not _acceptable(original, new, keyword):
+        if _same_text(original, new) or not _acceptable(original, new, keyword, sensitive):
             continue
         for variant in _variants(original):
             if html.count(variant) == 1:
@@ -343,9 +349,11 @@ def _tokenise(inner: str) -> tuple[str, list[str]]:
     return _INLINE_RE.sub(repl, inner), kept
 
 
-def _voice_ok(original: str, rewrite: str, n_tokens: int, keyword: str) -> bool:
+def _voice_ok(original: str, rewrite: str, n_tokens: int, keyword: str, sensitive: bool = False) -> bool:
     if not rewrite or "<" in rewrite or ">" in rewrite:
         return False
+    if sensitive and _adds_first_person(original, rewrite):
+        return False  # a legal or other sensitive topic: no "I'd file..." (PLAN.md step 7)
     if sorted(_TOKEN_RE.findall(rewrite)) != sorted(str(i) for i in range(1, n_tokens + 1)):
         return False
     n_old, n_new = len(original.split()), len(rewrite.split())
@@ -375,7 +383,8 @@ def min_sentence_cv() -> float:
     return env_float("HUMANIZER_MIN_SENTENCE_CV", 0.45, 0.0, 2.0)
 
 
-def voice_html(html: str, keyword: str = "", ask=None, changed_from: str = "") -> tuple[str, list[str]]:
+def voice_html(html: str, keyword: str = "", ask=None, changed_from: str = "",
+               sensitive: bool = False) -> tuple[str, list[str]]:
     """Rewrite whole body paragraphs for uneven, less predictable human rhythm. Returns (html, changes).
 
     Only plain <p> paragraphs of VOICE_MIN_WORDS+ words and <li> items of VOICE_MIN_ITEM_WORDS+; links/bold are passed as tokens and put
@@ -394,7 +403,7 @@ def voice_html(html: str, keyword: str = "", ask=None, changed_from: str = "") -
         text = html_lib.unescape(tokenised).strip()
         if len(text.split()) >= (VOICE_MIN_ITEM_WORDS if is_item else VOICE_MIN_WORDS):
             candidates[m.start()] = (text, kept, is_item)
-    ask = ask or _ask_voice
+    ask = ask or (_ask_voice_sensitive if sensitive else _ask_voice)
     accepted: dict[int, str] = {}   # match start -> new inner HTML
     changes: list[str] = []
     starts = list(candidates)
@@ -416,7 +425,7 @@ def voice_html(html: str, keyword: str = "", ask=None, changed_from: str = "") -
         for s in batch:
             text, kept, _ = candidates[s]
             new = by_id.get(s, "")
-            if not _same_text(text, new) and _voice_ok(text, new, len(kept), keyword):
+            if not _same_text(text, new) and _voice_ok(text, new, len(kept), keyword, sensitive):
                 accepted[s] = _restore_tokens(html_lib.escape(new, quote=False), kept)
                 changes.append(f"[voice] {text[:50]} -> {new[:50]}")
     if not accepted:
@@ -434,6 +443,14 @@ def _asker(prompt: str, keyword_note: str, intro: str, max_tokens: int):
 
 _ask_voice = _asker(VOICE_PROMPT, "keep the phrase word for word",
                     "Rewrite each paragraph below following the rules.", 16000)
+# Legal, tax, financial, medical or government topics: no first-person advice (style.SENSITIVE_VOICE_LINE).
+VOICE_PROMPT_SENSITIVE = VOICE_PROMPT.replace(
+    _VOICE_FIRST_PERSON,
+    '4. Sound like an experienced professional talking to the reader ("you"). No first-person advice or opinions '
+    '(never "I\'d...", "I would...", "I think...", "I recommend..."): this is a legal, tax, financial, medical or '
+    "government topic, so say what the law, the court or the official rule says and what the reader can do.")
+_ask_voice_sensitive = _asker(VOICE_PROMPT_SENSITIVE, "keep the phrase word for word",
+                              "Rewrite each paragraph below following the rules.", 16000)
 _ask_sentences = _asker(SYSTEM_PROMPT, "keep it wherever the original sentence has it",
                         "Rewrite each sentence below. Each item gives the sentence, the problem to remove and its "
                         "paragraph for context.", 6000)
@@ -461,11 +478,12 @@ def contract_html(html: str) -> str:
     return _P_RE.sub(block, html)
 
 
-def humanize(pkg, keyword: str = "", rounds: int = 2, changed_from: str = ""):
+def humanize(pkg, keyword: str = "", rounds: int = 2, changed_from: str = "", sensitive: bool = False):
     """Package with machine-cadence sentences rewritten (up to `rounds` passes). Returns (pkg, changes).
 
     changed_from: the already humanized article this one was revised from; its unchanged paragraphs
     skip the voice rewrite (flagged sentences anywhere are still fixed).
+    sensitive: a legal, tax, financial, medical or government topic: no rewrite may add first-person advice.
     """
     if not enabled():
         return pkg, []
@@ -475,12 +493,13 @@ def humanize(pkg, keyword: str = "", rounds: int = 2, changed_from: str = ""):
         changes.append("contractions applied")
     if voice_enabled():
         # Compare against the same contraction pass, so an untouched paragraph matches word for word.
-        html, done = voice_html(html, keyword, changed_from=contract_html(changed_from) if changed_from else "")
+        html, done = voice_html(html, keyword, changed_from=contract_html(changed_from) if changed_from else "",
+                                sensitive=sensitive)
         if done:
             html = contract_html(html)
             changes += done
     for _ in range(rounds):
-        html, done = humanize_html(html, keyword)
+        html, done = humanize_html(html, keyword, sensitive=sensitive)
         changes += done
         if not done or len(style.ai_patterns(_body_paragraphs(html))) <= 1:
             break

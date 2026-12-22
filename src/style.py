@@ -103,8 +103,40 @@ def banned_phrase_list(limit: int = 30) -> str:
     return ", ".join(f'"{p.rstrip(",")}"' for p in STOCK_PHRASES[:limit])
 
 
-def voice_rules() -> str:
-    return HUMAN_VOICE_RULES.format(banned=banned_phrase_list(), max_patterns=MAX_AI_PATTERNS)
+FIRST_PERSON_LINE = ("- An occasional first-person opinion is welcome (\"I'd start with...\", \"I think that rule is too "
+                     "generous for founders\"), at most once per section and only as an opinion: never invent "
+                     "something you did, saw or measured.")
+SENSITIVE_VOICE_LINE = ("- No first-person advice or opinions (never \"I'd\", \"I would\", \"I recommend\", \"I suggest\", "
+                        "\"I think\", \"if I were you\", \"my advice\"): this is a legal, tax, financial, medical or "
+                        "government topic, so state what the law, the court or the official rule says and what the "
+                        "reader can do (\"you can file...\", \"the court requires...\"). First-hand results given under "
+                        "OUR EXPERIENCE stay as \"we\" and \"our\".")
+_RECOMMEND = "say what you actually recommend"
+
+# First-person advice on a sensitive topic (PLAN.md step 7): a reader may take it as legal advice.
+FIRST_PERSON_ADVICE_RE = re.compile(
+    r"\b(?:I['’]d|I would|I['’]ll|I will|I recommend|I suggest|I advise|I think|I believe|I feel|I['’]ve seen|"
+    r"if I were you|in my (?:view|opinion|experience)|my (?:advice|recommendation|suggestion|take))\b",
+    re.IGNORECASE)
+
+
+def voice_rules(sensitive: bool = False) -> str:
+    """The voice rules. sensitive (legal, tax, financial, medical, government): no first-person advice."""
+    rules = HUMAN_VOICE_RULES.format(banned=banned_phrase_list(), max_patterns=MAX_AI_PATTERNS)
+    if sensitive:
+        rules = rules.replace(FIRST_PERSON_LINE, SENSITIVE_VOICE_LINE).replace(
+            _RECOMMEND, "say plainly what the law allows, its trade-offs and when NOT to do something")
+    return rules
+
+
+def first_person_advice(texts: list[str]) -> list[str]:
+    """Sentences giving first-person advice or opinions ("I'd file...", "If I were you...")."""
+    out: list[str] = []
+    for text in texts:
+        for sent in re.split(r"(?<=[.!?])\s+", " ".join((text or "").split())):
+            if FIRST_PERSON_ADVICE_RE.search(sent) and sent not in out:
+                out.append(sent)
+    return out
 
 
 def structure_rules() -> str:

@@ -43,6 +43,7 @@ from content_evaluator import (
     flag_prompt_leaks,
     load_settings,
     repeats_existing,
+    sensitive_request,
 )
 from content_generator import (
     NO_EM_DASH_RULE,
@@ -114,7 +115,7 @@ def revise_blog(pkg: ContentPackage, report: QualityReport, request: ContentRequ
         "- Keep the existing working links, tables and [[visual:id]] placeholders unless a problem names them; "
         "return the graphic specs in visuals.\n"
         f"- {NO_EM_DASH_RULE}\n"
-        f"{style.voice_rules()}\n"
+        f"{style.voice_rules(sensitive_request(request))}\n"
         f"{style.structure_rules()}\n"
         # Keep the focus keyword chosen for the first draft so revisions do not drift to another one.
         f"{blog_seo_rules(request.keywords or pkg.focus_keyword, request.topic, request.internal_link_dicts(), pkg.plan.get('long_tail_keyword', ''), grounded=bool(getattr(request, 'research_text', '')))}\n"
@@ -328,6 +329,7 @@ def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: Co
         "a page that is not in the research pack or the related posts, even one you are sure exists.\n"
         "- Adding a link: replace the block that already holds the words, with the <a> around them. Never insert "
         "a new block to carry a link.\n"
+        "- No first-person advice: rewrite each sentence named as what the law or court says, to \"you\".\n"
         "- No repeated sentences: delete or rewrite each later copy of the sentences named.\n"
         "- Links verified: for each link named, change the href to a research-pack source or related post that "
         "supports the sentence, or remove the <a> and keep its words.\n"
@@ -335,7 +337,7 @@ def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: Co
         "- LSI variations: work the missing related phrases word-for-word into existing sentences, and return the "
         "full lsi_keywords list.\n"
         f"- {NO_EM_DASH_RULE}\n"
-        f"{style.voice_rules()}\n"
+        f"{style.voice_rules(sensitive_request(request))}\n"
         f"{blog_seo_rules(request.keywords or pkg.focus_keyword, request.topic, request.internal_link_dicts(), pkg.plan.get('long_tail_keyword', ''), grounded=bool(getattr(request, 'research_text', '')))}\n"
         "Leave blog_title, seo_title and meta_description empty unless a problem is about them."
     )
@@ -495,7 +497,8 @@ def _autofixed(pkg: ContentPackage, request: ContentRequest, attempt: int, human
     if humanize:
         before = pkg
         try:
-            pkg, rewritten = humanizer.humanize(pkg, _split_keywords(request, pkg)[0], changed_from=changed_from)
+            pkg, rewritten = humanizer.humanize(pkg, _split_keywords(request, pkg)[0], changed_from=changed_from,
+                                                sensitive=sensitive_request(request))
             logger.info("Humanizer (attempt %d): %d sentence(s) rewritten", attempt, len(rewritten))
             for change in rewritten:
                 logger.debug("Humanizer: %s", change)

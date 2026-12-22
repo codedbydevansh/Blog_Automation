@@ -51,6 +51,16 @@ SCOPE_RULE = "Scope stated"
 LINKS_RULE = "Links verified"
 LABELS_RULE = "Link labels"
 REPEATS_RULE = "No repeated sentences"
+FIRST_PERSON_RULE = "No first-person advice"
+
+
+def sensitive_request(request) -> bool:
+    """A legal, tax, financial, medical or government topic: the research pack says so, or (no pack) the
+    topic reads as legal. Such articles give no first-person advice."""
+    pack = getattr(request, "research_pack", None)
+    if pack and pack.get("sensitive"):
+        return True
+    return legal_checks.is_legal(f"{getattr(request, 'topic', '')} {getattr(request, 'keywords', '')}")
 
 # What the reviser does about each wrong verdict (QualityReport.fact_problems).
 _VERDICT_FIX = {
@@ -1053,6 +1063,12 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
         view, sum(1 for g in graphics if g.kind in LIST_LIKE_GRAPHICS)
     )
     add(ok, "Blog structure", detail)
+    if sensitive_request(request):
+        advice = style.first_person_advice([b.text for b in view.body_blocks()])
+        add(not advice, FIRST_PERSON_RULE,
+            "no first-person advice" if not advice else
+            "rewrite each as what the law, court or official rule says and what the reader can do, in the second "
+            "person: " + " | ".join(f'"{_excerpt(a, 120)}"' for a in advice[:5]))
     repeats = repeated_sentences([b.text for b in view.body_blocks()])
     add(not repeats, REPEATS_RULE,
         "no sentence appears twice" if not repeats else

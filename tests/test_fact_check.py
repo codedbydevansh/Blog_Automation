@@ -88,7 +88,7 @@ def _pkg(html):
 def test_a_humanizer_pass_that_changes_facts_is_undone(monkeypatch):
     original = _pkg('<p>File within 90 days at <a href="https://a.gov.in/x">the portal</a>.</p>')
     changed = _pkg('<p>File within 60 days at the portal.</p>')
-    monkeypatch.setattr(humanizer, "humanize", lambda pkg, kw, changed_from="": (changed, ["rewrote"]))
+    monkeypatch.setattr(humanizer, "humanize", lambda pkg, kw, changed_from="", **k: (changed, ["rewrote"]))
     monkeypatch.setattr(content_reviser.seo_autofix, "autofix", lambda pkg, req: (pkg, []))
     req = ContentRequest(topic="t", audience="a", tone="t", keywords="filing")
     pkg, undone = content_reviser._autofixed(original, req, 0)
@@ -100,7 +100,7 @@ def test_a_humanizer_pass_that_changes_facts_is_undone(monkeypatch):
 def test_a_humanizer_pass_that_keeps_facts_is_kept(monkeypatch):
     original = _pkg("<p>File within 90 days. It is strict.</p>")
     changed = _pkg("<p>You get 90 days to file. That's strict.</p>")
-    monkeypatch.setattr(humanizer, "humanize", lambda pkg, kw, changed_from="": (changed, ["rewrote"]))
+    monkeypatch.setattr(humanizer, "humanize", lambda pkg, kw, changed_from="", **k: (changed, ["rewrote"]))
     monkeypatch.setattr(content_reviser.seo_autofix, "autofix", lambda pkg, req: (pkg, []))
     pkg, undone = content_reviser._autofixed(original, ContentRequest(topic="t", audience="a", tone="t"), 0)
     assert pkg.blog_html == changed.blog_html and undone == []

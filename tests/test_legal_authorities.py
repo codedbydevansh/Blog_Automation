@@ -14,10 +14,13 @@ import pytest
 import authorities
 import content_generator as cg
 import fact_check
+import humanizer
 import research
 import seo
+import style
 from content_evaluator import (
     AUTHORITIES_RULE,
+    FIRST_PERSON_RULE,
     LABELS_RULE,
     LINKS_RULE,
     REPEATS_RULE,
@@ -598,3 +601,46 @@ def test_short_repeats_and_distinct_sentences_pass():
     assert repeated_sentences(["The court then records statements of both spouses.",
                                "The court then records statements of both spouses, as the guide explains."]) == [
         "The court then records statements of both spouses."]
+
+
+# -- 7. no first-person advice on sensitive topics -------------------------------------------------------
+
+
+def test_the_voice_rules_drop_first_person_opinions_for_a_sensitive_topic():
+    assert "I'd start with" in style.voice_rules()
+    rules = style.voice_rules(sensitive=True)
+    assert "I'd start with" not in rules and "No first-person advice or opinions" in rules
+    assert "No first-person advice" in humanizer.VOICE_PROMPT_SENSITIVE
+    assert "At most one first-person opinion" not in humanizer.VOICE_PROMPT_SENSITIVE
+
+
+@pytest.mark.parametrize("text,found", [
+    ("I'd file the second motion as soon as the six months end.", True),
+    ("If I were you, I would wait.", True),
+    ("In my view the waiver is worth asking for.", True),
+    ("You can file the second motion after six months.", False),
+    ("We have handled over 200 such cases at our firm.", False),     # OUR EXPERIENCE: we/our is fine
+])
+def test_first_person_advice_is_spotted(text, found):
+    assert bool(style.first_person_advice([text])) is found
+
+
+def test_the_humanizer_may_not_add_first_person_advice_on_a_sensitive_topic():
+    original = "You can ask the court to waive the six-month wait after the first motion."
+    rewrite = "I'd ask the court to waive the six-month wait after the first motion."
+    assert humanizer._adds_first_person(original, rewrite)
+    assert not humanizer._acceptable(original, rewrite, "", sensitive=True)
+
+
+def _first_person_line(html, **req):
+    lines = seo_checklist(ArticleView.from_html(html), _pkg_for(html), ContentRequest("t", "a", "t", **req))
+    return next((x for x in lines if f" · {FIRST_PERSON_RULE} · " in x), None)
+
+
+def test_first_person_advice_fails_the_gate_on_a_legal_topic_only(site):
+    html = "<p>I'd file the waiver one week after the first motion.</p><p>The court decides.</p>"
+    line = _first_person_line(html, keywords="mutual consent divorce", research_pack=FC_PACK)
+    assert line.startswith("FAIL") and "I'd file the waiver" in line and "second person" in line
+    legal_no_pack = _first_person_line(html, keywords="mutual consent divorce")
+    assert legal_no_pack.startswith("FAIL")                         # read as legal from the topic
+    assert _first_person_line(html, keywords="sourdough baking tips") is None
