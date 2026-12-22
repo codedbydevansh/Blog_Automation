@@ -21,8 +21,8 @@ CREATE TABLE IF NOT EXISTS content_items (
   host TEXT NOT NULL, ref TEXT NOT NULL, kind TEXT NOT NULL, post_id INTEGER, url TEXT NOT NULL DEFAULT '',
   title TEXT NOT NULL DEFAULT '', focus_keyword TEXT NOT NULL DEFAULT '', h2s TEXT NOT NULL DEFAULT '[]',
   summary TEXT NOT NULL DEFAULT '', author_id INTEGER, own INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT '', modified TEXT NOT NULL DEFAULT '', synced_at TEXT NOT NULL DEFAULT '',
-  PRIMARY KEY (host, ref));
+  status TEXT NOT NULL DEFAULT '', modified TEXT NOT NULL DEFAULT '', published TEXT NOT NULL DEFAULT '',
+  synced_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (host, ref));
 CREATE TABLE IF NOT EXISTS embeddings (
   host TEXT NOT NULL, ref TEXT NOT NULL, model TEXT NOT NULL, text_hash TEXT NOT NULL, vector BLOB NOT NULL,
   PRIMARY KEY (host, ref, model));
@@ -35,6 +35,27 @@ CREATE TABLE IF NOT EXISTS topic_reviews (
   entry TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'held', notified INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL, decided_by TEXT NOT NULL DEFAULT '', decided_at TEXT NOT NULL DEFAULT '',
   UNIQUE (host, topic_key));
+CREATE TABLE IF NOT EXISTS gsc_page_daily (
+  property TEXT NOT NULL, date TEXT NOT NULL, page TEXT NOT NULL,
+  clicks REAL NOT NULL, impressions REAL NOT NULL, position REAL NOT NULL,
+  PRIMARY KEY (property, date, page));
+CREATE TABLE IF NOT EXISTS gsc_query_daily (
+  property TEXT NOT NULL, date TEXT NOT NULL, page TEXT NOT NULL, query TEXT NOT NULL,
+  clicks REAL NOT NULL, impressions REAL NOT NULL, position REAL NOT NULL,
+  PRIMARY KEY (property, date, page, query));
+CREATE TABLE IF NOT EXISTS gsc_days (
+  property TEXT NOT NULL, date TEXT NOT NULL, page_rows INTEGER NOT NULL, query_rows INTEGER NOT NULL,
+  synced_at TEXT NOT NULL, PRIMARY KEY (property, date));
+CREATE TABLE IF NOT EXISTS rewrites (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT NOT NULL, client_id TEXT NOT NULL DEFAULT '',
+  post_id INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, reason TEXT NOT NULL,
+  queries TEXT NOT NULL DEFAULT '[]', previous_content TEXT NOT NULL, new_content TEXT NOT NULL DEFAULT '',
+  score INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+  before_metrics TEXT NOT NULL DEFAULT '{}', after_metrics TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL, decided_by TEXT NOT NULL DEFAULT '', applied_at TEXT NOT NULL DEFAULT '',
+  notified INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_rewrite ON rewrites (host, post_id) WHERE state IN ('pending', 'applying');
 """
 
 

@@ -2145,6 +2145,9 @@ def start_scheduler(mode: str, daily_time: str, interval_minutes: int, run_on_st
             import seo_audits
 
             seo_audits.start_thread(worker_name())
+        import seo_jobs
+
+        seo_jobs.start_thread(Notifier())
     elif mode == "interval":
         logger.info("Starting interval scheduler every %d minutes.", interval_minutes)
         schedule.every(interval_minutes).minutes.do(run_batch)
@@ -2222,6 +2225,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--keywords", default="", help="With --dry-run-topic: keywords, comma separated (first = focus)")
     parser.add_argument("--audience", default="", help="With --dry-run-topic: the audience (default: inferred)")
     parser.add_argument("--tone", default="", help="With --dry-run-topic: the tone (default: inferred)")
+    parser.add_argument("--seo-jobs", action="store_true",
+                        help="Sync the content index and Search Console and prepare rewrites once (docs/seo-features.md)")
+    parser.add_argument("--rollback-rewrite", type=int, metavar="ID",
+                        help="Put back the version a post had before rewrite ID went live")
     parser.add_argument("--recheck-published", action="store_true",
                         help="Research again and fact-check published legal, tax and government blogs (all clients, "
                              "or --client); writes reports under logs/rechecks and changes nothing, then exit")
@@ -2244,6 +2251,32 @@ def _cli_interlink(dry_run: bool) -> int:
     for link in links:
         print(f"{link['source_title'][:60]!r} -> {link['target_title'][:60]!r}  anchor: {link['anchor']!r}")
     print(f"{len(links)} internal link(s) {'would be added (dry run)' if dry_run else 'added'}")
+    return 0
+
+
+def _cli_seo_jobs() -> int:
+    import seo_jobs
+
+    lines = seo_jobs.run(Notifier())
+    print("\n".join(lines) or "Nothing to do.")
+    return 2 if any(" failed: " in line for line in lines) else 0
+
+
+def _cli_rollback_rewrite(rewrite_id: int) -> int:
+    import rewrites
+    import seo_jobs
+    from wp_publisher import WordPressError
+
+    row = rewrites.get(rewrite_id)
+    site = seo_jobs.site_for(row["host"], row["client_id"]) if row else None
+    if row is None or site is None or site.login is None:
+        print("error: no such rewrite, or no tested WordPress login for its site")
+        return 1
+    try:
+        print(f"Previous version restored: {rewrites.rollback(rewrite_id, site.login)}")
+    except (rewrites.RewriteError, WordPressError) as exc:
+        print(f"error: {exc}")
+        return 1
     return 0
 
 
@@ -2315,6 +2348,10 @@ if __name__ == "__main__":
             raise SystemExit("error: --client needs the client registry (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)")
         _cli_clients[:] = list(dict.fromkeys(c.strip().upper() for c in args.client))
         print("Client(s) for this run: " + ", ".join(_cli_clients))
+    if args.seo_jobs:
+        raise SystemExit(_cli_seo_jobs())
+    if args.rollback_rewrite is not None:
+        raise SystemExit(_cli_rollback_rewrite(args.rollback_rewrite))
     if args.recheck_published:
         raise SystemExit(_cli_recheck_published(list(_cli_clients), args.limit))
     if args.dry_run_topic:

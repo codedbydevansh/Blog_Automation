@@ -728,7 +728,7 @@ def _profile_user(snap: SiteSnapshot) -> str:
 
 
 def _ideas_user(profile: SiteProfile, taken: list[str], targets: list[dict], n: int, rejected: list[str],
-                keywords: list[str] | None = None) -> str:
+                keywords: list[str] | None = None, search_data: list[str] | None = None) -> str:
     links = "\n".join(f"{i}. [{t['kind']}] {t['title']}" for i, t in enumerate(targets, 1)) or "(none)"
     taken_text = "\n".join(f"- {t}" for t in taken) or "(none yet)"
     extra = ("\nAlso already proposed and rejected as repeats (do not propose these again):\n"
@@ -736,6 +736,11 @@ def _ideas_user(profile: SiteProfile, taken: list[str], targets: list[dict], n: 
     wanted = ("CLIENT'S TARGET KEYWORDS (set by our team: build ideas around these where they fit the "
               "pillars; one focus keyword per article; skip any already covered by an existing title):\n"
               "<site_content>\n" + "\n".join(f"- {k}" for k in keywords[:50]) + "\n</site_content>\n\n") if keywords else ""
+    if search_data:
+        wanted += ("GOOGLE SEARCH CONSOLE (this site's own numbers, strongest first; prefer ideas that support the pages "
+                   "close to page one, and never plan another article for a query a page already targets. Google "
+                   "reports only the top queries, so a topic missing here may still have demand):\n<site_content>\n"
+                   + "\n".join(f"- {line}" for line in search_data) + "\n</site_content>\n\n")
     return (
         "SITE PROFILE\n<site_content>\n" + json.dumps(profile.model_dump(), ensure_ascii=False, indent=1)
         + "\n</site_content>\n\n" + wanted +
@@ -907,8 +912,8 @@ def _ideas_reply_problem(raw: str | None, data: dict) -> str:
 
 
 def ask_ideas(profile: SiteProfile, taken: list[str], targets: list[dict], n: int, rejected: list[str], ask: Ask,
-              keywords: list[str] | None = None) -> list[TopicIdea]:
-    user = _ideas_user(profile, taken, targets, n, rejected, keywords)
+              keywords: list[str] | None = None, search_data: list[str] | None = None) -> list[TopicIdea]:
+    user = _ideas_user(profile, taken, targets, n, rejected, keywords, search_data)
     # A reply with no ideas at all is retried at once, rather than costing a whole planning round.
     for attempt in (1, 2):
         raw = ask(IDEAS_SYSTEM, user, TopicIdeas.model_json_schema(), {"temperature": 0.7})
@@ -1616,6 +1621,21 @@ def _plan_topics(
         _trace("read", f"Content index of {publish_host}: {len(guard.rows)} page(s) and planned topics",
                {"note": guard.note or guard.failure or "up to date"})
 
+    # What Search Console says about the publishing site (search_signals.py); [] when it is off.
+    signals: list[Any] = []
+    try:
+        import search_signals
+
+        signals = search_signals.signals(publish_host)
+        if signals:
+            _trace("read", f"Search Console: {len(signals)} signal(s) for {publish_host}",
+                   {"strongest": search_signals.planning_lines(signals)})
+    except Exception as exc:  # noqa: BLE001 - planning goes on without the numbers
+        logger.warning("Search Console signals of %s not used: %s", publish_host, exc)
+
+    def priority(idea: TopicIdea) -> tuple[int, str]:
+        return search_signals.topic_priority(signals, idea.focus_keyword, list(idea.secondary_keywords))
+
     if separate:
         # Internal links: the publishing site. The researched business's pages are offered too,
         # but only ever become business links (cited at most once), never internal ones.
@@ -1703,6 +1723,9 @@ def _plan_topics(
             status="PLANNED" if dry_run else "QUEUED",
             created_at=_now_iso(),
         )
+        if signals:
+            rank, rank_reason = priority(idea)
+            plan.seo["notes"] = [*(plan.seo.get("notes") or []), f"Search priority {rank}/100: {rank_reason}"[:300]]
         accepted.append(plan)
         index.add(KnownTopic(title, focus, "batch", plan.plan_id))
         if guard is not None:
@@ -1739,6 +1762,15 @@ def _plan_topics(
     # Ideas the team put in a content-calendar slot (TK-1528) go first, in slot order.
     first = {pid: i for i, pid in enumerate(prefer or ())}
     saved_backlog = sorted(saved_backlog, key=lambda e: first.get(str(e.get("plan_id") or ""), len(first)))
+    if signals:
+        def backlog_rank(entry: dict) -> tuple[int, int]:
+            slot = first.get(str(entry.get("plan_id") or ""), len(first))
+            try:
+                return slot, -priority(TopicIdea.model_validate(entry["idea"]))[0]
+            except (ValidationError, KeyError):
+                return slot, 0
+
+        saved_backlog.sort(key=backlog_rank)
     if saved_backlog:
         cutoff = datetime.now(timezone.utc) - timedelta(days=BACKLOG_DAYS)
         usable = 0
@@ -1776,7 +1808,10 @@ def _plan_topics(
             break
         ask_n = min(MAX_BATCH, need * 2)
         ideas = ask_ideas(profile, index.titles(MAX_TITLES_IN_PROMPT), prompt_targets, ask_n, rejected_titles, ask,
-                          keywords=client_keywords)
+                          keywords=client_keywords,
+                          search_data=search_signals.planning_lines(signals) if signals else None)
+        if signals:
+            ideas.sort(key=lambda i: -priority(i)[0])     # stable: equal scores keep the model's order
         logger.info("Round %d: %d idea(s) proposed, %d still needed", round_no, len(ideas), need)
         _trace("step", f"Round {round_no}: asked for {ask_n} idea(s) (twice the {need} still needed, to allow for repeats); got {len(ideas)}")
         for idea in ideas:

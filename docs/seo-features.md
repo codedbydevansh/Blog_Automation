@@ -47,3 +47,40 @@ until then nothing is allowed without review.
 Every function that changes an existing WordPress post first reads its author
 (`wp_publisher.require_own_post`) and refuses unless it is the agent's own user. If a person changes a
 post's author in WordPress, the agent treats the post as theirs from then on.
+
+## Search Console
+
+Off until access is granted. To switch it on:
+
+1. In the Google Cloud project of the service account, enable **Google Search Console API**.
+2. In Search Console, open each property, **Settings > Users and permissions**, and add the service
+   account's email (`client_email` in the file `GOOGLE_CREDS_FILE` points to) with **Restricted** access.
+3. In `config/seo.json`, set `search_console.properties`, for example
+   `{"bakshiandassociates.com": "sc-domain:bakshiandassociates.com"}`, and `search_console.enabled` to true.
+4. Run `python src/runner.py --seo-jobs` once. The first run reads 60 days.
+
+Only final data is stored, by day. The scheduler repeats the job every `SEO_JOBS_HOURS` (6). Google
+reports the top rows only, so a query that is not listed is treated as unknown, never as zero demand.
+
+| Signal | Default rule |
+|---|---|
+| Low-hanging query | Position 8-20 and 50+ impressions in 28 days |
+| Low click rate | 200+ impressions, and under half the click rate of this site's other pages at that position |
+| Decay | 200+ impressions in the 28 days before, and 30% fewer impressions or clicks since |
+| Shared query | Two or more of our pages each hold 20%+ of a query's impressions |
+
+These defaults are not calibrated: there was no access to real data. Check them after the first month.
+
+The planner shows the signals to the model, puts the best-scoring ideas first, and saves
+"Search priority 72/100: reason" in the topic's SEO notes.
+
+## Rewrites of live posts
+
+Off by default (`rewrites.enabled`). When on, each pass prepares at most one rewrite per site: the topic is
+researched again, the page's low-hanging queries are offered to the writer, and the result goes through
+the fact check and the 75/100 gate. A version that fails is never offered. One that passes is posted to
+Discord with the queries used and left out, and both versions attached.
+
+The live post changes only on **Approve**, and only when the agent's own user is still its author, it is
+at least 28 days old, and nobody edited it in the meantime. Undo with
+`python src/runner.py --rollback-rewrite ID`. The numbers for the 28 days before and after are kept.

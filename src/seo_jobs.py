@@ -1,0 +1,169 @@
+"""The SEO features' background work, once a few hours: index sync, Search Console sync and rewrites.
+
+Runs in its own thread in scheduler mode, or once by hand:  python src/runner.py --seo-jobs
+Each job of each site stands alone: one that fails is logged and posted to Discord (once a day per
+problem), and the rest go on.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+import content_index
+import seo_config
+import seo_store
+from reliability import env_float, one_line, redact
+
+logger = logging.getLogger("seo-jobs")
+
+
+@dataclass
+class Site:
+    host: str
+    url: str
+    login: Any = None          # wp_publisher.WPSite, None = public pages only
+    client: Any = None
+
+    @property
+    def client_id(self) -> str:
+        return getattr(self.client, "client_id", "") or ""
+
+
+def sites() -> list[Site]:
+    """Every active WordPress client, plus the site in .env (WP_SITE_URL) when one is set."""
+    import client_registry
+    import client_wordpress
+    import wp_publisher
+
+    out: list[Site] = []
+    if client_registry.configured():
+        reg = client_registry.ClientRegistry()
+        for client in reg.active_clients():
+            if getattr(client, "platform", "") == "wordpress":
+                login = client_wordpress.draft_site(reg, client)
+                url = login.site_url if login else client.website_url
+                out.append(Site(content_index.host_of(url), url, login, client))
+    if os.environ.get("WP_SITE_URL", "").strip():
+        try:
+            url, (user, password), _ = wp_publisher._wp_auth_and_url()
+        except wp_publisher.WordPressError as exc:
+            logger.warning("The site in .env is left out: %s", exc)
+        else:
+            if content_index.host_of(url) not in {s.host for s in out}:
+                out.append(Site(content_index.host_of(url), url, wp_publisher.WPSite(url, user, password)))
+    return out
+
+
+def site_for(host: str, client_id: str = "") -> Site | None:
+    return next((s for s in sites() if s.host == host and (not client_id or s.client_id == client_id)), None)
+
+
+# ---------------------------------------------------------------------------
+# Jobs: (site, notifier) -> one line for the log, '' = nothing to say
+# ---------------------------------------------------------------------------
+def _index(site: Site, notifier: Any) -> str:
+    if not seo_config.enabled("content_index"):
+        return ""
+    r = content_index.sync_site(site.url, site.login)
+    return "" if r["fresh"] else f"index: {r['changed']} changed, {r['removed']} removed, {r['total']} posts"
+
+
+def _search_console(site: Site, notifier: Any) -> str:
+    import search_console
+
+    if not seo_config.enabled("search_console"):
+        return ""
+    prop = search_console.property_for(site.host)
+    if not prop:
+        return ""
+    return f"Search Console: {search_console.sync(prop)} day(s)"
+
+
+def _rewrites(site: Site, notifier: Any) -> str:
+    import rewrites
+
+    if not (seo_config.enabled("rewrites") and seo_config.enabled("search_console")) or site.login is None:
+        return ""
+    made = []
+    for item, why in rewrites.candidates(site.host)[: int(seo_config.section("rewrites")["max_per_run"])]:
+        try:
+            row = rewrites.propose(item, why, site.login, client_id=site.client_id)
+            made.append(f"#{row['id']} {row['state']}")
+        except rewrites.RewriteError as exc:
+            logger.warning("No rewrite of %s: %s", item.url, exc)
+    sent = rewrites.send_pending(site.host)
+    return f"rewrites: {', '.join(made) or 'none new'}, {sent} sent for approval" if made or sent else ""
+
+
+JOBS: list[tuple[str, Callable[[Site, Any], str]]] = [
+    ("content index", _index), ("Search Console", _search_console), ("rewrites", _rewrites)]
+
+
+def _alert(notifier: Any, site: Site, job: str, exc: Exception) -> None:
+    """One Discord alert per site, job and day."""
+    key = f"alert:{site.host}:{job}"
+    today = datetime.now(UTC).date().isoformat()
+    with seo_store.db() as con:
+        row = con.execute("SELECT value FROM notes WHERE key=?", (key,)).fetchone()
+        if row and row["value"] == today:
+            return
+    if notifier is not None and notifier.client_alert(
+            f"SEO step failed: {job}", f"{site.host}: {redact(one_line(exc, 400))}", client=site.client_id or site.host,
+            next_step="The pipeline goes on without it. See docs/seo-features.md, or switch the step off in config/seo.json."):
+        with seo_store.db() as con:
+            con.execute("INSERT OR REPLACE INTO notes (key, value) VALUES (?,?)", (key, today))
+
+
+_running = threading.Lock()
+
+
+def run(notifier: Any = None, only: list[Site] | None = None) -> list[str]:
+    """One pass over every site. Lines for the log. A pass already running in this process wins."""
+    if not _running.acquire(blocking=False):
+        return ["another pass is running"]
+    try:
+        out: list[str] = []
+        for site in sites() if only is None else only:
+            for name, job in JOBS:
+                try:
+                    line = job(site, notifier)
+                except Exception as exc:
+                    logger.error("%s, %s: %s", site.host, name, redact(one_line(exc, 300)), exc_info=not hasattr(exc, "retryable"))
+                    _alert(notifier, site, name, exc)
+                    line = f"{name} failed: {redact(one_line(exc, 200))}"
+                if line:
+                    out.append(f"{site.host}: {line}")
+        import rewrites
+
+        rewrites.record_results()
+        return out
+    finally:
+        _running.release()
+
+
+def start_thread(notifier: Any = None) -> threading.Thread | None:
+    """Every SEO_JOBS_HOURS (6; 0 = off) in scheduler mode."""
+    hours = env_float("SEO_JOBS_HOURS", 6, 0, 168)
+    if not hours:
+        return None
+
+    def loop() -> None:
+        while True:
+            try:
+                for line in run(notifier):
+                    logger.info("%s", line)
+            except Exception:
+                logger.exception("SEO jobs pass failed")
+            time.sleep(hours * 3600)
+
+    thread = threading.Thread(target=loop, name="seo-jobs", daemon=True)
+    thread.start()
+    logger.info("SEO jobs: every %g hours (SEO_JOBS_HOURS).", hours)
+    return thread

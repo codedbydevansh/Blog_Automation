@@ -25,6 +25,14 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "cannibalization": {"enabled": True, "keyword_overlap_review": 0.6, "similarity_review": 0.75,
                         "similarity_block": 0.86, "calibrated_for": "openrouter:openai/text-embedding-3-small",
                         "ranking_min_impressions": 20, "max_conflicts_shown": 5},
+    "search_console": {"enabled": False, "properties": {}, "backfill_days": 60, "final_after_days": 3,
+                       "refetch_days": 5, "row_limit": 25000, "timeout_seconds": 60},
+    "search_signals": {"window_days": 28, "low_hanging_min_position": 8, "low_hanging_max_position": 20,
+                       "low_hanging_min_impressions": 50, "low_ctr_min_impressions": 200, "low_ctr_ratio": 0.5,
+                       "low_ctr_min_pages": 3, "decay_min_impressions": 200, "decay_drop": 0.3,
+                       "shared_query_min_impressions": 50, "shared_query_min_share": 0.2, "max_in_prompt": 12},
+    "rewrites": {"enabled": False, "min_age_days": 28, "cooldown_days": 60, "max_per_run": 1,
+                 "queries_per_page": 8, "measure_after_days": 28},
 }
 
 

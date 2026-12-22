@@ -493,6 +493,79 @@ def send_topic_review(review: dict) -> str:
         embed=build_topic_review_embed(review), view=TopicReviewView(int(review["id"])), channel_id=_alert_channel_id()))
 
 
+_REWRITE_ID_RE = re.compile(r"^rewrite:(approve|reject):(\d{1,12})$")
+
+
+class RewriteView(discord.ui.View):
+    """Approve / Reject on a rewrite of a live post (rewrites.py)."""
+
+    def __init__(self, rewrite_id: int, disabled: bool = False):
+        super().__init__(timeout=None)
+        for action, label, style in (("approve", "Approve & update live post", discord.ButtonStyle.success),
+                                     ("reject", "Reject", discord.ButtonStyle.danger)):
+            self.add_item(discord.ui.Button(label=label, style=style, custom_id=f"rewrite:{action}:{int(rewrite_id)}",
+                                            disabled=disabled))
+
+
+def build_rewrite_embed(row: dict) -> discord.Embed:
+    embed = discord.Embed(title="♻️ Improved version of a live post: approval required",
+                          description=f"**{_md(row['title'])[:250]}**\n{_safe_url(row['url'])[:500]}", color=discord.Color.gold())
+    embed.add_field(name="Why", value=_md(row["reason"])[:1000] or "N/A", inline=False)
+    embed.add_field(name="Quality score", value=f"{int(row['score'])}/100, facts checked again", inline=True)
+    before = row.get("before_metrics") or {}
+    if before:
+        embed.add_field(name="Last 28 days in Google", inline=True,
+                        value=f"{before['clicks']} clicks, {before['impressions']} impressions, position {before['position']}")
+    for name, used in (("Search queries used", True), ("Search queries left out", False)):
+        lines = [f"• {_md(q['query'])}: {_md(q['reason'])}" for q in row.get("queries") or [] if bool(q.get("used")) is used]
+        embed.add_field(name=name, value=_fit_lines(lines, 1000, "queries") if lines else "None", inline=False)
+    embed.add_field(name="Compare", value="before.html and after.html are attached. The live post changes only when you approve.",
+                    inline=False)
+    embed.set_footer(text=f"Rewrite {int(row['id'])}")
+    return embed
+
+
+def send_rewrite_request(row: dict) -> str:
+    return asyncio.run(_send_channel_message(
+        embed=build_rewrite_embed(row), view=RewriteView(int(row["id"])),
+        attachments=[("before.html", row["previous_content"].encode()), ("after.html", row["new_content"].encode())]))
+
+
+async def handle_rewrite(interaction: discord.Interaction, action: str, rewrite_id: int) -> None:
+    import rewrites
+    import seo_jobs
+
+    if not await _may_decide(interaction):
+        return
+    actor = f"{interaction.user} ({interaction.user.id})"
+
+    def decide() -> str:
+        if action == "reject":
+            return "Rejected: the live post stays as it is." if rewrites.reject(rewrite_id, actor) else "Already decided."
+        row = rewrites.get(rewrite_id)
+        if row is None:
+            raise rewrites.RewriteError("this rewrite no longer exists")
+        site = seo_jobs.site_for(row["host"], row["client_id"])
+        if site is None or site.login is None:
+            raise rewrites.RewriteError("there is no tested WordPress login for this site")
+        return f"Live post updated: {rewrites.apply(rewrite_id, actor, site.login)}"
+
+    try:
+        message = await asyncio.to_thread(decide)
+    except Exception as exc:
+        logger.warning("Rewrite %s: %s failed: %s", rewrite_id, action, type(exc).__name__, exc_info=True)
+        await _safe_followup_send(interaction, f"Not done: {_md(str(exc))[:500]}")
+        return
+    if interaction.message and interaction.message.embeds and message != "Already decided.":
+        emb = interaction.message.embeds[0].copy()
+        emb.add_field(name="Decision", value=f"{'✅ Approved' if action == 'approve' else '❌ Rejected'}: {_md(actor)}", inline=False)
+        try:
+            await interaction.message.edit(embed=emb, view=RewriteView(rewrite_id, disabled=True))
+        except discord.HTTPException:
+            logger.warning("Could not update the rewrite message %s", rewrite_id)
+    await _safe_followup_send(interaction, _md(message))
+
+
 async def _may_decide(interaction: discord.Interaction) -> bool:
     """Only an approver, in a configured channel. Tells anyone else why nothing happened."""
     channels: set[int] = set()
@@ -1041,6 +1114,16 @@ class ApprovalBotClient(discord.Client):
                     except discord.NotFound:
                         return
                 await handle_topic_review(interaction, topic_match.group(1), int(topic_match.group(2)))
+                return
+            rewrite_match = _REWRITE_ID_RE.match(custom_id)
+            if rewrite_match:
+                if not interaction.response.is_done():
+                    try:
+                        await interaction.response.defer(ephemeral=True)
+                    except discord.NotFound:
+                        return
+                async with _decision_lock:
+                    await handle_rewrite(interaction, rewrite_match.group(1), int(rewrite_match.group(2)))
                 return
             match = _CUSTOM_ID_RE.match(custom_id)
             if match:

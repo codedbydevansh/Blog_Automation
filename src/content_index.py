@@ -62,6 +62,7 @@ class Item:
     own: bool = False             # written by the agent's own WordPress user
     status: str = ""
     modified: str = ""
+    published: str = ""           # date_gmt
 
 
 def host_of(url: str) -> str:
@@ -170,7 +171,7 @@ def _item(host: str, row: dict, own_id: int | None) -> Item | None:
                 url=str(row.get("link") or ""), h2s=[t for t in (text_of(h) for h in _H2_RE.findall(content)) if t][:30],
                 summary=(text_of(_rendered(row.get("excerpt"))) or text_of(content))[:400], author_id=author,
                 own=own_id is not None and author == own_id, status=str(row.get("status") or "publish"),
-                modified=str(row.get("modified_gmt") or ""))
+                modified=str(row.get("modified_gmt") or ""), published=str(row.get("date_gmt") or ""))
 
 
 def sync_site(base_url: str, site: Any = None, *, force: bool = False) -> dict:
@@ -200,7 +201,7 @@ def sync_site(base_url: str, site: Any = None, *, force: bool = False) -> dict:
             own_id = wp_publisher.current_user_id()
     params: dict[str, Any] = {"per_page": _PAGE_SIZE, "orderby": "modified", "order": "desc",
                               "status": "publish,future,draft,pending,private" if signed_in else "publish",
-                              "_fields": "id,link,title,content,excerpt,author,status,modified_gmt"}
+                              "_fields": "id,link,title,content,excerpt,author,status,modified_gmt,date_gmt"}
     if signed_in:
         params["context"] = "edit"
     limit = int(cfg["max_posts"])
@@ -240,9 +241,9 @@ def _write(con: Any, items: list[Item]) -> None:
     now = seo_store.now_iso()
     con.executemany(
         "INSERT OR REPLACE INTO content_items (host, ref, kind, post_id, url, title, focus_keyword, h2s, summary, "
-        "author_id, own, status, modified, synced_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "author_id, own, status, modified, published, synced_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [(i.host, i.ref, i.kind, i.post_id, i.url, i.title, i.focus_keyword, json.dumps(i.h2s, ensure_ascii=False),
-          i.summary, i.author_id, int(i.own), i.status, i.modified, now) for i in items])
+          i.summary, i.author_id, int(i.own), i.status, i.modified, i.published, now) for i in items])
 
 
 def set_planned(host: str, items: list[Item]) -> None:
@@ -260,7 +261,8 @@ def items(host: str, kind: str = "") -> list[Item]:
                            (host, kind) if kind else (host,)).fetchall()
     return [Item(host=r["host"], ref=r["ref"], kind=r["kind"], post_id=r["post_id"], url=r["url"], title=r["title"],
                  focus_keyword=r["focus_keyword"], h2s=json.loads(r["h2s"]), summary=r["summary"],
-                 author_id=r["author_id"], own=bool(r["own"]), status=r["status"], modified=r["modified"]) for r in rows]
+                 author_id=r["author_id"], own=bool(r["own"]), status=r["status"], modified=r["modified"],
+                 published=r["published"]) for r in rows]
 
 
 # ---------------------------------------------------------------------------
