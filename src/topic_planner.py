@@ -1608,6 +1608,14 @@ def _plan_topics(
         "by source": by_source,
         "rule": "a new idea is dropped when its title or focus keyword repeats one of these"})
 
+    # Would a new topic compete with a page the site already has? (cannibalization.py)
+    from cannibalization import guard_for
+
+    guard = guard_for(publish_base, index.known, client=client, registry=getattr(registry, "registry", None), dry_run=dry_run)
+    if guard is not None:
+        _trace("read", f"Content index of {publish_host}: {len(guard.rows)} page(s) and planned topics",
+               {"note": guard.note or guard.failure or "up to date"})
+
     if separate:
         # Internal links: the publishing site. The researched business's pages are offered too,
         # but only ever become business links (cited at most once), never internal ones.
@@ -1627,9 +1635,30 @@ def _plan_topics(
         "conversion_goal": profile.conversion_goal,
         "offerings": profile.offerings[:6],
     }
-    def check(idea: TopicIdea) -> tuple[str, str, str] | None:
+    def overlap_problem(idea: TopicIdea, title: str, focus: str, entry: dict | None) -> dict | None:
+        """The cannibalization check: None when the topic may be queued."""
+        assert guard is not None
+        decision = guard.check(title, focus, _clean(idea.search_intent, 200), entry or backlog_entry(idea))
+        shown = {"reason": decision.reason, "focus keyword": focus, "pages": [c.line() for c in decision.conflicts]}
+        if decision.action == "ALLOW":
+            _trace("step", f"Cannibalization check passed: {title}", shown)
+            return None
+        index.add(KnownTopic(title, focus, "overlap", decision.update_url or "held"))   # not proposed again in this run
+        held = decision.action == "REVIEW"
+        return {"reason": ("held for review: " if held else "would compete with an existing page: ") + decision.reason,
+                "duplicate_of": decision.conflicts[0].title if decision.conflicts else "a held topic",
+                "detail": {"decision": decision.action, **shown}}
+
+    def backlog_entry(idea: TopicIdea) -> dict:
+        urls = [prompt_targets[i - 1]["url"] for i in idea.internal_link_ids if 1 <= i <= len(prompt_targets)]
+        return {"plan_id": new_plan_id(), "idea": idea.model_dump(), "link_urls": urls,
+                "publish_host": publish_host, "saved_at": _now_iso()}
+
+    def check(idea: TopicIdea, entry: dict | None = None) -> tuple[str, str, str] | None:
         """(title, focus, business_relevance) when the idea passes every check, else None (logged)."""
         title, focus, relevance, problem = _idea_problem(idea, profile, index)
+        if problem is None and guard is not None:
+            problem = overlap_problem(idea, title, focus, entry)
         if problem is None:
             return title, focus, relevance
         skipped.append({"title": title or "(empty)", "reason": problem["reason"], "duplicate_of": problem["duplicate_of"]})
@@ -1676,6 +1705,8 @@ def _plan_topics(
         )
         accepted.append(plan)
         index.add(KnownTopic(title, focus, "batch", plan.plan_id))
+        if guard is not None:
+            guard.add(title, focus, plan.plan_id)
         _trace("decide", f"Topic {len(accepted)}: {title}" + (" (taken from backlog)" if source != "model" else ""), {
             "plan id": plan.plan_id,
             "blog id": plan.blog_id,
@@ -1701,6 +1732,10 @@ def _plan_topics(
     target_ids = {t["url"]: i for i, t in enumerate(prompt_targets, 1)}
     backlog_kept: list[dict] = []        # what stays in the backlog after this run
     saved_backlog = registry.backlog(host)
+    if guard is not None:
+        # Topics a person approved in Discord after the cannibalization check held them.
+        in_backlog = {str(e.get("plan_id") or "") for e in saved_backlog}
+        saved_backlog = [e for e in guard.approved_entries() if e.get("plan_id") not in in_backlog] + saved_backlog
     # Ideas the team put in a content-calendar slot (TK-1528) go first, in slot order.
     first = {pid: i for i, pid in enumerate(prefer or ())}
     saved_backlog = sorted(saved_backlog, key=lambda e: first.get(str(e.get("plan_id") or ""), len(first)))
@@ -1726,7 +1761,7 @@ def _plan_topics(
                 continue
             # Link numbers belong to the run that proposed the idea: rebuilt from the saved URLs.
             idea.internal_link_ids = [target_ids[u] for u in entry.get("link_urls") or [] if u in target_ids]
-            ok = check(idea)   # re-checked: a topic may have been published or planned since
+            ok = check(idea, entry)   # re-checked: a topic may have been published or planned since
             if ok is None:
                 continue        # dropped from the backlog; check() logged why
             accept(idea, *ok, source=f"taken from backlog (saved {entry.get('saved_at')})",
@@ -1754,9 +1789,9 @@ def _plan_topics(
             # A good idea beyond the count: kept for the next run instead of thrown away.
             title, focus, _ = ok
             index.add(KnownTopic(title, focus, "backlog", "backlog"))   # no repeat of it later in this run
-            urls = [prompt_targets[i - 1]["url"] for i in idea.internal_link_ids if 1 <= i <= len(prompt_targets)]
-            backlog_kept.append({"plan_id": new_plan_id(), "idea": idea.model_dump(), "link_urls": urls,
-                                 "publish_host": publish_host, "saved_at": _now_iso()})
+            if guard is not None:
+                guard.add(title, focus, "backlog")
+            backlog_kept.append(backlog_entry(idea))
             _trace("skip", f"Saved to backlog: {title}", {
                 "reason": f"the {count} topic(s) asked for were already chosen; it passed every check, so the "
                           "next run for this site uses it before asking the model",
@@ -1795,6 +1830,14 @@ def _plan_topics(
                {"folder": os.environ.get("TOPIC_PLAN_DIR", "").strip() or "logs/topic_plans"}
                if isinstance(registry, TopicRegistry) else {"client": getattr(registry, "client_id", "")})
         timings["saving (registry and sheet)"] = time.monotonic() - writes_started
+    if guard is not None and not dry_run:
+        try:
+            guard.mark_queued(p.focus_keyword for p in accepted)
+            held = guard.send_reviews()
+            if held:
+                _trace("step", f"{held} topic(s) sent to Discord: a person decides whether they overlap too much")
+        except Exception as exc:  # noqa: BLE001 - the held topics are sent by the next run
+            logger.error("Held topics not sent for review: %s", exc)
     if not dry_run and (backlog_kept or saved_backlog):
         registry.save_backlog(host, backlog_kept)
         _trace("step", f"Backlog for {host}: {min(len(backlog_kept), BACKLOG_MAX)} idea(s) kept for the next run")

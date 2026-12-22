@@ -215,6 +215,13 @@ class FakeWordPress:
                 if term in m["title"] or term in m["description"]
             ]
             return FakeResponse(200, hits, url=url)
+        last = url.rstrip("/").rsplit("/", 1)[-1]
+        if last.isdigit():                     # one post by ID, like the real API
+            one = self.posts.get(int(last))
+            if one is None:
+                return FakeResponse(404, {"code": "rest_post_invalid_id"}, url=url)
+            return FakeResponse(200, {"id": one["id"], "status": one["status"], "author": one["author"],
+                                      "link": f"{SITE}/?p={one['id']}"}, url=url)
         self.search_calls += 1
         term = (params or {}).get("search", "")
         # Deliberately ignores the author/status filters, like a site whose

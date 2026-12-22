@@ -97,6 +97,7 @@ def test_seo_fields_go_to_rank_math_and_never_fail_the_draft(monkeypatch):
         return _Resp(200, {"slug": True})
 
     monkeypatch.setattr(wp, "_wp_auth_and_url", lambda: ("https://blog.example", None, {}))
+    monkeypatch.setattr(wp, "require_own_post", lambda post_id: {"id": post_id})   # its own tests: test_own_post_guard.py
     monkeypatch.setattr(wp.requests, "post", fake_post)
     assert wp.set_seo_meta(1280, "Contested Divorce in India: Grounds & Procedure", "A full sentence.",
                            "Contested Divorce in India")

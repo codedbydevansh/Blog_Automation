@@ -20,3 +20,11 @@ def _no_live_client_registry(monkeypatch):
     """Never reach a real Supabase project from tests, even with keys in .env."""
     for name in ("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_SECRET_KEY"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _seo_features_local(monkeypatch, tmp_path_factory):
+    """The SEO store goes to a temporary file, and the features that reach a site or a model are
+    off; their own tests switch them on with fakes."""
+    monkeypatch.setenv("SEO_DB_PATH", str(tmp_path_factory.mktemp("seo") / "seo.sqlite"))
+    monkeypatch.setenv("SEO_CANNIBALIZATION_ENABLED", "false")

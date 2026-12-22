@@ -164,6 +164,8 @@ class Services:
     # Research pack before writing (src/research.py): req -> pack dict, or None when research is
     # off. Raises research.ResearchError (kind "research") when too few usable sources exist.
     research: Callable[[RequestInput], dict | None] | None = None
+    # Extra approval-card fields (SEO notes): req, state, pkg, post_id -> [{"name", "value"}]. Never raises.
+    card_notes: Callable[..., list[dict]] | None = None
 
 
 def _calls_breakdown(usage: dict) -> str:
@@ -565,6 +567,8 @@ class RequestProcessor:
         if state.get("card_sent"):
             rec.reused_checkpoints.append("approval_card")
         else:
+            notes = self.s.card_notes(req, state, pkg, post_id) if self.s.card_notes else []
+            extra = {"notes": notes} if notes else {}
             result = retry_call(
                 lambda: self.s.send_card(
                     approval_id=approval_id,
@@ -580,6 +584,7 @@ class RequestProcessor:
                     content_sheet_url=self.sheet.row_url(req.row),
                     request_id=request_id,
                     featured_image=self._card_image(state, image_path),
+                    **extra,
                 ),
                 attempts=self.cfg.step_attempts,
                 label="Discord approval card",

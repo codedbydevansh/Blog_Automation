@@ -1,0 +1,24 @@
+{
+  "_about": "SEO features (docs/seo-features.md). Each section's `enabled` can be overridden in .env with SEO_<SECTION>_ENABLED=true/false. No secrets here.",
+  "content_index": {
+    "enabled": true,
+    "max_age_hours": 6,
+    "max_posts": 2000,
+    "read_focus_keywords": true
+  },
+  "embeddings": {
+    "provider": "openrouter",
+    "model": "openai/text-embedding-3-small",
+    "batch_size": 64,
+    "timeout_seconds": 30
+  },
+  "cannibalization": {
+    "enabled": true,
+    "keyword_overlap_review": 0.6,
+    "similarity_review": 0.75,
+    "similarity_block": 0.86,
+    "calibrated_for": "openrouter:openai/text-embedding-3-small",
+    "ranking_min_impressions": 20,
+    "max_conflicts_shown": 5
+  }
+}

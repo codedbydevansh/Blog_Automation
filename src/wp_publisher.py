@@ -469,8 +469,32 @@ def get_own_post(post_id: int) -> dict | None:
     return rec
 
 
+class NotOwnPostError(WordPressError):
+    """The agent was about to change a post its own WordPress user did not write."""
+
+    def __init__(self, message: str):
+        super().__init__(message, retryable=False, kind="not_own_post")
+
+
+def require_own_post(post_id: int) -> dict:
+    """Called before every change to an existing post: its state, read fresh, when the agent's own
+    WordPress user is its author. Anything else is refused, whatever the login is allowed to do
+    (an administrator login can edit everyone's posts). A post whose author a person changed
+    counts as theirs."""
+    state = post_state(post_id)
+    if state is None:
+        raise WordPressError(f"WordPress post {post_id} no longer exists", 404)
+    own_id = current_user_id()
+    if state["author"] != own_id:
+        raise NotOwnPostError(
+            f"Refused to change WordPress post {post_id}: its author is user {state['author']}, not the agent's "
+            f"own user {own_id}. Only posts written by the agent are ever edited.")
+    return state
+
+
 def update_post_content(post_id: int, content: str) -> None:
     """Replace a published post's content (WordPress keeps the previous version as a revision)."""
+    require_own_post(post_id)
     site_url, auth, headers = _wp_auth_and_url()
     endpoint = f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}"
     attempts = _attempts()
@@ -689,6 +713,7 @@ def upload_featured_image(
 
 def set_post_featured_media(post_id: int, media_id: int) -> None:
     """Attach an uploaded image as the post's featured image (idempotent)."""
+    require_own_post(post_id)
     site_url, auth, headers = _wp_auth_and_url()
     endpoint = f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}"
     attempts = _attempts()
@@ -837,6 +862,7 @@ def create_wordpress_draft(
 
 
 def _set_wordpress_post_status(post_id: int, status: str) -> str:
+    require_own_post(post_id)
     # Setting a status is idempotent, so transient failures are retried.
     site_url, auth, headers = _wp_auth_and_url()
     endpoint = f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}"
@@ -972,6 +998,11 @@ def set_seo_meta(post_id: int, seo_title: str = "", description: str = "", focus
         meta["rank_math_focus_keyword"] = plain(focus_keyword).lower()
     if not meta:
         return False
+    try:
+        require_own_post(post_id)
+    except WordPressError as exc:
+        logger.error("Rank Math SEO fields not set on post %s: %s", post_id, exc)
+        return False
     site_url, auth, headers = _wp_auth_and_url()
     endpoint = f"{site_url}/wp-json/rankmath/v1/updateMeta"
     payload = {"objectID": int(post_id), "objectType": "post", "meta": meta}
@@ -1057,6 +1088,7 @@ def send_post(
         existing = find_post_by_request_id(request_id, _ANY_OWN_STATUS)
         post_id = int(existing["post_id"]) if existing else None
     if post_id:
+        require_own_post(post_id)
         data = _save(f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}", payload, f"update of post {post_id}")
     else:
         def lookup() -> dict | None:
@@ -1092,6 +1124,7 @@ def schedule_post(post_id: int, status: str, publish_at: datetime | None = None)
             raise WordPressError("A scheduled post needs a publish time at least 5 minutes ahead",
                                  retryable=False, kind="content")
         payload["date_gmt"] = _gmt(publish_at)
+    require_own_post(post_id)
     site_url, _, _ = _wp_auth_and_url()
     data = _save(f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}", payload, f"schedule change of post {post_id}")
     if str(data.get("status") or "") != status:

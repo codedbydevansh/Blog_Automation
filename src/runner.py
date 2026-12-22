@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from contextlib import contextmanager
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime as datetime_cls
@@ -345,7 +346,38 @@ def build_services() -> Services:
         store_image=_store_blog_image,
         discord_on=discord_on,
         panel_link=_panel_link,
+        card_notes=_card_notes,
     )
+
+
+def _card_notes(req, state: dict, pkg, post_id: int) -> list[dict]:
+    """SEO notes for the approval card. Each one is optional: a failure is logged and left out."""
+    notes: list[dict] = []
+
+    def add(name: str, make: Callable[[], str]) -> None:
+        try:
+            value = make()
+        except Exception as exc:  # noqa: BLE001 - a note never stops a card
+            logger.warning("Approval card note %r left out: %s", name, redact(str(exc))[:200])
+            return
+        if value:
+            notes.append({"name": name, "value": value})
+
+    if not _filed_blog.get()[1]:      # typed into the sheet by a person, so the planner never checked it
+        add("Similar pages on the site", lambda: _overlap_note(req, pkg, post_id))
+    return notes
+
+
+def _overlap_note(req, pkg, post_id: int) -> str:
+    import cannibalization
+    import seo_config
+
+    if not seo_config.enabled("cannibalization"):
+        return ""
+    client = _writing_for.get()
+    site = getattr(client, "website_url", "") or os.environ.get("WP_SITE_URL", "") or req.website
+    return cannibalization.overlap_note(site, pkg.blog_title, pkg.focus_keyword,
+                                        exclude=(f"post:{post_id}", f"sheet:row {req.row}")) if site else ""
 
 
 # The blog-library blog the running request belongs to: (client_id, plan_id); ("", "") = none

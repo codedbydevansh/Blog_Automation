@@ -301,6 +301,7 @@ def build_approval_embed(
     featured_image: dict | None = None,
     image_attachment_name: str | None = None,
     has_draft: bool = True,
+    notes: list[dict] | None = None,
 ) -> discord.Embed:
     needs_review = quality_report is not None and not quality_report.passed
     embed = discord.Embed(
@@ -353,6 +354,12 @@ def build_approval_embed(
         embed.add_field(name="🖼️ Featured Image", value="⚠️ No featured image is attached to this draft.", inline=False)
     if quality_report is not None:
         _add_quality_fields(embed, quality_report)
+    # SEO notes (runner._card_notes): [{"name", "value"}], plain text.
+    note_names = []
+    for note in (notes or [])[:4]:
+        if note.get("value"):
+            note_names.append(str(note["name"])[:200])
+            embed.add_field(name=note_names[-1], value=_md(str(note["value"]))[:900], inline=False)
     footer = f"Approval ID: {approval_id}"
     if request_id:
         footer += f" • Request ID: {request_id}"
@@ -361,7 +368,7 @@ def build_approval_embed(
     # fields to EMBED_BUDGET, which leaves room for the "Approval Decision"
     # field the approve/reject handlers append later.
     for name in ("Why It Was Flagged", "Meta Description", "External Links in Article", SOURCES_FIELD, FACT_FIELD,
-                 "🖼️ Featured Image"):
+                 "🖼️ Featured Image", *note_names):
         if len(embed) <= EMBED_BUDGET:
             break
         for i, field in enumerate(embed.fields):
@@ -444,6 +451,93 @@ async def handle_retry_interaction(interaction: discord.Interaction, request_id:
         f"Request `{request_id}` (row {row}) is queued with status RETRY. "
         "It runs on the next scheduled batch, reusing the same row and any draft already created.",
     )
+
+
+_TOPIC_ID_RE = re.compile(r"^topic:(queue|drop):(\d{1,12})$")
+
+
+class TopicReviewView(discord.ui.View):
+    """Queue it / Drop it on a topic held by the cannibalization check."""
+
+    def __init__(self, review_id: int, disabled: bool = False):
+        super().__init__(timeout=None)
+        for action, label, style in (("queue", "Queue it", discord.ButtonStyle.success),
+                                     ("drop", "Drop it", discord.ButtonStyle.danger)):
+            self.add_item(discord.ui.Button(label=label, style=style, custom_id=f"topic:{action}:{int(review_id)}",
+                                            disabled=disabled))
+
+
+def build_topic_review_embed(review: dict) -> discord.Embed:
+    embed = discord.Embed(
+        title="🔎 Topic may compete with an existing page",
+        description=f"**{_md(review['title'])[:250]}**\nFocus keyword: {_md(review['focus_keyword'])[:120]}"
+                    f"\nSite: {_md(review['host'])}\n\n{_md(review['reason'])[:600]}",
+        color=discord.Color.orange())
+    for c in (review.get("conflicts") or [])[:5]:
+        scores = [f"Keyword match: {float(c.get('keyword_score') or 0):.2f}"]
+        if c.get("similarity") is not None:
+            scores.append(f"Similarity: {float(c['similarity']):.2f}")
+        if c.get("impressions"):
+            scores.append(f"Google impressions: {int(c['impressions'])}")
+        where = _safe_url(c["url"]) if c.get("url") else _md(c.get("status") or "planned topic")
+        embed.add_field(name=_md(c.get("title", ""))[:250] or "Untitled",
+                        value=f"{where[:500]}\n{_md(c.get('why', ''))[:200]}\n{' · '.join(scores)}", inline=False)
+    embed.add_field(name="What happens next", inline=False,
+                    value="**Queue it**: the next planning run uses this topic. **Drop it**: it is not proposed again.")
+    embed.set_footer(text=f"Topic review {int(review['id'])}")
+    return embed
+
+
+def send_topic_review(review: dict) -> str:
+    return asyncio.run(_send_channel_message(
+        embed=build_topic_review_embed(review), view=TopicReviewView(int(review["id"])), channel_id=_alert_channel_id()))
+
+
+async def _may_decide(interaction: discord.Interaction) -> bool:
+    """Only an approver, in a configured channel. Tells anyone else why nothing happened."""
+    channels: set[int] = set()
+    for getter in (_channel_id, _alert_channel_id):
+        try:
+            channels.add(getter())
+        except RuntimeError:
+            pass
+    if interaction.channel_id not in channels:
+        await _safe_followup_send(interaction, "This can only be decided in the configured channels.")
+        return False
+    if interaction.user.id not in _allowed_user_ids():
+        await _safe_followup_send(interaction, "You are not authorized to decide this.")
+        return False
+    return True
+
+
+async def handle_topic_review(interaction: discord.Interaction, action: str, review_id: int) -> None:
+    import cannibalization
+
+    if not await _may_decide(interaction):
+        return
+    state = "approved" if action == "queue" else "dropped"
+    actor = f"{interaction.user} ({interaction.user.id})"
+    try:
+        changed, review = await asyncio.to_thread(cannibalization.decide_review, review_id, state, actor)
+    except Exception as exc:
+        logger.exception("Topic review %s could not be saved", review_id)
+        await _safe_followup_send(interaction, f"Not saved, try again: {type(exc).__name__}")
+        return
+    if review is None:
+        await _safe_followup_send(interaction, "This topic review no longer exists.")
+        return
+    if not changed:
+        await _safe_followup_send(interaction, f"Already {_md(review['state'])} by {_md(review['decided_by'] or 'someone')}.")
+        return
+    if interaction.message and interaction.message.embeds:
+        emb = interaction.message.embeds[0].copy()
+        emb.add_field(name="Decision", value=f"{'✅ Queue it' if state == 'approved' else '🗑️ Drop it'}: {_md(actor)}", inline=False)
+        try:
+            await interaction.message.edit(embed=emb, view=TopicReviewView(review_id, disabled=True))
+        except discord.HTTPException:
+            logger.warning("Could not update the topic review message %s", review_id)
+    await _safe_followup_send(interaction, "Saved: the next planning run for this site uses it." if state == "approved"
+                              else "Saved: this topic will not be proposed again.")
 
 
 class ApprovalView(discord.ui.View):
@@ -939,6 +1033,15 @@ class ApprovalBotClient(discord.Client):
                         return
                 await handle_retry_interaction(interaction, retry_match.group(1))
                 return
+            topic_match = _TOPIC_ID_RE.match(custom_id)
+            if topic_match:
+                if not interaction.response.is_done():
+                    try:
+                        await interaction.response.defer(ephemeral=True)
+                    except discord.NotFound:
+                        return
+                await handle_topic_review(interaction, topic_match.group(1), int(topic_match.group(2)))
+                return
             match = _CUSTOM_ID_RE.match(custom_id)
             if match:
                 approval_id = match.group(2)
@@ -1076,6 +1179,7 @@ def send_discord_approval_request(
     content_sheet_url: str = "",
     request_id: str = "",
     featured_image: dict | None = None,
+    notes: list[dict] | None = None,
 ) -> str:
     """Post the approval card once. Returns "sent" or "already_sent".
 
@@ -1109,6 +1213,7 @@ def send_discord_approval_request(
         featured_image=featured_image,
         image_attachment_name=image_name,
         has_draft=bool(int(wp_post_id or 0)),
+        notes=notes,
     )
     view = ApprovalView(approval_id=approval_id, wp_post_id=int(wp_post_id or 0))
     return asyncio.run(
