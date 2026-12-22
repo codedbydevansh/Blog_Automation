@@ -1,4 +1,13 @@
+import sys
+from pathlib import Path
+
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+# runner loads .env (over what is set) the first time it is imported. Done here, before any test, so
+# that import cannot bring real keys back after the fixtures below removed them.
+import runner  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
