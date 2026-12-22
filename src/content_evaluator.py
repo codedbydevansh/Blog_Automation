@@ -52,6 +52,7 @@ LINKS_RULE = "Links verified"
 LABELS_RULE = "Link labels"
 REPEATS_RULE = "No repeated sentences"
 FIRST_PERSON_RULE = "No first-person advice"
+KEYWORD_CASE_RULE = "Keyword case"
 
 
 def sensitive_request(request) -> bool:
@@ -1069,6 +1070,11 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
             "no first-person advice" if not advice else
             "rewrite each as what the law, court or official rule says and what the reader can do, in the second "
             "person: " + " | ".join(f'"{_excerpt(a, 120)}"' for a in advice[:5]))
+    lowered = seo.lowercase_proper_nouns(" ".join(b.text for b in view.blocks), kw)
+    add(not lowered, KEYWORD_CASE_RULE,
+        f'proper nouns capitalised ("{seo.display_keyword(kw, view.text)}")' if not lowered else
+        "capitalise these names wherever they appear in lower case (the keyword match ignores case): "
+        + ", ".join(f"{w} -> {seo.display_keyword(w)}" for w in lowered[:8]))
     repeats = repeated_sentences([b.text for b in view.body_blocks()])
     add(not repeats, REPEATS_RULE,
         "no sentence appears twice" if not repeats else

@@ -71,7 +71,8 @@ def keyword_heading(html: str, keyword: str) -> tuple[str, str] | None:
     if not heads or any(contains_keyphrase(keyword, terms, _plain(m.group(2)), 0.5) for m in heads):
         return None
     candidates = [m for m in heads if not _SKIP_H2_RE.search(_plain(m.group(2)))] or heads
-    options = [(m, _with_keyword(keyword, _plain(m.group(2)))) for m in candidates]
+    shown = seo.display_keyword(keyword, html)   # "mutual consent divorce India", not "...india"
+    options = [(m, _with_keyword(shown, _plain(m.group(2)))) for m in candidates]
     short = [o for o in options if len(o[1].split()) <= MAX_HEADING_WORDS]
     match, new = (short or sorted(options, key=lambda o: len(o[1].split())))[0]
     old = _plain(match.group(2))
@@ -83,7 +84,7 @@ def keyword_title(title: str, keyword: str) -> str | None:
     """A title with the keyword at the front, within the length limits; None if it already is or cannot fit."""
     if seo.keyword_in_first_words(keyword, title):
         return None
-    new = _with_keyword(keyword, title)
+    new = _with_keyword(seo.display_keyword(keyword, title), title)
     if len(new) <= seo.TITLE_MAX_CHARS and len(new.split()) <= seo.TITLE_MAX_WORDS:
         return new
     return None
@@ -99,7 +100,7 @@ def prominence(html: str, keyword: str) -> tuple[bool, bool]:
 
 _PROMINENCE_SYSTEM = (
     "You edit one paragraph of a blog article so it includes the focus keyword phrase word for word, "
-    "once, where it reads naturally. Change as little as possible. Keep every link (<a href> exactly as "
+    "once, where it reads naturally, with its capital letters exactly as given (\"in India\", never \"in india\"). Change as little as possible. Keep every link (<a href> exactly as "
     "given), every figure and every fact; add no new figures, facts or claims. No em dashes. Return JSON: "
     '{"paragraph": "<the paragraph\'s inner HTML>"}'
 )
@@ -160,7 +161,8 @@ def keyword_prominence(html: str, keyword: str, ask: AskFn | None = None) -> tup
         match = [m for m in _P_RE.finditer(html) if _plain(m.group(2))][pick]
         old = match.group(2)
         try:
-            new = ask(old, keyword, where)
+            # The proper nouns in their usual case: the paragraph says "in India", not "in india".
+            new = ask(old, seo.display_keyword(keyword, html), where)
         except Exception as exc:  # noqa: BLE001 - a failed rewrite leaves the article as it was
             logger.warning("Keyword rewrite of the %s paragraph failed: %s", where, one_line(exc, 160))
             continue

@@ -269,3 +269,80 @@ def unwrap_links(html: str, keep) -> tuple[str, list[str]]:
         return m.group(3)
 
     return _A_RE.sub(repl, html or ""), removed
+
+
+# ---------------------------------------------------------------------------
+# Keyword case (PLAN.md step 8): a sheet keyword is lower case ("mutual consent divorce india"), but the
+# article writes its proper nouns as a person would ("in India", "Section 13B", "Supreme Court").
+# ---------------------------------------------------------------------------
+_STATES = ("andhra pradesh|arunachal pradesh|assam|bihar|chhattisgarh|goa|gujarat|haryana|himachal pradesh|"
+           "jharkhand|karnataka|kerala|madhya pradesh|maharashtra|manipur|meghalaya|mizoram|nagaland|odisha|"
+           "punjab|rajasthan|sikkim|tamil nadu|telangana|tripura|uttar pradesh|uttarakhand|west bengal|delhi|"
+           "jammu|kashmir|ladakh|puducherry|chandigarh|mumbai|bengaluru|bangalore|chennai|kolkata|hyderabad|pune|"
+           "gurugram|gurgaon|noida|faridabad|ahmedabad|lucknow|jaipur")
+# Words that are always capitalised. Checked in article text by the quality gate too.
+PROPER_WORDS = frozenset(
+    ["india", "indian", "indians", "hindu", "hindus", "muslim", "muslims", "christian", "christians", "parsi",
+     "parsis", "sikh", "sikhs", "jain", "jains", "buddhist", "buddhists", "islam", "islamic", "sharia"]
+    + [w for state in _STATES.split("|") for w in state.split()])
+# Acronyms written in capitals. Ones that are also ordinary words (posh, fir, pan) are fixed in the keyword
+# only, never flagged in the text.
+ACRONYMS = frozenset(["gst", "tds", "itr", "bns", "bnss", "ipc", "crpc", "cpc", "rbi", "sebi", "epf", "ppf", "nri",
+                      "uae", "usa", "uk", "ucc"])
+_KEYWORD_ONLY_ACRONYMS = frozenset(["posh", "fir"])
+# Capitalised after a proper noun or acronym ("Hindu Marriage Act", "Supreme Court", "Section 13B").
+_TITLE_AFTER = {"court": ("supreme", "high", "family"), "act": None, "code": None, "sanhita": None, "rules": None}
+_SECTION_WORDS = frozenset({"section", "article", "rule", "order"})
+_CAP_IN_TEXT = re.compile(r"(?<=[a-z,;] )([A-Z][a-z]+)\b")   # a capitalised word mid-sentence
+
+
+def _cap(word: str) -> str:
+    return word[:1].upper() + word[1:]
+
+
+def display_keyword(keyword: str, text: str = "") -> str:
+    """The keyword as the article should write it: proper nouns, acronyms and section numbers in their
+    usual case ("mutual consent divorce india" -> "mutual consent divorce India", "section 13b" ->
+    "Section 13B"). text: the article; a keyword word it only ever writes capitalised mid-sentence is
+    treated as a name too ("faridabad" -> "Faridabad"). The rest of the keyword stays as given."""
+    plain = re.sub(r"<[^>]+>", " ", text or "")
+    capped = {m.group(1).lower() for m in _CAP_IN_TEXT.finditer(plain)}
+    lower = set(re.findall(r"\b[a-z][a-z]+\b", plain))
+    words = keyword.split()
+    out: list[str] = []
+    for i, word in enumerate(words):
+        low = word.lower()
+        prev = words[i - 1].lower() if i else ""
+        nxt = words[i + 1].lower() if i + 1 < len(words) else ""
+        if low in ACRONYMS or low in _KEYWORD_ONLY_ACRONYMS:
+            out.append(word.upper())
+        elif low in PROPER_WORDS or (low in capped and low not in lower):
+            out.append(_cap(low))
+        elif re.fullmatch(r"\d+[a-z]{1,2}", low) and prev in _SECTION_WORDS:
+            out.append(word.upper())                                   # 13b -> 13B
+        elif low in _SECTION_WORDS and re.fullmatch(r"\d+[a-z]{0,2}", nxt):
+            out.append(_cap(low))                                      # section 13b -> Section 13B
+        elif low in _TITLE_AFTER and prev and (
+                (_TITLE_AFTER[low] and prev in _TITLE_AFTER[low])
+                or (_TITLE_AFTER[low] is None and out and out[-1][:1].isupper())):
+            if _TITLE_AFTER[low] and out:
+                out[-1] = _cap(out[-1])                                # supreme court -> Supreme Court
+            out.append(_cap(low))
+        elif low == "marriage" and nxt == "act" and out and out[-1][:1].isupper():
+            out.append(_cap(low))                                      # Hindu marriage act -> Hindu Marriage Act
+        else:
+            out.append(word)
+    return " ".join(out)
+
+
+def lowercase_proper_nouns(text: str, keyword: str = "") -> list[str]:
+    """Proper nouns and acronyms written in lower case in the article text ("in india", "under the gst"),
+    including the keyword's own ones. Each is listed once, as found."""
+    wanted = set(PROPER_WORDS) | set(ACRONYMS)
+    shown = display_keyword(keyword, text).split() if keyword else []
+    wanted |= {w.lower() for w, raw in zip(shown, keyword.split(), strict=False) if w != raw and w[:1].isupper()}
+    found: list[str] = []
+    for m in re.finditer(r"\b[a-z]+\b", re.sub(r"<[^>]+>", " ", text or "")):
+        if m.group(0) in wanted and m.group(0) not in found:
+            found.append(m.group(0))
+    return found

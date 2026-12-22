@@ -327,6 +327,11 @@ def blog_seo_rules(
     year = seo.current_year()
     if kw:
         focus = f"- Focus keyword: \"{kw}\". Return it in focus_keyword."
+        shown = seo.display_keyword(kw)
+        if shown != kw:
+            # The keyword match ignores case; the reader does not (PLAN.md step 8).
+            focus += (f" In the article, write it with its proper nouns capitalised: \"{shown}\" "
+                      "(never \"india\", \"hindu\" or \"section 13b\" in lower case).")
     else:
         # No keyword in the sheet: pick one from the topic instead of using a long title as the "keyword".
         focus = (

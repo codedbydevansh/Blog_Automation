@@ -17,10 +17,12 @@ import fact_check
 import humanizer
 import research
 import seo
+import seo_autofix
 import style
 from content_evaluator import (
     AUTHORITIES_RULE,
     FIRST_PERSON_RULE,
+    KEYWORD_CASE_RULE,
     LABELS_RULE,
     LINKS_RULE,
     REPEATS_RULE,
@@ -644,3 +646,55 @@ def test_first_person_advice_fails_the_gate_on_a_legal_topic_only(site):
     legal_no_pack = _first_person_line(html, keywords="mutual consent divorce")
     assert legal_no_pack.startswith("FAIL")                         # read as legal from the topic
     assert _first_person_line(html, keywords="sourdough baking tips") is None
+
+
+# -- 8. keyword case --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("keyword,shown", [
+    ("mutual consent divorce india", "mutual consent divorce India"),
+    ("section 13b hindu marriage act", "Section 13B Hindu Marriage Act"),
+    ("posh act compliance", "POSH Act compliance"),
+    ("supreme court mutual consent divorce", "Supreme Court mutual consent divorce"),
+    ("gst rates for restaurants", "GST rates for restaurants"),
+    ("remote work tips", "remote work tips"),
+])
+def test_the_keyword_is_written_with_its_proper_nouns_capitalised(keyword, shown):
+    assert seo.display_keyword(keyword) == shown
+
+
+def test_a_name_the_article_only_writes_capitalised_counts_as_one():
+    assert seo.display_keyword("divorce lawyer in sector 9", "<p>Our office is in Sector 9 of the city.</p>") == \
+        "divorce lawyer in Sector 9"
+
+
+def test_the_keyword_fixes_use_the_capitalised_form():
+    asked = []
+
+    def ask(inner, keyword, where):
+        asked.append(keyword)
+    html = "<h2>How it works</h2><p>Both spouses agree.</p><p>Then the court decides.</p>"
+    seo_autofix.keyword_prominence(html, "mutual consent divorce india", ask)
+    assert asked and all(k == "mutual consent divorce India" for k in asked)
+    new_html, _ = seo_autofix.keyword_heading(html, "mutual consent divorce india")
+    assert "Mutual consent divorce India: How it works" in new_html
+    assert seo_autofix.keyword_title("How it works", "mutual consent divorce india") == \
+        "Mutual consent divorce India: How it works"
+    assert '"mutual consent divorce India"' in cg.blog_seo_rules("mutual consent divorce india", "t", [])
+
+
+def test_a_lowercase_proper_noun_fails_keyword_case(site):
+    html = "<p>Mutual consent divorce india takes six months under the gst rules.</p>"
+    lines = seo_checklist(ArticleView.from_html(html), _pkg_for(html),
+                          ContentRequest("t", "a", "t", keywords="mutual consent divorce india"))
+    line = next(x for x in lines if f" · {KEYWORD_CASE_RULE} · " in x)
+    assert line.startswith("FAIL") and "india -> India" in line and "gst -> GST" in line
+    ok = "<p>Mutual consent divorce in India takes six months.</p>"
+    line = next(x for x in seo_checklist(ArticleView.from_html(ok), _pkg_for(ok),
+                                         ContentRequest("t", "a", "t", keywords="mutual consent divorce india"))
+                if f" · {KEYWORD_CASE_RULE} · " in x)
+    assert line.startswith("PASS")
+
+
+def test_ordinary_words_that_look_like_acronyms_are_not_flagged():
+    assert seo.lowercase_proper_nouns("<p>A posh restaurant near the fir trees.</p>") == []
