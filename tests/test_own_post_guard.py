@@ -93,3 +93,14 @@ def test_a_deleted_post_is_not_written_to(site):
     with pytest.raises(wp.WordPressError, match="no longer exists"):
         wp.update_post_content(77, "<p>x</p>")
     assert s.writes == []
+
+
+def test_sending_an_approved_blog_never_takes_a_live_post_offline(site, monkeypatch):
+    """A person published the draft, then the queued send ran: it used to set the post back to draft."""
+    s = site(ME)
+    real = s.get
+    s.get = lambda url, **kw: real(url, **kw) if url.endswith("/users/me") else Resp(
+        data={"id": 77, "status": "publish", "author": ME, "link": "https://blog.example/x"})
+    with pytest.raises(wp.WordPressError, match="already published"):
+        wp.send_post("T", "<p>x</p>", request_id="req_abcdef123456", post_id=77)
+    assert s.writes == []

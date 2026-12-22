@@ -326,3 +326,18 @@ def test_results_are_measured_after_the_window(monkeypatch):
     assert rewrites.record_results() == 1
     after = rewrites.get(r["id"])["after_metrics"]
     assert after["clicks"] == 28 and after["impressions"] == 280 and after["position"] == 6.0
+
+
+def test_a_rewrite_that_cannot_be_made_is_not_tried_every_pass(monkeypatch):
+    tries = []
+
+    def no_sources(it, why, site, client_id=""):
+        tries.append(it.post_id)
+        raise RuntimeError("Needs research: too few sources")
+
+    monkeypatch.setattr(rewrites, "propose", no_sources)
+    monkeypatch.setattr(ci, "items", lambda host, kind="": [item()])
+    monkeypatch.setattr(sig, "signals", lambda host: [sig.Signal("decay", A, "", 60, "fell")])
+    site = seo_jobs.Site(HOST, f"https://{HOST}", SITE)
+    assert "too few sources" in seo_jobs._rewrites(site, None)
+    assert seo_jobs._rewrites(site, None) == "" and tries == [7]

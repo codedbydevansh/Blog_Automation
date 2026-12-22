@@ -188,6 +188,7 @@ def propose(item: Item, why: list[search_signals.Signal], site: wp.WPSite, *, cl
     from content_evaluator import ContentRequest
     from content_generator import ContentPackage, finalize_links
     from content_reviser import run_quality_gate
+    from seo import links_on
 
     reason = not_yet(item)
     if reason:
@@ -214,7 +215,7 @@ def propose(item: Item, why: list[search_signals.Signal], site: wp.WPSite, *, cl
     pkg = ContentPackage(blog_title=live["title"], seo_title=live["title"], meta_description=item.summary[:155],
                          estimated_ai_cost="", blog_html=before, linkedin_post="", x_post="", instagram_caption="",
                          focus_keyword=keyword)
-    with wp.using_site(site):              # images and links of the post's own site are kept
+    with wp.using_site(site), links_on(item.host):              # images and links of the post's own site are kept
         pkg, used = add_queries(pkg, queries, request, reasons, ask)
         outcome = (gate or run_quality_gate)(pkg, request)
         report = outcome.report
@@ -229,6 +230,13 @@ def propose(item: Item, why: list[search_signals.Signal], site: wp.WPSite, *, cl
            "note": "" if passed else "quality gate: " + "; ".join(report.failure_reasons)[:500],
            "before_metrics": _metrics(item, None)}
     return _insert(row)
+
+
+def record_failure(item: Item, client_id: str, why: str) -> None:
+    """A rewrite that could not be made cools down like any other, or every pass would pay for it again."""
+    _insert({"host": item.host, "client_id": client_id, "post_id": item.post_id, "url": item.url, "title": item.title,
+             "reason": "", "queries": [], "previous_content": "", "new_content": "", "score": 0, "state": "failed",
+             "note": why[:500], "before_metrics": {}})
 
 
 def saved_content(html: str, live: str) -> str:

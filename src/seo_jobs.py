@@ -96,8 +96,13 @@ def _rewrites(site: Site, notifier: Any) -> str:
         try:
             row = rewrites.propose(item, why, site.login, client_id=site.client_id)
             made.append(f"#{row['id']} {row['state']}")
-        except rewrites.RewriteError as exc:
-            logger.warning("No rewrite of %s: %s", item.url, exc)
+        except Exception as exc:
+            if getattr(exc, "retryable", False):
+                raise                    # an outage: the next pass tries again
+            why_not = redact(one_line(exc, 300))
+            logger.warning("No rewrite of %s: %s", item.url, why_not)
+            rewrites.record_failure(item, site.client_id, why_not)
+            made.append(f"{item.url} not made ({why_not[:120]})")
     sent = rewrites.send_pending(site.host)
     return f"rewrites: {', '.join(made) or 'none new'}, {sent} sent for approval" if made or sent else ""
 

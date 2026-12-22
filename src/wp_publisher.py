@@ -1103,7 +1103,10 @@ def send_post(
         existing = find_post_by_request_id(request_id, _ANY_OWN_STATUS)
         post_id = int(existing["post_id"]) if existing else None
     if post_id:
-        require_own_post(post_id)
+        if require_own_post(post_id)["status"] == "publish":
+            # Saving it as a draft or scheduled post would take a live page offline.
+            raise WordPressError(f"Post {post_id} is already published: change it in WordPress. Nothing was sent.",
+                                 retryable=False, kind="wordpress_state")
         data = _save(f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}", payload, f"update of post {post_id}")
     else:
         def lookup() -> dict | None:

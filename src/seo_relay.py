@@ -227,6 +227,19 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # noqa: A003 - no request lines in the log
         return
 
+    def _discard_body(self) -> None:
+        """Read what the caller is still sending, before refusing it. Closing a socket with unread data
+        makes Windows drop the connection, and the caller sees a network error, not our answer."""
+        try:
+            left = min(int(self.headers.get("Content-Length") or 0), MAX_BODY)
+        except ValueError:
+            return
+        while left > 0:
+            chunk = self.rfile.read(min(left, 65536))
+            if not chunk:
+                return
+            left -= len(chunk)
+
     def _reply(self, status: int, body: bytes) -> None:
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -249,8 +262,10 @@ class _Handler(BaseHTTPRequestHandler):
         relay = self.relay
         path = self.path.split("?", 1)[0]
         if path not in ALLOWED_PATHS:
+            self._discard_body()
             return self._reply(404, _error(404, "not_found_error", "only the Messages API goes through this relay"))
         if not self._authorised():
+            self._discard_body()
             return self._reply(401, _error(401, "authentication_error", "wrong relay token"))
         try:
             length = int(self.headers.get("Content-Length") or 0)

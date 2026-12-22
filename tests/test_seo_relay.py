@@ -132,3 +132,12 @@ def test_calls_stop_once_the_budget_is_spent():
     assert refused.status_code == 400 and "budget" in refused.json()["error"]["message"] and count.status_code == 200
     assert len(up.posts) == 3 and up.posts[2]["url"].endswith("/count_tokens")   # counting tokens costs nothing
     assert relay.over_budget()
+
+
+def test_a_refused_request_with_a_large_body_still_gets_its_answer():
+    """Refused before its body was read, the connection was reset on Windows and the answer lost."""
+    with seo_relay.ModelRelay("openrouter", KEY, session=FakeUpstream([])) as relay:
+        for _ in range(5):
+            resp = requests.post(relay.base_url + "/v1/messages", data=b"x" * 3_000_000,
+                                 headers={"Authorization": "Bearer wrong"}, timeout=10)
+            assert resp.status_code == 401
