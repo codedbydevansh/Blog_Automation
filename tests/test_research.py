@@ -169,9 +169,11 @@ class FakeSearch:
 
     def __init__(self, hits, fail=None):
         self.hits, self.fail, self.calls, self.credits = hits, fail, [], 0
+        self.start_dates = []
 
-    def search(self, query, *, include_domains, max_results):
+    def search(self, query, *, include_domains, max_results, start_date=None):
         self.calls.append((query, include_domains))
+        self.start_dates.append(start_date)
         if self.fail:
             raise self.fail
         self.credits += 1
@@ -215,8 +217,13 @@ def test_sensitive_topic_keeps_only_allowed_sites_and_exempts_old_official_pages
     assert not undated.dated
     assert [s.id for s in pack.sources] == ["S1", "S2", "S3"]
     assert pack.sources[0].facts[0]["id"] == "S1-F1"
-    # every search of a sensitive topic is limited to official and trusted sites
-    assert all(inc and "gov.in" in inc and "livelaw.in" in inc for _, inc in provider.calls)
+    # a legal topic: leading authorities on court and statute sites, current status on official and trusted ones
+    assert set(pack.query_sets) == {"authority", "current", "overruling"}
+    for q, inc in provider.calls:
+        if q in pack.query_sets["authority"]:
+            assert "sci.gov.in" in inc and "indiankanoon.org" in inc and "livelaw.in" not in inc
+        else:
+            assert "gov.in" in inc and "livelaw.in" in inc
     # the pack round-trips through JSON (it becomes a checkpoint)
     assert ResearchPack.from_dict(json.loads(json.dumps(pack.to_dict()))).sources[0].url == pack.sources[0].url
 

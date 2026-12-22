@@ -13,6 +13,11 @@ Rules (config/grounding.json):
   sites only, and need at least one official source (.gov.in, .nic.in, regulators, courts).
 * A source older than max_age_months (default 12) is dropped unless the topic is historical, or
   the source is an official site (an Act from 1955 on indiacode.gov.in is still the current law).
+* A legal topic runs two query sets instead: "leading authorities" (Supreme Court landmark judgments,
+  leading cases on the section, Constitution Benches) with no date filter on court and statute sites
+  (court_domains), and "current status" over the last legal_current_months, for amendments and new
+  rulings. Each leading case found then gets one "overruled or modified?" search. A judgment or Act
+  from those sites is never too old: it is the law until it is overruled or repealed. News ages.
 * A source with no date is kept and flagged "undated" (keep_undated).
 * Each fact must quote the page word for word; a fact whose quote is not on the page is dropped.
 * Too few usable sources is a ResearchError: the pipeline does not write the post.
@@ -43,6 +48,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 from pydantic import BaseModel, Field
 
+from legal_checks import MOVED_HOSTS
 from reliability import ConfigError, PipelineError, classify_error, one_line, retry_call
 
 logger = logging.getLogger("research")
@@ -92,10 +98,21 @@ class GroundingConfig:
     reader_min_chars: int = 1500
     # A second search API for when every search on the first fails ("" = none). Needs its key in .env.
     fallback_provider: str = ""
+    # Legal topics: court, judgment and statute sites searched for the leading authorities (no date filter).
+    court_domains: tuple[str, ...] = ()
+    legal_current_months: int = 12      # the "current status" window
+    legal_max_sources: int = 12
+    legal_authority_slots: int = 4      # sources kept for judgments and Acts, so news cannot crowd them out
+    max_overruling_checks: int = 5
+    max_source_chars_judgment: int = 40000   # holdings sit past the first pages of a judgment
 
     def max_age_for(self, categories: list[str]) -> int:
-        """The strictest age limit of the topic's categories."""
-        limits = [self.max_age_months_by_category[c] for c in categories if c in self.max_age_months_by_category]
+        """The strictest age limit of the topic's categories. A legal topic's news and commentary use the
+        current-status window; its judgments and Acts have no limit (see research_topic)."""
+        limits = [self.max_age_months_by_category[c] for c in categories
+                  if c in self.max_age_months_by_category and c != "legal"]
+        if "legal" in categories:
+            limits.append(self.legal_current_months)
         return min([self.max_age_months, *limits])
 
 
@@ -113,6 +130,11 @@ _INT_RANGES = {
     "max_source_chars": (1000, 60000),
     "max_facts_per_source": (1, 20),
     "reader_min_chars": (0, 20000),
+    "legal_current_months": (1, 60),
+    "legal_max_sources": (3, 20),
+    "legal_authority_slots": (0, 12),
+    "max_overruling_checks": (0, 10),
+    "max_source_chars_judgment": (1000, 120000),
 }
 
 
@@ -167,7 +189,7 @@ def parse_config(data: dict) -> GroundingConfig:
     vals["fallback_provider"] = fallback
     vals["country"] = str(data.get("country", "") or "").strip().lower()
     for key in ("official_domain_suffixes", "official_domains", "trusted_domains", "blocked_domains",
-                "historical_keywords"):
+                "historical_keywords", "court_domains"):
         if key in data and not isinstance(data[key], list):
             errors.append(f"{key} must be a list")
         else:
@@ -185,6 +207,8 @@ def parse_config(data: dict) -> GroundingConfig:
         vals["max_age_months_by_category"] = {str(k).lower(): v for k, v in ages.items()}
     if not errors and vals.get("min_sources", 3) > vals.get("max_sources", 8):
         errors.append("min_sources cannot be more than max_sources")
+    if not errors and vals.get("legal_authority_slots", 4) > vals.get("legal_max_sources", 12):
+        errors.append("legal_authority_slots cannot be more than legal_max_sources")
     if errors:
         raise ConfigError("config/grounding.json: " + "; ".join(errors), details=errors)
     return GroundingConfig(**vals)
@@ -267,6 +291,11 @@ def is_trusted(host: str, cfg: GroundingConfig) -> bool:
 
 def is_blocked(host: str, cfg: GroundingConfig) -> bool:
     return any(_on(host, d) for d in cfg.blocked_domains)
+
+
+def is_court(host: str, cfg: GroundingConfig) -> bool:
+    """A court, judgment or statute site (court_domains): its pages are the law, not news about it."""
+    return any(_on(host, d) for d in cfg.court_domains)
 
 
 def allowed_search_domains(cfg: GroundingConfig) -> list[str]:
@@ -536,12 +565,14 @@ class SearchHit:
     score: float
     published: str      # as the search API gave it (may be "")
     query: str = ""
+    query_set: str = ""  # legal topics: "authority", "current" or "overruling"
 
 
 class SearchProvider(Protocol):
     name: str
 
-    def search(self, query: str, *, include_domains: list[str] | None, max_results: int) -> list[SearchHit]: ...
+    def search(self, query: str, *, include_domains: list[str] | None, max_results: int,
+               start_date: str | None = None) -> list[SearchHit]: ...
 
 
 class TavilyProvider:
@@ -558,7 +589,8 @@ class TavilyProvider:
         self.timeout = timeout
         self.credits = 0
 
-    def search(self, query: str, *, include_domains: list[str] | None, max_results: int) -> list[SearchHit]:
+    def search(self, query: str, *, include_domains: list[str] | None, max_results: int,
+               start_date: str | None = None) -> list[SearchHit]:
         body: dict[str, Any] = {
             "query": query,
             "search_depth": self.depth,
@@ -571,6 +603,10 @@ class TavilyProvider:
             body["include_domains"] = include_domains[:300]
         if self.country:
             body["country"] = self.country
+        if start_date:
+            # YYYY-MM-DD: "all results after the specified start date based on publish date". Undated pages
+            # stay (filter_by_published_date is off); our own age check still applies to every result.
+            body["start_date"] = start_date
         resp = requests.post(TAVILY_URL, json=body, timeout=self.timeout,
                              headers={"Authorization": f"Bearer {self._key}"})
         if resp.status_code >= 400:
@@ -608,7 +644,9 @@ class ExaProvider:
         self.timeout = timeout
         self.credits = 0
 
-    def search(self, query: str, *, include_domains: list[str] | None, max_results: int) -> list[SearchHit]:
+    def search(self, query: str, *, include_domains: list[str] | None, max_results: int,
+               start_date: str | None = None) -> list[SearchHit]:
+        # start_date is not sent to Exa (its date parameter is not wired up); the age check still applies.
         body: dict[str, Any] = {"query": query, "type": "auto", "numResults": max_results,
                                 "contents": {"text": {"maxCharacters": 20000}}}
         if include_domains:
@@ -684,12 +722,133 @@ def build_queries(topic: str, keywords: list[str], categories: list[str], today:
 
 
 # ---------------------------------------------------------------------------
+# Legal topics: leading authorities, current status, overruling checks
+# ---------------------------------------------------------------------------
+@dataclass
+class PlannedSearch:
+    query: str
+    query_set: str                      # "authority", "current", "overruling" or "" (ordinary topic)
+    include_domains: list[str] | None
+    start_date: str | None = None       # YYYY-MM-DD, current-status searches only
+
+
+class _PlanStatute(BaseModel):
+    act: str = Field(description="The Act's short name, e.g. Hindu Marriage Act, 1955")
+    section: str = Field(default="", description="The section number only, e.g. 13B")
+
+
+class _PlanCase(BaseModel):
+    name: str = Field(description="Case name, e.g. Amardeep Singh v. Harveen Kaur")
+    year: str = Field(default="")
+    court: str = Field(default="")
+
+
+class LegalSearchPlan(BaseModel):
+    statutes: list[_PlanStatute] = Field(default_factory=list)
+    cases: list[_PlanCase] = Field(default_factory=list)
+
+
+LEGAL_PLAN_SYSTEM = (
+    "You plan web searches for a legal research step. Name the statute sections the topic turns on and the "
+    "leading court decisions (Supreme Court first, then High Courts) a lawyer would check. These names are "
+    "only search terms: every fact used later comes from the pages found, so list a case even if unsure, "
+    "but never invent a section number. India unless the topic names another country.\n"
+    'Return JSON only: {"statutes": [{"act": "...", "section": "..."}], '
+    '"cases": [{"name": "A v. B", "year": "...", "court": "..."}]}'
+)
+
+_CASE_TITLE = re.compile(
+    r"^\s*(?P<a>[A-Z][\w.&'()\- ]{1,80}?)\s+(?:vs\.?|v\.|versus)\s+(?P<b>[\w.&'()\- ]{2,80}?)"
+    r"(?:\s+on\s+\d{1,2}\s+[A-Za-z]+,?\s+(?P<y>\d{4})|\s*\((?P<y2>\d{4})\)|\s*$|\s*[,|-])")
+
+
+def case_from_title(title: str) -> str:
+    """'Sureshta Devi vs Om Prakash on 19 February, 1991' -> 'Sureshta Devi v. Om Prakash (1991)'."""
+    m = _CASE_TITLE.match(_plain(title or ""))
+    if not m:
+        return ""
+    a, b = " ".join(m["a"].split()), " ".join(m["b"].split()).rstrip(" ,.-")
+    year = m["y"] or m["y2"] or ""
+    return f"{a} v. {b}" + (f" ({year})" if year else "")
+
+
+def _clip(text: Any, n: int = 120) -> str:
+    return " ".join(str(text or "").replace('"', "").split())[:n]
+
+
+def plan_legal_search(topic: str, keywords: list[str], ask: Ask) -> LegalSearchPlan:
+    """The statutes and leading cases to search for. Never raises: a failed plan means topic-only queries."""
+    user = f"Topic: {topic}\nKeywords: {', '.join(keywords) or '-'}\nUp to 3 statutes and 5 cases."
+    try:
+        data = _json_object(ask(LEGAL_PLAN_SYSTEM, user, LegalSearchPlan.model_json_schema()))
+        plan = LegalSearchPlan.model_validate(
+            {"statutes": [s for s in data.get("statutes") or [] if isinstance(s, dict) and s.get("act")][:3],
+             "cases": [c for c in data.get("cases") or [] if isinstance(c, dict) and c.get("name")][:5]})
+    except Exception as exc:  # noqa: BLE001 - planning only steers the searches
+        logger.info("Legal search plan failed, searching on the topic only: %s", one_line(exc))
+        return LegalSearchPlan()
+    for s in plan.statutes:
+        s.act, s.section = _clip(s.act), _clip(s.section, 12)
+    for c in plan.cases:
+        c.name, c.year, c.court = _clip(c.name), _clip(c.year, 4), _clip(c.court, 40)
+    return plan
+
+
+def legal_searches(topic: str, keywords: list[str], plan: LegalSearchPlan, cfg: GroundingConfig,
+                   today: date) -> list[PlannedSearch]:
+    """(a) leading authorities, no date filter, court and statute sites only; (b) current status."""
+    focus = keywords[0] if keywords else topic
+    courts = list(cfg.court_domains) or allowed_search_domains(cfg)
+    authority = [f"{topic} Supreme Court landmark judgment"]
+    sections = [f"Section {s.section} {s.act} leading case" for s in plan.statutes if s.section][:2]
+    authority += sections or [f"{focus} leading case"]
+    authority.append(f"{topic} Constitution Bench")
+    since = (today - timedelta(days=round(cfg.legal_current_months * 30.44))).isoformat()
+    current = [f"{topic} amendment {today.year}", f"{topic} Supreme Court ruling {today.year}"]
+    out: list[PlannedSearch] = []
+    seen: set[str] = set()
+    for q, qset, inc, start in ([(q, "authority", courts, None) for q in authority]
+                                + [(q, "current", allowed_search_domains(cfg), since) for q in current]):
+        q = " ".join(q.split())
+        if q.lower() not in seen:
+            seen.add(q.lower())
+            out.append(PlannedSearch(q, qset, inc, start))
+    return out
+
+
+def leading_cases(plan: LegalSearchPlan, hits: list[SearchHit], cfg: GroundingConfig) -> list[str]:
+    """The leading cases to check for overruling: the planned ones, then judgments the authority searches
+    found on court sites. At most max_overruling_checks."""
+    names = [c.name + (f" ({c.year})" if c.year else "") for c in plan.cases]
+    names += [case_from_title(h.title) for h in hits
+              if h.query_set == "authority" and is_court(host_of(h.url), cfg)]
+    out: list[str] = []
+    seen: set[str] = set()
+    for n in names:
+        key = re.sub(r"\W+", " ", n.split(" v. ")[0].lower()).strip()
+        if n and key and key not in seen:
+            seen.add(key)
+            out.append(n)
+    return out[: cfg.max_overruling_checks]
+
+
+def overruling_searches(cases: list[str], cfg: GroundingConfig) -> list[PlannedSearch]:
+    include = list(dict.fromkeys([*(cfg.court_domains or allowed_search_domains(cfg)), *cfg.trusted_domains]))
+    return [PlannedSearch(f"{c} overruled OR modified OR referred to larger bench", "overruling", include)
+            for c in cases]
+
+
+# ---------------------------------------------------------------------------
 # Facts
 # ---------------------------------------------------------------------------
 class ExtractedFact(BaseModel):
     fact: str = Field(description="One checkable fact in a plain sentence")
     quote: str = Field(description="The exact words on the page that state it, copied character for character")
     applies_from: str = Field(default="", description="Date or period the fact applies from, if the page says")
+    kind: str = Field(default="other", description="statute, holding, procedure or other")
+    case: str = Field(default="", description="For a holding: the case name")
+    court: str = Field(default="", description="For a holding: the court")
+    year: str = Field(default="", description="For a holding: the year of the decision")
 
 
 class ExtractedFacts(BaseModel):
@@ -701,10 +860,18 @@ FACT_SYSTEM = (
     "Keep only facts useful for the topic: laws and section numbers, rules, dates, deadlines, amounts, fees, "
     "rates, percentages, statistics, names of Acts, authorities and official procedures. Skip marketing, "
     "opinions and anything the page does not say.\n"
+    "Also keep what a court decided (its holding) and every procedural step: timing, waiting periods, which "
+    "court or forum, the order of filings, who may apply. Say who the rule comes from: a section of an Act, "
+    "or a court's decision. Never credit a court's rule to the Act, or the reverse.\n"
+    "`kind`: statute (what an Act or rule says), holding (what a court decided), procedure (a step, time limit "
+    "or forum) or other. For a holding, or a procedure a court laid down, fill `case`, `court` and `year`.\n"
     "Every fact needs `quote`: the exact words from the page that state it (one sentence or less), copied "
     "character for character. If the page gives a date the fact applies from, put it in `applies_from`.\n"
-    'Return JSON only: {"facts": [{"fact": "...", "quote": "...", "applies_from": "..."}]}'
+    'Return JSON only: {"facts": [{"fact": "...", "quote": "...", "applies_from": "...", "kind": "...", '
+    '"case": "...", "court": "...", "year": "..."}]}'
 )
+
+FACT_KINDS = ("statute", "holding", "procedure", "other")
 
 Ask = Callable[[str, str, dict], "str | None"]
 
@@ -754,8 +921,12 @@ def extract_facts(topic: str, title: str, text: str, ask: Ask, limit: int) -> tu
         if not fact or len(quote) < 8 or _squash(quote) not in page:
             dropped += 1
             continue
+        kind = str(item.get("kind") or "other").strip().lower()
         facts.append({"fact": fact[:400], "quote": quote[:400],
-                      "applies_from": str(item.get("applies_from") or "").strip()[:60]})
+                      "applies_from": str(item.get("applies_from") or "").strip()[:60],
+                      "kind": kind if kind in FACT_KINDS else "other",
+                      "case": _clip(item.get("case")), "court": _clip(item.get("court"), 60),
+                      "year": _clip(item.get("year"), 4)})
         if len(facts) >= limit:
             break
     return facts, dropped
@@ -783,6 +954,7 @@ class Source:
     query: str = ""
     issuer: str = ""           # "Supreme Court of India", "India Code", "LiveLaw" ...
     authority: str = ""        # AUTHORITY_RANK key: supreme_court > high_court > statute > government > commentary
+    query_set: str = ""        # legal topics: "authority", "current" or "overruling"
 
 
 @dataclass
@@ -801,6 +973,10 @@ class ResearchPack:
     dropped: list[dict]
     credits_used: int = 0
     version: int = PACK_VERSION
+    # Legal topics: the search plan (statutes and cases used only as search terms, not facts), the query
+    # behind each set, and the leading cases checked for overruling.
+    legal_plan: dict = field(default_factory=dict)
+    query_sets: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -838,6 +1014,9 @@ def default_fetch(url: str) -> tuple[str, str] | None:
     return resp.text, resp.content_type
 
 
+_SET_ORDER = {"authority": 0, "overruling": 1, "current": 2, "": 3}
+
+
 @dataclass
 class _Candidate:
     hit: SearchHit
@@ -845,6 +1024,7 @@ class _Candidate:
     official: bool
     trusted: bool
     rank: float
+    query_set: str = ""
 
 
 def _now_iso() -> str:
@@ -887,40 +1067,66 @@ def research_topic(
         read = jina_read
     ask = ask or default_ask()
     fetch = fetch or default_fetch
-    queries = build_queries(topic, keywords, categories, today, cfg.searches_per_topic)
+    legal = "legal" in categories
+    max_sources = cfg.legal_max_sources if legal else cfg.max_sources
+    legal_plan = plan_legal_search(topic, keywords, ask) if legal else None
+    if legal_plan is not None:
+        planned = legal_searches(topic, keywords, legal_plan, cfg, today)
+    else:
+        include = allowed_search_domains(cfg) if sensitive else None
+        planned = [PlannedSearch(q, "", include)
+                   for q in build_queries(topic, keywords, categories, today, cfg.searches_per_topic)]
     logger.info("Research for %r: %s%s; %d searches", topic[:80],
                 "sensitive (" + ", ".join(categories) + ")" if sensitive else "ordinary topic",
-                ", historical" if historical else "", len(queries))
+                ", historical" if historical else "", len(planned))
 
     # -- search ---------------------------------------------------------------
-    include = allowed_search_domains(cfg) if sensitive else None
-
-    def run(engine: SearchProvider) -> tuple[list[SearchHit], list[BaseException]]:
+    def run(engine: SearchProvider, searches: list[PlannedSearch]) -> tuple[list[SearchHit], list[BaseException]]:
         found_all: list[SearchHit] = []
         failed: list[BaseException] = []
-        for q in queries:
+        for ps in searches:
+            extra = {"start_date": ps.start_date} if ps.start_date else {}
             try:
-                found = retry_call(lambda q=q: engine.search(q, include_domains=include, max_results=cfg.results_per_search),
-                                   attempts=retry_attempts, base_delay=2.0, label=f"search {q[:60]!r}")
+                found = retry_call(lambda ps=ps, extra=extra: engine.search(
+                                       ps.query, include_domains=ps.include_domains,
+                                       max_results=cfg.results_per_search, **extra),
+                                   attempts=retry_attempts, base_delay=2.0, label=f"search {ps.query[:60]!r}")
             except Exception as exc:  # noqa: BLE001 - one failed search does not sink the others
-                logger.warning("Search %r failed (%s): %s", q[:80], getattr(engine, "name", "search"), one_line(exc))
+                logger.warning("Search %r failed (%s): %s", ps.query[:80], getattr(engine, "name", "search"),
+                               one_line(exc))
                 failed.append(exc)
                 continue
-            logger.info("Search %r: %d results", q[:80], len(found))
+            logger.info("Search %r%s: %d results", ps.query[:80], f" [{ps.query_set}]" if ps.query_set else "",
+                        len(found))
+            for h in found:
+                h.query_set = ps.query_set
             found_all.extend(found)
         return found_all, failed
 
-    hits, errors = run(provider)
-    if errors and len(errors) == len(queries) and fallback is not None:
+    hits, errors = run(provider, planned)
+    if errors and len(errors) == len(planned) and fallback is not None:
         logger.warning("Every %s search failed; trying %s", getattr(provider, "name", "search"),
                        getattr(fallback, "name", "the backup"))
-        hits, errors = run(fallback)
+        hits, errors = run(fallback, planned)
         provider = fallback
-    credits = int(getattr(provider, "credits", 0) or 0)
-    if errors and len(errors) == len(queries):
+    if errors and len(errors) == len(planned):
         info = classify_error(errors[-1])
         raise ResearchError(f"Every search failed ({info.kind}): {info.message}", kind="research",
                             retryable=info.retryable)
+    checked: list[str] = []
+    if legal_plan is not None:
+        # Every leading authority found: has it been overruled, modified or referred to a larger bench?
+        checked = leading_cases(legal_plan, hits, cfg)
+        later = overruling_searches(checked, cfg)
+        more, _ = run(provider, later)
+        hits.extend(more)
+        planned += later
+    credits = int(getattr(provider, "credits", 0) or 0)
+    queries = [ps.query for ps in planned]
+
+    def law_page(host: str) -> bool:
+        """A judgment or Act on a court or statute site: the law until overruled, so never too old."""
+        return legal and is_court(host, cfg)
 
     # -- domain filter, de-duplication, ranking -------------------------------
     dropped: list[dict] = []
@@ -932,25 +1138,36 @@ def research_topic(
         if is_blocked(host, cfg):
             dropped.append({"url": h.url, "reason": "blocked site"})
             continue
+        if host in MOVED_HOSTS:
+            dropped.append({"url": h.url, "reason": MOVED_HOSTS[host]})
+            continue
         if listing_page(h.url, h.title):
             dropped.append({"url": h.url, "reason": "listing page (tag, category, search or archive), not a source"})
             continue
-        if sensitive and not (official or trusted):
+        if sensitive and not (official or trusted or law_page(host)):
             dropped.append({"url": h.url, "reason": "not an official or trusted site (sensitive topic)"})
             continue
-        rank = h.score + (1.0 if official else 0.3 if trusted else 0.0)
-        if key not in seen or rank > seen[key].rank:
+        rank = h.score + (1.0 if official or law_page(host) else 0.3 if trusted else 0.0)
+        prev = seen.get(key)
+        qset = min([h.query_set, *([prev.query_set] if prev else [])], key=lambda q: _SET_ORDER.get(q, 9))
+        if prev is None or rank > prev.rank:
             seen[key] = _Candidate(h, host, official, trusted, rank)
+        seen[key].query_set = qset
     ordered = sorted(seen.values(), key=lambda c: c.rank, reverse=True)
+    if legal:
+        # Judgments and Acts first, so news cannot crowd the leading authorities out.
+        law = [c for c in ordered if law_page(c.host)]
+        ordered = law[: cfg.legal_authority_slots + 2] + [c for c in ordered if c not in law[: cfg.legal_authority_slots + 2]]
     per_host: dict[str, int] = {}
     candidates: list[_Candidate] = []
     for c in ordered:
-        if per_host.get(c.host, 0) >= 2:
-            dropped.append({"url": c.hit.url, "reason": "already 2 sources from this site"})
+        cap = 4 if law_page(c.host) else 2   # several leading judgments can sit on one law site
+        if per_host.get(c.host, 0) >= cap:
+            dropped.append({"url": c.hit.url, "reason": f"already {cap} sources from this site"})
             continue
         per_host[c.host] = per_host.get(c.host, 0) + 1
         candidates.append(c)
-    candidates = candidates[: cfg.max_sources + 4]   # some slack for pages that fail the checks below
+    candidates = candidates[: max_sources + 4]   # some slack for pages that fail the checks below
 
     # -- dates, text, facts (in parallel) --------------------------------------
     def build(c: _Candidate) -> Source | dict:
@@ -988,10 +1205,12 @@ def research_topic(
             return {"url": hit.url, "reason": "no date"}
         if latest is not None and not historical:
             age_days = (today - latest).days
-            exempt = c.official and cfg.official_exempt_from_age
+            exempt = (c.official and cfg.official_exempt_from_age) or law_page(c.host)
             if age_days > max_age * 30.44 and not exempt:
                 return {"url": hit.url, "reason": f"too old ({latest.isoformat()}, limit {max_age} months)"}
-        text = text[: cfg.max_source_chars]
+        authority, issuer = source_authority(c.host, text, c.official)
+        judgment = authority in ("supreme_court", "high_court")
+        text = text[: cfg.max_source_chars_judgment if judgment else cfg.max_source_chars]
         try:
             facts, unquoted = extract_facts(topic, clean_title(hit.title, html, text, c.host), text, ask,
                                             cfg.max_facts_per_source)
@@ -1002,23 +1221,26 @@ def research_topic(
             logger.info("%s: %d fact(s) dropped, quote not on the page", c.host, unquoted)
         if not facts:
             return {"url": hit.url, "reason": "no usable facts on the page"}
-        authority, issuer = source_authority(c.host, text, c.official)
         return Source(
             id="", url=hit.url, title=clean_title(hit.title, html, text, c.host), domain=c.host,
             official=c.official, trusted=c.trusted, issuer=issuer, authority=authority,
             published_date=published.isoformat() if published else "",
             updated_date=updated.isoformat() if updated else "",
             date_found_in=found_in if latest else "", dated=latest is not None, fetched_at=_now_iso(),
-            excerpt=_excerpt(hit.content or text), text=text, facts=facts, query=hit.query)
+            excerpt=_excerpt(hit.content or text), text=text, facts=facts, query=hit.query,
+            query_set=c.query_set)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         built = list(pool.map(build, candidates))
 
     sources: list[Source] = []
-    for item in built:
-        if isinstance(item, dict):
-            dropped.append(item)
-        elif len(sources) < cfg.max_sources:
+    good = [item for item in built if not isinstance(item, dict)]
+    dropped.extend(item for item in built if isinstance(item, dict))
+    if legal:
+        law = [x for x in good if law_page(x.domain)][: cfg.legal_authority_slots]
+        good = law + [x for x in good if x not in law]
+    for item in good:
+        if len(sources) < max_sources:
             sources.append(item)
         else:
             dropped.append({"url": item.url, "reason": "enough sources already"})
@@ -1030,7 +1252,10 @@ def research_topic(
     pack = ResearchPack(
         topic=topic, keywords=keywords, today=today.isoformat(), created_at=_now_iso(), provider=provider.name,
         categories=categories, sensitive=sensitive, historical=historical, max_age_months=max_age,
-        queries=queries, sources=sources, dropped=dropped, credits_used=credits)
+        queries=queries, sources=sources, dropped=dropped, credits_used=credits,
+        legal_plan=({**legal_plan.model_dump(), "checked_for_overruling": checked} if legal_plan is not None else {}),
+        query_sets=({k: [ps.query for ps in planned if ps.query_set == k] for k in ("authority", "current", "overruling")}
+                    if legal else {}))
     logger.info("Research for %r: %s (%.1fs)", topic[:80], pack.summary_line(), time.monotonic() - started)
     for d in dropped:
         logger.debug("Dropped %s: %s", d["url"][:120], d["reason"])

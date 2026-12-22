@@ -41,8 +41,8 @@ below are added for the three failures the request did not number.
   - **(a) leading authorities, no date filter**: "<topic> Supreme Court landmark judgment",
     "<section> leading case", "<topic> Constitution Bench"; `include_domains` = sci.gov.in,
     digiscr.sci.gov.in, indiankanoon.org, indiacode.gov.in, indiacode.nic.in and High Court domains (new
-    config list `court_domains`). `<section>` comes from a small, cheap planning call (Haiku via
-    `llm_client.openrouter_chat`) that returns the statute(s) and section(s) the topic turns on (e.g. HMA s.13B,
+    config list `court_domains`). `<section>` comes from a small, cheap planning call (the research step's
+    own model chain, the one fact extraction uses, so tests use the same fake) that returns the statute(s) and section(s) the topic turns on (e.g. HMA s.13B,
     SMA s.28) and candidate leading cases; falls back to the topic text.
   - **(b) current status, last 12 months**: "<topic> amendment <year>", "<topic> Supreme Court <year>
     overruled OR modified" over official + trusted domains, filtered to 12 months (Tavily date filter if the
@@ -56,7 +56,8 @@ below are added for the three failures the request did not number.
 - Fact extraction (`FACT_SYSTEM`) also extracts holdings and procedure: each fact gets `kind`
   (statute / holding / procedure / other), and for holdings the case name, year and court. Judgments get a
   larger text budget (`max_source_chars_judgment`, ~40k) so holdings past the first pages are seen.
-- `indiacode.nic.in` links are normalised to `indiacode.gov.in` (India Code moved; `legal_checks.MOVED_HOSTS`).
+- `indiacode.nic.in` results are dropped, not rewritten: India Code moved and its old deep links open the home
+  page (`legal_checks.MOVED_HOSTS`), so a rewritten URL would be unverified. Authorities search `indiacode.gov.in`.
 - Cost: about 9–12 Tavily credits per legal post (was 4) plus one Haiku planning call (~$0.002).
 
 ### 3. Brief: authorities checklist + scope, and a coverage gate (req. 2) — `src/content_generator.py`, `src/content_evaluator.py`

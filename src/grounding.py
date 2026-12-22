@@ -64,6 +64,19 @@ def _attr(text: str) -> str:
     return html_lib.escape(" ".join(str(text or "").split()), quote=True)
 
 
+def _fact_origin(fact: dict) -> str:
+    """'Held in Amardeep Singh v. Harveen Kaur (Supreme Court, 2017): ' for a court's rule, so the writer
+    credits it to the case, not the Act."""
+    kind = fact.get("kind", "")
+    case = " ".join(str(fact.get("case") or "").split())
+    if kind in ("holding", "procedure") and case:
+        where = ", ".join(x for x in (fact.get("court"), fact.get("year")) if x)
+        return f"{'Held' if kind == 'holding' else 'Procedure laid down'} in {case}{f' ({where})' if where else ''}: "
+    if kind == "procedure":
+        return "Procedure: "
+    return ""
+
+
 def prompt_block(pack: dict, max_chars: int = 24000) -> str:
     """Today's date, the pack's facts and the source rules, for the outline, draft and revisions."""
     today = long_date(pack.get("today", "")) or long_date(date.today().isoformat())
@@ -71,10 +84,12 @@ def prompt_block(pack: dict, max_chars: int = 24000) -> str:
     used = 0
     for src in pack.get("sources") or []:
         lines = [(f'<document id="{_attr(src["id"])}" url="{_attr(src["url"])}" title="{_attr(src.get("title"))}" '
-                 f'date="{_attr(_source_date(src))}" type="{_kind(src)}">')]
+                 f'date="{_attr(_source_date(src))}" type="{_kind(src)}"'
+                 + (f' issuer="{_attr(src["issuer"])}"' if src.get("issuer") else "")
+                 + (f' authority="{_attr(src["authority"])}"' if src.get("authority") else "") + ">")]
         for f in src.get("facts") or []:
             when = f" (applies from {f['applies_from']})" if f.get("applies_from") else ""
-            lines.append(f"- [{f.get('id', '')}] {' '.join(f['fact'].split())}{when}")
+            lines.append(f"- [{f.get('id', '')}] {_fact_origin(f)}{' '.join(f['fact'].split())}{when}")
         lines.append("</document>")
         block = "\n".join(lines)
         if used + len(block) > max_chars:
