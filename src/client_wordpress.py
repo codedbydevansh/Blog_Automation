@@ -37,7 +37,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from html import unescape
+from html import escape, unescape
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -247,7 +247,7 @@ def _download_image(url: str, fetch=None) -> tuple[bytes, str]:
         if resp.status_code != 200:
             raise wp.WordPressError(f"image {url[:120]} answered HTTP {resp.status_code}")
         mime = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-        if mime not in wp._MEDIA_EXT:
+        if mime not in ("image/jpeg", "image/png", "image/webp"):
             raise wp.WordPressError(f"image {url[:120]} is {mime or 'of no type'}, not JPEG/PNG/WebP", retryable=False)
         data = bytearray()
         for chunk in resp.iter_content(65536):
@@ -271,7 +271,7 @@ def prepare(blog: dict, host: str, fetch=None) -> tuple[str, int | None]:
     html = str(blog.get("content_html") or "")
     if not html.strip():
         raise wp.WordPressError("the blog has no article content in Supabase", retryable=False, kind="content")
-    moved: dict[str, str] = {}
+    moved: dict[str, dict] = {}
     tags = _IMG_RE.findall(html)
     if len(tags) > MAX_IMAGES:
         raise wp.WordPressError(f"the article has {len(tags)} images (at most {MAX_IMAGES})", retryable=False)
@@ -287,10 +287,19 @@ def prepare(blog: dict, host: str, fetch=None) -> tuple[str, int | None]:
         if _host(src) == host or src in moved:
             continue
         alt = unescape(_ALT_RE.search(tag).group(1)) if _ALT_RE.search(tag) else ""
-        moved[src] = str(_rehost(src, alt, blog, fetch).get("source_url") or "")
-    for old, new in moved.items():
-        if new:
-            html = html.replace(f'src="{old}"', f'src="{new}"').replace(f'src="{old.replace("&", "&amp;")}"', f'src="{new}"')
+        moved[src] = _rehost(src, alt, blog, fetch)
+
+    def on_this_site(m: re.Match) -> str:
+        tag, src = m.group(0), _SRC_RE.search(m.group(0))
+        media = moved.get(unescape(src.group(1))) if src else None
+        if not media or not media.get("source_url"):
+            return tag
+        # The old media id means another file here.
+        tag = re.sub(r'\sclass="wp-image-\d+"', "", tag)
+        known = f'class="wp-image-{int(media["media_id"])}" ' if media.get("media_id") else ""
+        return tag.replace(src.group(0), f'{known}src="{escape(str(media["source_url"]))}"')
+
+    html = _IMG_RE.sub(on_this_site, html)
     featured = None
     image = str(blog.get("featured_image_url") or "")
     # Already on this site (the review draft was made here): the post keeps its featured image.

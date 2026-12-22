@@ -55,5 +55,13 @@
   "structured_data": {
     "enabled": true,
     "max_tries": 12
+  },
+  "image_fallback": {
+    "enabled": true,
+    "attempts": 3,
+    "second_model": ""
+  },
+  "graphics": {
+    "upload_svg": false
   }
 }

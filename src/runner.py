@@ -39,9 +39,11 @@ import blog_status
 import link_pool
 import branding
 import client_look
+import image_fallback
 import image_style
 import client_registry
 import client_wordpress
+import seo_config
 from client_registry import ClientRegistry, RegistryError
 
 from content_evaluator import ContentRequest
@@ -77,7 +79,7 @@ from sheets_client import (
     request_retry,
 )
 from validation import DuplicateIndex, is_blank, parse_row, site_host
-from image_generator import featured_image_enabled, generate_featured_image
+from image_generator import featured_image_enabled
 from wp_publisher import (
     create_wordpress_draft,
     external_link_domains,
@@ -336,11 +338,12 @@ def build_services() -> Services:
         link_domains=external_link_domains,
         usage_reset=reset_usage,
         usage_snapshot=lambda: usage_snapshot(settle=45.0),   # abandoned attempts priced first
-        generate_image=generate_featured_image if images else None,
+        generate_image=image_fallback.generate if images else None,
         upload_image=upload_featured_image if images else None,
         set_featured_media=set_post_featured_media if images else None,
         render_visual=_render_visual if visuals_enabled() else None,
         upload_visual=upload_featured_image if visuals_enabled() else None,
+        svg_visual=_svg_visual if visuals_enabled() and seo_config.section("graphics")["upload_svg"] else None,
         site_key=_draft_site_key,
         auto_draft=_auto_draft,
         store_image=_store_blog_image,
@@ -376,7 +379,6 @@ def _site_of_request(req) -> str:
 
 def _schema_note(req, state: dict, pkg) -> str:
     import content_index
-    import seo_config
     import structured_data
 
     if not seo_config.enabled("structured_data"):
@@ -525,6 +527,14 @@ def _render_visual(spec: dict) -> tuple:
     from visuals import VisualSpec, render
 
     return render(VisualSpec.model_validate(spec))
+
+
+def _svg_visual(spec: dict) -> tuple | None:
+    """The graphic as SVG, None when the site cannot take SVG safely."""
+    from visuals import VisualSpec, render_svg
+    from wp_publisher import svg_is_safe
+
+    return render_svg(VisualSpec.model_validate(spec)) if svg_is_safe() else None
 
 
 def _sheet_log_sink():

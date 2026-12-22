@@ -342,6 +342,10 @@ def build_approval_embed(
     if featured_image:
         media_url = _safe_url(featured_image.get("media_url", ""))
         lines = [f"Alt text: {_md(featured_image.get('alt_text', ''))[:400] or 'N/A'}"]
+        if featured_image.get("model"):
+            lines.append(f"Source: {_md(str(featured_image['model']))[:120]}")
+        if featured_image.get("note"):
+            lines.append(f"⚠️ Used because: {_md(str(featured_image['note']))[:300]}")
         if featured_image.get("media_id"):
             lines.append(f"Media Library ID: {int(featured_image['media_id'])} (set as the draft's featured image)")
         if media_url and media_url != "N/A":

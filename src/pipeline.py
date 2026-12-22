@@ -147,6 +147,7 @@ class Services:
     # In-article graphics (src/visuals.py). None disables them: placeholders are removed, tables stay.
     render_visual: Callable[[dict], tuple] | None = None      # spec -> (bytes, mime, width, height)
     upload_visual: Callable[..., dict] | None = None          # same signature as upload_image
+    svg_visual: Callable[[dict], tuple | None] | None = None  # the same graphic as SVG, None = the site cannot take it
     # The WordPress site the WordPress calls go to now: '' for the test site (WP_SITE_URL),
     # else the client's own host (client_wordpress.draft_site). Media IDs and post IDs
     # only mean something on the site they were made on.
@@ -640,6 +641,7 @@ class RequestProcessor:
                 "model": generated.model,
                 "cost_usd": round(float(generated.cost_usd or 0.0), 6),
                 "prompt": generated.prompt,
+                "note": getattr(generated, "note", ""),
                 "generated_at": _now_iso(),
             }
             base = getattr(generated, "base_data", b"")
@@ -735,16 +737,7 @@ class RequestProcessor:
                 self.store.save(state)
             else:
                 try:
-                    data, mime, width, height = self.s.render_visual(spec.model_dump())
-                    media = retry_call(
-                        # Defaults bind this iteration's values (the call runs now, but stays correct if deferred).
-                        lambda data=data, mime=mime, spec=spec: self.s.upload_visual(  # type: ignore[misc]
-                            data, mime, spec.alt_text, spec.title, request_id,
-                            slug=vis.file_slug(spec, pkg.focus_keyword), caption=spec.caption,
-                        ),
-                        attempts=self.cfg.step_attempts,
-                        label=f"upload graphic {spec.id}",
-                    )
+                    media, width, height = self._upload_graphic(spec, request_id, pkg)
                 except Exception as exc:  # noqa: BLE001 - one graphic never sinks the article
                     logger.warning("[%s] graphic %r skipped: %s", rec.execution_id, spec.id, one_line(exc))
                     rec.stages.append({"stage": f"visual:{spec.id}", "seconds": round(time.monotonic() - t0, 3), "result": "skipped"})
@@ -758,8 +751,32 @@ class RequestProcessor:
                 self.store.save(state)
             v = done[key]
             if v.get("url"):
-                figures[spec.id] = vis.figure_html(v["url"], spec.alt_text, spec.caption, v["width"], v["height"])
+                figures[spec.id] = vis.figure_html(v["url"], vis.alt_text(spec), spec.caption, v["width"], v["height"], v.get("media_id"))
         return vis.insert_figures(pkg.blog_html, figures)
+
+    def _upload_graphic(self, spec, request_id: str, pkg) -> tuple[dict, int, int]:
+        """(media, width, height): the SVG when it is switched on and the site takes it, else the WebP."""
+        def send(rendered: tuple) -> tuple[dict, int, int]:
+            data, mime, width, height = rendered
+            media = retry_call(
+                lambda: self.s.upload_visual(  # type: ignore[misc]
+                    data, mime, vis.alt_text(spec), spec.title, request_id,
+                    slug=vis.file_slug(spec, pkg.focus_keyword), caption=spec.caption,
+                ),
+                attempts=self.cfg.step_attempts,
+                label=f"upload graphic {spec.id}",
+            )
+            return media, width, height
+
+        make_svg = getattr(self.s, "svg_visual", None)
+        if make_svg is not None:
+            try:
+                rendered = make_svg(spec.model_dump())
+                if rendered:
+                    return send(rendered)
+            except Exception as exc:  # noqa: BLE001 - the WebP works everywhere
+                logger.warning("SVG of graphic %r not uploaded, sending the WebP: %s", spec.id, one_line(exc))
+        return send(self.s.render_visual(spec.model_dump()))  # type: ignore[misc]
 
     @staticmethod
     def _card_image(state: dict[str, Any], image_path: str | None) -> dict | None:
@@ -773,6 +790,7 @@ class RequestProcessor:
             "media_id": media.get("media_id"),
             "media_url": media.get("source_url", ""),
             "model": img.get("model", ""),
+            "note": img.get("note", ""),
         }
 
     def _sheet(self, row: int, fields: dict[str, str]) -> None:

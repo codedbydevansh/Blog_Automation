@@ -27,7 +27,7 @@ _ALLOWED_TAGS = {
 }
 _ALLOWED_ATTRIBUTES = {
     "a": {"href", "title"},
-    "img": {"src", "alt", "width", "height", "loading"},
+    "img": {"src", "alt", "width", "height", "loading", "class"},
     "th": {"scope"},
 }
 _ALLOWED_URL_SCHEMES = {"http", "https"}
@@ -62,6 +62,8 @@ def _href_filter(tag: str, attr: str, value: str, link_site: str = "") -> "str |
             return None
     if tag == "img" and attr in ("width", "height") and not value.isdigit():
         return None
+    if tag == "img" and attr == "class" and not re.fullmatch(r"wp-image-[0-9]{1,10}", value):
+        return None                     # only WordPress's own media id class
     return value
 
 
@@ -518,7 +520,7 @@ def update_post_content(post_id: int, content: str) -> None:
 # ---------------------------------------------------------------------------
 # Featured image (Media Library)
 # ---------------------------------------------------------------------------
-_MEDIA_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+_MEDIA_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/svg+xml": "svg"}
 
 
 def image_digest(data: bytes) -> str:
@@ -631,6 +633,19 @@ _TYPE_REFUSED_RE = re.compile(
 def _file_type_refused(resp: requests.Response) -> bool:
     """True when WordPress refused the upload because of its file type."""
     return resp.status_code in (400, 403, 415, 500) and bool(_TYPE_REFUSED_RE.search(resp.text or ""))
+
+
+def svg_is_safe() -> bool:
+    """Whether the current site already cleans SVG uploads: the Safe SVG plugin is active. Our login
+    must be allowed to list plugins; when it is not, the answer is no."""
+    site_url, auth, headers = _wp_auth_and_url()
+    try:
+        resp = _http().get(f"{site_url}/wp-json/wp/v2/plugins", auth=auth, headers=headers, timeout=20)
+        plugins = resp.json() if resp.status_code == 200 else []
+    except (requests.RequestException, ValueError):
+        return False
+    return any(isinstance(p, dict) and str(p.get("plugin", "")).startswith("safe-svg/") and p.get("status") in ("active", "network-active")
+               for p in plugins if isinstance(plugins, list))
 
 
 def upload_featured_image(

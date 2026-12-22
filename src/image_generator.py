@@ -91,6 +91,7 @@ class GeneratedImage:
     # True when the scene came from art direction (image_concept): alt_text then describes
     # that scene, not the article's image_alt, and is the alt text to use.
     art_directed: bool = False
+    note: str = ""      # why an earlier image source was not used (image_fallback.py)
 
     @property
     def extension(self) -> str:
@@ -459,7 +460,7 @@ def render_featured(base: bytes, logo=None, headline: str = "", style: image_sty
 
 
 def generate_featured_image(
-    title: str, summary: str = "", *, scene: str = "", keyword: str = "", timeout: float = 90
+    title: str, summary: str = "", *, scene: str = "", keyword: str = "", timeout: float = 90, model: str = ""
 ) -> GeneratedImage:
     """Generate one featured image for the post. Raises ImageGenerationError.
 
@@ -476,7 +477,7 @@ def generate_featured_image(
             "Featured images need OPENROUTER_API_KEY (or set FEATURED_IMAGE_ENABLED=false)",
             retryable=False, kind="config",
         )
-    model = image_model()
+    model = model or image_model()
     client = image_style.current()
     # A new idea for this image (image_concept.py), unlike the client's recent ones; the
     # article's own scene when art direction is off or fails.

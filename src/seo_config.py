@@ -33,6 +33,10 @@ DEFAULTS: dict[str, dict[str, Any]] = {
                        "shared_query_min_impressions": 50, "shared_query_min_share": 0.2, "max_in_prompt": 12},
     "rewrites": {"enabled": False, "min_age_days": 28, "cooldown_days": 60, "max_per_run": 1,
                  "queries_per_page": 8, "measure_after_days": 28},
+    # The featured image when Seedream fails: a second OpenRouter image model ('' = none), then a drawn one.
+    "image_fallback": {"enabled": True, "attempts": 3, "second_model": ""},
+    # In-article graphics are WebP. upload_svg sends SVG instead, only to a site running the Safe SVG plugin.
+    "graphics": {"upload_svg": False},
     "structured_data": {"enabled": True, "max_tries": 12},
 }
 

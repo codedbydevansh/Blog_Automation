@@ -111,3 +111,22 @@ about five minutes, and a fault is posted to Discord. It never changes or unpubl
 the 69 posts read has one. Google also stopped showing FAQ rich results in May 2026, so there is little to
 gain. FAQs stay as visible headings and text. If a page does have FAQPage markup, the checker compares it
 with the visible text.
+
+## Images
+
+**Featured image.** Sources are tried in order: `IMAGE_MODEL` (Seedream), then
+`image_fallback.second_model` (or `IMAGE_FALLBACK_MODEL`; empty = none), then a picture drawn by our own code
+with the client's colours, the headline and the logo. The last one needs no network. Timeouts, 429 and 5xx
+are tried again with a growing wait. A picture must open, be at least 1000x500 and have the asked shape. The
+approval card shows the source and why an earlier one failed. With `image_fallback.enabled` false, a failed
+image stops the draft, as before.
+
+**In-article graphics.** One drawing (`src/svg_graphics.py`) gives an SVG and a WebP at twice the display
+size. No text is under 12 px on a 360 px phone. WebP is uploaded by default. `graphics.upload_svg` sends
+SVG instead, only where the Safe SVG plugin is active; a refused SVG becomes a WebP. The SVG has a title,
+description, `role="img"` and unique ids.
+
+**Size, loading and alt text.** The article HTML has width and height. In WordPress blocks the image has its
+media id (`wp-image-N`), from which WordPress adds width, height and srcset. The featured image is printed by
+the theme and we never mark it lazy; both checked sites load it eagerly. Alt text goes on the media item and
+in the post, and a chart's alt text states its largest value.

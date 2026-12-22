@@ -1,8 +1,8 @@
 """In-article visuals: tables and rendered graphics.
 
 Tables are written by the model as plain HTML inside the article. Graphics
-are described by the model as a small spec (VisualSpec) and drawn here with
-Pillow, so they are exact, cheap, text-sharp and never contain invented data:
+are described by the model as a small spec (VisualSpec) and drawn here (one
+drawing gives an SVG and a WebP: svg_graphics.py), so they are exact, cheap, text-sharp and never contain invented data:
 
 - "flow":       a numbered sequence of 3-7 steps (processes, workflows)
 - "timeline":   3-7 phases or time slots, each with what happens
@@ -19,8 +19,9 @@ Data graphics (bar, donut, stats) are only kept when every number they show
 is also stated in the article text (data_backed), so a chart can never carry
 a figure the reader cannot find, and check, in the article itself.
 
-Graphics are drawn 900 px wide: a typical content column is 650-760 px, so the
-text shows at 80-85% of its drawn size and stays as easy to read as the body.
+Graphics are designed 680 px wide with no text under 25 px, and exported at twice
+that. A content column is 650-760 px wide on a desktop and about 328 px on a 360 px
+phone, where the smallest text still shows at 12 px.
 
 Colours and layouts come from the article's design (design.py), so posts
 in a row look different from each other.
@@ -34,15 +35,15 @@ skipped (its placeholder removed); the article still ships.
 
 from __future__ import annotations
 
-import functools
 import html as html_lib
-import io
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+from svg_graphics import SCALE, Canvas, Font
 
 MIN_VISUALS = 2      # tables or graphics per article (about one for every second section)
 MAX_GRAPHICS = 5
@@ -328,12 +329,14 @@ def tables_without_header(html: str) -> int:
     return sum(1 for t in _TABLE_RE.findall(html or "") if "<th" not in t.lower())
 
 
-def figure_html(url: str, alt: str, caption: str, width: int, height: int) -> str:
+def figure_html(url: str, alt: str, caption: str, width: int, height: int, media_id: int | None = None) -> str:
+    """media_id: WordPress reads it from the class wp-image-N to add srcset, width and height."""
     esc = html_lib.escape
+    known = f' class="wp-image-{int(media_id)}"' if media_id else ""
     cap = f"<figcaption>{esc(caption)}</figcaption>" if caption.strip() else ""
     return (
         f'<figure><img src="{esc(url, quote=True)}" alt="{esc(alt, quote=True)}" '
-        f'width="{int(width)}" height="{int(height)}" loading="lazy" />{cap}</figure>'
+        f'width="{int(width)}" height="{int(height)}"{known} loading="lazy" />{cap}</figure>'
     )
 
 
@@ -348,9 +351,11 @@ def insert_figures(html: str, figures: dict[str, str]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Rendering (Pillow)
+# Rendering
 # ---------------------------------------------------------------------------
-WIDTH = 900   # see the module docstring: sized for a 650-760 px content column
+WIDTH = 680        # see the module docstring
+MIN_TEXT = 25      # 25 px of 680 is 12 px in the 328 px column of a 360 px phone
+_M = 30            # side margin
 _BG = (255, 255, 255)
 _INK = (31, 41, 55)
 _MUTED = (71, 85, 105)   # darker than before: detail text must read at a glance
@@ -365,16 +370,8 @@ def _palette(spec: VisualSpec) -> dict:
     return theme(spec.theme)
 
 
-@functools.lru_cache(maxsize=64)
-def _font(size: int, bold: bool = False):   # cached: each graphic asks for the same few sizes many times
-    from PIL import ImageFont
-
-    for name in (("arialbd.ttf", "DejaVuSans-Bold.ttf") if bold else ("arial.ttf", "DejaVuSans.ttf")):
-        try:
-            return ImageFont.truetype(name, size)
-        except OSError:
-            continue
-    return ImageFont.load_default(size=size)
+def _font(size: int, bold: bool = False) -> Font:
+    return Font(max(size, MIN_TEXT), bold)
 
 
 def _wrap(draw, text: str, font, max_width: int) -> list[str]:
@@ -393,33 +390,25 @@ def _wrap(draw, text: str, font, max_width: int) -> list[str]:
     return lines or [""]
 
 
-def _canvas(height: int):
-    from PIL import Image, ImageDraw
-
-    img = Image.new("RGB", (WIDTH, height), _BG)
-    return img, ImageDraw.Draw(img)
+def _canvas(height: int) -> Canvas:
+    return Canvas(WIDTH, height, _BG)
 
 
-_PROBE = None
-
-
-def _probe():
-    global _PROBE
-    if _PROBE is None:
-        _PROBE = _canvas(10)[1]
-    return _PROBE
+def _probe() -> type[Canvas]:
+    """For measuring text before the height is known."""
+    return Canvas
 
 
 def _title_height(title: str) -> int:
-    return _TITLE_LINE * len(_wrap(_probe(), title, _font(_TITLE_SIZE, bold=True), WIDTH - 120)) + 40
+    return _TITLE_LINE * len(_wrap(_probe(), title, _font(_TITLE_SIZE, bold=True), WIDTH - 2 * _M)) + 40
 
 
 def _title_block(draw, title: str, y: int, pal: dict) -> int:
     f = _font(_TITLE_SIZE, bold=True)
-    for line in _wrap(draw, title, f, WIDTH - 120):
-        draw.text((60, y), line, font=f, fill=_INK)
+    for line in _wrap(draw, title, f, WIDTH - 2 * _M):
+        draw.text((_M, y), line, font=f, fill=_INK)
         y += _TITLE_LINE
-    draw.rounded_rectangle((60, y + 4, 140, y + 12), radius=4, fill=pal["accent"])
+    draw.rounded_rectangle((_M, y + 4, _M + 80, y + 12), radius=4, fill=pal["accent"])
     return y + 40
 
 
@@ -441,86 +430,78 @@ def _arrow_down(draw, x: int, top: int, bottom: int, color) -> None:
     draw.polygon(((x - 12, bottom - 14), (x + 12, bottom - 14), (x, bottom)), fill=color)
 
 
-def _arrow_right(draw, left: int, right: int, y: int, color) -> None:
-    draw.line((left, y, right - 12, y), fill=color, width=4)
-    draw.polygon(((right - 14, y - 12), (right - 14, y + 12), (right, y)), fill=color)
-
-
-def render_flow(spec: VisualSpec) -> tuple[bytes, int, int]:
-    """Numbered steps with arrows: vertical, or horizontal for 3 steps (more would make each box too narrow to read)."""
-    if spec.layout == "horizontal" and len(spec.items) <= 3:
-        return _render_flow_horizontal(spec)
+def render_flow(spec: VisualSpec) -> Canvas:
+    """Numbered steps with arrows: boxes, or full-width bands."""
+    if spec.layout == "horizontal":
+        return _render_flow_banded(spec)
     pal = _palette(spec)
     label_f, detail_f, num_f = _font(30, bold=True), _font(26), _font(28, bold=True)
     pdraw = _probe()
-    box_x, box_w = 140, WIDTH - 190
+    box_x, box_w = 100, WIDTH - 100 - _M
     blocks = []
     for item in spec.items:
-        label = _wrap(pdraw, item.label, label_f, box_w - 60)
-        detail = _wrap(pdraw, item.detail, detail_f, box_w - 60) if item.detail.strip() else []
+        label = _wrap(pdraw, item.label, label_f, box_w - 48)
+        detail = _wrap(pdraw, item.detail, detail_f, box_w - 48) if item.detail.strip() else []
         blocks.append((label, detail, 36 + 38 * len(label) + 34 * len(detail) + 20))
     gap = 56
     height = 50 + _title_height(spec.title) + sum(b[2] for b in blocks) + gap * (len(blocks) - 1) + 50
-    img, draw = _canvas(height)
+    draw = _canvas(height)
     y = _title_block(draw, spec.title, 50, pal)
     for n, (label, detail, h) in enumerate(blocks, 1):
         draw.rounded_rectangle((box_x, y, box_x + box_w, y + h), radius=18, fill=pal["soft"], outline=pal["accent"], width=3)
-        cx, cy = 90, y + h // 2
+        cx, cy = _M + 30, y + h // 2
         draw.ellipse((cx - 30, cy - 30, cx + 30, cy + 30), fill=pal["accent"])
         draw.text((cx, cy), str(n), font=num_f, fill=_WHITE, anchor="mm")
-        ty = _text_lines(draw, box_x + 30, y + 22, label, label_f, _INK, 38)
-        _text_lines(draw, box_x + 30, ty + 4, detail, detail_f, _MUTED, 34)
+        ty = _text_lines(draw, box_x + 24, y + 22, label, label_f, _INK, 38)
+        _text_lines(draw, box_x + 24, ty + 4, detail, detail_f, _MUTED, 34)
         if n < len(blocks):
             _arrow_down(draw, box_x + box_w // 2, y + h + 8, y + h + gap - 8, pal["accent"])
         y += h + gap
-    return _png(img), WIDTH, height
+    return draw
 
 
-def _render_flow_horizontal(spec: VisualSpec) -> tuple[bytes, int, int]:
-    pal = _palette(spec)
-    n = len(spec.items)
-    label_f, detail_f, num_f = _font(28, bold=True), _font(24), _font(26, bold=True)
-    gap = 40
-    box_w = (WIDTH - 120 - gap * (n - 1)) // n
-    pdraw = _probe()
-    cells = []
-    for item in spec.items:
-        label = _wrap(pdraw, item.label, label_f, box_w - 36)
-        detail = _wrap(pdraw, item.detail, detail_f, box_w - 36) if item.detail.strip() else []
-        cells.append((label, detail))
-    box_h = max(70 + 36 * len(lab) + 32 * len(det) + 24 for lab, det in cells)
-    top = 50 + _title_height(spec.title)
-    height = top + 30 + box_h + 50
-    img, draw = _canvas(height)
-    _title_block(draw, spec.title, 50, pal)
-    y = top + 30
-    for i, (label, detail) in enumerate(cells):
-        x = 60 + i * (box_w + gap)
-        draw.rounded_rectangle((x, y, x + box_w, y + box_h), radius=18, fill=pal["soft"])
-        draw.rounded_rectangle((x, y, x + box_w, y + 10), radius=5, fill=pal["accent"])
-        draw.ellipse((x + 18, y + 26, x + 66, y + 74), fill=pal["accent"])
-        draw.text((x + 42, y + 50), str(i + 1), font=num_f, fill=_WHITE, anchor="mm")
-        ty = _text_lines(draw, x + 18, y + 90, label, label_f, _INK, 36)
-        _text_lines(draw, x + 18, ty + 6, detail, detail_f, _MUTED, 32)
-        if i < n - 1:
-            _arrow_right(draw, x + box_w + 6, x + box_w + gap - 6, y + box_h // 2, pal["accent"])
-    return _png(img), WIDTH, height
-
-
-def render_timeline(spec: VisualSpec) -> tuple[bytes, int, int]:
-    """Phases down a vertical line: time/phase on the left, what happens on the right."""
+def _render_flow_banded(spec: VisualSpec) -> Canvas:
+    """The second look for a flow: full-width steps, each under a numbered band. (Boxes side by
+    side would be about 100 px wide on a phone.)"""
     pal = _palette(spec)
     label_f, detail_f = _font(28, bold=True), _font(26)
     pdraw = _probe()
-    line_x, label_w, text_x = 250, 170, 295
+    inner = WIDTH - 2 * _M - 40
+    rows = []
+    for n, item in enumerate(spec.items, 1):
+        label = _wrap(pdraw, f"{n}. {item.label}", label_f, inner)
+        detail = _wrap(pdraw, item.detail, detail_f, inner) if item.detail.strip() else []
+        head = 24 + 36 * len(label)
+        rows.append((label, detail, head, head + (34 * len(detail) + 28 if detail else 0)))
+    gap = 40
+    height = 50 + _title_height(spec.title) + sum(r[3] for r in rows) + gap * (len(rows) - 1) + 50
+    draw = _canvas(height)
+    y = _title_block(draw, spec.title, 50, pal)
+    for n, (label, detail, head, h) in enumerate(rows, 1):
+        draw.rounded_rectangle((_M, y, WIDTH - _M, y + h), radius=14, fill=pal["soft"])
+        draw.rounded_rectangle((_M, y, WIDTH - _M, y + head), radius=14, fill=pal["accent"])
+        _text_lines(draw, _M + 20, y + 12, label, label_f, _WHITE, 36)
+        _text_lines(draw, _M + 20, y + head + 12, detail, detail_f, _INK, 34)
+        if n < len(rows):
+            _arrow_down(draw, WIDTH // 2, y + h + 6, y + h + gap - 6, pal["accent"])
+        y += h + gap
+    return draw
+
+
+def render_timeline(spec: VisualSpec) -> Canvas:
+    """Phases down a vertical line: time/phase on the left, what happens on the right."""
+    pal = _palette(spec)
+    label_f, detail_f = _font(26, bold=True), _font(26)
+    pdraw = _probe()
+    line_x, label_w, text_x = 204, 144, 238
     rows = []
     for item in spec.items:
         label = _wrap(pdraw, item.label, label_f, label_w)
-        detail = _wrap(pdraw, item.detail, detail_f, WIDTH - text_x - 60) if item.detail.strip() else []
+        detail = _wrap(pdraw, item.detail, detail_f, WIDTH - text_x - _M) if item.detail.strip() else []
         rows.append((label, detail, max(36 * len(label), 35 * len(detail)) + 48))
     top = 50 + _title_height(spec.title)
     height = top + sum(r[2] for r in rows) + 40
-    img, draw = _canvas(height)
+    draw = _canvas(height)
     _title_block(draw, spec.title, 50, pal)
     y = top
     first_dot = y + 18
@@ -529,20 +510,20 @@ def render_timeline(spec: VisualSpec) -> tuple[bytes, int, int]:
     for label, detail, h in rows:
         ly = y + 4
         for line in label:
-            draw.text((line_x - 40, ly), line, font=label_f, fill=pal["accent"], anchor="ra")
+            draw.text((line_x - 28, ly), line, font=label_f, fill=pal["accent"], anchor="ra")
             ly += 36
         draw.ellipse((line_x - 16, y + 2, line_x + 16, y + 34), fill=pal["accent"], outline=_WHITE, width=5)
         _text_lines(draw, text_x, y + 4, detail, detail_f, _INK, 35)
         y += h
-    return _png(img), WIDTH, height
+    return draw
 
 
-def render_checklist(spec: VisualSpec) -> tuple[bytes, int, int]:
+def render_checklist(spec: VisualSpec) -> Canvas:
     """Items to tick off, each with a check mark and a short why."""
     pal = _palette(spec)
     label_f, detail_f = _font(30, bold=True), _font(26)
     pdraw = _probe()
-    text_x, text_w = 150, WIDTH - 150 - 90
+    text_x, text_w = 100, WIDTH - 100 - _M - 20
     rows = []
     for item in spec.items:
         label = _wrap(pdraw, item.label, label_f, text_w)
@@ -551,37 +532,37 @@ def render_checklist(spec: VisualSpec) -> tuple[bytes, int, int]:
     gap = 14
     top = 50 + _title_height(spec.title)
     height = top + sum(r[2] for r in rows) + gap * (len(rows) - 1) + 50
-    img, draw = _canvas(height)
+    draw = _canvas(height)
     _title_block(draw, spec.title, 50, pal)
     y = top
     for n, (label, detail, h) in enumerate(rows):
         if n % 2 == 0:
-            draw.rounded_rectangle((60, y, WIDTH - 60, y + h), radius=14, fill=pal["soft"])
+            draw.rounded_rectangle((_M, y, WIDTH - _M, y + h), radius=14, fill=pal["soft"])
         else:
-            draw.rounded_rectangle((60, y, WIDTH - 60, y + h), radius=14, outline=pal["soft"], width=3)
-        _check(draw, 105, y + 20 + 18, 22, pal["accent"])
+            draw.rounded_rectangle((_M, y, WIDTH - _M, y + h), radius=14, outline=pal["soft"], width=3)
+        _check(draw, _M + 36, y + 20 + 18, 22, pal["accent"])
         ty = _text_lines(draw, text_x, y + 20, label, label_f, _INK, 38)
         _text_lines(draw, text_x, ty + 2, detail, detail_f, _MUTED, 34)
         y += h + gap
-    return _png(img), WIDTH, height
+    return draw
 
 
-def render_comparison(spec: VisualSpec) -> tuple[bytes, int, int]:
+def render_comparison(spec: VisualSpec) -> Canvas:
     """Two headed columns of paired rows (before/after, myth/fact, do/don't)."""
     pal = _palette(spec)
     head_f, cell_f = _font(28, bold=True), _font(26)
     pdraw = _probe()
-    col_w, gutter = (WIDTH - 120 - 20) // 2, 20
-    lx, rx = 60, 60 + col_w + gutter
+    col_w, gutter = (WIDTH - 2 * _M - 16) // 2, 16
+    lx, rx = _M, _M + col_w + gutter
     rows = []
     for item in spec.items:
-        left = _wrap(pdraw, item.label, cell_f, col_w - 48)
-        right = _wrap(pdraw, item.detail, cell_f, col_w - 48)
+        left = _wrap(pdraw, item.label, cell_f, col_w - 32)
+        right = _wrap(pdraw, item.detail, cell_f, col_w - 32)
         rows.append((left, right, 36 + 34 * max(len(left), len(right))))
     head_h, gap = 64, 12
     top = 50 + _title_height(spec.title)
     height = top + head_h + gap + sum(r[2] for r in rows) + gap * (len(rows) - 1) + 50
-    img, draw = _canvas(height)
+    draw = _canvas(height)
     _title_block(draw, spec.title, 50, pal)
     y = top
     for x, text, color in ((lx, spec.columns[0], pal["alt"]), (rx, spec.columns[1], pal["accent"])):
@@ -591,13 +572,13 @@ def render_comparison(spec: VisualSpec) -> tuple[bytes, int, int]:
     for left, right, h in rows:
         draw.rounded_rectangle((lx, y, lx + col_w, y + h), radius=12, fill=pal["alt_soft"])
         draw.rounded_rectangle((rx, y, rx + col_w, y + h), radius=12, fill=pal["soft"])
-        _text_lines(draw, lx + 24, y + 18, left, cell_f, _INK, 34)
-        _text_lines(draw, rx + 24, y + 18, right, cell_f, _INK, 34)
+        _text_lines(draw, lx + 16, y + 18, left, cell_f, _INK, 34)
+        _text_lines(draw, rx + 16, y + 18, right, cell_f, _INK, 34)
         y += h + gap
-    return _png(img), WIDTH, height
+    return draw
 
 
-def render_cards(spec: VisualSpec) -> tuple[bytes, int, int]:
+def render_cards(spec: VisualSpec) -> Canvas:
     """Key points as numbered cards: a grid, or a stacked list."""
     pal = _palette(spec)
     label_f, detail_f, num_f = _font(30, bold=True), _font(26), _font(24, bold=True)
@@ -605,10 +586,10 @@ def render_cards(spec: VisualSpec) -> tuple[bytes, int, int]:
     # Two columns at most: a third column leaves too little width to read. Three cards stack.
     cols = 1 if spec.layout == "list" or n == 3 else 2
     gap = 24
-    card_w = (WIDTH - 120 - gap * (cols - 1)) // cols
+    card_w = (WIDTH - 2 * _M - gap * (cols - 1)) // cols
     pdraw = _probe()
-    text_x_off = 100 if cols == 1 else 28
-    text_w = card_w - text_x_off - 28
+    text_x_off = 92 if cols == 1 else 20
+    text_w = card_w - text_x_off - 20
     cards = []
     for item in spec.items:
         label = _wrap(pdraw, item.label, label_f, text_w)
@@ -618,12 +599,12 @@ def render_cards(spec: VisualSpec) -> tuple[bytes, int, int]:
     row_heights = [max(c[2] for c in cards[i:i + cols]) for i in range(0, n, cols)]
     top = 50 + _title_height(spec.title)
     height = top + sum(row_heights) + gap * (len(row_heights) - 1) + 50
-    img, draw = _canvas(height)
+    draw = _canvas(height)
     _title_block(draw, spec.title, 50, pal)
     y = top
     for r, row_h in enumerate(row_heights):
         for c, (label, detail, _) in enumerate(cards[r * cols:(r + 1) * cols]):
-            x = 60 + c * (card_w + gap)
+            x = _M + c * (card_w + gap)
             num = r * cols + c + 1
             draw.rounded_rectangle((x, y, x + card_w, y + row_h), radius=18, fill=pal["soft"])
             if cols == 1:
@@ -637,41 +618,34 @@ def render_cards(spec: VisualSpec) -> tuple[bytes, int, int]:
             ty = _text_lines(draw, x + text_x_off, ty, label, label_f, _INK, 38)
             _text_lines(draw, x + text_x_off, ty + 2, detail, detail_f, _MUTED, 34)
         y += row_h + gap
-    return _png(img), WIDTH, height
+    return draw
 
 
-def render_rating(spec: VisualSpec) -> tuple[bytes, int, int]:
-    """Items scored on a labelled 1-5 scale: horizontal bars, or five dots each."""
+def render_rating(spec: VisualSpec) -> Canvas:
+    """Items scored on a labelled 1-5 scale: the label, then a bar or five dots under it."""
     pal = _palette(spec)
-    label_f, val_f, note_f = _font(28, bold=True), _font(26, bold=True), _font(23)
-    row_h = 78
-    top = 50 + _title_height(spec.title)
-    height = top + row_h * len(spec.items) + 90
-    img, draw = _canvas(height)
-    y = _title_block(draw, spec.title, 50, pal)
-    label_w, bar_x = 280, 360
-    bar_w = WIDTH - bar_x - 120
-    for item in spec.items:
-        lines = _wrap(draw, item.label, label_f, label_w)[:2]
-        for k, line in enumerate(lines):
-            draw.text((60, y + row_h // 2 + 36 * k - 18 * (len(lines) - 1)), line, font=label_f, fill=_INK, anchor="lm")
-        value = float(item.value or 0)
-        if spec.layout == "dots":
-            step = bar_w // 5
-            for d in range(5):
-                cx, cy, r = bar_x + step * d + step // 2, y + row_h // 2, 20
-                fill = pal["accent"] if d + 1 <= round(value) else _TRACK
-                draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=fill)
-        else:
-            draw.rounded_rectangle((bar_x, y + 18, bar_x + bar_w, y + row_h - 18), radius=12, fill=_TRACK)
-            draw.rounded_rectangle(
-                (bar_x, y + 18, bar_x + max(24, int(bar_w * value / 5)), y + row_h - 18), radius=12, fill=pal["accent"]
-            )
-        draw.text((bar_x + bar_w + 20, y + row_h // 2), f"{value:g}/5", font=val_f, fill=_INK, anchor="lm")
-        y += row_h
+    label_f, val_f, note_f = _font(28, bold=True), _font(28, bold=True), _font(25)
+    pdraw = _probe()
+    bar_w = WIDTH - 2 * _M - 90
+    rows = [(_wrap(pdraw, i.label, label_f, WIDTH - 2 * _M), float(i.value or 0)) for i in spec.items]
     note = spec.scale_label.strip() or "Score from 1 (low) to 5 (high)"
-    draw.text((60, y + 30), f"{note}. Editorial rating, not measured data.", font=note_f, fill=_MUTED)
-    return _png(img), WIDTH, height
+    notes = _wrap(pdraw, f"{note}. Editorial rating, not measured data.", note_f, WIDTH - 2 * _M)
+    height = 50 + _title_height(spec.title) + sum(36 * len(lines) + 68 for lines, _ in rows) + 32 * len(notes) + 40
+    draw = _canvas(height)
+    y = _title_block(draw, spec.title, 50, pal)
+    for lines, value in rows:
+        y = _text_lines(draw, _M, y, lines, label_f, _INK, 36) + 4
+        if spec.layout == "dots":
+            for d in range(5):
+                x = _M + d * 60
+                draw.ellipse((x, y, x + 36, y + 36), fill=pal["accent"] if d + 1 <= round(value) else _TRACK)
+        else:
+            draw.rounded_rectangle((_M, y + 2, _M + bar_w, y + 34), radius=12, fill=_TRACK)
+            draw.rounded_rectangle((_M, y + 2, _M + max(24, int(bar_w * value / 5)), y + 34), radius=12, fill=pal["accent"])
+        draw.text((WIDTH - _M, y + 18), f"{value:g}/5", font=val_f, fill=_INK, anchor="rm")
+        y += 64
+    _text_lines(draw, _M, y + 8, notes, note_f, _MUTED, 32)
+    return draw
 
 
 def _fmt(value: float) -> str:
@@ -705,8 +679,8 @@ def _series_colors(pal: dict, n: int) -> list:
 def _source_line(draw, spec: VisualSpec, y: int) -> int:
     if spec.source.strip():
         f = _font(22)
-        for line in _wrap(draw, f"Source: {spec.source.strip()}", f, WIDTH - 120)[:2]:
-            draw.text((60, y), line, font=f, fill=_MUTED)
+        for line in _wrap(draw, f"Source: {spec.source.strip()}", f, WIDTH - 2 * _M)[:2]:
+            draw.text((_M, y), line, font=f, fill=_MUTED)
             y += 30
     return y
 
@@ -714,38 +688,32 @@ def _source_line(draw, spec: VisualSpec, y: int) -> int:
 def _source_height(spec: VisualSpec) -> int:
     if not spec.source.strip():
         return 0
-    return 30 * len(_wrap(_probe(), f"Source: {spec.source.strip()}", _font(22), WIDTH - 120)[:2]) + 10
+    return 30 * len(_wrap(_probe(), f"Source: {spec.source.strip()}", _font(22), WIDTH - 2 * _M)[:2]) + 10
 
 
-def render_bar(spec: VisualSpec) -> tuple[bytes, int, int]:
-    """Amounts compared as horizontal bars, each labelled with its value and unit."""
+def render_bar(spec: VisualSpec) -> Canvas:
+    """Amounts compared as horizontal bars: the label, then the bar with its value and unit."""
     pal = _palette(spec)
-    label_f, val_f = _font(26, bold=True), _font(26, bold=True)
+    label_f, val_f = _font(26, bold=True), _font(28, bold=True)
     pdraw = _probe()
-    label_w, bar_x, value_w = 250, 330, 150
-    bar_w = WIDTH - bar_x - 60 - value_w
-    rows = [(_wrap(pdraw, i.label, label_f, label_w)[:3], float(i.value or 0)) for i in spec.items]
-    heights = [max(74, 34 * len(lines) + 26) for lines, _ in rows]
-    top = 50 + _title_height(spec.title)
-    height = top + sum(heights) + 30 + _source_height(spec) + 30
-    img, draw = _canvas(height)
-    _title_block(draw, spec.title, 50, pal)
+    rows = [(_wrap(pdraw, i.label, label_f, WIDTH - 2 * _M), float(i.value or 0)) for i in spec.items]
+    value_w = max(pdraw.textlength(_with_unit(v, spec.unit), font=val_f) for _, v in rows) + 16
+    bar_w = max(200, WIDTH - 2 * _M - int(value_w))
+    height = 50 + _title_height(spec.title) + sum(34 * len(lines) + 66 for lines, _ in rows) + 20 + _source_height(spec) + 30
+    draw = _canvas(height)
+    y = _title_block(draw, spec.title, 50, pal)
     peak = max(v for _, v in rows) or 1
-    y = top
-    for (lines, value), h in zip(rows, heights):
-        mid = y + h // 2
-        for k, line in enumerate(lines):
-            draw.text((60, mid + 34 * k - 17 * (len(lines) - 1)), line, font=label_f, fill=_INK, anchor="lm")
-        draw.rounded_rectangle((bar_x, mid - 20, bar_x + bar_w, mid + 20), radius=10, fill=_TRACK)
-        draw.rounded_rectangle((bar_x, mid - 20, bar_x + max(20, int(bar_w * value / peak)), mid + 20), radius=10,
-                               fill=pal["accent"])
-        draw.text((bar_x + bar_w + 16, mid), _with_unit(value, spec.unit), font=val_f, fill=_INK, anchor="lm")
-        y += h
-    _source_line(draw, spec, y + 24)
-    return _png(img), WIDTH, height
+    for lines, value in rows:
+        y = _text_lines(draw, _M, y, lines, label_f, _INK, 34) + 4
+        draw.rounded_rectangle((_M, y, _M + bar_w, y + 38), radius=10, fill=_TRACK)
+        draw.rounded_rectangle((_M, y, _M + max(20, int(bar_w * value / peak)), y + 38), radius=10, fill=pal["accent"])
+        draw.text((WIDTH - _M, y + 19), _with_unit(value, spec.unit), font=val_f, fill=_INK, anchor="rm")
+        y += 62
+    _source_line(draw, spec, y + 10)
+    return draw
 
 
-def render_donut(spec: VisualSpec) -> tuple[bytes, int, int]:
+def render_donut(spec: VisualSpec) -> Canvas:
     """Shares of a whole: a donut with the largest share in the middle, and a legend with percentages."""
     pal = _palette(spec)
     colors = _series_colors(pal, len(spec.items))
@@ -753,17 +721,17 @@ def render_donut(spec: VisualSpec) -> tuple[bytes, int, int]:
     total = sum(values) or 1
     leg_f, pct_f, big_f, small_f = _font(26, bold=True), _font(26), _font(44, bold=True), _font(20)
     pdraw = _probe()
-    size, cx0 = 300, 60
-    leg_x = cx0 + size + 60
-    leg_w = WIDTH - leg_x - 60
+    size, cx0 = 230, _M
+    leg_x = cx0 + size + 34
+    leg_w = WIDTH - leg_x - _M
     legend = []
     for item, value in zip(spec.items, values):
-        lines = _wrap(pdraw, item.label, leg_f, leg_w - 50)[:2]
+        lines = _wrap(pdraw, item.label, leg_f, leg_w - 44)
         legend.append((lines, value, 34 * len(lines) + 34 + 22))
     top = 50 + _title_height(spec.title)
     body = max(size, sum(h for *_, h in legend))
     height = top + body + 30 + _source_height(spec) + 30
-    img, draw = _canvas(height)
+    draw = _canvas(height)
     _title_block(draw, spec.title, 50, pal)
     dy = top + (body - size) // 2
     box = (cx0, dy, cx0 + size, dy + size)
@@ -776,8 +744,8 @@ def render_donut(spec: VisualSpec) -> tuple[bytes, int, int]:
     c = (cx0 + size / 2, dy + size / 2)
     draw.ellipse((c[0] - hole, c[1] - hole, c[0] + hole, c[1] + hole), fill=_WHITE)
     lead = max(range(len(values)), key=values.__getitem__)
-    draw.text((c[0], c[1] - 8), f"{round(100 * values[lead] / total)}%", font=big_f, fill=_INK, anchor="mm")
-    draw.text((c[0], c[1] + 30), _cut(spec.items[lead].label, 14), font=small_f, fill=_MUTED, anchor="mm")
+    draw.text((c[0], c[1] - 14), f"{round(100 * values[lead] / total)}%", font=big_f, fill=_INK, anchor="mm")
+    draw.text((c[0], c[1] + 26), _cut(spec.items[lead].label, 10), font=small_f, fill=_MUTED, anchor="mm")
     y = top + (body - sum(h for *_, h in legend)) // 2
     for (lines, value, h), color in zip(legend, colors):
         draw.rounded_rectangle((leg_x, y + 4, leg_x + 28, y + 32), radius=6, fill=color)
@@ -787,16 +755,16 @@ def render_donut(spec: VisualSpec) -> tuple[bytes, int, int]:
         draw.text((leg_x + 44, ty), shown, font=pct_f, fill=_MUTED)
         y += h
     _source_line(draw, spec, top + body + 24)
-    return _png(img), WIDTH, height
+    return draw
 
 
-def render_stats(spec: VisualSpec) -> tuple[bytes, int, int]:
+def render_stats(spec: VisualSpec) -> Canvas:
     """2-4 key figures shown big, each with a line on what it means."""
     pal = _palette(spec)
     n = len(spec.items)
-    cols = 2 if n == 4 else n
+    cols = 1 if n == 3 else 2      # three side by side would be too narrow on a phone
     gap = 24
-    card_w = (WIDTH - 120 - gap * (cols - 1)) // cols
+    card_w = (WIDTH - 2 * _M - gap * (cols - 1)) // cols
     pdraw = _probe()
     big = 54 if cols <= 2 else 44
     while big > 30 and any(pdraw.textlength(i.label, font=_font(big, bold=True)) > card_w - 48 for i in spec.items):
@@ -804,31 +772,25 @@ def render_stats(spec: VisualSpec) -> tuple[bytes, int, int]:
     big_f, detail_f = _font(big, bold=True), _font(25)
     cards = []
     for item in spec.items:
-        figure = _wrap(pdraw, item.label, big_f, card_w - 48)[:2]
+        figure = _wrap(pdraw, item.label, big_f, card_w - 48)
         detail = _wrap(pdraw, item.detail, detail_f, card_w - 48) if item.detail.strip() else []
         cards.append((figure, detail, 40 + int(big * 1.2) * len(figure) + 12 + 33 * len(detail) + 36))
     row_heights = [max(c[2] for c in cards[i:i + cols]) for i in range(0, n, cols)]
     top = 50 + _title_height(spec.title)
     height = top + sum(row_heights) + gap * (len(row_heights) - 1) + 30 + _source_height(spec) + 30
-    img, draw = _canvas(height)
+    draw = _canvas(height)
     _title_block(draw, spec.title, 50, pal)
     y = top
     for r, row_h in enumerate(row_heights):
         for c, (figure, detail, _) in enumerate(cards[r * cols:(r + 1) * cols]):
-            x = 60 + c * (card_w + gap)
+            x = _M + c * (card_w + gap)
             draw.rounded_rectangle((x, y, x + card_w, y + row_h), radius=18, fill=pal["soft"])
             draw.rounded_rectangle((x, y, x + 10, y + row_h), radius=5, fill=pal["accent"])
             ty = _text_lines(draw, x + 30, y + 36, figure, big_f, pal["accent"], int(big * 1.2))
             _text_lines(draw, x + 30, ty + 12, detail, detail_f, _INK, 33)
         y += row_h + gap
     _source_line(draw, spec, y - gap + 24)
-    return _png(img), WIDTH, height
-
-
-def _png(img) -> bytes:
-    out = io.BytesIO()
-    img.save(out, format="PNG", optimize=True)
-    return out.getvalue()
+    return draw
 
 
 _RENDERERS = {
@@ -838,10 +800,38 @@ _RENDERERS = {
 }
 
 
+def draw(spec: VisualSpec) -> Canvas:
+    return _RENDERERS[spec.kind](spec)
+
+
 def render(spec: VisualSpec) -> tuple[bytes, str, int, int]:
-    """(png bytes, mime, width, height)."""
-    data, w, h = _RENDERERS[spec.kind](spec)
-    return data, "image/png", w, h
+    """(webp bytes, mime, width, height): twice the design size (svg_graphics.SCALE)."""
+    canvas = draw(spec)
+    return canvas.webp(), "image/webp", canvas.width * SCALE, canvas.height * SCALE
+
+
+def render_svg(spec: VisualSpec) -> tuple[bytes, str, int, int]:
+    """The same drawing as an SVG file with a title and description for screen readers."""
+    canvas = draw(spec)
+    return canvas.svg(spec.title, spec.alt_text).encode(), "image/svg+xml", canvas.width, canvas.height
+
+
+def alt_text(spec: VisualSpec) -> str:
+    """The alt text; a chart's also states its main takeaway, when the writer left the figure out."""
+    alt = spec.alt_text.strip()
+    if spec.kind not in ("bar", "donut") or not spec.items:
+        return alt
+    top = max(spec.items, key=lambda i: float(i.value or 0))
+    value = float(top.value or 0)
+    if spec.kind == "donut":
+        shown = f"{round(100 * value / (sum(float(i.value or 0) for i in spec.items) or 1))}%"
+    else:
+        shown = _with_unit(value, spec.unit)
+    if value in _numbers(alt) or shown in alt:
+        return alt
+    takeaway = f"{'Largest share' if spec.kind == 'donut' else 'Highest'}: {top.label.strip()}, {shown}."
+    lead = _cut(alt.rstrip(". "), max(20, ALT_MAX - len(takeaway) - 2))
+    return f"{lead}. {takeaway}"[:ALT_MAX + 60]
 
 
 def styled(spec: VisualSpec, design: dict | None) -> VisualSpec:

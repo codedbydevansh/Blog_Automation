@@ -32,10 +32,10 @@ def test_usable_specs_keeps_drawable_and_drops_dishonest_or_malformed():
     assert [s.id for s in specs] == ["review-flow", "risk"]
 
 
-def test_both_kinds_render_to_png():
+def test_both_kinds_render_to_webp():
     for raw in (FLOW, RATING):
         data, mime, w, h = vis.render(vis.usable_specs([raw])[0])
-        assert mime == "image/png" and data[:8] == b"\x89PNG\r\n\x1a\n" and w == vis.WIDTH and h > 200
+        assert mime == "image/webp" and data[8:12] == b"WEBP" and w == 2 * vis.WIDTH and h > 400
 
 
 def test_graphic_file_name_is_keyword_first_and_hyphenated():
@@ -182,7 +182,7 @@ def test_new_graphic_kinds_render_in_every_layout_and_theme():
         for theme in design.THEMES:
             for layout in ("", "horizontal", "dots", "list"):
                 data, _mime, w, h = vis.render(spec.model_copy(update={"theme": theme, "layout": layout}))
-                assert data[:8] == b"\x89PNG\r\n\x1a\n" and w == vis.WIDTH and h > 200
+                assert data[8:12] == b"WEBP" and w == 2 * vis.WIDTH and h > 400
     assert vis.file_slug(vis.usable_specs([NEW_KINDS[2]])[0], "burnout") == "burnout-myths-facts-comparison"
 
 
@@ -209,7 +209,7 @@ def test_data_graphics_render_in_every_theme():
         spec = vis.usable_specs([raw])[0]
         for theme in design.THEMES:
             data, _mime, w, h = vis.render(spec.model_copy(update={"theme": theme}))
-            assert data[:8] == b"\x89PNG\r\n\x1a\n" and w == vis.WIDTH and h > 200
+            assert data[8:12] == b"WEBP" and w == 2 * vis.WIDTH and h > 400
     assert vis.file_slug(vis.usable_specs([DATA_KINDS[0]])[0], "court fees") == "court-fees-case-type-bar-chart"
 
 

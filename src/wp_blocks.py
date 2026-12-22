@@ -163,9 +163,12 @@ def _image(outer: str) -> str | None:
     alt = attrs.get("alt", "")
     cap = _FIGCAPTION_RE.search(outer)
     caption = f'<figcaption class="wp-element-caption">{cap.group(1).strip()}</figcaption>' if cap else ""
-    img_tag = f'<img src="{src}" alt="{alt}"/>'
+    # The media id, as the editor saves it: WordPress adds srcset, width and height from it.
+    media = re.fullmatch(r"wp-image-(\d+)", attrs.get("class", ""))
+    known = f' class="{media.group(0)}"' if media else ""
+    img_tag = f'<img src="{src}" alt="{alt}"{known}/>'
     body = f'<figure class="wp-block-image size-full">{img_tag}{caption}</figure>'
-    return _block("image", body, {"sizeSlug": "full", "linkDestination": "none"})
+    return _block("image", body, {**({"id": int(media.group(1))} if media else {}), "sizeSlug": "full", "linkDestination": "none"})
 
 
 def to_blocks(html: str, table_style: str = "") -> str:
