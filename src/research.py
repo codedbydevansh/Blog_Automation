@@ -48,7 +48,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 from pydantic import BaseModel, Field
 
-from legal_checks import MOVED_HOSTS
+from legal_checks import MOVED_HOSTS, OFFICIAL_SOURCES
 from reliability import ConfigError, PipelineError, classify_error, one_line, retry_call
 
 logger = logging.getLogger("research")
@@ -1121,6 +1121,12 @@ def research_topic(
         more, _ = run(provider, later)
         hits.extend(more)
         planned += later
+    if legal:
+        # The Act pages checked by hand (legal_checks.OFFICIAL_SOURCES) are read like any source: an article
+        # may link one only when it is in the pack, with text the fact check can read.
+        hits += [SearchHit(url=url, title=name, content="", raw_content="", score=1.0, published="",
+                           query="official Act page", query_set="authority")
+                 for scope, name, url in OFFICIAL_SOURCES if scope.search(subject)]
     credits = int(getattr(provider, "credits", 0) or 0)
     queries = [ps.query for ps in planned]
 

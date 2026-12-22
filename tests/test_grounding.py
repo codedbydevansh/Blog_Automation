@@ -85,12 +85,14 @@ def test_another_press_release_on_the_same_page_is_not_a_pack_source():
     assert "PRID=1" in out and "PRID=2" not in out
 
 
-def test_verified_official_pages_stay_linkable():
+def test_a_checked_official_page_is_linkable_only_when_research_put_it_in_the_pack():
     import legal_checks
 
     url = legal_checks.OFFICIAL_SOURCES[0][2]
     html = f'<p><a href="{url}">the Act</a></p>'
-    assert grounding.keep_pack_links(html, PACK) == html
+    assert grounding.keep_pack_links(html, PACK) == "<p>the Act</p>"      # not fetched: not a source
+    with_act = {**PACK, "sources": [*PACK["sources"], {"id": "S9", "url": url, "title": "Hindu Marriage Act"}]}
+    assert grounding.keep_pack_links(html, with_act) == html
 
 
 # -- finishing ---------------------------------------------------------------------
@@ -227,7 +229,7 @@ def test_research_off_writes_as_before(tmp_path):
 
 
 # -- the generator gets the pack -----------------------------------------------------
-def test_outline_and_draft_prompts_carry_the_pack_and_invented_links_go(monkeypatch):
+def test_outline_and_draft_prompts_carry_the_pack_and_invented_links_are_left_for_the_gate(monkeypatch):
     import content_generator as cg
 
     body = "<p>" + "Every employer must set up a committee and train staff on it. " * 80 + "</p>"
@@ -251,4 +253,7 @@ def test_outline_and_draft_prompts_carry_the_pack_and_invented_links_go(monkeypa
     assert "TODAY: 21 December 2026" in plans[0][-1]                    # outline: the research argument
     assert "[S1-F1]" in prompts[0]["user"] and "research-pack sources" in prompts[0]["system"]
     assert 'href="https://labour.gov.in/posh.pdf"' in pkg.blog_html
-    assert "madeup.example" not in pkg.blog_html and "a made-up page" in pkg.blog_html
+    # the draft keeps the invented link for the gate to fail; the runner unwraps it after the gate
+    assert cg.unverified_links(pkg.blog_html, [], PACK) == ["https://madeup.example/posh (not one of the research sources)"]
+    after = grounding.keep_pack_links(pkg.blog_html, PACK)
+    assert "madeup.example" not in after and "a made-up page" in after

@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from datetime import date
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -14,8 +15,11 @@ import authorities
 import content_generator as cg
 import fact_check
 import research
+import seo
 from content_evaluator import (
     AUTHORITIES_RULE,
+    LABELS_RULE,
+    LINKS_RULE,
     SCOPE_RULE,
     ArticleView,
     ContentRequest,
@@ -26,9 +30,9 @@ from content_evaluator import (
     apply_fact_check,
     seo_checklist,
 )
-from content_generator import ContentPackage
+from content_generator import ContentPackage, finalize_links, unverified_links
 from fact_check import Claim, FactCheckReport, apply_hierarchy, check_article
-from grounding import prompt_block
+from grounding import link_label_problems, prompt_block
 from research import (
     GroundingConfig,
     ResearchError,
@@ -455,3 +459,95 @@ def test_the_discord_card_names_the_new_verdicts():
     import discord_approval_bot as bot
     assert bot._VERDICT_MARK["misattributed"] == "🔀 Wrong authority"
     assert bot._VERDICT_MARK["superseded"] == "⚖️ Overruled by a higher court"
+
+
+# -- 5. links: research sources and real site pages only; anchors match their page ------------------------
+
+SITE_POSTS = [{"title": "Contested divorce", "url": "https://lawfirm.example/contested-divorce/"}]
+LINK_PACK = {**FC_PACK, "sources": [*FC_PACK["sources"],
+    {"id": "S4", "url": "https://indiacode.gov.in/handle/123456789/496388", "title": "Hindu Marriage Act, 1955",
+     "issuer": "India Code", "authority": "statute", "text": "x", "facts": []}]}
+
+
+@pytest.fixture()
+def site(monkeypatch):
+    monkeypatch.setenv("WP_SITE_URL", "https://lawfirm.example")
+    with seo.links_on("lawfirm.example"):
+        yield
+
+
+def test_only_research_sources_and_real_site_pages_may_be_linked(site):
+    html = ('<p><a href="https://www.sci.gov.in/amardeep.pdf">Amardeep Singh v. Harveen Kaur</a>, '
+            '<a href="https://indiacode.gov.in/handle/123456789/496388">Hindu Marriage Act</a>, '
+            '<a href="https://indiacode.gov.in/handle/123456789/20323">the Act</a>, '
+            '<a href="https://lawfirm.example/contested-divorce/">contested divorce</a> and '
+            '<a href="https://lawfirm.example/mutual-divorce-fees/">our fees</a>.</p>')
+    assert unverified_links(html, SITE_POSTS, LINK_PACK) == [
+        "https://indiacode.gov.in/handle/123456789/20323 (not one of the research sources)",
+        "https://lawfirm.example/mutual-divorce-fees/ (not a page on this site)",
+    ]
+    # writing keeps them for the gate; the runner's final pass removes them, keeping the words
+    assert "mutual-divorce-fees" in finalize_links(html, SITE_POSTS, unwrap_invented=False)
+    assert "mutual-divorce-fees" not in finalize_links(html, SITE_POSTS) and "our fees" in finalize_links(html, SITE_POSTS)
+
+
+def test_an_unverified_link_fails_the_gate_and_says_what_to_do(site):
+    html = '<p>See <a href="https://indiacode.gov.in/handle/123456789/20323">Section 13B of the Act</a>.</p>'
+    pkg = _pkg_for(html)
+    req = ContentRequest("t", "a", "t", keywords="k", internal_links=(("Contested divorce", SITE_POSTS[0]["url"]),),
+                         research_pack=LINK_PACK)
+    lines = {line.split(" · ")[1]: line for line in seo_checklist(ArticleView.from_html(html), pkg, req)}
+    assert lines[LINKS_RULE].startswith("FAIL") and "123456789/20323 (not one of the research sources)" in lines[LINKS_RULE]
+    assert "change each href to a research-pack source" in lines[LINKS_RULE]
+
+
+@pytest.mark.parametrize("anchor,url,ok", [
+    ("Amardeep Singh v. Harveen Kaur", "https://www.sci.gov.in/amardeep.pdf", True),          # the title
+    ("the Supreme Court held", "https://www.sci.gov.in/amardeep.pdf", True),                  # the issuer
+    ("Hindu Marriage Act", "https://indiacode.gov.in/handle/123456789/496388", True),
+    ("as LiveLaw reported", "https://www.livelaw.in/top-stories/13b", True),
+    ("Sureshta Devi ruling", "https://www.sci.gov.in/amardeep.pdf", False),                   # another case's name
+    ("Bar Council guidelines", "https://www.livelaw.in/top-stories/13b", False),
+])
+def test_a_link_label_must_match_its_page_title_or_issuer(anchor, url, ok):
+    problems = link_label_problems(f'<p><a href="{url}">{anchor}</a></p>', LINK_PACK)
+    assert (problems == []) is ok
+    if not ok:
+        assert f'"{anchor}" on {url}' in problems[0] and "page title" in problems[0]
+
+
+def test_a_mismatched_anchor_fails_link_labels(site):
+    html = '<p>Read the <a href="https://www.sci.gov.in/amardeep.pdf">Sureshta Devi ruling</a>.</p>'
+    req = ContentRequest("t", "a", "t", keywords="k", research_pack=LINK_PACK)
+    line = next(x for x in seo_checklist(ArticleView.from_html(html), _pkg_for(html), req) if f" · {LABELS_RULE} · " in x)
+    assert line.startswith("FAIL") and "reword each anchor" in line
+
+
+def test_a_grounded_legal_article_is_not_offered_unchecked_act_pages():
+    import legal_checks
+    assert "indiacode.gov.in/handle" in legal_checks.writing_rules("mutual consent divorce")
+    assert "indiacode.gov.in/handle" not in legal_checks.writing_rules("mutual consent divorce", links=False)
+    reviser = Path(__file__).resolve().parent.parent / "src" / "content_reviser.py"
+    assert "certain exists" not in reviser.read_text(encoding="utf-8")
+
+
+def test_legal_research_reads_the_checked_act_pages_into_the_pack():
+    act_text = "THE HINDU MARRIAGE ACT, 1955. 13B. Divorce by mutual consent. " * 20
+    seen = []
+
+    def fetch(url):
+        seen.append(url)
+        return (f"<html><title>Hindu Marriage Act</title><body><p>{act_text}</p></body></html>", "text/html") \
+            if "496388" in url else None
+
+    def ask(system, user, schema):
+        if "13B. Divorce by mutual consent" in user:
+            return json.dumps({"facts": [{"fact": "Section 13B provides divorce by mutual consent", "kind": "statute",
+                                          "quote": "13B. Divorce by mutual consent"}]})
+        return divorce_ask(system, user, schema)
+    pack = research_topic("Mutual consent divorce in India", ["mutual consent divorce india"], cfg=_cfg(),
+                          provider=SetSearch(AUTHORITIES, CURRENT), ask=ask, fetch=fetch, today=TODAY)
+    assert "https://indiacode.gov.in/handle/123456789/496388" in seen
+    act = next(s for s in pack.sources if s.url.endswith("496388"))
+    assert act.authority == "statute" and act.issuer == "India Code" and act.query_set == "authority"
+    assert any(d["url"].endswith("496400") and d["reason"] == "no readable text" for d in pack.dropped)

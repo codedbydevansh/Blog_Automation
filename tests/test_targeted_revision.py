@@ -101,7 +101,7 @@ def quiet(monkeypatch):
                         lambda: {"model": "m", "num_ctx": 8192, "blog_temperature": 0.5, "min_words": 5})
     monkeypatch.setattr(content_reviser, "blog_seo_rules", lambda *a, **k: "rules")
     monkeypatch.setattr(content_reviser, "settle_visuals", lambda html, specs: (html, specs))
-    monkeypatch.setattr(content_reviser, "finalize_links", lambda html, links: html)
+    monkeypatch.setattr(content_reviser, "finalize_links", lambda html, links, **k: html)
 
 
 def test_targeted_revision_changes_only_named_blocks(monkeypatch, quiet):

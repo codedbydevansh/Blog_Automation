@@ -5,8 +5,9 @@ that pack into what the writer is told, and finishes the article from it:
 
 * prompt_block(): today's date and the pack's facts, with the rule that laws, numbers, dates
   and recent events come only from the pack, each cited inline by a link to its source.
-* keep_pack_links(): external links must be pack sources (or the checked official pages in
-  legal_checks); the model cannot invent a URL. The anchor words stay; only the link goes.
+* keep_pack_links(): external links must be pack sources; the model cannot invent a URL, not even
+  one it is sure exists. The quality gate fails such a link first ("Links verified"); this runs
+  after the gate as the last safety net. The anchor words stay; only the link goes.
 * finish_article(): for a sensitive topic a "Last updated" line and a short disclaimer. The
   article has no Sources list: it cites inline, and the dated sources show on the Discord card
   and the blog's page.
@@ -21,7 +22,6 @@ import logging
 import re
 from datetime import date
 
-import legal_checks
 import seo
 
 logger = logging.getLogger("grounding")
@@ -154,8 +154,54 @@ def pack_urls(pack: dict | None) -> set[str]:
 
 
 def allowed_external(pack: dict | None) -> set[str]:
-    """Pack sources plus the checked official pages (legal_checks.OFFICIAL_SOURCES)."""
-    return pack_urls(pack) | {url_key(url) for _, _, url in legal_checks.OFFICIAL_SOURCES}
+    """The pack's sources: the only external pages an article written from it may link. The checked
+    official Act pages (legal_checks.OFFICIAL_SOURCES) count only when research fetched them into the pack."""
+    return pack_urls(pack)
+
+
+_LABEL_STOP = frozenset({
+    "a", "an", "and", "the", "of", "in", "on", "for", "to", "with", "by", "from", "at", "as", "or", "vs",
+    "versus", "under", "about", "into", "its", "it", "is", "are", "was", "what", "how", "why", "when", "who",
+    "your", "you", "our", "this", "that", "these", "those", "new", "latest", "news", "guide", "update",
+    "updates", "india", "indian", "law", "laws", "legal", "section", "sections", "page", "article", "read",
+    "more", "here",
+})
+
+
+def _label_words(text: str) -> set[str]:
+    """Meaningful words of a title or anchor: no stop words, no bare numbers ("13b" stays)."""
+    words = re.findall(r"[a-z0-9]+", html_lib.unescape(text or "").lower().replace("&", " "))
+    return {w for w in words if len(w) > 2 and w not in _LABEL_STOP and not w.isdigit()}
+
+
+def _issuer_names(issuer: str) -> list[str]:
+    """'Supreme Court of India (Digital SCR)' -> ['supreme court of india (digital scr)', 'supreme court of india',
+    'supreme court']: any of them in an anchor names the issuer."""
+    full = " ".join((issuer or "").lower().split())
+    base = re.sub(r"\s*\(.*?\)", "", full).strip()
+    names = [full, base, re.sub(r"\s+of india$", "", base)]
+    return [n for n in dict.fromkeys(names) if len(n) > 3]
+
+
+def link_label_problems(html: str, pack: dict | None) -> list[str]:
+    """External links whose anchor matches neither the source page's title nor its issuer: an anchor
+    reading "Supreme Court ruling" on a LiveLaw tag page, or one page's name on another page's URL."""
+    by_key = {url_key(s["url"]): s for s in (pack or {}).get("sources") or [] if s.get("url")}
+    out: list[str] = []
+    for link in seo.extract_links(html or ""):
+        src = by_key.get(url_key(link["href"]))
+        if src is None:
+            continue   # not a pack source: "Links verified" reports it
+        anchor = " ".join(html_lib.unescape(link["anchor"]).lower().split())
+        title = _label_words(src.get("title", ""))
+        shared = _label_words(anchor) & title
+        if len(shared) >= min(2, len(title)) and title:
+            continue
+        if any(name in anchor for name in _issuer_names(src.get("issuer", ""))):
+            continue
+        out.append(f'"{link["anchor"]}" on {link["href"]} (page title: "{src.get("title", "")[:90]}"'
+                   + (f', issuer: {src["issuer"]}' if src.get("issuer") else "") + ")")
+    return out
 
 
 def keep_pack_links(html: str, pack: dict | None) -> str:

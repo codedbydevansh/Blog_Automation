@@ -155,7 +155,7 @@ def revise_blog(pkg: ContentPackage, report: QualityReport, request: ContentRequ
     seo_title, meta = finalize_seo_fields(blog, request.audience)
     # A revision that dropped the specs but kept the placeholders reuses the previous graphics.
     html, visual_specs = settle_visuals(
-        finalize_links(blog.blog_html, request.internal_link_dicts()), blog.visuals or pkg.visuals
+        finalize_links(blog.blog_html, request.internal_link_dicts(), unwrap_invented=False), blog.visuals or pkg.visuals
     )
     return pkg.model_copy(
         update={
@@ -314,8 +314,11 @@ def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: Co
         "- Do NOT invent statistics, studies or quotes.\n"
         "- A number that has no source in the notes or a link in its sentence (statistic, percentage, price, "
         "cost range, time saving) is replaced with words, not kept and not swapped for another number.\n"
-        "- A missing trusted source: add one <a href> to an official or authoritative page you are certain exists, "
-        "on descriptive anchor words inside an existing sentence where the article relies on it.\n"
+        "- A missing trusted source: link a research-pack source that states the fact (its exact URL), on "
+        "existing words of the sentence that relies on it, worded after the source's title or issuer. Never link "
+        "a page that is not in the research pack or the related posts, even one you are sure exists.\n"
+        "- Links verified: for each link named, change the href to a research-pack source or related post that "
+        "supports the sentence, or remove the <a> and keep its words.\n"
         "- Repeated phrases or AI patterns: rewrite only the sentences named.\n"
         "- LSI variations: work the missing related phrases word-for-word into existing sentences, and return the "
         "full lsi_keywords list.\n"
@@ -370,7 +373,7 @@ def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: Co
     lsi = clean_lsi(edits.lsi_keywords)
     if not applied and not (title or seo_title or meta or lsi):
         raise RuntimeError("Targeted revision changed nothing")
-    html = finalize_links("\n".join(new_blocks), request.internal_link_dicts())
+    html = finalize_links("\n".join(new_blocks), request.internal_link_dicts(), unwrap_invented=False)
     words = count_words(html)
     if words < cfg["min_words"]:
         raise RuntimeError(f"Targeted revision left the article too short ({words} words)")

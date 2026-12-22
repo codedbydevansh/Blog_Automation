@@ -44,7 +44,7 @@ import client_wordpress
 from client_registry import ClientRegistry, RegistryError
 
 from content_evaluator import ContentRequest
-from content_generator import generate_content_package
+from content_generator import finalize_links, generate_content_package
 from content_reviser import run_quality_gate
 from discord_approval_bot import send_discord_approval_request
 from execution_log import ExecutionLogger, ExecutionRecord
@@ -311,11 +311,13 @@ def _generate(req, research: dict | None = None, internal_links: list[dict] | No
     outcome = run_quality_gate(pkg, request)
     logger.info("Row %d quality: %s", req.row, outcome.report.summary_line())
     pkg = outcome.package
+    # After the gate, which failed any link it could not verify ("Links verified"): whatever is left
+    # goes now, so nothing unverified reaches a draft even if a person approves a flagged post.
+    html = finalize_links(pkg.blog_html, candidates)
     if research:
-        # After the gate, so revisions never rewrite them: links outside the pack go, then the
-        # "Last updated" line and the disclaimer are added from the pack.
-        html = grounding.finish_article(grounding.keep_pack_links(pkg.blog_html, research), research)
-        pkg = pkg.model_copy(update={"blog_html": html})
+        # Links outside the pack go, then the "Last updated" line and the disclaimer are added from the pack.
+        html = grounding.finish_article(grounding.keep_pack_links(html, research), research)
+    pkg = pkg.model_copy(update={"blog_html": html})
     return Generated(package=pkg, report=outcome.report)
 
 

@@ -98,8 +98,9 @@ below are added for the three failures the request did not number.
 - Internal links: only URLs in the site's real post list (`link_pool.known_urls()` for clients,
   `related_posts` / the WordPress post list otherwise), for every article, not just when the host matches.
 - New gate rule **"Links verified"** runs on every attempt, before any unwrapping: any external URL not in the
-  pack or internal URL not on the site → failure listing them. `finalize_links` / `keep_pack_links` stay as the
-  last safety net, but what they remove is now added to the report's failure reasons, not only logged.
+  pack or internal URL not on the site → failure listing them. As built: writing and revisions no longer
+  unwrap invented links, so the gate sees each one and the reviser gets the URL to fix; `finalize_links` /
+  `keep_pack_links` run once after the gate (runner) as the last safety net.
 - New gate rule **"Link labels"**: each external anchor must share meaningful words with the source's cleaned
   title or name its issuer ("Supreme Court", "India Code", "Hindu Marriage Act"); otherwise failure with the
   anchor, URL and page title.

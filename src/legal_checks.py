@@ -449,11 +449,13 @@ def is_verified_url(url: str) -> bool:
     return any(url.rstrip("/").split("?")[0] == u for _, _, u in OFFICIAL_SOURCES)
 
 
-def writing_rules(text: str) -> str:
-    """The legal writing rules, with the official pages to link, for a legal topic; else ""."""
+def writing_rules(text: str, links: bool = True) -> str:
+    """The legal writing rules, with the official pages to link, for a legal topic; else "".
+    links=False (an article written from a research pack): the pages are not offered, because the only
+    external links allowed are the pack's own sources, which research fetches these pages into."""
     if not is_legal(text):
         return ""
-    sources = official_sources(text)
+    sources = official_sources(text) if links else []
     if not sources:
         return WRITING_RULES
     return (WRITING_RULES + "\n- Official pages you may link for the law (verified; use these exact URLs):\n"

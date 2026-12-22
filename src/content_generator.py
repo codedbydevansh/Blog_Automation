@@ -381,7 +381,7 @@ def blog_seo_rules(
         lines.append("- Internal: no related pages are available; do not invent links to this site.")
     import legal_checks
 
-    legal = legal_checks.writing_rules(f"{topic} {keywords}")
+    legal = legal_checks.writing_rules(f"{topic} {keywords}", links=not grounded)
     if legal:
         lines.append(legal)
     return "\n".join(lines)
@@ -396,28 +396,40 @@ FIGURES_RULE = (
 )
 
 
-def finalize_links(html: str, internal_links: "list[dict] | None" = None) -> str:
-    """Remove internal links the model invented (URLs on this site that are not real pages).
-
-    Real = the prompt's shortlist plus every page the client's link pool knows (its pages,
-    posts, published blogs, home page): the shortlist is guidance, the pool is what exists.
-    The anchor words stay in the text; only the <a> goes. External links are
-    left as written; the approver sees every linked domain on the Discord card.
-    """
-    import link_pool
-
+def _site_hosts() -> tuple[str, str]:
+    """(the client's site, the WordPress site drafts are stored on when it is another one)."""
     site_host = seo.link_host()   # the client's site while a client's article is written (TK-1526)
     # A client's article never links to the WordPress site its draft is stored on (a shared test site).
-    draft_host = seo.site_host() if site_host != seo.site_host() else ""
+    return site_host, (seo.site_host() if site_host != seo.site_host() else "")
+
+
+def site_pages(html: str, internal_links: "list[dict] | None" = None) -> set[str]:
+    """The pages on the site an article may link to (normalised): the prompt's shortlist plus every page
+    the client's link pool knows (its pages, posts, published blogs, home page)."""
+    import link_pool
+
+    site_host, _ = _site_hosts()
     allowed = {seo.normalize_url(link["url"]) for link in internal_links or []}
     if site_host and any(seo.host_of(h) == site_host for h in re.findall(r'href="([^"]+)"', html)):
         allowed |= link_pool.known_urls()   # read only when the article links to the site
+    return allowed
+
+
+def finalize_links(html: str, internal_links: "list[dict] | None" = None, *, unwrap_invented: bool = True) -> str:
+    """Remove links to the draft-storage site, and (unwrap_invented) internal links the model invented:
+    URLs on this site that are not real pages. The anchor words stay in the text; only the <a> goes.
+
+    Writing and revisions pass unwrap_invented=False, so the quality gate sees an invented link and fails
+    it ("Links verified", unverified_links); the runner unwraps whatever is left after the gate.
+    """
+    site_host, draft_host = _site_hosts()
+    allowed = site_pages(html, internal_links) if unwrap_invented else set()
 
     def keep(href: str) -> bool:
         host = seo.host_of(href)
         if not host or (draft_host and host == draft_host):
             return False
-        if site_host and host == site_host:
+        if unwrap_invented and site_host and host == site_host:
             return seo.normalize_url(href) in allowed
         return True
 
@@ -425,6 +437,27 @@ def finalize_links(html: str, internal_links: "list[dict] | None" = None) -> str
     if removed:
         logger.warning("Removed %d internal link(s) to pages not on the site: %s", len(removed), ", ".join(h[:80] for h in removed[:5]))
     return html
+
+
+def unverified_links(html: str, internal_links: "list[dict] | None" = None, pack: "dict | None" = None) -> list[str]:
+    """Links the article may not have: an internal URL that is not a real page on the site, and (when the
+    article is written from a research pack) an external URL that is not one of the pack's sources."""
+    import grounding
+
+    site_host, draft_host = _site_hosts()
+    pages = site_pages(html, internal_links)
+    sources = grounding.allowed_external(pack) if pack else None
+    out: list[str] = []
+    for href in dict.fromkeys(link["href"] for link in seo.extract_links(html)):
+        host = seo.host_of(href)
+        if not host:
+            continue
+        if host in (site_host, draft_host):
+            if host == draft_host or seo.normalize_url(href) not in pages:
+                out.append(f"{href} (not a page on this site)")
+        elif sources is not None and grounding.url_key(href) not in sources:
+            out.append(f"{href} (not one of the research sources)")
+    return out
 
 
 SOCIAL_SYSTEM_PROMPT = (
@@ -928,7 +961,8 @@ def generate_content_package(
     if words < min_words:
         raise ValueError(f"Generated blog_html too short ({words} words); expected {style.length_rule()}.")
 
-    html = grounding.keep_pack_links(finalize_links(blog.blog_html, internal_links), research)
+    # Invented links stay for the quality gate to fail; the runner unwraps what is left after it.
+    html = finalize_links(blog.blog_html, internal_links, unwrap_invented=False)
     html, visual_specs = settle_visuals(html, blog.visuals)
     blog = blog.model_copy(update={"blog_html": html})
     article_text = plain_text(vis.strip_placeholders(blog.blog_html))

@@ -32,11 +32,12 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 import authorities
+import grounding as grounding_mod
 import legal_checks
 import seo
 import style
 import visuals as vis
-from content_generator import ContentPackage
+from content_generator import ContentPackage, unverified_links
 from fact_check import WRONG_VERDICTS, FactCheckReport
 from reliability import env_float
 
@@ -45,6 +46,9 @@ logger = logging.getLogger("content-evaluator")
 # Legal posts (PLAN.md step 3): the outline's authorities checklist and scope, checked in the article.
 AUTHORITIES_RULE = "Authorities covered"
 SCOPE_RULE = "Scope stated"
+# Every article (PLAN.md step 5): links must be research sources or real pages on the site, and say what they link.
+LINKS_RULE = "Links verified"
+LABELS_RULE = "Link labels"
 
 # What the reviser does about each wrong verdict (QualityReport.fact_problems).
 _VERDICT_FIX = {
@@ -991,7 +995,8 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
         ("generic anchors: " + ", ".join(generic) + ". " if generic else "")
         + ("anchor text used twice: " + ", ".join(reused) + ". " if reused else "")
         + ("descriptive and unique" if anchors and not generic and not reused else "" if anchors else "no links"))
-    bad_sources = weak_external_links(external)
+    pack = getattr(request, "research_pack", None)
+    bad_sources = weak_external_links(external, pack)
     add(seo.EXTERNAL_LINKS[0] <= len(external) and len(uncited_external(external, request)) <= seo.EXTERNAL_LINKS[1] + 2
         and not bad_sources, "Trusted sources",
         (", ".join(sorted({seo.host_of(link['href']) for link in external})) or "none")
@@ -1002,6 +1007,17 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
             "no known misstatements of law" if not legal else
             "fix each statement in the block where it occurs, keeping the rest: "
             + " | ".join(f.line() for f in legal))
+    unverified = unverified_links(view.html, request.internal_link_dicts(), pack)
+    add(not unverified, LINKS_RULE,
+        "every link is a research source or a real page on this site" if not unverified else
+        "change each href to a research-pack source or related post that supports the sentence, or remove the "
+        "<a> and keep its words: " + "; ".join(unverified[:8]))
+    if pack:
+        labels = grounding_mod.link_label_problems(view.html, pack)
+        add(not labels, LABELS_RULE,
+            "each link's words match its page's title or issuer" if not labels else
+            "reword each anchor after the page's title or its issuer (e.g. the case name, \"Supreme Court\", "
+            "\"India Code\"), or link the page the words describe: " + "; ".join(labels[:6]))
     plan = pkg.plan or {}
     if plan.get("authorities"):
         missing = authorities.missing_authorities(view.text, plan["authorities"])
@@ -1059,9 +1075,11 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
     return out
 
 
-def weak_external_links(external: list[dict]) -> list[str]:
+def weak_external_links(external: list[dict], pack: dict | None = None) -> list[str]:
     """External links that cannot support a claim: a bare home page, or a host whose old
-    deep links now open its home page (legal_checks.MOVED_HOSTS)."""
+    deep links now open its home page (legal_checks.MOVED_HOSTS). A page on a checked host
+    (legal_checks.VERIFIED_HOSTS) passes when it is a checked page or a research-pack source."""
+    in_pack = grounding_mod.pack_urls(pack) if pack else set()
     out: list[str] = []
     for link in external:
         href = str(link.get("href") or "")
@@ -1069,7 +1087,8 @@ def weak_external_links(external: list[dict]) -> list[str]:
         path = urlsplit(href).path.strip("/")
         if host in legal_checks.MOVED_HOSTS:
             out.append(f"{href} ({legal_checks.MOVED_HOSTS[host]})")
-        elif host in legal_checks.VERIFIED_HOSTS and not legal_checks.is_verified_url(href):
+        elif (host in legal_checks.VERIFIED_HOSTS and not legal_checks.is_verified_url(href)
+              and grounding_mod.url_key(href) not in in_pack):
             out.append(f"{href} (not a checked page: use one of "
                        + ", ".join(u for _, _, u in legal_checks.OFFICIAL_SOURCES) + ")")
         elif not path:
