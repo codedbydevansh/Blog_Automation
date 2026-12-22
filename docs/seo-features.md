@@ -130,3 +130,18 @@ description, `role="img"` and unique ids.
 media id (`wp-image-N`), from which WordPress adds width, height and srcset. The featured image is printed by
 the theme and we never mark it lazy; both checked sites load it eagerly. Alt text goes on the media item and
 in the post, and a chart's alt text states its largest value.
+
+## Internal link suggestions
+
+When a post of the agent goes live, up to three human-written posts that should link to it are suggested
+in Discord and in the `Link_Suggestions` tab. The agent never edits them. (Automatic links between the
+agent's own posts work as before.)
+
+A post is suggested when it is at least 0.50 similar to the new post, does not link to it yet, and has a
+sentence with words that fit as the link text. 0.50 comes from the calibration data: pairs above it were
+clearly related. Order is 70% similarity and 30% **page strength** (clicks and impressions in Search
+Console; 0 when there is no data). Fewer than three is normal.
+
+The message has the edit link, the sentence, the words to link and the reason. **Link added** and
+**Dismiss** set the status here and in the sheet: `pending`, `done` or `dismissed`. A pair of posts is
+suggested once only. A client with Discord off gets the sheet rows only.

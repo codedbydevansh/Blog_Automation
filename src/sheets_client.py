@@ -403,6 +403,41 @@ def get_execution_log_worksheet() -> Worksheet:
 _exec_ws_cache: dict[str, Worksheet] = {}
 
 
+def get_link_suggestions_worksheet() -> Worksheet:
+    from link_suggestions import HEADERS
+
+    tab = os.environ.get("GOOGLE_LINK_SUGGESTIONS_WORKSHEET_NAME", "Link_Suggestions").strip()
+    _, spreadsheet = _get_client_and_spreadsheet()
+    try:
+        ws = _retry_sheets(lambda: spreadsheet.worksheet(tab))
+    except WorksheetNotFound:
+        ws = _retry_sheets(lambda: spreadsheet.add_worksheet(title=tab, rows=500, cols=len(HEADERS)))
+    if not _retry_sheets(lambda: ws.row_values(1)):
+        _retry_sheets(lambda: ws.append_row(HEADERS))
+    return ws
+
+
+def append_link_suggestions(rows: list[list[str]]) -> None:
+    """Internal link suggestions (link_suggestions.py), written RAW: never formulas."""
+    ws = get_link_suggestions_worksheet()
+    known = set(_retry_sheets(lambda: ws.col_values(1)))      # a retry after a lost answer adds nothing twice
+    rows = [r for r in rows if r[0] not in known]
+    if rows:
+        _retry_sheets(lambda: ws.append_rows(rows, value_input_option="RAW"))
+
+
+def set_link_suggestion_status(suggestion_id: int, status: str, actor: str) -> None:
+    from link_suggestions import HEADERS
+
+    ws = get_link_suggestions_worksheet()
+    ids = _retry_sheets(lambda: ws.col_values(1))
+    if str(suggestion_id) not in ids:
+        raise ValueError(f"suggestion {suggestion_id} is not in the sheet")
+    row = ids.index(str(suggestion_id)) + 1
+    for name, value in (("Status", status), ("Decided By", actor[:200])):
+        _retry_sheets(lambda col=HEADERS.index(name) + 1, v=value: ws.update_cell(row, col, v))
+
+
 def append_execution_log(record: dict) -> None:
     """Mirror one execution record into the Execution_Log worksheet."""
     ws = _exec_ws_cache.get("ws")

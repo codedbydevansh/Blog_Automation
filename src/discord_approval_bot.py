@@ -498,6 +498,58 @@ def send_topic_review(review: dict) -> str:
         embed=build_topic_review_embed(review), view=TopicReviewView(int(review["id"])), channel_id=_alert_channel_id()))
 
 
+_LINK_ID_RE = re.compile(r"^link:(done|dismissed):(\d{1,12})$")
+
+
+class LinkSuggestionView(discord.ui.View):
+    """Done / Dismiss for each internal link suggestion of one message (link_suggestions.py)."""
+
+    def __init__(self, ids: list[int]):
+        super().__init__(timeout=None)
+        for n, sid in enumerate(ids[:5]):
+            for action, label, style in (("done", f"{n + 1}: link added", discord.ButtonStyle.success),
+                                         ("dismissed", f"{n + 1}: dismiss", discord.ButtonStyle.secondary)):
+                self.add_item(discord.ui.Button(label=label, style=style, custom_id=f"link:{action}:{int(sid)}", row=n))
+
+
+def build_link_suggestions_embed(rows: list[dict]) -> discord.Embed:
+    first = rows[0]
+    embed = discord.Embed(
+        title="🔗 Posts that could link to the new article",
+        description=f"**{_md(first['target_title'])[:250]}**\n{_safe_url(first['target_url'])[:400]}\n\n"
+                    "These posts were written by people, so please add the links by hand.",
+        color=discord.Color.blurple())
+    for n, s in enumerate(rows[:5], 1):
+        embed.add_field(name=f"{n}. {_md(s['source_title'])[:200]}", inline=False, value=(
+            f"[Edit post]({_safe_url(s['edit_link'])})\nSentence: “{_md(s['sentence'])[:420]}”\n"
+            f"Link these words: **{_md(s['anchor'])[:120]}**\n{_md(s['reason'])[:200]}")[:1024])
+    return embed
+
+
+def send_link_suggestions(rows: list[dict]) -> str:
+    return asyncio.run(_send_channel_message(
+        embed=build_link_suggestions_embed(rows), view=LinkSuggestionView([s["id"] for s in rows]), channel_id=_alert_channel_id()))
+
+
+async def handle_link_suggestion(interaction: discord.Interaction, status: str, suggestion_id: int) -> None:
+    import link_suggestions
+
+    if not await _may_decide(interaction):
+        return
+    row = await asyncio.to_thread(link_suggestions.decide, suggestion_id, status, f"{interaction.user} ({interaction.user.id})")
+    text = "This suggestion was already decided." if row is None else f"Marked as {status}: {row['source_title']}"
+    if row is not None and interaction.message:
+        view = discord.ui.View.from_message(interaction.message, timeout=None)
+        for child in view.children:
+            if isinstance(child, discord.ui.Button) and (child.custom_id or "").endswith(f":{suggestion_id}"):
+                child.disabled = True
+        try:
+            await interaction.message.edit(view=view)
+        except discord.HTTPException:
+            logger.warning("Could not update link suggestion message for %s", suggestion_id)
+    await _safe_followup_send(interaction, _md(text))
+
+
 _REWRITE_ID_RE = re.compile(r"^rewrite:(approve|reject):(\d{1,12})$")
 
 
@@ -1120,6 +1172,15 @@ class ApprovalBotClient(discord.Client):
                     except discord.NotFound:
                         return
                 await handle_topic_review(interaction, topic_match.group(1), int(topic_match.group(2)))
+                return
+            link_match = _LINK_ID_RE.match(custom_id)
+            if link_match:
+                if not interaction.response.is_done():
+                    try:
+                        await interaction.response.defer(ephemeral=True)
+                    except discord.NotFound:
+                        return
+                await handle_link_suggestion(interaction, link_match.group(1), int(link_match.group(2)))
                 return
             rewrite_match = _REWRITE_ID_RE.match(custom_id)
             if rewrite_match:

@@ -64,6 +64,12 @@ CREATE TABLE IF NOT EXISTS published_posts (
   schema_state TEXT NOT NULL DEFAULT 'waiting', schema_tries INTEGER NOT NULL DEFAULT 0,
   links_state TEXT NOT NULL DEFAULT 'waiting', links_tries INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (host, post_id));
+CREATE TABLE IF NOT EXISTS link_suggestions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT NOT NULL, target_id INTEGER NOT NULL, target_url TEXT NOT NULL,
+  target_title TEXT NOT NULL DEFAULT '', source_id INTEGER NOT NULL, source_title TEXT NOT NULL DEFAULT '',
+  edit_link TEXT NOT NULL, sentence TEXT NOT NULL, anchor TEXT NOT NULL, reason TEXT NOT NULL, score REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', decided_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+  notified INTEGER NOT NULL DEFAULT 0, logged INTEGER NOT NULL DEFAULT 0, UNIQUE (host, target_id, source_id));
 CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_rewrite ON rewrites (host, post_id) WHERE state IN ('pending', 'applying');
 """

@@ -153,8 +153,21 @@ def after_publishing(notifier: Any = None) -> list[str]:
     return out
 
 
+def _suggest_links(row: dict, notifier: Any) -> str:
+    import link_suggestions
+    from notifier import discord_for_client, discord_on
+
+    site = site_for(row["host"], row["client_id"])
+    if site is None:
+        raise RuntimeError("the site is not among the active clients")
+    content_index.sync_site(site.url, site.login)
+    with discord_for_client(site.client):
+        return link_suggestions.run(row, site.url, discord=discord_on())
+
+
 # (column prefix in published_posts, settings section, step)
-AFTER_PUBLISHING: list[tuple[str, str, Callable[[dict, Any], str]]] = [("schema", "structured_data", _check_schema)]
+AFTER_PUBLISHING: list[tuple[str, str, Callable[[dict, Any], str]]] = [
+    ("schema", "structured_data", _check_schema), ("links", "link_suggestions", _suggest_links)]
 
 JOBS: list[tuple[str, Callable[[Site, Any], str]]] = [
     ("content index", _index), ("Search Console", _search_console), ("rewrites", _rewrites),

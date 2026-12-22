@@ -37,6 +37,8 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "image_fallback": {"enabled": True, "attempts": 3, "second_model": ""},
     # In-article graphics are WebP. upload_svg sends SVG instead, only to a site running the Safe SVG plugin.
     "graphics": {"upload_svg": False},
+    # Human-written posts that should link to a new post. 0.50 was "clearly related" in the calibration data.
+    "link_suggestions": {"enabled": True, "max_suggestions": 3, "min_similarity": 0.50, "max_posts_read": 10},
     "structured_data": {"enabled": True, "max_tries": 12},
 }
 
