@@ -10,10 +10,21 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import pytest
 
+import authorities
+import content_generator as cg
 import research
+from content_evaluator import (
+    AUTHORITIES_RULE,
+    SCOPE_RULE,
+    ArticleView,
+    ContentRequest,
+    seo_checklist,
+)
+from content_generator import ContentPackage
 from grounding import prompt_block
 from research import (
     GroundingConfig,
+    ResearchError,
     SearchHit,
     case_from_title,
     load_config,
@@ -225,3 +236,131 @@ def test_the_writer_sees_who_a_rule_comes_from():
     block = prompt_block(pack)
     assert "Held in Sureshta Devi v. Om Prakash (Supreme Court, 1991): Consent must continue" in block
     assert 'issuer="Supreme Court of India" authority="supreme_court"' in block
+
+
+# -- 3. brief: authorities checklist and scope, and the coverage gate ---------------------------------
+
+LEGAL_PACK = {
+    "categories": ["legal"],
+    "sources": [
+        {"id": "S1", "url": "https://indiankanoon.org/doc/1/", "title": "Sureshta Devi vs Om Prakash on 19 February, 1991",
+         "authority": "supreme_court", "text": JUDGMENT,
+         "facts": [{"fact": "Consent must continue until the decree", "kind": "holding",
+                    "case": "Sureshta Devi v. Om Prakash", "year": "1991"}]},
+        {"id": "S2", "url": "https://www.sci.gov.in/amardeep.pdf", "title": "Amardeep Singh v. Harveen Kaur (2017)",
+         "authority": "supreme_court", "text": "Amardeep Singh v. Harveen Kaur. The period under Section 13B(2) is "
+                                               "directory and may be waived.",
+         "facts": [{"fact": "The six-month period is directory", "kind": "holding"}]},
+        {"id": "S3", "url": "https://indiacode.gov.in/hma", "title": "Hindu Marriage Act, 1955", "authority": "statute",
+         "text": "The Hindu Marriage Act, 1955. 13B. Divorce by mutual consent.", "facts": []},
+    ],
+}
+
+OUTLINE = {
+    "search_intent": "informational", "focus_keyword": "mutual consent divorce india",
+    "sections": [{"h2": "What is mutual consent divorce?"}],
+    "authorities": [
+        {"kind": "statute", "name": "Hindu Marriage Act, 1955", "cite": "13B", "point": "divorce by mutual consent",
+         "source_id": "S3"},
+        {"kind": "case", "name": "Amardeep Singh v. Harveen Kaur", "cite": "2017", "point": "waiver", "source_id": "S9"},
+        {"kind": "case", "name": "Invented Person v. Nobody", "cite": "2020", "point": "made up", "source_id": "S1"},
+    ],
+    "scope": {"covers": ["Hindu Marriage Act, 1955"], "communities": ["Hindus, Sikhs, Jains, Buddhists"],
+              "states": ["all of India"], "not_covered": ["Special Marriage Act", "Muslim personal law"],
+              "statement": "This guide covers divorce by mutual consent under the Hindu Marriage Act only."},
+}
+
+
+def test_the_checklist_keeps_only_pack_authorities_and_adds_every_supreme_court_judgment():
+    items = authorities.complete_checklist(OUTLINE["authorities"], LEGAL_PACK)
+    names = [i["name"] for i in items]
+    assert "Invented Person v. Nobody" not in names                    # not in the pack
+    assert names[:2] == ["Hindu Marriage Act, 1955", "Amardeep Singh v. Harveen Kaur"]
+    assert items[1]["source_id"] == "S2"                                # wrong id corrected
+    assert {"kind": "case", "name": "Sureshta Devi v. Om Prakash", "cite": "1991",
+            "point": "Consent must continue until the decree", "source_id": "S1"} in items
+
+
+def _outline_with(monkeypatch, *replies):
+    calls = []
+
+    def ask(**k):
+        calls.append(k)
+        return json.dumps(replies[min(len(calls), len(replies)) - 1])
+    monkeypatch.setattr(cg, "_ask_ollama", ask)
+    return calls
+
+
+def test_a_legal_outline_carries_the_checklist_and_scope(monkeypatch):
+    calls = _outline_with(monkeypatch, OUTLINE)
+    plan = cg.plan_article("Mutual consent divorce in India", "", "", "mutual consent divorce india", "m", {},
+                           research="pack", pack=LEGAL_PACK)
+    assert "LEGAL topic" in calls[0]["system"]
+    assert [a.name for a in plan.authorities] == ["Hindu Marriage Act, 1955", "Amardeep Singh v. Harveen Kaur",
+                                                 "Sureshta Devi v. Om Prakash"]
+    block = cg.outline_block(plan)
+    assert "AUTHORITIES CHECKLIST" in block and "- Case: Sureshta Devi v. Om Prakash, 1991 [S1]" in block
+    assert "Not covered: Special Marriage Act, Muslim personal law" in block
+    assert "Say this plainly near the start: This guide covers" in block
+
+
+def test_a_legal_outline_without_scope_is_asked_again_then_needs_research(monkeypatch):
+    no_scope = {**OUTLINE, "scope": None}
+    calls = _outline_with(monkeypatch, no_scope, OUTLINE)
+    plan = cg.plan_article("Mutual consent divorce in India", "", "", "", "m", {}, pack=LEGAL_PACK)
+    assert len(calls) == 2 and "had no scope" in calls[1]["user"] and plan.scope.covers
+    _outline_with(monkeypatch, no_scope)
+    with pytest.raises(ResearchError) as err:
+        cg.plan_article("Mutual consent divorce in India", "", "", "", "m", {}, pack=LEGAL_PACK)
+    assert "needs research" in str(err.value).lower() and "scope" in str(err.value)
+
+
+def test_an_ordinary_outline_has_no_checklist(monkeypatch):
+    calls = _outline_with(monkeypatch, {**OUTLINE, "authorities": [], "scope": None})
+    plan = cg.plan_article("Remote work tips", "", "", "", "m", {}, pack={"categories": [], "sources": []})
+    assert "LEGAL topic" not in calls[0]["system"] and plan.authorities == [] and plan.scope is None
+    assert "AUTHORITIES" not in cg.outline_block(plan)
+
+
+def _rules(html, plan):
+    pkg = ContentPackage(blog_title="t", seo_title="s", meta_description="m", estimated_ai_cost="",
+                         linkedin_post="", x_post="", instagram_caption="", blog_html=html, plan=plan)
+    lines = seo_checklist(ArticleView.from_html(html), pkg, ContentRequest("t", "a", "t", keywords="k"))
+    return {line.split(" · ")[1]: line for line in lines if line.split(" · ")[1] in (AUTHORITIES_RULE, SCOPE_RULE)}
+
+
+PLAN_DICT = {"authorities": authorities.complete_checklist(OUTLINE["authorities"], LEGAL_PACK),
+             "scope": OUTLINE["scope"]}
+FULL = ("<p>This guide covers divorce by mutual consent under the Hindu Marriage Act only; Muslim personal law "
+        "is not covered.</p><p>Section 13B of the Hindu Marriage Act allows it. In Amardeep Singh v. Harveen Kaur "
+        "(2017) the Supreme Court held the wait can be waived. Sureshta Devi v. Om Prakash (1991) says consent "
+        "must last until the decree.</p>")
+
+
+def test_an_article_naming_every_authority_and_its_scope_passes():
+    rules = _rules(FULL, PLAN_DICT)
+    assert rules[AUTHORITIES_RULE].startswith("PASS") and rules[SCOPE_RULE].startswith("PASS")
+
+
+def test_a_draft_missing_amardeep_singh_fails_authorities_covered():
+    html = FULL.replace("In Amardeep Singh v. Harveen Kaur (2017) the Supreme Court held the wait can be waived. ", "")
+    line = _rules(html, PLAN_DICT)[AUTHORITIES_RULE]
+    assert line.startswith("FAIL") and "Amardeep Singh v. Harveen Kaur (2017)" in line and "Sureshta" not in line
+
+
+def test_a_case_named_without_its_year_or_a_section_without_its_act_fails():
+    html = FULL.replace("(1991)", "").replace("Section 13B of the Hindu Marriage Act", "The law")
+    line = _rules(html, PLAN_DICT)[AUTHORITIES_RULE]
+    assert "Sureshta Devi v. Om Prakash (1991)" in line and "Hindu Marriage Act, 1955, Section 13B" in line
+
+
+def test_in_india_with_only_the_hindu_marriage_act_and_no_scope_statement_fails():
+    html = ("<p>Mutual consent divorce in India is simple.</p><p>Section 13B of the Hindu Marriage Act allows it. "
+            "Amardeep Singh v. Harveen Kaur (2017). Sureshta Devi v. Om Prakash (1991).</p>")
+    line = _rules(html, PLAN_DICT)[SCOPE_RULE]
+    assert line.startswith("FAIL") and "does not say what it leaves out" in line
+    assert "This guide covers divorce by mutual consent under the Hindu Marriage Act only." in line
+
+
+def test_posts_without_a_checklist_get_neither_rule():
+    assert _rules("<p>Remote work tips.</p>", {}) == {}

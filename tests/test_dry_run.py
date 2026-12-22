@@ -109,6 +109,17 @@ def test_too_little_research_stops_before_writing(tmp_path, capsys):
     assert "Outcome:  NEEDS_RESEARCH" in capsys.readouterr().out
 
 
+def test_a_legal_outline_without_its_checklist_stops_with_the_research_kept(tmp_path):
+    def generate(*a, **k):
+        raise research.ResearchError("Needs research: the outline of a legal post has no scope from the research "
+                                     "pack (statute sections and leading cases), so it was not written.")
+
+    code, data = dry_run.run("Mutual consent divorce", [], generate=generate, base=tmp_path,
+                             research_fn=lambda topic, keywords, cfg: _Pack())
+    assert code == 3 and data["outcome"] == "NEEDS_RESEARCH" and "no scope" in data["error"]
+    assert set(data["files"]) == {"research", "summary"}
+
+
 def test_a_passed_dry_run_exits_0(tmp_path):
     code, _ = dry_run.run("t", [], generate=lambda req, research=None, internal_links=None: _gen(True),
                           base=tmp_path, research_fn=lambda t, k, cfg: _Pack())

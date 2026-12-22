@@ -139,7 +139,14 @@ def run(topic: str, keywords: list[str] | None = None, *, generate, audience: st
     (folder / "research.json").write_text(json.dumps(pack, ensure_ascii=False, indent=2), encoding="utf-8")
     files["research"] = str(folder / "research.json")
 
-    gen = generate(req, research=pack, internal_links=[])
+    try:
+        gen = generate(req, research=pack, internal_links=[])
+    except research.ResearchError as exc:
+        # A legal outline with no authorities checklist or scope from the pack: not written.
+        data = summary(topic, error=str(exc), pack=pack, usage=usage_snapshot(settle=30.0), files=files)
+        (folder / "summary.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        data["files"] = {**files, "summary": str(folder / "summary.json")}
+        return 3, data
     (folder / "article.html").write_text(article_page(gen.package), encoding="utf-8")
     (folder / "report.md").write_text(report_to_markdown(gen.report, title=gen.package.blog_title), encoding="utf-8")
     files["article"] = str(folder / "article.html")

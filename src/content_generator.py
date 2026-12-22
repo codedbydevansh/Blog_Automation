@@ -130,6 +130,22 @@ class VisualPlan(BaseModel):
     after_h2: str = Field(default="", description="The H2 section it belongs in")
 
 
+class AuthorityItem(BaseModel):
+    kind: str = Field(..., description="'statute' (a section of an Act) or 'case' (a court decision)")
+    name: str = Field(..., description="Act name, e.g. 'Hindu Marriage Act, 1955', or case name, e.g. 'Amardeep Singh v. Harveen Kaur'")
+    cite: str = Field(default="", description="Statute: the section number, e.g. '13B'. Case: the year")
+    point: str = Field(default="", description="What it decides or says, in one line, as the research pack states it")
+    source_id: str = Field(default="", description="The research pack document id it comes from, e.g. 'S3'")
+
+
+class ScopePlan(BaseModel):
+    covers: list[str] = Field(default_factory=list, description="The laws the article covers, e.g. 'Hindu Marriage Act, 1955'")
+    communities: list[str] = Field(default_factory=list, description="Religions or communities those laws apply to")
+    states: list[str] = Field(default_factory=list, description="States or regions, or 'all of India'")
+    not_covered: list[str] = Field(default_factory=list, description="Laws, communities or states the article leaves out")
+    statement: str = Field(default="", description="One plain sentence for the reader saying what the article covers and leaves out")
+
+
 class ArticlePlan(BaseModel):
     """Outline stage output: decided before drafting, so the draft has one search intent."""
 
@@ -141,6 +157,9 @@ class ArticlePlan(BaseModel):
     angle: str = Field(default="", description="The honest point of view the article argues")
     sections: list[SectionPlan] = Field(default_factory=list, description="5-8 H2 sections in order, at least half phrased as the searcher's questions")
     visuals: list[VisualPlan] = Field(default_factory=list, description="2-5 visuals that genuinely aid understanding")
+    # Legal topics only (PLAN.md step 3): filled from the research pack, checked by the quality gate.
+    authorities: list[AuthorityItem] = Field(default_factory=list, description="Legal topics: every statute section and leading case the article must cover")
+    scope: ScopePlan | None = Field(default=None, description="Legal topics: which laws, communities and states the article covers")
 
 
 class SocialPosts(BaseModel):
@@ -615,16 +634,32 @@ PLAN_SYSTEM_PROMPT = (
     "Return JSON only."
 )
 
+LEGAL_PLAN_RULES = (
+    "\nThis is a LEGAL topic. Also fill, from the research pack only (never from memory):\n"
+    "- authorities: the checklist the article must cover: every statute section the pack gives for the topic "
+    "(kind 'statute', name = the Act, cite = the section) and every leading court decision in the pack, Supreme "
+    "Court first (kind 'case', name = 'A v. B', cite = the year). point = what it says or decided, as the pack "
+    "states it; source_id = the document id. Credit each rule to where it comes from: a time limit or waiver a "
+    "court laid down belongs to that case, not to the Act.\n"
+    "- scope: which personal laws or Acts the article covers (covers), which religions or communities they apply "
+    "to (communities), which states (states), and what it leaves out (not_covered), e.g. other personal laws or a "
+    "state's own code. statement = one plain sentence telling the reader the scope. A title that says 'in India' "
+    "must either cover every law that applies in India or say plainly which ones it covers.\n"
+    "Plan a section for the leading cases and keep the scope statement near the start."
+)
+
 
 def plan_article(
     topic: str, audience: str, tone: str, keywords: str, model: str, opts: dict, variety: str = "",
-    brief: str = "", experience: str = "", research: str = "",
+    brief: str = "", experience: str = "", research: str = "", pack: "dict | None" = None,
 ) -> "ArticlePlan | None":
     """Outline stage. Returns None when the plan cannot be produced; drafting then works from the brief alone.
 
     brief: the topic planner's brief for the row (search intent, outline, brand voice), if any.
     experience: the site owner's first-hand material (sheet column U); the angle and sections use it.
     research: grounding.prompt_block() of the research pack; sections are planned around what it covers.
+    pack: the research pack. For a legal topic the plan must carry an authorities checklist and a scope taken
+    from it; the outline is asked twice, then research.ResearchError ("needs research") stops the row.
     """
     user = (
         (f"{research}\nPlan sections the research pack can support; leave out what it does not cover.\n\n"
@@ -637,17 +672,31 @@ def plan_article(
            "section where it fits." if experience.strip() else "")
         + (f"\n\n{variety}" if variety else "")
     )
-    try:
-        raw = _ask_ollama(
-            model=model, system=PLAN_SYSTEM_PROMPT, user=user, schema=ArticlePlan.model_json_schema(), opts=opts
-        )
-        plan = ArticlePlan.model_validate_json(raw or "")
-    except (ValidationError, ValueError) as exc:
-        logger.warning("Outline stage failed (%s); drafting from the brief alone", str(exc)[:160])
-        return None
-    if not plan.focus_keyword.strip() or not plan.sections:
-        logger.warning("Outline stage returned no keyword or sections; drafting from the brief alone")
-        return None
+    legal = "legal" in ((pack or {}).get("categories") or [])
+    if not legal:
+        plan = _outline(model, PLAN_SYSTEM_PROMPT, user, opts)
+        if plan is None:
+            return None
+    else:
+        plan, missing = None, []
+        for _ in range(2):
+            note = (f"\n\nYour last outline had no {' or '.join(missing)}. Fill it from the research pack."
+                    if missing else "")
+            plan = _outline(model, PLAN_SYSTEM_PROMPT + LEGAL_PLAN_RULES, user + note, opts)
+            if plan is None:
+                continue
+            plan = _with_checklist(plan, pack)
+            missing = [m for m, ok in (("authorities checklist", plan.authorities),
+                                       ("scope", plan.scope and plan.scope.covers)) if not ok]
+            if not missing:
+                break
+        if plan is None or missing:
+            from research import ResearchError
+
+            what = (f"has no {' or '.join(missing)} from the research pack (statute sections and leading cases)"
+                    if plan is not None else "could not be produced")
+            raise ResearchError(f"Needs research: the outline of a legal post {what}, so it was not written.",
+                                details=missing or ["outline"])
     # Plan text feeds the draft prompt and the report: same no-em-dash rule as the article.
     plan = plan.model_copy(
         update={
@@ -666,6 +715,33 @@ def plan_article(
     )
 
 
+def _outline(model: str, system: str, user: str, opts: dict) -> "ArticlePlan | None":
+    try:
+        raw = _ask_ollama(model=model, system=system, user=user, schema=ArticlePlan.model_json_schema(), opts=opts)
+        plan = ArticlePlan.model_validate_json(raw or "")
+    except (ValidationError, ValueError) as exc:
+        logger.warning("Outline stage failed (%s); drafting from the brief alone", str(exc)[:160])
+        return None
+    if not plan.focus_keyword.strip() or not plan.sections:
+        logger.warning("Outline stage returned no keyword or sections; drafting from the brief alone")
+        return None
+    return plan
+
+
+def _with_checklist(plan: "ArticlePlan", pack: "dict | None") -> "ArticlePlan":
+    """The checklist kept to what the pack holds, plus every Supreme Court judgment the pack found."""
+    import authorities
+
+    items = authorities.complete_checklist([a.model_dump() for a in plan.authorities], pack)
+    scope = plan.scope
+    if scope is not None:
+        scope = scope.model_copy(update={
+            "covers": [normalize_model_text(c) for c in scope.covers if c.strip()],
+            "not_covered": [normalize_model_text(c) for c in scope.not_covered if c.strip()],
+            "statement": normalize_model_text(scope.statement)})
+    return plan.model_copy(update={"authorities": [AuthorityItem(**i) for i in items], "scope": scope})
+
+
 def outline_block(plan: "ArticlePlan") -> str:
     lines = [
         "OUTLINE (follow it; improve wording, not structure):",
@@ -678,6 +754,11 @@ def outline_block(plan: "ArticlePlan") -> str:
         lines += [f"    - H3: {h}" for h in s.h3]
     for v in plan.visuals:
         lines.append(f"- Visual ({v.kind}) in '{v.after_h2}': {v.purpose}")
+    if plan.authorities or plan.scope:
+        import authorities
+
+        lines += authorities.checklist_lines([a.model_dump() for a in plan.authorities],
+                                             plan.scope.model_dump() if plan.scope else None)
     return "\n".join(line for line in lines if line)
 
 
@@ -751,6 +832,7 @@ def generate_content_package(
         brief,
         experience,
         research_text,
+        pack=research,
     )
     if plan is not None:
         keywords = keywords or plan.focus_keyword

@@ -31,6 +31,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+import authorities
 import legal_checks
 import seo
 import style
@@ -40,6 +41,10 @@ from fact_check import WRONG_VERDICTS, FactCheckReport
 from reliability import env_float
 
 logger = logging.getLogger("content-evaluator")
+
+# Legal posts (PLAN.md step 3): the outline's authorities checklist and scope, checked in the article.
+AUTHORITIES_RULE = "Authorities covered"
+SCOPE_RULE = "Scope stated"
 
 
 # ---------------------------------------------------------------------------
@@ -989,6 +994,20 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
             "no known misstatements of law" if not legal else
             "fix each statement in the block where it occurs, keeping the rest: "
             + " | ".join(f.line() for f in legal))
+    plan = pkg.plan or {}
+    if plan.get("authorities"):
+        missing = authorities.missing_authorities(view.text, plan["authorities"])
+        add(not missing, AUTHORITIES_RULE,
+            f"all {len(plan['authorities'])} statute sections and leading cases named" if not missing else
+            "name each of these where its point comes up, credited to the case (name and year) or the Act and "
+            "section it comes from: " + "; ".join(missing))
+    if plan.get("scope"):
+        gaps = authorities.scope_problems(view.text, plan["scope"])
+        statement = str(plan["scope"].get("statement") or "").strip()
+        add(not gaps, SCOPE_RULE,
+            "the article says which laws it covers and which it leaves out" if not gaps else
+            "the article " + "; ".join(gaps) + ". Say it plainly near the start"
+            + (f', e.g. "{statement}"' if statement else ""))
     if request.experience.strip():
         ok, detail = experience_usage(view.text, request.experience)
         add(ok, "First-hand material", detail)
