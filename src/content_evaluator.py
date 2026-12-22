@@ -18,6 +18,7 @@ be read (and tuned) in one place. See docs/quality-evaluation.md.
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import os
@@ -49,6 +50,7 @@ SCOPE_RULE = "Scope stated"
 # Every article (PLAN.md step 5): links must be research sources or real pages on the site, and say what they link.
 LINKS_RULE = "Links verified"
 LABELS_RULE = "Link labels"
+REPEATS_RULE = "No repeated sentences"
 
 # What the reviser does about each wrong verdict (QualityReport.fact_problems).
 _VERDICT_FIX = {
@@ -1051,6 +1053,11 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
         view, sum(1 for g in graphics if g.kind in LIST_LIKE_GRAPHICS)
     )
     add(ok, "Blog structure", detail)
+    repeats = repeated_sentences([b.text for b in view.body_blocks()])
+    add(not repeats, REPEATS_RULE,
+        "no sentence appears twice" if not repeats else
+        "keep each sentence once: delete or rewrite every later copy (a copy with a link added included): "
+        + " | ".join(f'"{_excerpt(r, 120)}"' for r in repeats[:5]))
     restated = [(b.text, r) for b in view.body_blocks() for r in style.repeated_phrases(b.text)]
     add(not restated, "Repeated phrases",
         "none" if not restated else
@@ -1169,6 +1176,64 @@ def check_readability(view: ArticleView, request: ContentRequest) -> AutoResult:
         issues.append(f"{len(long_paras)} paragraph(s) over 120 words.")
         sugg.append("Keep paragraphs to 2-4 sentences for on-screen reading.")
     return AutoResult(_clamp(score), issues, sugg)
+
+
+REPEAT_MIN_WORDS = 6        # a sentence this long that appears twice is a repeat, not a coincidence
+DUPLICATE_BLOCK_SHARE = 0.8  # a new block whose sentences are mostly already in the article repeats it
+
+
+def sentence_key(sentence: str) -> str:
+    """A sentence for comparison: lower case, words only (link markup is already gone from plain text)."""
+    return re.sub(r"\W+", " ", sentence.lower()).strip()
+
+
+SAME_SENTENCE_RATIO = 0.9    # near-identical wording counts as the same sentence
+
+
+def same_sentence(a: str, b: str) -> bool:
+    """Two sentence keys say the same thing: equal, one contains the other (a copy with a clause or a link's
+    words added), or nearly the same wording."""
+    if a == b:
+        return True
+    shorter, longer = sorted((a, b), key=len)
+    if len(shorter.split()) >= REPEAT_MIN_WORDS and f" {shorter} " in f" {longer} ":
+        return True
+    if len(shorter) < SAME_SENTENCE_RATIO * len(longer):
+        return False
+    wa, wb = set(a.split()), set(b.split())
+    if len(wa & wb) < SAME_SENTENCE_RATIO * max(len(wa), len(wb)):
+        return False   # near-identical sentences share nearly all their words
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    return (sm.real_quick_ratio() >= SAME_SENTENCE_RATIO and sm.quick_ratio() >= SAME_SENTENCE_RATIO
+            and sm.ratio() >= SAME_SENTENCE_RATIO)
+
+
+def repeated_sentences(texts: list[str]) -> list[str]:
+    """Sentences of REPEAT_MIN_WORDS or more said more than once across the texts (blocks of plain text):
+    word for word, or again with a clause added. Each is quoted once, as first written."""
+    seen: list[tuple[str, str]] = []
+    out: list[str] = []
+    for text in texts:
+        for sent in sentences_of(text):
+            key = sentence_key(sent)
+            if len(key.split()) < REPEAT_MIN_WORDS:
+                continue
+            first = next((orig for k, orig in seen if same_sentence(k, key)), None)
+            if first is None:
+                seen.append((key, sent))
+            elif first not in out:
+                out.append(first)
+    return out
+
+
+def repeats_existing(new_text: str, existing: list[str]) -> bool:
+    """True when most of a new block's sentences are already in the article (a restated paragraph, such as
+    a copy of one with a link added)."""
+    have = [k for k in (sentence_key(s) for text in existing for s in sentences_of(text)) if k]
+    keys = [sentence_key(s) for s in sentences_of(new_text)]
+    keys = [k for k in keys if len(k.split()) >= REPEAT_MIN_WORDS] or [k for k in keys if k]
+    hits = sum(any(same_sentence(k, h) for h in have) for k in keys)
+    return bool(keys) and hits / len(keys) >= DUPLICATE_BLOCK_SHARE
 
 
 def check_originality(view: ArticleView) -> AutoResult:

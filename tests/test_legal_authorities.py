@@ -20,6 +20,7 @@ from content_evaluator import (
     AUTHORITIES_RULE,
     LABELS_RULE,
     LINKS_RULE,
+    REPEATS_RULE,
     SCOPE_RULE,
     ArticleView,
     ContentRequest,
@@ -28,9 +29,11 @@ from content_evaluator import (
     QualitySettings,
     SectionResult,
     apply_fact_check,
+    repeated_sentences,
     seo_checklist,
 )
 from content_generator import ContentPackage, finalize_links, unverified_links
+from content_reviser import BlockEdit, apply_block_edits
 from fact_check import Claim, FactCheckReport, apply_hierarchy, check_article
 from grounding import link_label_problems, prompt_block
 from research import (
@@ -551,3 +554,47 @@ def test_legal_research_reads_the_checked_act_pages_into_the_pack():
     act = next(s for s in pack.sources if s.url.endswith("496388"))
     assert act.authority == "statute" and act.issuer == "India Code" and act.query_set == "authority"
     assert any(d["url"].endswith("496400") and d["reason"] == "no readable text" for d in pack.dropped)
+
+
+# -- 6. repeated sentences: no appended copies, and the gate fails a repeat -----------------------------
+
+PARA = ("<p>Both spouses must agree to end the marriage and must have lived apart for at least one year before "
+        "filing.</p>")
+LINKED = ('<p>Both spouses must agree to end the marriage and must have lived apart for at least one year before '
+          'filing, as the <a href="https://lawfirm.example/contested-divorce/">contested divorce guide</a> explains.</p>')
+
+
+def test_an_inserted_copy_of_a_paragraph_with_a_link_added_is_dropped():
+    blocks = ["<h2>Who can file?</h2>", PARA, "<p>The court then records statements.</p>"]
+    out, applied = apply_block_edits(blocks, [BlockEdit(action="insert_after", block=1, html=LINKED)])
+    assert out == blocks and applied == 0
+    new = "<p>Either spouse can withdraw consent before the decree, as the Supreme Court held in 1991.</p>"
+    out, applied = apply_block_edits(blocks, [BlockEdit(action="insert_after", block=1, html=new)])
+    assert out[2] == new and applied == 1                       # something new is still inserted
+    out, applied = apply_block_edits(blocks, [BlockEdit(action="replace", block=1, html=LINKED)])
+    assert out[1] == LINKED and applied == 1                    # the link goes on the block that holds the words
+
+
+def test_two_copies_of_one_insert_in_the_same_revision_keep_only_the_first():
+    blocks = ["<h2>Steps</h2>", "<p>The court then records statements.</p>"]
+    new = "<p>Either spouse can withdraw consent before the decree, as the Supreme Court held in 1991.</p>"
+    out, applied = apply_block_edits(blocks, [BlockEdit(action="insert_after", block=0, html=new),
+                                              BlockEdit(action="insert_after", block=1, html=new)])
+    assert out.count(new) == 1 and applied == 1
+
+
+def test_a_sentence_written_twice_fails_the_gate_and_is_quoted(site):
+    html = PARA + "<p>The court then records statements.</p>" + LINKED + PARA
+    line = next(x for x in seo_checklist(ArticleView.from_html(html), _pkg_for(html),
+                                         ContentRequest("t", "a", "t", keywords="k")) if f" · {REPEATS_RULE} · " in x)
+    assert line.startswith("FAIL") and "Both spouses must agree to end the marriage" in line
+    assert "delete or rewrite every later copy" in line
+
+
+def test_short_repeats_and_distinct_sentences_pass():
+    assert repeated_sentences(["Yes. It depends.", "Yes. It depends on the court and the state."]) == []
+    assert repeated_sentences(["The court then records statements of both spouses.",
+                               "The Family Court then hears the second motion after six months."]) == []
+    assert repeated_sentences(["The court then records statements of both spouses.",
+                               "The court then records statements of both spouses, as the guide explains."]) == [
+        "The court then records statements of both spouses."]

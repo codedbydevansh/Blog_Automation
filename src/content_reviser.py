@@ -42,6 +42,7 @@ from content_evaluator import (
     evaluate_content,
     flag_prompt_leaks,
     load_settings,
+    repeats_existing,
 )
 from content_generator import (
     NO_EM_DASH_RULE,
@@ -247,7 +248,8 @@ def _style_faults(block_html: str) -> int:
 
 def apply_block_edits(blocks: list[str], edits: list[BlockEdit]) -> tuple[list[str], int]:
     """Blocks with the edits applied, and how many were applied. Graphic placeholders are never touched,
-    and an edit that brings in more repeated phrases or AI patterns than the block had is dropped."""
+    an edit that brings in more repeated phrases or AI patterns than the block had is dropped, and so is an
+    inserted block that mostly repeats sentences already in the article."""
     replace: dict[int, str] = {}
     delete: set[int] = set()
     after: dict[int, list[str]] = {}
@@ -256,6 +258,12 @@ def apply_block_edits(blocks: list[str], edits: list[BlockEdit]) -> tuple[list[s
         if edit.action == "insert_after":
             if (-1 <= n < len(blocks) and new and not _UNSAFE_BLOCK_RE.search(new)
                     and not vis.PLACEHOLDER_RE.search(new) and not _style_faults(new)):
+                if repeats_existing(plain_text(new), [plain_text(b) for b in blocks]
+                                    + [plain_text(b) for v in after.values() for b in v]):
+                    # A copy of a paragraph (often with a link added) instead of an edit of it.
+                    logger.info("Targeted revision: dropped an inserted block that repeats the article: %s",
+                                plain_text(new)[:100])
+                    continue
                 after.setdefault(n, []).append(new)
             continue
         if not 0 <= n < len(blocks) or vis.PLACEHOLDER_RE.search(blocks[n]):
@@ -303,7 +311,8 @@ def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: Co
         "The article is good; only the listed problems need fixing.\n"
         "The article is given as numbered blocks. Return ONLY the blocks you change, as edits:\n"
         "- replace: block N becomes your html (one complete block, e.g. <p>...</p> or <ul>...</ul>).\n"
-        "- insert_after: a new block after block N (-1 = before the first block).\n"
+        "- insert_after: a new block after block N (-1 = before the first block). Only for something the article "
+        "does not say yet: never a copy of an existing block, with or without a link.\n"
         "- delete: remove block N.\n"
         "Rules:\n"
         "- Change as little as possible: fix each problem in the block where it occurs. Leave every other block out.\n"
@@ -317,6 +326,9 @@ def revise_blog_targeted(pkg: ContentPackage, report: QualityReport, request: Co
         "- A missing trusted source: link a research-pack source that states the fact (its exact URL), on "
         "existing words of the sentence that relies on it, worded after the source's title or issuer. Never link "
         "a page that is not in the research pack or the related posts, even one you are sure exists.\n"
+        "- Adding a link: replace the block that already holds the words, with the <a> around them. Never insert "
+        "a new block to carry a link.\n"
+        "- No repeated sentences: delete or rewrite each later copy of the sentences named.\n"
         "- Links verified: for each link named, change the href to a research-pack source or related post that "
         "supports the sentence, or remove the <a> and keep its words.\n"
         "- Repeated phrases or AI patterns: rewrite only the sentences named.\n"
