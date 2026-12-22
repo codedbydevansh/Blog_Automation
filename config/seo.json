@@ -51,5 +51,9 @@
     "max_per_run": 1,
     "queries_per_page": 8,
     "measure_after_days": 28
+  },
+  "structured_data": {
+    "enabled": true,
+    "max_tries": 12
   }
 }

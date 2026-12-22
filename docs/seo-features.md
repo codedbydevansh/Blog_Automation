@@ -84,3 +84,30 @@ Discord with the queries used and left out, and both versions attached.
 The live post changes only on **Approve**, and only when the agent's own user is still its author, it is
 at least 28 days old, and nobody edited it in the meantime. Undo with
 `python src/runner.py --rollback-rewrite ID`. The numbers for the 28 days before and after are kept.
+
+## Structured data
+
+Rank Math already prints everything needed, so the agent adds no schema. What the live pages had on
+2026-12-22:
+
+| Site | Printed by Rank Math | Missing or wrong |
+|---|---|---|
+| bakshiandassociates.com (5 posts) | One BlogPosting, BreadcrumbList, WebPage, WebSite, ImageObject, author with URL, publisher | Some names escaped twice (`&#038;`) |
+| synapsetechsolution.com (2 posts) | One BlogPosting, WebPage, WebSite, ImageObject, author, publisher | No BreadcrumbList; publisher has no logo; author links to `http://localhost/synapse-tech` |
+
+The themes add no schema on either site. To fix the gaps:
+
+1. synapsetechsolution.com: **Rank Math > General Settings > Breadcrumbs**: switch on. Upload a logo under
+   **Titles & Meta > Local SEO**. Correct **Website** in the author's WordPress profile.
+2. Both sites: install `wordpress-plugin/content-agent-schema` (zip the folder, then **Plugins > Add New >
+   Upload**). It uses Rank Math's `rank_math/json_ld` filter to undo the double escaping and drop
+   localhost links. It adds no entities. Try it on a staging copy first: it has not been run in WordPress.
+
+The checker (`src/structured_data.py`) runs twice. The approval card lists what is wrong before approval,
+including faults on the site's newest live post. After publishing, the rendered page is checked within
+about five minutes, and a fault is posted to Discord. It never changes or unpublishes a post.
+
+**FAQ block: not built.** The Rank Math FAQ block's saved format must be copied from a real post, and none of
+the 69 posts read has one. Google also stopped showing FAQ rich results in May 2026, so there is little to
+gain. FAQs stay as visible headings and text. If a page does have FAQPage markup, the checker compares it
+with the visible text.

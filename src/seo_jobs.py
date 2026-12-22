@@ -102,8 +102,63 @@ def _rewrites(site: Site, notifier: Any) -> str:
     return f"rewrites: {', '.join(made) or 'none new'}, {sent} sent for approval" if made or sent else ""
 
 
+def _site_schema(site: Site, notifier: Any) -> str:
+    import structured_data
+
+    if not seo_config.enabled("structured_data"):
+        return ""
+    problems = structured_data.check_site(site.host)
+    return f"structured data of the newest live post: {'; '.join(problems)}" if problems else ""
+
+
+def _check_schema(row: dict, notifier: Any) -> str:
+    """A post just published: is the markup on its real page right?"""
+    import structured_data
+
+    problems = structured_data.check_page(row["url"])
+    if problems and notifier is not None:
+        sent = notifier.client_alert("Structured data problem on a published post",
+                                     f"{row['title']}\n{row['url']}\n" + "\n".join(f"• {p}" for p in problems[:10]),
+                                     client=row["client_id"] or row["host"],
+                                     next_step="Fix it in Rank Math or WordPress; see docs/seo-features.md. The post stays live.")
+        if not sent:
+            raise structured_data.PageNotReady("the Discord alert was not delivered")
+    return f"structured data: {'; '.join(problems) or 'correct'}"
+
+
+def after_publishing(notifier: Any = None) -> list[str]:
+    """The steps for posts that went live since the last pass, each tried until it works or max_tries."""
+    out = []
+    for step, feature, work in AFTER_PUBLISHING:
+        if not seo_config.enabled(feature):
+            continue
+        with seo_store.db() as con:
+            rows = [dict(r) for r in con.execute(f"SELECT * FROM published_posts WHERE {step}_state='waiting' ORDER BY noted_at")]
+        limit = int(seo_config.section("structured_data")["max_tries"])
+        for row in rows:
+            tries, state = row[f"{step}_tries"] + 1, "done"
+            try:
+                line = work(row, notifier)
+            except Exception as exc:  # noqa: BLE001 - the post is live either way
+                line = f"{feature} not done (try {tries}): {redact(one_line(exc, 200))}"
+                state = "failed" if tries >= limit else "waiting"
+                logger.warning("%s: %s", row["url"], line)
+                if state == "failed":
+                    _alert(notifier, Site(row["host"], row["url"]), feature, exc)
+            with seo_store.db() as con:
+                con.execute(f"UPDATE published_posts SET {step}_state=?, {step}_tries=? WHERE host=? AND post_id=?",
+                            (state, tries, row["host"], row["post_id"]))
+            if line:
+                out.append(f"{row['url']}: {line}")
+    return out
+
+
+# (column prefix in published_posts, settings section, step)
+AFTER_PUBLISHING: list[tuple[str, str, Callable[[dict, Any], str]]] = [("schema", "structured_data", _check_schema)]
+
 JOBS: list[tuple[str, Callable[[Site, Any], str]]] = [
-    ("content index", _index), ("Search Console", _search_console), ("rewrites", _rewrites)]
+    ("content index", _index), ("Search Console", _search_console), ("rewrites", _rewrites),
+    ("structured data", _site_schema)]
 
 
 def _alert(notifier: Any, site: Site, job: str, exc: Exception) -> None:
@@ -155,13 +210,18 @@ def start_thread(notifier: Any = None) -> threading.Thread | None:
         return None
 
     def loop() -> None:
+        next_full = time.monotonic()
         while True:
             try:
-                for line in run(notifier):
+                lines = after_publishing(notifier)
+                if time.monotonic() >= next_full:
+                    next_full = time.monotonic() + hours * 3600
+                    lines += run(notifier)
+                for line in lines:
                     logger.info("%s", line)
             except Exception:
                 logger.exception("SEO jobs pass failed")
-            time.sleep(hours * 3600)
+            time.sleep(300)
 
     thread = threading.Thread(target=loop, name="seo-jobs", daemon=True)
     thread.start()

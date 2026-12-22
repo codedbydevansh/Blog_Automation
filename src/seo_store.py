@@ -7,12 +7,16 @@ only copy of anything published: deleting the file costs a re-sync.
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
+
+logger = logging.getLogger("seo-store")
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -54,6 +58,12 @@ CREATE TABLE IF NOT EXISTS rewrites (
   before_metrics TEXT NOT NULL DEFAULT '{}', after_metrics TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL, decided_by TEXT NOT NULL DEFAULT '', applied_at TEXT NOT NULL DEFAULT '',
   notified INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS published_posts (
+  host TEXT NOT NULL, post_id INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+  focus_keyword TEXT NOT NULL DEFAULT '', client_id TEXT NOT NULL DEFAULT '', noted_at TEXT NOT NULL,
+  schema_state TEXT NOT NULL DEFAULT 'waiting', schema_tries INTEGER NOT NULL DEFAULT 0,
+  links_state TEXT NOT NULL DEFAULT 'waiting', links_tries INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (host, post_id));
 CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_rewrite ON rewrites (host, post_id) WHERE state IN ('pending', 'applying');
 """
@@ -67,6 +77,20 @@ def db_path() -> Path:
 
 def now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def note_published(url: str, post_id: int, title: str = "", focus_keyword: str = "", client_id: str = "") -> None:
+    """A post of the agent went live: seo_jobs checks its page and looks for links to it. Never raises."""
+    host = (urlsplit(url).hostname or "").lower().removeprefix("www.")
+    if not host or not post_id:
+        return
+    try:
+        with db() as con:
+            con.execute("INSERT INTO published_posts (host, post_id, url, title, focus_keyword, client_id, noted_at) "
+                        "VALUES (?,?,?,?,?,?,?) ON CONFLICT (host, post_id) DO NOTHING",
+                        (host, int(post_id), url, title, focus_keyword, client_id, now_iso()))
+    except sqlite3.Error:
+        logger.exception("Post %s could not be noted for the checks after publishing", post_id)
 
 
 @contextmanager

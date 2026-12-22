@@ -365,7 +365,32 @@ def _card_notes(req, state: dict, pkg, post_id: int) -> list[dict]:
 
     if not _filed_blog.get()[1]:      # typed into the sheet by a person, so the planner never checked it
         add("Similar pages on the site", lambda: _overlap_note(req, pkg, post_id))
+    add("Structured data", lambda: _schema_note(req, state, pkg))
     return notes
+
+
+def _site_of_request(req) -> str:
+    client = _writing_for.get()
+    return getattr(client, "website_url", "") or os.environ.get("WP_SITE_URL", "") or req.website
+
+
+def _schema_note(req, state: dict, pkg) -> str:
+    import content_index
+    import seo_config
+    import structured_data
+
+    if not seo_config.enabled("structured_data"):
+        return ""
+    size = None
+    name = (state.get("image") or {}).get("file")
+    if name:
+        from PIL import Image
+
+        with Image.open(RequestStore().asset_path(req.request_id, name)) as im:
+            size = im.size
+    problems = structured_data.article_problems(content_index.host_of(_site_of_request(req)), pkg.blog_title,
+                                                pkg.meta_description, pkg.blog_html, size)
+    return "\n".join(f"• {p}" for p in problems)
 
 
 def _overlap_note(req, pkg, post_id: int) -> str:
@@ -374,8 +399,7 @@ def _overlap_note(req, pkg, post_id: int) -> str:
 
     if not seo_config.enabled("cannibalization"):
         return ""
-    client = _writing_for.get()
-    site = getattr(client, "website_url", "") or os.environ.get("WP_SITE_URL", "") or req.website
+    site = _site_of_request(req)
     return cannibalization.overlap_note(site, pkg.blog_title, pkg.focus_keyword,
                                         exclude=(f"post:{post_id}", f"sheet:row {req.row}")) if site else ""
 
@@ -2257,9 +2281,10 @@ def _cli_interlink(dry_run: bool) -> int:
 def _cli_seo_jobs() -> int:
     import seo_jobs
 
-    lines = seo_jobs.run(Notifier())
+    notifier = Notifier()
+    lines = seo_jobs.after_publishing(notifier) + seo_jobs.run(notifier)
     print("\n".join(lines) or "Nothing to do.")
-    return 2 if any(" failed: " in line for line in lines) else 0
+    return 2 if any(" failed: " in line or "not done (try" in line for line in lines) else 0
 
 
 def _cli_rollback_rewrite(rewrite_id: int) -> int:

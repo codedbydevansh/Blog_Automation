@@ -16,6 +16,7 @@ from sheets_client import (
     list_audit_records,
     request_retry,
 )
+import seo_store
 from wp_publisher import publish_wordpress_post_by_id, revert_wordpress_post_to_draft
 from interlinker import link_new_post
 from content_evaluator import QualityReport
@@ -842,6 +843,7 @@ class ApprovalView(discord.ui.View):
                     f"🚀 Successfully Published: {_md(blog_title)}\nLive URL: {_safe_url(published_url)}",
                     ephemeral=True,
                 )
+            await asyncio.to_thread(seo_store.note_published, published_url, wp_post_id, blog_title)
             await self._interlink(interaction, wp_post_id, published_url, blog_title, rec.get("request_id", ""))
         except Exception as exc:
             logger.exception("Approve & Publish failed for %s", self.approval_id)

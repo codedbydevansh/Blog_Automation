@@ -555,6 +555,11 @@ def sync(registry=None, *, now: datetime | None = None) -> list[str]:
                     what = _apply_wordpress(reg, blog, row, st, by)
                     if what:
                         out.append(f"{blog_id}: {what}")
+                    if wp_status == "publish" and st is not None:
+                        import seo_store
+
+                        seo_store.note_published(st.get("link") or "", int(row["post_id"]), str(blog.get("title") or ""),
+                                                 str(blog.get("focus_keyword") or ""), client_id)
                 elif st is not None:
                     pushed = _push_panel(blog, row, now)
                     if pushed:
