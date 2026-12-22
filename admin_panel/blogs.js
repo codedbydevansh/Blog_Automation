@@ -126,7 +126,14 @@ export const longDate = (iso) => {
   return m && Number(m[2]) >= 1 && Number(m[2]) <= 12 ? `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]} ${m[1]}` : '';
 };
 const KIND_LABEL = { official: 'Official', trusted: 'Trusted', web: 'Web' };
-const VERDICT_LABEL = { contradicted: 'Contradicts the source', outdated: 'A newer rule applies', unsupported: 'No source backs it' };
+const VERDICT_LABEL = {
+  contradicted: 'Contradicts the source',
+  outdated: 'A newer rule applies',
+  misattributed: 'Credited to the wrong authority',
+  superseded: 'A higher court says otherwise',
+  unsupported: 'No source backs it',
+};
+const WRONG = ['contradicted', 'outdated', 'misattributed', 'superseded'];
 const count = (n) => (Number.isInteger(n) && n >= 0 ? n : 0);
 
 export function factCheckView(fc, editedAt = '') {
@@ -144,12 +151,15 @@ export function factCheckView(fc, editedAt = '') {
   }));
   const flagged = (Array.isArray(fc.flagged) ? fc.flagged : []).filter((c) => c && typeof c.claim === 'string').map((c) => ({
     claim: c.claim,
-    verdict: c.verdict === 'contradicted' || c.verdict === 'outdated' ? c.verdict : 'unsupported',
+    verdict: WRONG.includes(c.verdict) ? c.verdict : 'unsupported',
     label: `${VERDICT_LABEL[c.verdict] || VERDICT_LABEL.unsupported}${c.legal ? ' · legal' : ''}`,
     source: typeof c.source_id === 'string' ? c.source_id : '',
     says: String(c.note || c.evidence || ''),
   }));
-  const n = { supported: count(fc.supported), unsupported: count(fc.unsupported), contradicted: count(fc.contradicted), outdated: count(fc.outdated) };
+  const n = {
+    supported: count(fc.supported), unsupported: count(fc.unsupported), contradicted: count(fc.contradicted),
+    outdated: count(fc.outdated), misattributed: count(fc.misattributed), superseded: count(fc.superseded),
+  };
   const legalGaps = flagged.filter((c) => c.verdict === 'unsupported' && c.label.endsWith('legal')).length;
   let tone = 'is-success';
   let headline = `All ${n.supported} checked claims match the sources`;
@@ -162,6 +172,12 @@ export function factCheckView(fc, editedAt = '') {
   } else if (n.outdated) {
     tone = 'is-danger';
     headline = `${n.outdated} claim${n.outdated === 1 ? ' states a rule' : 's state rules'} the sources say ${n.outdated === 1 ? 'was' : 'were'} replaced`;
+  } else if (n.superseded) {
+    tone = 'is-danger';
+    headline = `${n.superseded} claim${n.superseded === 1 ? ' follows' : 's follow'} a source a higher court overrides`;
+  } else if (n.misattributed) {
+    tone = 'is-danger';
+    headline = `${n.misattributed} claim${n.misattributed === 1 ? ' credits a rule' : 's credit rules'} to the wrong authority`;
   } else if (n.unsupported) {
     tone = 'is-warning';
     headline = `${n.unsupported} claim${n.unsupported === 1 ? ' has' : 's have'} no source behind ${n.unsupported === 1 ? 'it' : 'them'}`;
@@ -181,7 +197,10 @@ export function factCheckView(fc, editedAt = '') {
   return {
     tone, headline, notes, sources, flagged,
     counts: n,
-    summary: fc.checked ? `${n.supported} supported · ${n.unsupported} unsupported · ${n.contradicted} contradicted${n.outdated ? ` · ${n.outdated} outdated` : ''}` : '',
+    summary: fc.checked
+      ? `${n.supported} supported · ${n.unsupported} unsupported · ${n.contradicted} contradicted`
+        + ['outdated', 'misattributed', 'superseded'].filter((v) => n[v]).map((v) => ` · ${n[v]} ${v}`).join('')
+      : '',
     categories: Array.isArray(fc.categories) ? fc.categories.filter((x) => typeof x === 'string') : [],
     sensitive: fc.sensitive === true,
     checkedAt,

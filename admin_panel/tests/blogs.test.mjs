@@ -164,3 +164,20 @@ test('the fact check: an outdated claim is its own label and fails like a contra
   assert.deepEqual([v.flagged[0].verdict, v.flagged[0].label], ['outdated', 'A newer rule applies · legal']);
   assert.ok(v.summary.endsWith('· 1 outdated'));
 });
+
+test('the fact check: a rule credited to the wrong authority, and one a higher court overrides, both fail', () => {
+  const flagged = [
+    { claim: 'Section 13B gives an unqualified right to withdraw consent', verdict: 'misattributed', kind: 'law', legal: true, source_id: 'S1', evidence: 'x', note: 'Sureshta Devi v. Om Prakash (1991), not the Act' },
+    { claim: 'File the waiver with the first motion', verdict: 'superseded', kind: 'procedure', legal: true, source_id: 'S2', evidence: 'y', note: 'Amardeep Singh: one week after the first motion' },
+  ];
+  const v = factCheckView({ ...FC, contradicted: 0, misattributed: 1, superseded: 1, flagged });
+  assert.equal(v.tone, 'is-danger');
+  assert.equal(v.headline, '1 claim follows a source a higher court overrides');
+  assert.deepEqual(v.flagged.map((c) => [c.verdict, c.label]), [
+    ['misattributed', 'Credited to the wrong authority · legal'],
+    ['superseded', 'A higher court says otherwise · legal'],
+  ]);
+  assert.ok(v.summary.endsWith('· 1 misattributed · 1 superseded'));
+  const only = factCheckView({ ...FC, contradicted: 0, misattributed: 1, flagged: flagged.slice(0, 1) });
+  assert.equal(only.headline, '1 claim credits a rule to the wrong authority');
+});

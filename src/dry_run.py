@@ -100,12 +100,12 @@ def print_summary(data: dict) -> None:
             print(f"  Warning: {fc['stale']}")
         if fc["checked"]:
             print(f"\nFact check: {fc['supported']} supported · {fc['unsupported']} unsupported · {fc['contradicted']} contradicted"
-                  + (f" · {fc['outdated']} outdated" if fc.get("outdated") else ""))
+                  + "".join(f" · {fc[v]} {v}" for v in ("outdated", "misattributed", "superseded") if fc.get(v)))
         else:
             print(f"\nFact check did not run: {fc['error']}")
         for c in fc["flagged"]:
             line = f"  [{c['verdict']}{', legal' if c['legal'] else ''}] {c['claim'][:150]}"
-            if c["verdict"] in ("contradicted", "outdated"):
+            if c["verdict"] in ("contradicted", "outdated", "misattributed", "superseded"):
                 line += f"\n      {c['source_id']} says: {(c['note'] or c['evidence'])[:150]}"
             print(line)
     print(f"\nAI cost:  ${data['ai_cost_usd']:.4f} over {data['ai_calls']} call(s)")

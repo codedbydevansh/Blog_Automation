@@ -12,15 +12,22 @@ import pytest
 
 import authorities
 import content_generator as cg
+import fact_check
 import research
 from content_evaluator import (
     AUTHORITIES_RULE,
     SCOPE_RULE,
     ArticleView,
     ContentRequest,
+    CriterionResult,
+    QualityReport,
+    QualitySettings,
+    SectionResult,
+    apply_fact_check,
     seo_checklist,
 )
 from content_generator import ContentPackage
+from fact_check import Claim, FactCheckReport, apply_hierarchy, check_article
 from grounding import prompt_block
 from research import (
     GroundingConfig,
@@ -364,3 +371,87 @@ def test_in_india_with_only_the_hindu_marriage_act_and_no_scope_statement_fails(
 
 def test_posts_without_a_checklist_get_neither_rule():
     assert _rules("<p>Remote work tips.</p>", {}) == {}
+
+
+# -- 4. fact check: misattributed, superseded, procedure, court hierarchy ------------------------------
+
+AMARDEEP = ("Supreme Court of India. Amardeep Singh v. Harveen Kaur. The period mentioned in Section 13B(2) is not "
+            "mandatory but directory. The application for waiver can be filed one week after the first motion.")
+LIVELAW = ("LiveLaw. Under Section 13B(2) couples can ask for the six-month period to be waived when they file the "
+           "first motion.")
+FC_PACK = {
+    "categories": ["legal"], "sensitive": True, "today": "2026-12-21", "created_at": "x",
+    "sources": [
+        {"id": "S1", "url": "https://indiankanoon.org/doc/1/", "title": "Sureshta Devi vs Om Prakash on 19 February, 1991",
+         "authority": "supreme_court", "issuer": "Supreme Court of India", "text": JUDGMENT, "facts": []},
+        {"id": "S2", "url": "https://www.sci.gov.in/amardeep.pdf", "title": "Amardeep Singh v. Harveen Kaur",
+         "authority": "supreme_court", "issuer": "Supreme Court of India", "text": AMARDEEP, "facts": []},
+        {"id": "S3", "url": "https://www.livelaw.in/top-stories/13b", "title": "13B waiver", "domain": "livelaw.in",
+         "authority": "commentary", "issuer": "LiveLaw", "text": LIVELAW, "facts": []},
+    ],
+}
+ARTICLE = ("<p>Section 13B gives an unqualified right to withdraw consent. Under Section 13B(2), file the waiver "
+           "application with the first motion.</p>")
+
+
+def _pkg_for(html):
+    return ContentPackage(blog_title="Mutual consent divorce in India", seo_title="s", meta_description="m",
+                          estimated_ai_cost="", linkedin_post="", x_post="", instagram_caption="", blog_html=html)
+
+
+def test_the_checker_is_told_to_check_procedure_and_the_court_hierarchy():
+    assert "Skip advice" not in fact_check.SYSTEM
+    for words in ("procedural instruction", "misattributed", "superseded", "supreme_court > high_court"):
+        assert words in fact_check.SYSTEM
+    block, _ = fact_check._sources_block(FC_PACK, "", 80000)
+    assert 'issuer="Supreme Court of India" authority="supreme_court"' in block
+
+
+def test_misattributed_and_superseded_claims_keep_their_evidence_and_fail_the_post():
+    def ask(system, user, schema):
+        return json.dumps({"claims": [
+            {"claim": "Section 13B gives an unqualified right to withdraw consent", "kind": "law",
+             "verdict": "misattributed", "source_id": "S1", "evidence": "The consent must continue till the decree is passed",
+             "note": "a rule from Sureshta Devi v. Om Prakash (1991), not from the Act"},
+            {"claim": "Under Section 13B(2), file the waiver application with the first motion", "kind": "procedure",
+             "verdict": "superseded", "source_id": "S2",
+             "evidence": "The application for waiver can be filed one week after the first motion",
+             "note": "one week after the first motion"},
+        ]})
+    fc = check_article(_pkg_for(ARTICLE), FC_PACK, ask=ask)
+    assert [c.verdict for c in fc.claims] == ["misattributed", "superseded"]
+    assert fc.wrong() == 2 and fc.claims[1].is_legal
+    assert fc.summary_line().endswith("· 1 misattributed · 1 superseded")
+    blog = SectionResult(name="Blog", score=95, criteria=[CriterionResult(key="relevance", label="R", weight=85, score=95)])
+    rep = apply_fact_check(QualityReport(overall_score=95, threshold=75, criterion_floor=50, passed=True,
+                                         status="PASSED", blog=blog, social=SectionResult(name="Social"),
+                                         social_platforms={}), fc, QualitySettings())
+    assert not rep.passed
+    assert any("credit a rule to the wrong authority" in r for r in rep.failure_reasons)
+    assert any("a higher court or a later ruling says otherwise" in r for r in rep.failure_reasons)
+    fixes = " ".join(rep.fact_problems())
+    assert "do not say the Act gives it when only a court does" in fixes and "naming that case" in fixes
+
+
+def test_a_legal_claim_backed_only_by_news_is_checked_against_the_judgment():
+    news = Claim(claim="Under Section 13B(2), file the waiver application with the first motion", kind="procedure",
+                 verdict="supported", source_id="S3", evidence="six-month period to be waived")
+    plain = Claim(claim="Mutual consent divorce needs both spouses to agree", kind="law", verdict="supported",
+                  source_id="S3", evidence="x")
+    judged = Claim(claim="Section 13B(2) is directory", kind="law", verdict="supported", source_id="S2", evidence="y")
+    out = apply_hierarchy([news, plain, judged], FC_PACK)
+    assert out[0].verdict == "unsupported" and "S1" not in out[0].note and "S2 (Supreme Court of India)" in out[0].note
+    assert "backed only by LiveLaw (news/commentary)" in out[0].note
+    assert out[1].verdict == "supported"            # no section or figure: no judgment to compare with
+    assert out[2].verdict == "supported"            # already backed by the judgment
+
+
+def test_old_reports_without_the_new_counts_still_load():
+    fc = FactCheckReport.model_validate({"checked": True, "claims": [{"claim": "x", "verdict": "outdated"}]})
+    assert fc.panel_summary()["misattributed"] == 0 and fc.wrong() == 1
+
+
+def test_the_discord_card_names_the_new_verdicts():
+    import discord_approval_bot as bot
+    assert bot._VERDICT_MARK["misattributed"] == "🔀 Wrong authority"
+    assert bot._VERDICT_MARK["superseded"] == "⚖️ Overruled by a higher court"

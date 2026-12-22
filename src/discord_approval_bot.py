@@ -19,6 +19,7 @@ from sheets_client import (
 from wp_publisher import publish_wordpress_post_by_id, revert_wordpress_post_to_draft
 from interlinker import link_new_post
 from content_evaluator import QualityReport
+from fact_check import WRONG_VERDICTS
 from image_generator import featured_image_enabled
 from blog_status import record_decision, withdraw_site_approval
 import client_wordpress
@@ -220,7 +221,8 @@ def _add_quality_fields(embed: discord.Embed, report: "QualityReport") -> None:
 
 SOURCES_FIELD = "📚 Sources"
 FACT_FIELD = "🔎 Fact Check"
-_VERDICT_MARK = {"contradicted": "❌ Contradicted", "outdated": "🕰️ Outdated", "unsupported": "❓ Unsupported"}
+_VERDICT_MARK = {"contradicted": "❌ Contradicted", "outdated": "🕰️ Outdated", "misattributed": "🔀 Wrong authority",
+                 "superseded": "⚖️ Overruled by a higher court", "unsupported": "❓ Unsupported"}
 
 
 def _fit_lines(lines: list[str], limit_chars: int, what: str) -> str:
@@ -267,7 +269,7 @@ def _add_fact_fields(embed: discord.Embed, fc) -> None:
         lines = []
         for c in fc.flagged_first():
             line = f"{_VERDICT_MARK.get(c.verdict, c.verdict)}{' (legal)' if c.is_legal else ''}: “{_md(c.claim)[:160]}”"
-            if c.verdict in ("contradicted", "outdated") and c.source_id:
+            if c.verdict in WRONG_VERDICTS and c.source_id:
                 line += f" — {c.source_id} says “{_md(c.note or c.evidence)[:140]}”"
             lines.append(line)
         value = f"**{fc.summary_line()}**"

@@ -15,11 +15,19 @@ Two parts:
     outdated      a source says the rule the claim states was replaced, amended or repealed, or
                   gives a newer figure for it (the article wrote from older law)
     unsupported   no source states it
+    misattributed a source states the rule but credits it elsewhere (a court's rule credited to an Act's
+                  section, an Act's rule to a case, or the wrong case or court)
+    superseded    a lower source backs it, but a higher court or a later ruling says otherwise
+  Procedural instructions (timing, waivers, forum, filing order, who may apply) are claims too, even
+  when written as advice. On a conflict the higher authority wins: Supreme Court > High Court > the
+  statute read alone > government pages > news and commentary (research.AUTHORITY_RANK). After the
+  model, a fixed pass (apply_hierarchy) turns a legal claim backed only by news into "unsupported"
+  when a judgment in the pack covers the same section or figure: the judgment must be checked.
   The checker must quote its evidence word for word; a quote that is not on the source page
   turns the verdict into "unsupported" (the checker can be wrong too). The site owner's own
   notes (sheet column U) count as a source, id OWN.
 
-The quality gate scores the result (contradicted or outdated = fail; unsupported lowers the score; a
+The quality gate scores the result (contradicted, outdated, misattributed or superseded = fail; unsupported lowers the score; a
 sensitive topic may have no unsupported legal claim).
 """
 
@@ -141,10 +149,15 @@ def rewrite_changes(before_html: str, after_html: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # The report
 # ---------------------------------------------------------------------------
-Verdict = Literal["supported", "unsupported", "contradicted", "outdated"]
-WRONG_VERDICTS = ("contradicted", "outdated")   # the sources say otherwise: the article fails
-ClaimKind = Literal["law", "date", "amount", "statistic", "authority", "event", "other"]
-LEGAL_KINDS = frozenset({"law", "date", "amount", "authority"})
+Verdict = Literal["supported", "unsupported", "contradicted", "outdated", "misattributed", "superseded"]
+# The sources say otherwise: the article fails.
+WRONG_VERDICTS = ("contradicted", "outdated", "misattributed", "superseded")
+ClaimKind = Literal["law", "procedure", "date", "amount", "statistic", "authority", "event", "other"]
+LEGAL_KINDS = frozenset({"law", "procedure", "date", "amount", "authority"})
+# research.AUTHORITY_RANK: lower wins a conflict.
+AUTHORITY_RANK = {"supreme_court": 0, "high_court": 1, "statute": 2, "government": 3, "commentary": 4}
+AUTHORITY_LABEL = {"supreme_court": "Supreme Court", "high_court": "High Court", "statute": "statute",
+                   "government": "government", "commentary": "news/commentary"}
 
 
 class Claim(BaseModel):
@@ -173,6 +186,8 @@ class SourceRef(BaseModel):
     updated: str = ""
     fetched: str = ""                # when the research step read it
     cited: bool = False              # the article links to it
+    issuer: str = ""                 # "Supreme Court of India", "India Code", "LiveLaw" ...
+    authority: str = ""              # AUTHORITY_RANK key; "" for packs made before it existed
 
     @property
     def date(self) -> str:
@@ -193,7 +208,8 @@ def source_refs(pack: dict, html: str = "") -> list[SourceRef]:
             domain=str(s.get("domain") or ""),
             kind="official" if s.get("official") else "trusted" if s.get("trusted") else "web",
             published=str(s.get("published_date") or "")[:10], updated=str(s.get("updated_date") or "")[:10],
-            fetched=str(s.get("fetched_at") or "")[:10], cited=bool(s.get("url")) and grounding.url_key(s["url"]) in linked))
+            fetched=str(s.get("fetched_at") or "")[:10], cited=bool(s.get("url")) and grounding.url_key(s["url"]) in linked,
+            issuer=str(s.get("issuer") or "")[:80], authority=str(s.get("authority") or "")))
     return out
 
 
@@ -225,10 +241,10 @@ class FactCheckReport(BaseModel):
             return f"fact check did not run: {self.error or 'unknown error'}"
         line = (f"{self.count('supported')} supported · {self.count('unsupported')} unsupported · "
                 f"{self.count('contradicted')} contradicted")
-        return line + (f" · {self.count('outdated')} outdated" if self.count("outdated") else "")
+        return line + "".join(f" · {self.count(v)} {v}" for v in WRONG_VERDICTS[1:] if self.count(v))
 
     def wrong(self) -> int:
-        """Claims the sources say otherwise about: contradicted or outdated."""
+        """Claims the sources say otherwise about: contradicted, outdated, misattributed or superseded."""
         return sum(self.count(v) for v in WRONG_VERDICTS)
 
     def stale_warning(self) -> str:
@@ -252,8 +268,8 @@ class FactCheckReport(BaseModel):
         return ""
 
     def flagged_first(self) -> list[Claim]:
-        """Flagged claims, the worst first: contradicted and outdated, then unsupported legal, then the rest."""
-        rank = {"contradicted": 0, "outdated": 0, "unsupported": 1}
+        """Flagged claims, the worst first: the sources say otherwise, then unsupported legal, then the rest."""
+        rank = {**{v: 0 for v in WRONG_VERDICTS}, "unsupported": 1}
         return sorted(self.flagged(), key=lambda c: (rank.get(c.verdict, 2), not c.is_legal))
 
     def panel_summary(self, max_claims: int = 40) -> dict:
@@ -265,6 +281,7 @@ class FactCheckReport(BaseModel):
             "sensitive": self.sensitive, "categories": self.categories[:6],
             "supported": self.count("supported"), "unsupported": self.count("unsupported"),
             "contradicted": self.count("contradicted"), "outdated": self.count("outdated"),
+            "misattributed": self.count("misattributed"), "superseded": self.count("superseded"),
             "sources": [s.model_dump() for s in self.sources[:20]],
             "flagged": [{"claim": c.claim[:400], "verdict": c.verdict, "kind": c.kind, "legal": c.is_legal,
                          "source_id": c.source_id, "evidence": c.evidence[:300], "note": c.note[:300]}
@@ -284,7 +301,8 @@ class _ClaimOut(BaseModel):
     verdict: Verdict
     source_id: str = Field(default="", description="S1, S2... or OWN; empty when unsupported")
     evidence: str = Field(default="", description="Exact words from that source that support or contradict it")
-    note: str = Field(default="", description="For contradicted or outdated: what the source says instead")
+    note: str = Field(default="", description="For contradicted, outdated, misattributed or superseded: what the "
+                                               "source says instead, or who it credits the rule to")
 
 
 class _ChecksOut(BaseModel):
@@ -298,19 +316,33 @@ SYSTEM = (
     "numbers, what a law requires or allows, penalties, rights, procedures stated as rules, dates, deadlines, "
     "time limits, amounts, fees, rates, percentages, counts, statistics, named authorities, courts, officials, "
     "portals or schemes, court rulings and recent events. Include claims in the title, meta description and "
-    "image alt text. Skip advice, opinions, examples and general statements nobody could check. One claim per "
-    "fact: split a sentence that states several.\n"
+    "image alt text. Every procedural instruction is a claim, even when written as advice (\"file the waiver "
+    "with the first motion\", \"apply after six months\"): timing, waiting periods, waivers, which court or "
+    "forum, the order of filings, who may apply, documents needed. Skip opinions, examples and general "
+    "statements nobody could check. One claim per fact: split a sentence that states several. Keep who a "
+    "rule is credited to in the claim (\"Section 13B gives...\", \"the Supreme Court held...\").\n"
     "2. Copy each claim word for word from the article (a sentence or the part of it that states the fact).\n"
     "3. Label it against the sources ONLY, never your own knowledge:\n"
     "   - supported: a source states the same fact (same number, date, section, name).\n"
     "   - contradicted: a source states something different (another number, date, section or name).\n"
     "   - outdated: a source says the rule, section, rate or figure the claim states was replaced, amended, "
     "repealed or revised (e.g. the article names an old Act or an old rate the source says no longer applies).\n"
+    "   - misattributed: a source states the rule, but credits it to a different authority than the article "
+    "does: a rule a court laid down credited to an Act's section (\"Section 13B gives an unqualified right\" "
+    "when only a judgment says so), an Act's rule credited to a case, or the wrong case, court or year. "
+    "note = who the source credits it to.\n"
+    "   - superseded: a lower source backs the claim but a higher authority, or a later ruling, says otherwise "
+    "or narrows it. Give the higher source's source_id and evidence; note = what it says.\n"
     "   - unsupported: no source states it, even if you believe it is true.\n"
+    "   Each source has an authority: supreme_court > high_court > statute (the Act read alone) > government > "
+    "commentary (news, blogs, law firm pages). When sources conflict the higher one wins, and between equals "
+    "the later one. Check every procedural instruction against the highest source on it. Cite the highest "
+    "source that states a fact, not a news report of it.\n"
     "4. For supported, contradicted and outdated give source_id and evidence: the exact words from that source, "
     "copied character for character (one sentence or less). For contradicted and outdated, say in note what the "
     "source says instead.\n"
-    "5. kind: law (Acts, sections, rules, legal requirements, rights, penalties, rulings), date (dates, "
+    "5. kind: law (Acts, sections, rules, legal requirements, rights, penalties, rulings), procedure (steps, "
+    "waiting periods, waivers, forum, filing order, who may apply), date (dates, "
     "deadlines, time limits), amount (money, fees, rates, percentages), statistic (counts and survey figures), "
     "authority (named bodies, officials, courts, portals, schemes), event, other.\n"
     'Return JSON only: {"claims": [{"claim": "...", "where": "...", "kind": "...", "verdict": "...", '
@@ -354,14 +386,25 @@ def _sources_block(pack: dict, experience: str, max_chars: int) -> tuple[str, di
         page = (s.get("text") or "")[:per]
         texts[s["id"]] = f"{page}\n{quotes}"
         date = s.get("updated_date") or s.get("published_date") or "no date shown"
-        facts = "\n".join(f"- {f['fact']} (quote: \"{f.get('quote', '')}\")" for f in s.get("facts") or [])
-        parts.append(f'<source id="{s["id"]}" url="{s["url"]}" date="{date}">\nFacts:\n{facts}\n'
+        facts = "\n".join(f"- {_origin(f)}{f['fact']} (quote: \"{f.get('quote', '')}\")" for f in s.get("facts") or [])
+        rank = (f' issuer="{s["issuer"]}"' if s.get("issuer") else "") + (
+            f' authority="{s["authority"]}"' if s.get("authority") else "")
+        parts.append(f'<source id="{s["id"]}" url="{s["url"]}" date="{date}"{rank}>\nFacts:\n{facts}\n'
                      f"Page text:\n{page}\n</source>")
     if experience.strip():
         texts[OWN_SOURCE] = experience
         parts.append(f'<source id="{OWN_SOURCE}" note="the site owner\'s own data and experience">\n'
                      f"{experience.strip()}\n</source>")
     return "<sources>\n" + "\n".join(parts) + "\n</sources>", texts
+
+
+def _origin(fact: dict) -> str:
+    """'[holding: Sureshta Devi v. Om Prakash, Supreme Court, 1991] ' for a court's rule."""
+    kind = fact.get("kind") or ""
+    if kind not in ("holding", "procedure", "statute"):
+        return ""
+    who = ", ".join(x for x in (fact.get("case"), fact.get("court"), fact.get("year")) if x)
+    return f"[{kind}{': ' + who if who else ''}] "
 
 
 def _article_block(pkg) -> str:
@@ -469,6 +512,46 @@ def in_article(claim: str, article: str) -> bool:
     return not words or len(words & _words(article)) / len(words) >= CLAIM_MIN_WORD_SHARE
 
 
+HIGHER_SOURCE_RANK = AUTHORITY_RANK["high_court"]   # judgments: what a legal claim must be checked against
+
+
+def _point_tokens(text: str) -> Counter:
+    """The section numbers and figures a claim or source pins down: what makes it "the same point"."""
+    return Counter({k: v for k, v in fact_tokens(text).items() if k.startswith(("ref:", "num:"))})
+
+
+def apply_hierarchy(claims: list[Claim], pack: dict) -> list[Claim]:
+    """A legal claim (law or procedure) supported only by news, commentary or a government page becomes
+    unsupported when a judgment in the pack covers the same section numbers and figures: the checker must check
+    it against the judgment, which may say otherwise. Claims without a section or figure are left as they are."""
+    sources = {s.get("id"): s for s in pack.get("sources") or [] if isinstance(s, dict)}
+    judgments = [(sid, s, _point_tokens(f"{s.get('text', '')} " + " ".join(
+                    f"{f.get('fact', '')} {f.get('quote', '')}" for f in s.get("facts") or [])))
+                 for sid, s in sources.items()
+                 if AUTHORITY_RANK.get(s.get("authority") or "", 9) <= HIGHER_SOURCE_RANK]
+    if not judgments:
+        return claims
+    for c in claims:
+        if c.verdict != "supported" or c.kind not in ("law", "procedure"):
+            continue
+        src = sources.get(c.source_id)
+        if src is None or AUTHORITY_RANK.get(src.get("authority") or "", 9) <= AUTHORITY_RANK["statute"]:
+            continue          # backed by a judgment or the Act itself, or by the site owner's notes
+        point = _point_tokens(c.claim)
+        if not point:
+            continue
+        higher = next(((sid, s) for sid, s, toks in judgments if not point - toks), None)
+        if higher is None:
+            continue
+        sid, s = higher
+        who = s.get("issuer") or AUTHORITY_LABEL.get(s.get("authority", ""), "a court")
+        c.note = (f"backed only by {src.get('issuer') or src.get('domain') or c.source_id} "
+                  f"({AUTHORITY_LABEL.get(src.get('authority', ''), 'a lower source')}); {sid} ({who}) covers this "
+                  f"point and outranks it: state it as {sid} does. " + c.note).strip()
+        c.verdict, c.source_id, c.evidence = "unsupported", "", ""
+    return claims
+
+
 _cache: dict[str, FactCheckReport] = {}
 
 
@@ -499,7 +582,7 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
         extra = [c for c in claims if not in_article(squash(c.claim), whole)]
         for c in extra:
             logger.info("Fact check: dropped a claim the article does not make: %s", c.claim[:140])
-        claims = [c for c in claims if c not in extra]
+        claims = apply_hierarchy([c for c in claims if c not in extra], pack)
     except Exception as exc:  # noqa: BLE001 - reported, never raised: the gate flags the article
         logger.warning("Fact check failed: %s", one_line(exc))
         return FactCheckReport(checked=False, error=one_line(exc, 300), **base)
