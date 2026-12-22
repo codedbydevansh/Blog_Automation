@@ -294,6 +294,112 @@ def normalize_url(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Source quality: listing pages, titles, who issued a page
+# ---------------------------------------------------------------------------
+# A tag, category, search or archive page lists other pages; it is never the authority for a fact
+# (a test article cited livelaw.in/tags/divorce-by-mutual-consent as if it were a ruling).
+_LISTING_SEGMENTS = frozenset({"tag", "tags", "topic", "topics", "category", "categories", "search", "archive",
+                               "archives", "author", "authors", "label", "labels"})
+_LISTING_QUERY = frozenset({"s", "q", "search", "query", "formInput".lower(), "tag", "cat"})
+_LISTING_TITLE = re.compile(r"\blatest (?:news|updates) on and about\b|^read all latest\b|^(?:archives?|search "
+                            r"results?)\b|^(?:tag|category|topic)\s*:", re.IGNORECASE)
+
+
+def listing_page(url: str, title: str = "") -> bool:
+    """A tag, category, search, archive or author listing rather than a page that states something."""
+    parts = urlsplit(url or "")
+    segments = [s.lower() for s in parts.path.split("/") if s]
+    if any(s in _LISTING_SEGMENTS for s in segments):
+        return True
+    if re.search(r"/page/\d+/?$", parts.path, re.IGNORECASE):
+        return True
+    if any(k.lower() in _LISTING_QUERY for k, _ in parse_qsl(parts.query, keep_blank_values=True)):
+        return True
+    return bool(_LISTING_TITLE.search(clean_title(title)))
+
+
+_TAGS = re.compile(r"<[^>]+>")
+_PAGE_TITLE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_H1 = re.compile(r"<h1\b[^>]*>(.*?)</h1>", re.IGNORECASE | re.DOTALL)
+_CASE_LINE = re.compile(r"^[A-Z][^\n]{3,120}?\s(?:vs\.?|v\.|versus)\s[^\n]{3,120}$", re.MULTILINE)
+
+
+def _plain(fragment: str) -> str:
+    return " ".join(unescape(_TAGS.sub(" ", fragment or "")).split())
+
+
+def _url_like(text: str) -> bool:
+    return bool(re.match(r"^(?:https?://|www\.)|^[\w.-]+\.[a-z]{2,}/\S*$", text, re.IGNORECASE))
+
+
+def clean_title(raw: str, html: str = "", text: str = "", host: str = "") -> str:
+    """A source's title as a reader should see it: no HTML tags or entities, never a bare URL. Falls back
+    to the page's <title> or first <h1>, then a case-name line of the text (court PDFs), then the host."""
+    title = _plain(raw)
+    if title and not _url_like(title):
+        return title[:300]
+    for pattern in (_PAGE_TITLE, _H1):
+        m = pattern.search(html or "")
+        if m and _plain(m.group(1)) and not _url_like(_plain(m.group(1))):
+            return _plain(m.group(1))[:300]
+    m = _CASE_LINE.search((text or "")[:4000])
+    if m:
+        return " ".join(m.group(0).split())[:300]
+    return host or title
+
+
+# Who stands behind a source, and how much weight it carries when sources disagree.
+AUTHORITY_RANK = {"supreme_court": 0, "high_court": 1, "statute": 2, "government": 3, "commentary": 4}
+_ISSUERS = {
+    "sci.gov.in": ("supreme_court", "Supreme Court of India"),
+    "digiscr.sci.gov.in": ("supreme_court", "Supreme Court of India (Digital SCR)"),
+    "indiacode.gov.in": ("statute", "India Code"),
+    "indiacode.nic.in": ("statute", "India Code"),
+    "legislative.gov.in": ("statute", "Legislative Department, Ministry of Law and Justice"),
+    "egazette.gov.in": ("statute", "Gazette of India"),
+    "pib.gov.in": ("government", "Press Information Bureau"),
+    "incometaxindia.gov.in": ("government", "Income Tax Department"),
+    "rbi.org.in": ("government", "Reserve Bank of India"),
+    "sebi.gov.in": ("government", "SEBI"),
+    "cbic-gst.gov.in": ("government", "CBIC"),
+    "livelaw.in": ("commentary", "LiveLaw"),
+    "barandbench.com": ("commentary", "Bar & Bench"),
+    "scobserver.in": ("commentary", "Supreme Court Observer"),
+    "prsindia.org": ("commentary", "PRS Legislative Research"),
+    "taxmann.com": ("commentary", "Taxmann"),
+    "indiankanoon.org": ("commentary", "Indian Kanoon"),
+}
+_HC_HOST = re.compile(r"(?:^|\.)(?:[a-z]*highcourt[a-z]*|hc[a-z]*)\.(?:gov|nic)\.in$")
+_HC_NAME = re.compile(r"\b(?:High Court of (?:Judicature at )?[A-Z][a-z]+(?: [A-Z][a-z]+){0,2}|"
+                      r"[A-Z][a-z]+(?: [A-Z][a-z]+)? High Court)\b")
+
+
+def source_authority(host: str, text: str = "", official: bool = False) -> tuple[str, str]:
+    """(rank, issuer) for a source: supreme_court, high_court, statute, government or commentary.
+    Indian Kanoon hosts judgments of every court: its rank comes from the court line at the top."""
+    host = (host or "").lower().removeprefix("www.")
+    head = (text or "")[:3000]
+    for domain, found in _ISSUERS.items():
+        if _on(host, domain) and domain != "indiankanoon.org":
+            if domain == "sci.gov.in" and _on(host, "digiscr.sci.gov.in"):
+                return _ISSUERS["digiscr.sci.gov.in"]
+            return found
+    if _on(host, "indiankanoon.org"):
+        if re.search(r"\bSupreme Court of India\b", head):
+            return "supreme_court", "Supreme Court of India"
+        m = _HC_NAME.search(head)
+        if m:
+            return "high_court", m.group(0)
+        return _ISSUERS["indiankanoon.org"]
+    if _HC_HOST.search(host):
+        m = _HC_NAME.search(head)
+        return "high_court", m.group(0) if m else "High Court"
+    if official:
+        return "government", host
+    return "commentary", host
+
+
+# ---------------------------------------------------------------------------
 # Dates
 # ---------------------------------------------------------------------------
 _MONTHS = {m: i for i, m in enumerate(
@@ -675,6 +781,8 @@ class Source:
     text: str                  # page text the facts were taken from (trimmed), for the fact check
     facts: list[dict] = field(default_factory=list)
     query: str = ""
+    issuer: str = ""           # "Supreme Court of India", "India Code", "LiveLaw" ...
+    authority: str = ""        # AUTHORITY_RANK key: supreme_court > high_court > statute > government > commentary
 
 
 @dataclass
@@ -824,6 +932,9 @@ def research_topic(
         if is_blocked(host, cfg):
             dropped.append({"url": h.url, "reason": "blocked site"})
             continue
+        if listing_page(h.url, h.title):
+            dropped.append({"url": h.url, "reason": "listing page (tag, category, search or archive), not a source"})
+            continue
         if sensitive and not (official or trusted):
             dropped.append({"url": h.url, "reason": "not an official or trusted site (sensitive topic)"})
             continue
@@ -882,7 +993,8 @@ def research_topic(
                 return {"url": hit.url, "reason": f"too old ({latest.isoformat()}, limit {max_age} months)"}
         text = text[: cfg.max_source_chars]
         try:
-            facts, unquoted = extract_facts(topic, hit.title, text, ask, cfg.max_facts_per_source)
+            facts, unquoted = extract_facts(topic, clean_title(hit.title, html, text, c.host), text, ask,
+                                            cfg.max_facts_per_source)
         except Exception as exc:  # noqa: BLE001 - a failed extraction loses this source only
             logger.warning("Fact extraction failed for %s: %s", hit.url[:120], one_line(exc))
             return {"url": hit.url, "reason": f"fact extraction failed: {one_line(exc, 120)}"}
@@ -890,8 +1002,10 @@ def research_topic(
             logger.info("%s: %d fact(s) dropped, quote not on the page", c.host, unquoted)
         if not facts:
             return {"url": hit.url, "reason": "no usable facts on the page"}
+        authority, issuer = source_authority(c.host, text, c.official)
         return Source(
-            id="", url=hit.url, title=hit.title or c.host, domain=c.host, official=c.official, trusted=c.trusted,
+            id="", url=hit.url, title=clean_title(hit.title, html, text, c.host), domain=c.host,
+            official=c.official, trusted=c.trusted, issuer=issuer, authority=authority,
             published_date=published.isoformat() if published else "",
             updated_date=updated.isoformat() if updated else "",
             date_found_in=found_in if latest else "", dated=latest is not None, fetched_at=_now_iso(),
