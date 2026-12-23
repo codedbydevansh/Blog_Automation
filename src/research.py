@@ -97,6 +97,7 @@ class GroundingConfig:
     historical_keywords: tuple[str, ...] = ()
     # What the client does, by category: every article for a law firm is a legal one, whatever its title.
     client_niche_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    niche_vendor_words: tuple[str, ...] = ()
     # Jina Reader (r.jina.ai) for the full text of a PDF or an unreadable page; "none" turns it off.
     reader: str = "none"
     reader_min_chars: int = 1500
@@ -193,7 +194,7 @@ def parse_config(data: dict) -> GroundingConfig:
     vals["fallback_provider"] = fallback
     vals["country"] = str(data.get("country", "") or "").strip().lower()
     for key in ("official_domain_suffixes", "official_domains", "trusted_domains", "blocked_domains",
-                "historical_keywords", "court_domains"):
+                "historical_keywords", "court_domains", "niche_vendor_words"):
         if key in data and not isinstance(data[key], list):
             errors.append(f"{key} must be a list")
         else:
@@ -272,9 +273,11 @@ def _has_word(text: str, word: str) -> bool:
 
 
 def classify_topic(text: str, cfg: GroundingConfig, niche: str = "") -> list[str]:
-    """The sensitive categories a topic belongs to (empty: an ordinary topic). niche: what the client does."""
+    """The sensitive categories a topic belongs to (empty: an ordinary topic). niche: what the client does.
+    A firm that sells software or marketing to lawyers is no law firm: its topics decide."""
+    trade = "" if any(_has_word(niche, w) for w in cfg.niche_vendor_words) else niche
     cats = [cat for cat, words in cfg.sensitive_keywords.items() if any(_has_word(text, w) for w in words)
-            or any(_has_word(niche, w) for w in cfg.client_niche_keywords.get(cat, ()))]
+            or any(_has_word(trade, w) for w in cfg.client_niche_keywords.get(cat, ()))]
     if "legal" not in cats:
         import legal_checks
 
@@ -421,6 +424,9 @@ _HC_NAME = re.compile(r"\b(?:High Court of (?:Judicature at )?[A-Z][a-z]+(?: [A-
                       r"[A-Z][a-z]+(?: [A-Z][a-z]+)? High Court)\b")
 
 
+_COURT_LINE = re.compile(r"(?i)^(?=.{5,90}$)(?!.*\bvs?\.?\s).*\b(?:court|tribunal|commission|forum)\b")
+
+
 def kanoon_court(head: str) -> str:
     """The court whose judgment an Indian Kanoon page shows: the line above "A vs B on <date>", or the first
     line. Courts named further down are cited, not deciding: a district court's order that quotes the
@@ -430,6 +436,10 @@ def kanoon_court(head: str) -> str:
     for before, line in pairwise(lines):
         if re.search(r"\bvs?\.?\s", line, re.IGNORECASE) and re.search(r"\bon \d{1,2} \w+,? \d{4}|\.\.\.", line):
             return before[:120]
+    # No such pair (a menu line first, or the case title above the court): the first line that is only a court.
+    alone = next((line for line in lines[:4] if _COURT_LINE.match(line) and not re.search(r"\.\s|\bheld\b", line)), "")
+    if alone:
+        return alone
     # No line of its own: only the first sentence, so a court cited after it is not taken for the deciding one.
     return re.split(r"\.\s", lines[0], maxsplit=1)[0][:120] if lines else ""
 
