@@ -812,8 +812,8 @@ def _budget_alert(notifier: Notifier, rows: int) -> None:
     today = datetime_cls.now().date().isoformat()
     if _budget_alert_day != today:
         _budget_alert_day = today
-        notifier.system_alert("Spend limit reached", f"{rows} article(s) wait. They run tomorrow, or sooner with a "
-                              "higher limit.", next_step="Check the spend, then raise MAX_COST_PER_DAY_USD or "
+        notifier.system_alert("Spend limit reached", f"{rows} article(s) wait. They run by themselves tomorrow, or "
+                              "sooner with a higher limit.", next_step="Check the spend, then raise MAX_COST_PER_DAY_USD or "
                               "MAX_COST_PER_CLIENT_DAY_USD in .env if it is right.")
 
 

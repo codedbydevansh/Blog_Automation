@@ -8,9 +8,11 @@ Limits, in US dollars (.env; 0 = no limit):
   MAX_COST_PER_CLIENT_DAY_USD  one client, per UTC day (default 3)
   MAX_COST_PER_DAY_USD         everything, per UTC day (default 6)
 
-A call over a limit is refused before it is sent (BudgetExceeded, not retried). The gate already
+A call over a limit is refused before it is sent (BudgetExceeded). The gate already
 treats a judge or fact check that could not run as "needs review", so an article stopped half way is
-flagged, never passed. Limits are checked between calls: one call can go slightly over.
+flagged, never passed. An article stopped by a day limit goes back in the queue and waits for the next day;
+one that reached its own limit needs a person. The article limit covers calls made for an article only,
+not planning or client research. Limits are checked between calls: one call can go slightly over.
 """
 
 from __future__ import annotations
@@ -64,7 +66,8 @@ def record(*, model: str, kind: str, schema: str = "", backend: str = "", second
     global _article_cost
     now = datetime.now(UTC)
     with _lock:
-        _article_cost += float(cost_usd or 0.0)
+        if _context["request_id"]:
+            _article_cost += float(cost_usd or 0.0)
         row = {
             "at": now.isoformat(timespec="milliseconds"),
             "started_at": (now - timedelta(seconds=seconds)).isoformat(timespec="milliseconds") if seconds else "",
@@ -119,7 +122,7 @@ def problem(client_id: str | None = None, *, article: bool = True) -> str:
     with _lock:
         client = _context["client_id"] if client_id is None else client_id
         cap = _limit("MAX_COST_PER_ARTICLE_USD", 0.50)
-        if article and cap and _article_cost >= cap:
+        if article and cap and _context["request_id"] and _article_cost >= cap:
             return f"this article reached its limit of ${cap:.2f} (MAX_COST_PER_ARTICLE_USD)"
         try:
             total, clients = _today()
@@ -136,6 +139,7 @@ def problem(client_id: str | None = None, *, article: bool = True) -> str:
 
 def check() -> None:
     """Called before every paid call."""
-    why = problem()
+    day = problem(article=False)
+    why = day or problem()
     if why:
-        raise BudgetExceeded(f"Spend limit: {why}")
+        raise BudgetExceeded(f"Spend limit: {why}", retryable=bool(day))

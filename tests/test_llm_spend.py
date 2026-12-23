@@ -44,6 +44,7 @@ def _spend(cost):
 
 def test_the_article_limit_stops_the_next_call_and_a_new_article_starts_at_zero(monkeypatch):
     monkeypatch.setenv("MAX_COST_PER_ARTICLE_USD", "0.10")
+    llm_spend.set_context(request_id="req_1")
     _spend(0.09)
     llm_spend.check()
     _spend(0.02)
@@ -83,6 +84,7 @@ def test_zero_switches_a_limit_off(monkeypatch):
 def test_a_call_over_the_limit_is_never_sent(monkeypatch):
     monkeypatch.setenv("MAX_COST_PER_ARTICLE_USD", "0.01")
     monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    llm_spend.set_context(request_id="req_1")
     monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: pytest.fail("the call was sent"))
     _spend(0.02)
     with pytest.raises(llm_spend.BudgetExceeded):

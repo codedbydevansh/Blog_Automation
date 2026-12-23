@@ -57,6 +57,7 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
+import llm_spend
 from reliability import env_flag
 
 logger = logging.getLogger("image_style")
@@ -443,6 +444,7 @@ def describe(samples: list[str], *, timeout: float = 90) -> dict:
     if not os.environ.get("OPENROUTER_API_KEY", "").strip():
         raise RuntimeError("image style research needs OPENROUTER_API_KEY")
     model = vision_model()
+    llm_spend.check()
     content: list[dict] = [{"type": "text", "text": f"Return JSON shaped like this: {SCHEMA_HINT}"}]
     content += [{"type": "image_url", "image_url": {"url": url}} for url in samples]
     resp = requests.post(OPENROUTER_URL, headers=_headers(), timeout=timeout, json={

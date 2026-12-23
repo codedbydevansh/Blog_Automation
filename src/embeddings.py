@@ -15,6 +15,7 @@ from array import array
 
 import requests
 
+import llm_spend
 import seo_config
 from reliability import redact, retry_call
 
@@ -59,6 +60,10 @@ def _openrouter(texts: list[str], model: str, timeout: float) -> list[list[float
 
     if not os.environ.get("OPENROUTER_API_KEY", "").strip():
         raise EmbeddingsUnavailable("OPENROUTER_API_KEY is not set")
+    try:
+        llm_spend.check()
+    except llm_spend.BudgetExceeded as exc:
+        raise EmbeddingsUnavailable(str(exc)) from exc
     data = _post(OPENROUTER_EMBEDDINGS_URL, _headers(), {"model": model, "input": texts}, timeout)
     items = data.get("data")
     if not isinstance(items, list):
