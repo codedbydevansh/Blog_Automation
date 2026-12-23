@@ -17,7 +17,7 @@ from sheets_client import (
     request_retry,
 )
 import seo_store
-from wp_publisher import publish_wordpress_post_by_id, revert_wordpress_post_to_draft
+from wp_publisher import publish_wordpress_post_by_id
 from interlinker import link_new_post
 from content_evaluator import QualityReport
 from fact_check import WRONG_VERDICTS
@@ -850,15 +850,14 @@ class ApprovalView(discord.ui.View):
                 )
                 updated = False
             if not updated:
-                # The post went live but the audit record could not be marked
-                # APPROVED (another decision won, or Sheets failed). Put the post
-                # back to draft so WordPress matches the audit log.
-                reverted = await self._revert_to_draft(wp_post_id)
+                # The post went live but the audit record could not be marked APPROVED (another
+                # decision won, or Sheets failed). A live post is never taken offline by the agent:
+                # the approver is told, and decides.
+                logger.critical("Post %s is LIVE but approval %s was not recorded", wp_post_id, self.approval_id)
                 await _safe_followup_send(
                     interaction,
                     "Could not record the approval in the Audit_Log (already decided, or Sheets error). "
-                    + ("The post was returned to draft." if reverted
-                       else f"**Post #{wp_post_id} is still live and could not be reverted — check WordPress.**"),
+                    + f"**Post #{wp_post_id} is live.** If it should not be, change it in WordPress: {_safe_url(published_url)}",
                     ephemeral=True,
                 )
                 return
@@ -1053,21 +1052,6 @@ class ApprovalView(discord.ui.View):
             )
         except discord.HTTPException:
             logger.warning("Could not post the interlink summary for %s", self.approval_id)
-
-    async def _revert_to_draft(self, wp_post_id: int) -> bool:
-        try:
-            await asyncio.to_thread(revert_wordpress_post_to_draft, wp_post_id)
-            logger.error(
-                "Reverted post %s to draft: approval %s could not be finalized",
-                wp_post_id, self.approval_id,
-            )
-            return True
-        except Exception:
-            logger.critical(
-                "Post %s is LIVE but approval %s was not recorded, and reverting to draft failed",
-                wp_post_id, self.approval_id, exc_info=True,
-            )
-            return False
 
     async def _on_reject(self, interaction: discord.Interaction) -> None:
         ok, rec = await self._validate_and_lock(interaction)
