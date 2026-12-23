@@ -278,7 +278,8 @@ def classify_topic(text: str, cfg: GroundingConfig, niche: str = "") -> list[str
     """The sensitive categories a topic belongs to (empty: an ordinary topic). niche: what the client does.
     A firm that sells software or marketing to lawyers is no law firm: its topics decide. What stands before
     "for" is the trade ("Law firm for startups", "Software for law firms"), unless it says nothing."""
-    trades = [*cfg.client_niche_keywords.values(), *cfg.niche_trade_words.values(), cfg.niche_vendor_words]
+    trades = [*cfg.client_niche_keywords.values(), *cfg.niche_trade_words.values(), cfg.niche_vendor_words,
+              ("ai", "digital", "technology", "startup")]          # name a trade ("AI for healthcare"), but cancel none
     head = re.split(r"\bfor\b", niche, maxsplit=1, flags=re.IGNORECASE)[0]
     trade = head if any(_has_word(head, w) for words in trades for w in words) else niche
     vendor = any(_has_word(trade, w) for w in cfg.niche_vendor_words)
@@ -465,7 +466,9 @@ def source_authority(host: str, text: str = "", official: bool = False) -> tuple
                 return _ISSUERS["digiscr.sci.gov.in"]
             return found
     if _on(host, "indiankanoon.org"):
-        court = kanoon_court(head)
+        court = re.sub(r"^in the ", "", kanoon_court(head), flags=re.IGNORECASE)
+        if court.isupper():
+            court = re.sub(r"\b(?:Of|At)\b", lambda m: m[0].lower(), court.title())
         if re.match(r"supreme court\b", court, re.IGNORECASE):
             return "supreme_court", "Supreme Court of India"
         m = _HC_NAME.search(court)

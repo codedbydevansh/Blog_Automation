@@ -61,8 +61,8 @@
                    "aadhaar", "aadhar", "pan card", "passport", "visa", "voter id", "ration card", "birth certificate"]
   },
   "client_niche_keywords": {
-    "legal": ["law firm", "lawyer", "advocate", "legal services", "legal practice", "legal consultancy", "attorney", "solicitor"],
-    "tax": ["chartered accountant", "tax consultant", "tax consultancy", "tax advisory", "accounting firm", "audit firm"],
+    "legal": ["law firm", "lawyer", "advocate", "legal services", "legal practice", "legal consultancy", "law practice", "attorney", "solicitor"],
+    "tax": ["chartered accountant", "tax consultant", "tax consultancy", "tax advisory", "tax filing", "ca firm", "accounting firm", "audit firm"],
     "financial": ["financial advisor", "financial planner", "wealth management", "insurance agency", "insurance broker"],
     "medical": ["clinic", "hospital", "doctor", "dentist", "physiotherapy", "pharmacy", "diagnostic centre"]
   },
@@ -72,8 +72,8 @@
     "financial": ["finance", "financial", "insurance", "loan", "investment", "mutual fund", "stock broker", "banking", "lending"],
     "medical": ["healthcare", "medical", "ivf", "fertility", "treatment", "therapy", "dental", "ayurveda", "nutrition", "mental health", "diagnostics"]
   },
-  "niche_vendor_words": ["software", "saas", "app", "platform", "website", "web", "marketing", "seo", "agency for", "it services", "ai",
-                         "automation", "scanner", "chatbot", "technology", "tech", "hosting", "digital", "startup"],
+  "niche_vendor_words": ["software", "saas", "app", "platform", "website", "web", "marketing", "seo", "it services",
+                         "automation", "scanner", "chatbot", "tech", "hosting"],
   "historical_keywords": ["history", "historical", "origin", "origins", "evolution", "timeline of", "landmark",
                           "in the past", "how it began"]
 }

@@ -26,12 +26,15 @@ def test_a_judgment_page_with_a_menu_keeps_its_rank(text):
 
 @pytest.mark.parametrize(("niche", "category"), [
     ("Law firm for startups", "legal"), ("Technology and corporate law firm", "legal"), ("Chartered accountants for startups", "tax"),
-    ("Hospital with a telemedicine app", "medical"), ("Personal finance", "financial"), ("Help for divorce cases", "legal")])
+    ("Hospital with a telemedicine app", "medical"), ("Personal finance", "financial"), ("Help for divorce cases", "legal"),
+    ("Cyber law and AI law practice", "legal"), ("CA firm", "tax"), ("Digital tax filing for salaried people", "tax"),
+    ("IVF and fertility centre with AI embryo selection", "medical"), ("Dental care with digital smile design", "medical"),
+    ("Healthcare technology and diagnostics lab", "medical")])
 def test_a_vendor_word_does_not_turn_a_real_firm_ordinary(niche, category):
     assert category in research.classify_topic("Checklist before you sign up", research.load_config(), niche)
 
 
-@pytest.mark.parametrize("niche", ["Custom software for law firms", "Healthcare software", "Legal tech startup"])
+@pytest.mark.parametrize("niche", ["Custom software for law firms", "Healthcare software", "Legal tech startup", "AI for healthcare", "Digital marketing for clinics"])
 def test_a_vendor_stays_a_vendor(niche):
     assert research.classify_topic("Checklist before you sign up", research.load_config(), niche) == []
 
@@ -39,6 +42,8 @@ def test_a_vendor_stays_a_vendor(niche):
 @pytest.mark.parametrize(("text", "rank"), [
     ("Menu\nSupreme Court Judgments\nDelhi District Court\nJudgment", "commentary"),
     ("Supreme Court\nHigh Court\nA vs B on 1 May, 2024\nDelhi District Court\nText", "commentary"),
+    ("IN THE SUPREME COURT OF INDIA\nCriminal Appeal No. 5 of 2024", "supreme_court"),
+    ("IN THE HIGH COURT OF DELHI AT NEW DELHI\nCM(M) 5/2024", "high_court"),
     ("Main menu\nA vs B on 1 May, 2024\nSupreme Court of India\nText", "supreme_court")])
 def test_a_menu_never_gives_a_judgment_its_rank(text, rank):
     assert research.source_authority("indiankanoon.org", text)[0] == rank
