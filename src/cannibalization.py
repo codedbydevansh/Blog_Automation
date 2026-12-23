@@ -31,6 +31,7 @@ from reliability import one_line, redact
 logger = logging.getLogger("cannibalization")
 
 ALLOW, REVIEW, BLOCK = "ALLOW", "REVIEW", "BLOCK"
+MAX_STALE_HOURS = 72      # an index this old no longer stands in for a site that cannot be read
 
 
 @dataclass
@@ -187,6 +188,7 @@ class Guard:
         self.dry_run = dry_run
         self.note = ""
         self.failure = ""
+        self.unread = ""           # the site's pages could not be read: nothing is allowed without a person
         self.rows: list[Item] = []
         known = list(known)
         try:
@@ -199,10 +201,14 @@ class Guard:
                 Item(self.host, f"{k.source}:{k.ref}", "plan", k.title, focus_keyword=k.focus_keyword, status="planned")
                 for k in known if k.source not in ("site_post", "published_post") and k.title.strip()])
             self.rows = content_index.items(self.host)
+            if self.note and content_index.age_hours(self.host) > MAX_STALE_HOURS:
+                self.unread = f"the site's pages could not be read: {self.note}"
             if not any(r.kind == "post" for r in self.rows):
                 # Not WordPress, or its API is closed: the crawl still knows titles and addresses.
                 self.rows += [Item(self.host, f"crawl:{k.ref}", "post", k.title, url=k.ref, status="publish") for k in known
                               if k.source in ("site_post", "published_post") and content_index.host_of(k.ref) == self.host]
+                if any(r.kind == "post" for r in self.rows):
+                    self.unread = ""       # the crawl just listed the site's posts: titles can be compared
         except Exception as exc:
             logger.exception("Cannibalization check of %s could not start", self.host)
             self.failure = f"the content index could not be read ({type(exc).__name__})"
@@ -222,6 +228,8 @@ class Guard:
             except Exception as exc:
                 logger.exception("Cannibalization check failed for %r", title[:80])
                 decision = Decision(REVIEW, f"the check failed ({type(exc).__name__})", [], True)
+        if decision.action == ALLOW and self.unread:
+            decision = Decision(REVIEW, self.unread, [], True)
         if decision.action == ALLOW:
             return decision
         try:

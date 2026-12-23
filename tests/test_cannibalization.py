@@ -290,3 +290,54 @@ def test_a_hand_typed_topic_gets_a_note_not_a_block():
     note = can.overlap_note(f"https://{HOST}", "Tenant Rights Guide", "tenant rights")
     assert note.startswith("BLOCK") and "Tenant Rights" in note
     assert can.overlap_note(f"https://{HOST}", "Tenant Rights Guide", "tenant rights", exclude=("sheet:row 4",)) == ""
+
+
+# -- a site that cannot be read (audit A8) -------------------------------------
+def _refused(monkeypatch):
+    def refuse(*a, **k):
+        raise ci.IndexUnavailable(f"{HOST} post list HTTP 403")
+
+    monkeypatch.setattr(ci, "sync_site", refuse)
+    monkeypatch.setattr(can, "_wordpress_site", lambda *a: None)
+
+
+def _read_at(hours):
+    from datetime import UTC, datetime, timedelta
+
+    with seo_store.db() as con:
+        ci._write(con, [post(1, "Bail guide", "bail")])
+        con.execute("INSERT OR REPLACE INTO index_sync (host, last_modified, synced_at, signed_in) VALUES (?,?,?,0)",
+                    (HOST, "", (datetime.now(UTC) - timedelta(hours=hours)).isoformat()))
+
+
+def _decide(known=()):
+    return can.Guard(f"https://{HOST}", known, dry_run=True).check("Cheque bounce", "cheque bounce", "", {})
+
+
+def test_a_site_that_was_never_read_holds_every_topic(monkeypatch):
+    _refused(monkeypatch)
+    d = _decide()
+    assert d.action == can.REVIEW and d.degraded and "HTTP 403" in d.reason
+
+
+@pytest.mark.parametrize(("hours", "action"), [(5, can.ALLOW), (24 * 10, can.REVIEW)])
+def test_a_recent_index_stands_in_and_an_old_one_does_not(monkeypatch, hours, action):
+    _refused(monkeypatch)
+    _read_at(hours)
+    assert _decide().action == action
+
+
+def test_the_crawls_list_of_posts_is_enough_for_a_site_without_the_wordpress_api(monkeypatch):
+    _refused(monkeypatch)
+    known = [SimpleNamespace(source="site_post", ref=f"https://{HOST}/bail", title="Bail guide", focus_keyword="")]
+    assert _decide(known).action == can.ALLOW
+
+
+def test_a_person_can_still_let_a_held_topic_through(monkeypatch):
+    _refused(monkeypatch)
+    g = can.Guard(f"https://{HOST}", [])
+    assert g.check("Cheque bounce", "cheque bounce", "", {"idea": {}}).action == can.REVIEW
+    with seo_store.db() as con:
+        held = con.execute("SELECT id FROM topic_reviews WHERE host=?", (HOST,)).fetchone()["id"]
+    can.decide_review(held, "approved", "Asha")
+    assert g.check("Cheque bounce", "cheque bounce", "", {}).action == can.ALLOW

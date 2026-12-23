@@ -237,6 +237,15 @@ def sync_site(base_url: str, site: Any = None, *, force: bool = False) -> dict:
     return {"host": host, "fresh": False, "changed": len(changed), "removed": len(gone), "total": total}
 
 
+def age_hours(host: str) -> float:
+    """Hours since the site's posts were last read; infinity when they never were."""
+    with seo_store.db() as con:
+        row = con.execute("SELECT synced_at FROM index_sync WHERE host=?", (host,)).fetchone()
+    if row is None:
+        return float("inf")
+    return (datetime.now(UTC) - datetime.fromisoformat(row["synced_at"])).total_seconds() / 3600
+
+
 def _write(con: Any, items: list[Item]) -> None:
     now = seo_store.now_iso()
     con.executemany(
