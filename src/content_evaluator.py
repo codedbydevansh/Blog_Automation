@@ -457,7 +457,7 @@ def parse_blocks(html: str) -> tuple[list[Block], int]:
 
 
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]*|\d+(?:[.,]\d+)*")
-_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])[\"')\]]*\s+(?=[A-Z0-9\"'(\[])")
+_SENT_SPLIT_RE = re.compile(style.NO_BREAK + r"(?<=[.!?])[\"')\]]*\s+(?=[A-Z0-9\"'(\[])")
 
 STOPWORDS = frozenset(
     ["a", "an", "the", "and", "or", "but", "if", "of", "to", "in", "on", "for", "with", "at", "by", "from", "as", "is", "are", "was", "were", "be", "been", "being", "it", "its", "this", "that", "these", "those", "how", "what", "why", "when", "where", "which", "who", "whom", "your", "you", "our", "we", "they", "their", "them", "i", "me", "my", "can", "could", "should", "would", "will", "shall", "may", "might", "must", "do", "does", "did", "done", "not", "no", "yes", "so", "than", "then", "too", "very", "just", "about", "into", "over", "under", "up", "down", "out", "more", "most", "less", "least", "vs", "versus", "via", "using", "use", "guide", "tips", "ways", "best", "without", "within", "across", "per", "all", "any", "each", "every", "some", "such", "own", "same", "other", "new", "get", "make", "way"]
@@ -1082,7 +1082,8 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
         "no sentence appears twice" if not repeats else
         "keep each sentence once: delete or rewrite every later copy (a copy with a link added included): "
         + " | ".join(f'"{_excerpt(r, 120)}"' for r in repeats[:5]))
-    restated = [(b.text, r) for b in view.body_blocks() for r in style.repeated_phrases(b.text)]
+    restated = [(b.text, r) for b in view.body_blocks()
+                for r in dict.fromkeys(style.repeated_phrases(b.text) + style.stutters(b.text))]
     add(not restated, "Repeated phrases",
         "none" if not restated else
         "a paragraph says the same words twice; cut the repeat: "
@@ -1718,7 +1719,9 @@ _SOCIAL_JUDGE_SYSTEM = (
 )
 
 
-def _article_as_text(view: ArticleView, max_chars: int = 9000) -> str:
+def _article_as_text(view: ArticleView, max_chars: int = 60000) -> str:
+    """The whole article for the judge (a 2,000-word one is about 13,000 characters): cut at 9,000, it marked the
+    conclusion as missing in three of four reports (audit Q2)."""
     lines: list[str] = []
     for b in view.blocks:
         if b.is_heading:

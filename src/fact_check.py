@@ -108,6 +108,8 @@ def fact_tokens(text: str) -> Counter:
         out[f"unit:{m.group(1).lower().rstrip('s')}"] += 1
     for m in _MONTH_RE.finditer(text):
         out[f"month:{(m.group(1) or m.group(2) or m.group(3)).lower()[:3]}"] += 1
+    for name in claim_match.names(text):
+        out[name] = 1                     # courts and cases: named or not, however often
     for m in _CURRENCY_RE.finditer(text):
         cur = m.group(1).lower().rstrip(".")
         out[f"cur:{'inr' if cur in ('₹', 'rs', 'inr') else cur}"] += 1
@@ -721,7 +723,7 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
                          label="fact check")
         found = _json_object(raw).get("claims")
         if not isinstance(found, list):
-            raise ValueError("the fact checker returned no claims list")
+            raise TypeError("the fact checker returned no claims list")
         return drop_foreign(verify([c for c in found if isinstance(c, dict)], texts, year), whole)
 
     try:

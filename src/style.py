@@ -94,7 +94,13 @@ STIFF_TRANSITIONS = ("furthermore", "moreover", "additionally", "consequently", 
 
 _CONTRACTION_RE = re.compile(r"\b\w+(?:'|’)(?:s|t|re|ve|ll|d|m)\b", re.IGNORECASE)
 _YOU_RE = re.compile(r"\byou(?:r|rs|'re|’re|'ll|’ll|'ve|’ve)?\b", re.IGNORECASE)
-_SENT_RE = re.compile(r"(?<=[.!?])[\"')\]]*\s+")
+# A full stop that ends no sentence: "Amardeep Singh v. Harveen Kaur", "Sec. 5", "Rs. 500", "No. 36", "A. Rao".
+# Splitting there sent half a sentence to the humanizer, which gave back the whole one, so the case name
+# stood in the text twice (audit Q3). "No. You can't." is still two sentences.
+NO_BREAK = (r"(?<!(?i:\bv\.))(?<!(?i:\bvs\.))(?<!(?i:\bsec\.))(?<!(?i:\brs\.))(?<!(?i:\bart\.))(?<!(?i:\bsmt\.))"
+            r"(?<!(?i:\bdr\.))(?<!(?i:\bmr\.))(?<!(?i:\bmrs\.))(?<!(?i:\bms\.))(?<!\b[A-Z]\.)(?!(?<=(?i:\bno\.))\s*\d)"
+            r"(?!(?<=(?i:\bnos\.))\s*\d)")
+_SENT_RE = re.compile(NO_BREAK + r"(?<=[.!?])[\"')\]]*\s+")
 
 
 def _norm(text: str) -> str:
@@ -135,7 +141,7 @@ def first_person_advice(texts: list[str]) -> list[str]:
     """Sentences giving first-person advice or opinions ("I'd file...", "If I were you...")."""
     out: list[str] = []
     for text in texts:
-        for sent in re.split(r"(?<=[.!?])\s+", " ".join((text or "").split())):
+        for sent in re.split(NO_BREAK + r"(?<=[.!?])\s+", " ".join((text or "").split())):
             if FIRST_PERSON_ADVICE_RE.search(sent) and sent not in out:
                 out.append(sent)
     return out
@@ -200,6 +206,34 @@ def repeated_phrases(paragraph: str, n: int = REPEAT_NGRAM) -> list[str]:
         else:
             stretches.append([i, i])
     return list(dict.fromkeys(" ".join(words[a : b + n]) for a, b in stretches))
+
+
+_STUTTER_RE = re.compile(r"\b(\w+(?:\W+\w+){1,40}?)(\W+)\1(?!\w)", re.IGNORECASE)
+
+
+def _is_stutter(m: re.Match) -> bool:
+    """Two copies with a full stop between them count when the first is a whole sentence or label ("Prompt
+    versioning. Prompt versioning."), so "... in the family court. The family court then ..." does not.
+    Without one, three words or more must repeat ("more and more and more" is ordinary)."""
+    if re.search(r"[.!?:]", m.group(2)):
+        before = m.string[:m.start()].rstrip(" \"'(“‘")
+        return not before or before[-1] in ".!?:"
+    return len(re.findall(r"\w+", m.group(1))) >= 3
+
+
+def stutters(text: str) -> list[str]:
+    """Phrases written twice in a row ("Group the file first. Group the file first."): always a slip of a rewrite."""
+    text = " ".join((text or "").split())
+    return [" ".join(m.group(1).split()) for m in _STUTTER_RE.finditer(text) if _is_stutter(m)]
+
+
+def collapse_stutters(text: str) -> str:
+    """The text with each phrase that stands twice in a row kept once."""
+    for _ in range(5):                     # three copies in a row take two passes
+        text, before = _STUTTER_RE.sub(lambda m: m.group(1) if _is_stutter(m) else m.group(0), text), text
+        if text == before:
+            break
+    return text
 
 
 def stiff_transition_count(text: str) -> int:

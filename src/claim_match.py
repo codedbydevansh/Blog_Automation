@@ -19,10 +19,11 @@ import difflib
 import re
 from typing import NamedTuple
 
+from style import NO_BREAK
+
 _WORDS = {w: n for n, w in enumerate(
-    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen "
-    "eighteen nineteen".split())} | {w: n for n, w in zip(
-        range(20, 100, 10), "twenty thirty forty fifty sixty seventy eighty ninety".split(), strict=True)}
+    ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"])} | {w: n for n, w in zip(
+        range(20, 100, 10), ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"], strict=True)}
 _WORD_NUM = rf"(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[- ](?:one|two|three|four|five|six|seven|eight|nine)|{'|'.join(_WORDS)})"
 _NUM = rf"(?:\d[\d,]*(?:\.\d+)?|\b{_WORD_NUM}\b)"
 _SCALE = {"hundred": 1e2, "thousand": 1e3, "lakh": 1e5, "lakhs": 1e5, "lac": 1e5, "lacs": 1e5, "crore": 1e7, "crores": 1e7,
@@ -55,9 +56,7 @@ def _value(raw: str) -> float | None:
     return float(sum(_WORDS[p] for p in parts)) if all(p in _WORDS for p in parts) else None
 
 
-# "v.", "Sec.", "Rs." and initials end no sentence.
-_SENTENCE_RE = re.compile(r"(?<!\bv\.)(?<!\bvs\.)(?<!\bsec\.)(?<!\brs\.)(?<!\bno\.)(?<!\bsmt\.)(?<!\bdr\.)(?<!\bmr\.)(?<!\b[A-Z]\.)(?<=[.!?])\s+(?=[\"'(“A-Z0-9])",
-                          re.IGNORECASE)
+_SENTENCE_RE = re.compile(NO_BREAK + r"(?<=[.!?])\s+(?=[\"'(“‘A-Z0-9])")
 
 
 def sentences(text: str) -> list[str]:
@@ -126,7 +125,7 @@ def _turned(claim: str, evidence: str) -> str:
     return ""
 
 
-_ANY_COURT = frozenset("the this that a any each every one several many some other recent most different various state".split())
+_ANY_COURT = frozenset(["the", "this", "that", "a", "any", "each", "every", "one", "several", "many", "some", "other", "recent", "most", "different", "various", "state"])
 _COURT_RE = re.compile(r"\b(supreme court|(?:[A-Z][a-z]+(?: (?:and|&) [A-Z][a-z]+)? )high court|high court of [A-Z][a-z]+)\b", re.IGNORECASE)
 _CASE_RE = re.compile(r"\b([A-Z][\w.'-]*(?: (?:[A-Z][\w.'-]*|of|and|&|the)){0,5}) (?:v\.?|vs\.?|versus) ([A-Z][\w.'-]*)")
 
@@ -160,6 +159,43 @@ def _nearby(evidence: str, page: str) -> str:
 def _say(q: Quantity) -> str:
     n = f"{q.value:,.0f}" if q.value.is_integer() else f"{q.value:g}"
     return f"Rs/$ {n}" if q.unit == "money" else f"{n}%" if q.unit == "percent" else f"{n} {q.unit}{'' if q.value == 1 else 's'}"
+
+
+def names(text: str) -> set[str]:
+    """The courts and cases a text names, in one spelling: "court:delhi high court", "case:singh v harveen"."""
+    out = set()
+    for m in _COURT_RE.finditer(text or ""):
+        words = m.group(1).lower().split()
+        out.add("court:" + " ".join(w for w in words if w not in _ANY_COURT))
+    for m in _CASE_RE.finditer(text or ""):
+        out.add(f"case:{m.group(1).split()[-1].lower()} v {m.group(2).lower().strip('.')}")
+    return out
+
+
+_PARTIES = frozenset(["husband", "wife", "petitioner", "respondent", "plaintiff", "defendant", "appellant", "complainant", "accused", "landlord", "tenant", "lessor", "lessee", "buyer", "seller", "employer", "employee", "lender", "borrower", "insurer", "insured", "mother", "father"])
+
+
+def meaning_changed(original: str, rewrite: str) -> str:
+    """For a rewrite that may change words but never facts: why its meaning differs, '' when it seems not to.
+    Numbers, sections and Acts are compared elsewhere (fact_check.same_facts)."""
+    if names(original) != names(rewrite):
+        return "a court or case name changed"
+    a, b = _tokens(original), _tokens(rewrite)
+    who, now = _PARTIES & {w.rstrip("s") for w in a}, _PARTIES & {w.rstrip("s") for w in b}
+    if now - who or (who and not now):
+        return "the person it is about changed"
+    if not (_NEG | _NO) & set(b):
+        # "annulment, not divorce" may become "annulment", never "annulment and divorce".
+        denied = {a[i + k] for i, w in enumerate(a) if w in ("not", "no", "never") for k in (1, 2, 3) if i + k < len(a) and len(a[i + k]) > 3}
+        if denied & set(b) - _FILLER:
+            return "a \"not\" was lost"
+    if bool(_MUST & set(a)) != bool(_MUST & set(b)) and bool(_MAY & set(a)) != bool(_MAY & set(b)):
+        return "may and must were swapped"
+    return _turned(rewrite, original)
+
+
+_NO = frozenset(["zero", "none", "nothing", "nobody", "instead", "rather", "avoid", "stop", "skip", "refuse", "refuses", "refused", "unless", "except", "lack", "lacks"])
+_FILLER = frozenset(["only", "just", "that", "this", "with", "your", "have", "been", "they", "them", "from", "more", "than", "when", "what", "will", "need", "want", "does"])
 
 
 def mismatch(claim: str, evidence: str, page: str = "", everywhere: str = "", ignore_years: frozenset[str] = frozenset()) -> str:
