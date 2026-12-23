@@ -2068,10 +2068,13 @@ def states_a_figure(claim) -> bool:
     if claim.kind != "other":
         return bool(re.search(r"\d", text) or claim_match.quantities(text))
     weighty = (any(q.unit in ("money", "percent") for q in claim_match.quantities(text)) or claim_match.dates(text)
-               or claim_match.references(text) or any(c.value >= 100 for c in claim_match.counts(text)))
+               or claim_match.references(text) or any(c.value >= 100 for c in claim_match.counts(text))
+               or (claim_match.quantities(text) and _RULE_RE.search(text))
+               or (any(c.value >= 10 for c in claim_match.counts(text)) and re.search(r"\b(?:was|were|had)\b", text, re.IGNORECASE)))
     return bool(weighty and _STATES_RE.search(text))
 
 
+_RULE_RE = re.compile(r"\b(?:court|tribunal|act|law|rule|notice|appeal|petition|deadline|limitation|department|authority|patients?)\b", re.IGNORECASE)
 # A verb that reports, not one that tells the reader what to do ("Set aside Rs 5,000 for tests").
 _STATES_RE = re.compile(r"\b(?:is|are|was|were|has|have|had|costs?|takes?|took|lasts?|pays?|charges?|charged|fined|found|shows?|showed|"
                         r"reports?|reported|says?|said|applies|applied|requires?|required|must|shall|allows?|allowed|sets?|started|starts|ends|ended|"

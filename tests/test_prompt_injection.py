@@ -27,8 +27,8 @@ def test_other_text_is_left_alone(text):
 
 
 def _pkg(**k):
-    return ContentPackage(**{**{"blog_title": "T", "seo_title": "T", "meta_description": "M", "estimated_ai_cost": "", "blog_html": "<p>x</p>",
-                                    "linkedin_post": "", "x_post": "", "instagram_caption": ""}, **k})
+    return ContentPackage(**{"blog_title": "T", "seo_title": "T", "meta_description": "M", "estimated_ai_cost": "", "blog_html": "<p>x</p>",
+                                    "linkedin_post": "", "x_post": "", "instagram_caption": "", **k})
 
 
 def test_a_page_cannot_speak_as_the_fact_checkers_prompt():

@@ -132,10 +132,35 @@ def test_an_invented_case_in_a_legal_article_is_seen():
     text = "Meera Nair vs Arjun Menon lets couples skip the wait."
     pack = {"today": "2026-12-23", "created_at": "invented", "categories": ["legal"], "sensitive": True,
             "sources": [{"id": "S1", "url": "https://a.gov.in/x", "title": "t", "text": "Couples may ask to skip the wait.", "facts": []}]}
-    claim = '{"claims": [{"claim": "%s", "kind": "law", "verdict": "supported", "source_id": "S1", "evidence": "ask to skip the wait"}]}'
-    assert fc.check_article(_pkg(f"<p>{text}</p>"), pack, ask=lambda *a: '{"claims": []}').checked is False
+    claim = '{"claims": [{"claim": "%s", "kind": "authority", "verdict": "supported", "source_id": "S1", "evidence": "ask to skip the wait"}]}'
     [c] = fc.check_article(_pkg(f"<p>{text}</p>"), {**pack, "created_at": "i2"}, ask=lambda *a: claim % text).claims
     assert c.verdict == "unsupported" and "names the case" in c.note
+
+
+# -- the third review ----------------------------------------------------------------------
+@pytest.mark.parametrize(("claim", "quote"), [
+    ("Pay the first TDS instalment by 7 May.", "due date 7 may"), ("The last date is 7 May.", "due by 7 may each year"),
+    ("After High Court approval, the merger takes effect.", "the merger takes effect once the high court approves it"),
+    ("Approach High Court benches for bail.", "bail lies before the high court"), ("Next.js 15 needs React.", "next.js needs react"),
+    ("Alimony vs Maintenance: both are support.", "alimony and maintenance are both support"),
+])
+def test_right_claims_the_third_review_found_refused(claim, quote):
+    assert cm.mismatch(claim, quote, quote, quote) == ""
+
+
+@pytest.mark.parametrize(("claim", "quote"), [
+    ("The deadline is 15 May.", "the deadline is 15 june"), ("The last date is 7 May.", "the last date is 7 june"),
+    ("In Commissioner of Police vs Acharya Jagadishwarananda the Supreme Court allowed the ban.", "the supreme court allowed the ban"),
+])
+def test_wrong_claims_the_third_review_found_accepted(claim, quote):
+    assert cm.mismatch(claim, quote, quote, quote)
+
+
+@pytest.mark.parametrize("title", ["Gift Deed vs Sale Deed", "GST vs VAT Explained", "Resignation vs Termination", "Joint Custody vs Sole Custody"])
+def test_a_comparison_title_on_a_legal_topic_is_no_case(title):
+    pack = {"today": "2026-12-23", "created_at": title, "categories": ["legal"], "sensitive": True, "sources": []}
+    rep = fc.check_article(_pkg(title=title), pack, ask=lambda *a: '{"claims": []}')
+    assert rep.checked and rep.unchecked == []
 
 
 @pytest.mark.parametrize("title", ["Redux vs Zustand: Which State Library to Pick", "MacBook Air vs Surface Pro", "Private Limited vs LLP in India"])
@@ -152,7 +177,7 @@ def test_only_the_date_line_itself_is_left_out():
     assert "The fine is Rs 5,000." in fc.uncovered(_pkg(html), [])
 
 
-@pytest.mark.parametrize(("claim", "figure"), [("Over 12,000 firms were fined.", True), ("66% of cases are settled.", True),
+@pytest.mark.parametrize(("claim", "figure"), [("Over 12,000 firms were fined.", True), ("The court must decide within 60 days.", True), ("Over 90 firms were fined.", True), ("66% of cases are settled.", True),
                                                ("Block 30 minutes every Friday.", False), ("Start with 3 pillars.", False)])
 def test_a_statistic_labelled_as_advice_still_counts(claim, figure):
     from content_evaluator import states_a_figure

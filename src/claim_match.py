@@ -140,6 +140,7 @@ _NUM_DATE_RE = re.compile(r"(?<![\d./-])(?:(\d{1,2})[./-](\d{1,2})[./-]((?:19|20
 
 
 _DATE_LEAD_RE = re.compile(r"\b(?:on|by|from|before|until|till|since|after|of|dated|and|to) $", re.IGNORECASE)
+_DATE_TAIL_RE = re.compile(r"\s*(?:$|[.,;:)?!]|(?:is|was|and|or|to|for|each|every|at|in|if|every|onwards)\b)", re.IGNORECASE)   # "7 May.", not "7 may order"
 _BARE_MONTH_RE = re.compile(rf"\b(?:in|of|by|from|until|till|since|before|after|early|late|mid) {_MONTH}\b(?!\.?,? ?\d)", re.IGNORECASE)
 
 
@@ -151,7 +152,8 @@ def _date_spans(text: str) -> list[tuple[int, int, int, int, int]]:
         out.append((m.start(), m.end(), d, mo, y))
     for m in _DMY_RE.finditer(text):
         before = text[max(0, m.start() - 14): m.start()]
-        if _LABEL_RE.search(before) or (m[2].lower() == "may" and not m[3] and not _DATE_LEAD_RE.search(before)):
+        if _LABEL_RE.search(before) or (m[2].lower() == "may" and not m[3] and not _DATE_LEAD_RE.search(before)
+                                          and not _DATE_TAIL_RE.match(text, m.end())):
             continue                                  # "a court under Section 24 may order"
         out.append((m.start(), m.end(), int(m[1]), _MONTHS[m[2][:3].lower()], int(m[3] or 0)))
     for m in _MDY_RE.finditer(text):
@@ -181,6 +183,7 @@ _LABEL_RE = re.compile(r"(?:\b(?:no|nos|number|form|rule|order|chapter|part|sche
 # "20 or more employees", "at least four members": the number and what it counts.
 _COUNTED_RE = re.compile(rf"(?<![\w.,/:-])(\d+(?:,\d+)*|{_WORD_NUM})(?: or more| or fewer| or less| other| such| of the| full| different| separate)? "
                          r"([a-z]{4,})\b", re.IGNORECASE)
+_VERSION_RE = re.compile(r"(?:\w\.\w+|[a-z,] [A-Z]\w+) $")          # "Next.js 15", "on Windows 11"
 SMALL_WORD = 10           # "two motions", "one of": number words under ten are left alone
 
 
@@ -193,7 +196,8 @@ def _count_spans(text: str) -> tuple[tuple[int, int, Quantity], ...]:
         value = _value(m[1] or m[3])
         bracketed = clean[max(0, m.start() - 1): m.end() + 1] == f"({m[0]})"             # "(2)" is a sub-section or a list mark
         if (value is None or (m[3] and value < SMALL_WORD) or bracketed or _YEAR_RE.fullmatch(m[0]) or any(a <= m.start() < b for a, b in taken)
-                or _LABEL_RE.search(clean[max(0, m.start() - 14): m.start()])):
+                or _LABEL_RE.search(clean[max(0, m.start() - 14): m.start()])
+                or (value < 100 and _VERSION_RE.search(clean[max(0, m.start() - 30): m.start()]))):
             continue
         scale = _COUNT_SCALE_RE.match(clean, m.end())
         word = m[2] or (scale[1] if scale else "")
@@ -319,7 +323,7 @@ _CASE_CONTEXT_RE = re.compile(r"\b(?:[Cc]ourt|[Tt]ribunal|[Bb]ench|[Jj]udge?ment
                               r"Gupta|Verma|Khan|Reddy|Rao|Patel|Yadav|Jain|Bano|Begum)\b|\((?:19|20)\d\d\)")
 _NO_PARTY = frozenset(["court", "courts", "divorce", "bail", "act", "law", "notice", "fact", "facts", "reality", "supreme", "high", "district", "civil",
                        "criminal", "mutual", "contested", "tribunal", "lawyer", "arbitration", "mediation", "litigation", "parole", "llp", "opc", "partnership", "trademark", "copyright",
-                       "judicial", "separation", "annulment", "will", "lease", "licence", "license", "section", "police", "fir", "complaint"])
+                       "judicial", "separation", "annulment", "will", "lease", "licence", "license", "section", "alimony", "maintenance"])
 _HIGH_COURTS = frozenset(["allahabad", "andhra", "pradesh", "bombay", "mumbai", "calcutta", "kolkata", "chhattisgarh", "delhi", "gauhati", "guwahati", "gujarat", "himachal", "jammu",
                           "kashmir", "ladakh", "jharkhand", "karnataka", "kerala", "madhya", "madras", "chennai", "manipur", "meghalaya", "orissa", "odisha", "patna", "punjab",
                           "haryana", "rajasthan", "sikkim", "telangana", "tripura", "uttarakhand"])
@@ -331,7 +335,7 @@ _COURT_RE = re.compile(rf"\b(supreme court|{_HC_NAMES} high court|high court of 
 def cases(text: str, legal: bool = False) -> list[re.Match]:
     """The court cases a text names (group 1 and 3: the parties). "X v. Y" is one; "X vs Y" only beside a court, a
     year in brackets or a party's name: "Next.js vs Remix" and "Mutual vs Contested Divorce" compare things.
-    legal: in an article about the law every "X vs Y" is a case unless its words are legal terms."""
+    legal: the checker calls the claim a legal authority, so every "X vs Y" in it is a case."""
     out = []
     for m in _CASE_RE.finditer(text or ""):
         around = text[max(0, m.start() - 80): m.end() + 80]
@@ -348,7 +352,9 @@ def _names(claim: str, page: str, everywhere: str, legal: bool = False) -> str:
         words = [w for w in re.findall(r"[a-z]+", m.group(1).lower()) if w not in ("high", "court", "of", "and", "the", "supreme")]
         court = "supreme court" if "supreme" in m.group(1).lower() else "high court"
         # The court's name must stand on the page; "the jurisdictional High Court" names none, "Faridabad High Court" does.
-        spelt = [w for w in re.findall(r"[A-Za-z]+", m.group(1)) if w.lower() in words]
+        # A capital at the start of a sentence says nothing ("After High Court approval").
+        first = not claim[:m.start()].strip() or claim[:m.start()].rstrip()[-1] in ".!?:"
+        spelt = [w for w in re.findall(r"[A-Za-z]+", m.group(1)) if w.lower() in words and (not first or w.lower() in _HIGH_COURTS)]
         named = [w.lower() for w in spelt if w.lower() in _HIGH_COURTS or (w[0].isupper() and w.lower() not in _ANY_COURT and w.lower() != "judicature")]
         known = court in page_l or (court == "supreme court" and "apex court" in page_l)
         if not known or not all(w in page_l for w in named):
@@ -489,7 +495,7 @@ def mismatch(claim: str, evidence: str, page: str = "", everywhere: str = "", ig
              legal: bool = False) -> str:
     """Why the evidence does not back the claim, '' when it does. page: the source's text; everywhere: every
     source's text (an Act's year or a section number may stand in another source). ignore_years: the
-    current year, which an article may name on its own. legal: the article is about the law (see cases)."""
+    current year, which an article may name on its own. legal: the claim is a legal authority (see cases)."""
     near = _nearby(evidence, page) if page else ""
     pool = f"{evidence}\n{page}\n{everywhere}"
     wrong = (_wrong_figure(claim, evidence, near, page or evidence) or _wrong_date(claim, evidence, near, pool)

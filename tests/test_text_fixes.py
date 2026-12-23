@@ -66,8 +66,8 @@ def test_the_rewriter_is_told_what_a_hidden_label_says_and_may_not_repeat_it():
 
 
 def _pkg(html="<p>x</p>", **k):
-    return ContentPackage(**{**{"blog_title": "Title", "seo_title": "T", "meta_description": "M", "estimated_ai_cost": "", "blog_html": html,
-                                    "linkedin_post": "", "x_post": "", "instagram_caption": ""}, **k})
+    return ContentPackage(**{"blog_title": "Title", "seo_title": "T", "meta_description": "M", "estimated_ai_cost": "", "blog_html": html,
+                                    "linkedin_post": "", "x_post": "", "instagram_caption": "", **k})
 
 
 def test_autofix_keeps_one_copy_and_leaves_linked_repeats_to_the_gate():
