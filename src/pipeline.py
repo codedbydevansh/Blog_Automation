@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 from collections.abc import Callable
 
+import llm_spend
 from content_evaluator import QualityReport
 from content_generator import ContentPackage
 from execution_log import ExecutionLogger, ExecutionRecord, utc_now
@@ -255,9 +256,12 @@ class RequestProcessor:
             rec.stages.append({"stage": stage, "seconds": round(time.monotonic() - stage_t0, 3), "result": "ok"})
             stage, stage_t0 = name, time.monotonic()
             rec.stage_reached = name
+            llm_spend.set_context(stage=name)
             logger.info("[%s] row %d -> %s", rec.execution_id, req.row, name)
 
         rec.stage_reached = stage
+        llm_spend.set_context(request_id=request_id, stage=stage)
+        llm_spend.start_article()
         try:
             self.s.usage_reset()
         except Exception:
@@ -487,6 +491,7 @@ class RequestProcessor:
                 # (KeyboardInterrupt / SystemExit): the next run resumes it.
                 rec.status = "INTERRUPTED"
             self._finish_record(rec, started)
+            llm_spend.set_context(request_id="", stage="")
         return rec
 
     # ------------------------------------------------------------------

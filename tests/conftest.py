@@ -37,3 +37,4 @@ def _seo_features_local(monkeypatch, tmp_path_factory):
     off; their own tests switch them on with fakes."""
     monkeypatch.setenv("SEO_DB_PATH", str(tmp_path_factory.mktemp("seo") / "seo.sqlite"))
     monkeypatch.setenv("SEO_CANNIBALIZATION_ENABLED", "false")
+    monkeypatch.setenv("LLM_CALL_LOG_PATH", str(tmp_path_factory.mktemp("spend") / "llm_calls.jsonl"))

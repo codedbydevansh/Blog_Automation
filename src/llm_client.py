@@ -47,6 +47,7 @@ from collections.abc import Callable
 
 import requests
 
+import llm_spend
 from reliability import backoff_delay, classify_error, one_line, retry_call
 
 logger = logging.getLogger("llm-client")
@@ -143,7 +144,7 @@ def _price_later(gen_id: str, label: str, schema_name: str) -> None:
                 USAGE["unpriced_calls"] = max(0, int(USAGE["unpriced_calls"]) - 1)
             record_usage("openrouter", str(data.get("model") or label),
                          int(data.get("tokens_prompt") or 0), int(data.get("tokens_completion") or 0),
-                         float(data.get("total_cost") or 0.0), kind="abandoned")
+                         float(data.get("total_cost") or 0.0), kind="abandoned", schema=schema_name)
             logger.info("Abandoned OpenRouter %s attempt priced from its generation record: %d tokens, $%.4f",
                         schema_name, int(data.get("tokens_prompt") or 0) + int(data.get("tokens_completion") or 0),
                         float(data.get("total_cost") or 0.0))
@@ -163,8 +164,10 @@ def record_usage(
     completion_tokens: int = 0,
     cost_usd: float = 0.0,
     kind: str = "text",
+    **details: Any,
 ) -> None:
-    """Add one call to the run's usage; kind is "text", "image" or "abandoned" (an attempt
+    """Add one call to the run's usage and to the call log (llm_spend.record gets `details`:
+    schema, backend, seconds, first_output_s, cached_tokens); kind is "text", "image" or "abandoned" (an attempt
     closed before its reply was used, so calls = text + image + abandoned)."""
     label = f"{provider}:{model}"
     with _usage_lock:
@@ -180,6 +183,14 @@ def record_usage(
             USAGE["hosted_calls"] += 1
         if label not in USAGE["models"]:
             USAGE["models"].append(label)
+    llm_spend.record(model=label, kind=kind, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                     cost_usd=cost_usd, **details)
+
+
+def cached_tokens(usage: dict[str, Any]) -> int:
+    """Prompt tokens read from the provider's cache (usage.prompt_tokens_details.cached_tokens)."""
+    found = usage.get("prompt_tokens_details")
+    return int(found.get("cached_tokens") or 0) if isinstance(found, dict) else 0
 
 
 def provider_chain(kind: str = "generator") -> list[str]:
@@ -396,7 +407,7 @@ def _record_abandoned(model: str, schema_name: str, progress: dict[str, Any]) ->
         record_usage(
             "openrouter", label,
             int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0), cost,
-            kind="abandoned",
+            kind="abandoned", schema=schema_name, cached_tokens=cached_tokens(usage),
         )
         logger.info("Abandoned OpenRouter %s attempt still billed: %d tokens, $%.4f", schema_name,
                     int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0), cost)
@@ -432,6 +443,7 @@ def openrouter_chat(
     frequency_penalty: float | None = None,
 ) -> str | None:
     """One OpenRouter chat call returning the message text (JSON when schema is given)."""
+    llm_spend.check()
     body: dict = {
         "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -518,6 +530,9 @@ def openrouter_chat(
                     int(usage.get("prompt_tokens") or 0),
                     int(usage.get("completion_tokens") or 0),
                     float(usage.get("cost") or 0.0),
+                    schema=schema_name, backend=str(data.get("provider") or ""),
+                    seconds=time.monotonic() - a.started, first_output_s=data.get("first_output_s"),
+                    cached_tokens=cached_tokens(usage),
                 )
                 choice = (data.get("choices") or [{}])[0]
                 first = data.get("first_output_s")

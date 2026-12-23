@@ -32,6 +32,7 @@ import base64
 import io
 import ipaddress
 import logging
+import time
 import os
 import re
 import socket
@@ -41,6 +42,7 @@ from urllib.parse import urlsplit
 import requests
 
 import branding
+import llm_spend
 import image_concept
 import image_style
 import safe_http
@@ -498,6 +500,8 @@ def generate_featured_image(
     if aspect:
         body["image_config"] = {"aspect_ratio": aspect}
 
+    llm_spend.check()
+    sent = time.monotonic()
     try:
         resp = requests.post(OPENROUTER_URL, headers=_headers(), json=body, timeout=timeout)
     except requests.Timeout as exc:
@@ -534,6 +538,7 @@ def generate_featured_image(
     record_usage(
         "openrouter", served_model,
         int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0), cost, kind="image",
+        schema="FeaturedImage", seconds=time.monotonic() - sent,
     )
 
     message = ((data.get("choices") or [{}])[0].get("message") or {})
