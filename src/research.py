@@ -248,6 +248,17 @@ def startup_problems() -> list[str]:
     return []
 
 
+def startup_warnings() -> list[str]:
+    """Backups that are configured but would not work: nothing fails today, but nobody should count on them."""
+    try:
+        cfg = load_config()
+    except ConfigError:
+        return []
+    if cfg.enabled and cfg.fallback_provider == "exa" and not exa_key():
+        return ["The backup search (Exa) is configured but EXA_API_KEY is not set: when Tavily is down, no article is written"]
+    return []
+
+
 # ---------------------------------------------------------------------------
 # Topic classification
 # ---------------------------------------------------------------------------
@@ -1082,9 +1093,10 @@ def research_topic(
                 ", historical" if historical else "", len(planned))
 
     # -- search ---------------------------------------------------------------
-    def run(engine: SearchProvider, searches: list[PlannedSearch]) -> tuple[list[SearchHit], list[BaseException]]:
+    def run(engine: SearchProvider, searches: list[PlannedSearch]) -> tuple[list[SearchHit],
+                                                                            list[tuple[PlannedSearch, BaseException]]]:
         found_all: list[SearchHit] = []
-        failed: list[BaseException] = []
+        failed: list[tuple[PlannedSearch, BaseException]] = []
         for ps in searches:
             extra = {"start_date": ps.start_date} if ps.start_date else {}
             try:
@@ -1095,7 +1107,7 @@ def research_topic(
             except Exception as exc:  # noqa: BLE001 - one failed search does not sink the others
                 logger.warning("Search %r failed (%s): %s", ps.query[:80], getattr(engine, "name", "search"),
                                one_line(exc))
-                failed.append(exc)
+                failed.append((ps, exc))
                 continue
             logger.info("Search %r%s: %d results", ps.query[:80], f" [{ps.query_set}]" if ps.query_set else "",
                         len(found))
@@ -1111,16 +1123,31 @@ def research_topic(
         hits, errors = run(fallback, planned)
         provider = fallback
     if errors and len(errors) == len(planned):
-        info = classify_error(errors[-1])
+        info = classify_error(errors[-1][1])
         raise ResearchError(f"Every search failed ({info.kind}): {info.message}", kind="research",
                             retryable=info.retryable)
+
+    def must_run(failed: list[tuple[PlannedSearch, BaseException]], what: str) -> None:
+        """A legal article is not written while a check of its law could not run: an old rule or an
+        overruled case would look current. The backup engine gets one try first."""
+        if failed and fallback is not None and provider is not fallback:
+            more, failed = run(fallback, [ps for ps, _ in failed])
+            hits.extend(more)
+        if failed:
+            info = classify_error(failed[-1][1])
+            raise ResearchError(f"{what} could not be checked, {len(failed)} search(es) failed ({info.kind}): {info.message}",
+                                kind="research", retryable=info.retryable)
+
     checked: list[str] = []
+    if legal:
+        must_run([f for f in errors if f[0].query_set == "current"], "Whether the law is current")
     if legal_plan is not None:
         # Every leading authority found: has it been overruled, modified or referred to a larger bench?
         checked = leading_cases(legal_plan, hits, cfg)
         later = overruling_searches(checked, cfg)
-        more, _ = run(provider, later)
+        more, unchecked = run(provider, later)
         hits.extend(more)
+        must_run(unchecked, "Whether the leading cases were overruled")
         planned += later
     if legal:
         # The Act pages checked by hand (legal_checks.OFFICIAL_SOURCES) are read like any source: an article

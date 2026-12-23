@@ -435,3 +435,58 @@ def test_when_every_tavily_search_fails_the_backup_searches():
     pack = research_topic("Remote team productivity tips", cfg=_cfg(), provider=Down(), fallback=backup,
                           ask=quoting_ask, fetch=lambda u: None, today=date(2026, 12, 21), retry_attempts=1)
     assert pack.provider == "exa" and len(pack.sources) >= 3
+
+
+# -- a legal check that could not run holds the article (audit A7) ---------------
+LEGAL_HITS = [
+    _hit("https://www.sci.gov.in/a", published="2026-11-01"), _hit("https://wcd.gov.in/b", published="2026-11-01"),
+    _hit("https://www.livelaw.in/c", published="2026-11-01"), _hit("https://ncw.nic.in/d", published="2026-11-01"),
+]
+
+
+def _planned_case_ask(system, user, schema):
+    if system == research.LEGAL_PLAN_SYSTEM:
+        return json.dumps({"statutes": [], "cases": [{"name": "Vishaka v. State of Rajasthan", "year": "1997"}]})
+    return quoting_ask(system, user, schema)
+
+
+class FailsFor(FakeSearch):
+    def __init__(self, words, name="fake"):
+        super().__init__(LEGAL_HITS)
+        self.words, self.name = words, name
+
+    def search(self, query, **kw):
+        if any(w in query for w in self.words):
+            raise requests.ConnectionError("down")
+        return super().search(query, **kw)
+
+
+def _legal(provider, fallback=None):
+    return research_topic("POSH Act compliance for employers", ["posh act"], cfg=_cfg(), provider=provider, fallback=fallback,
+                          ask=_planned_case_ask, fetch=lambda url: None, today=TODAY, retry_attempts=1)
+
+
+@pytest.mark.parametrize(("words", "what"), [(["overruled OR"], "overruled"), (["amendment 2026"], "current")])
+def test_a_failed_legal_check_stops_the_article_and_is_tried_again_later(words, what):
+    with pytest.raises(ResearchError, match=what) as err:
+        _legal(FailsFor(words))
+    assert err.value.retryable
+
+
+def test_the_backup_search_can_finish_a_failed_legal_check():
+    backup = FailsFor([], name="backup")
+    pack = _legal(FailsFor(["overruled OR"]), fallback=backup)
+    assert pack.legal_plan["checked_for_overruling"] and all("overruled OR" in q for q, _ in backup.calls)
+
+
+def test_a_failed_search_on_an_ordinary_topic_still_does_not_stop_it():
+    pack = research_topic("Remote team productivity tips", cfg=_cfg(), provider=FailsFor(["guide 2026"]), ask=quoting_ask,
+                          fetch=lambda url: None, today=TODAY, retry_attempts=1)
+    assert len(pack.sources) >= 3
+
+
+def test_a_backup_search_without_its_key_is_reported(monkeypatch):
+    monkeypatch.setenv("EXA_API_KEY", "")
+    assert "EXA_API_KEY" in research.startup_warnings()[0]
+    monkeypatch.setenv("EXA_API_KEY", "x")
+    assert research.startup_warnings() == []

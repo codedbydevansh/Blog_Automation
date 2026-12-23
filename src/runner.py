@@ -180,6 +180,9 @@ def run_lock(lock_path: str):
         os.close(fd)
 
 
+_warned: set[str] = set()
+
+
 def preflight_errors() -> list[str]:
     """Configuration problems that would fail every request.
 
@@ -217,6 +220,10 @@ def preflight_errors() -> list[str]:
     import research
 
     errors.extend(research.startup_problems())
+    for warning in research.startup_warnings():
+        if warning not in _warned:        # once per start, not every batch
+            _warned.add(warning)
+            logger.warning("%s", warning)
     return errors
 
 
