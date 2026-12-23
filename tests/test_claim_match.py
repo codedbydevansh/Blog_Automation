@@ -64,8 +64,8 @@ def test_number_words_and_no_are_not_negations():
 
 # -- the check -----------------------------------------------------------------
 def _pkg(html, **k):
-    return ContentPackage(**{**dict(blog_title="T", seo_title="T", meta_description="M", estimated_ai_cost="", blog_html=html,
-                                    linkedin_post="", x_post="", instagram_caption=""), **k})
+    return ContentPackage(**{**{"blog_title": "T", "seo_title": "T", "meta_description": "M", "estimated_ai_cost": "", "blog_html": html,
+                                    "linkedin_post": "", "x_post": "", "instagram_caption": ""}, **k})
 
 
 _n = iter(range(10**6))

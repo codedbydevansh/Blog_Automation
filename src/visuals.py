@@ -43,6 +43,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+import claim_match
 from svg_graphics import SCALE, Canvas, Font
 
 MIN_VISUALS = 2      # tables or graphics per article (about one for every second section)
@@ -207,14 +208,27 @@ def spec_numbers(spec: VisualSpec) -> set[float]:
     return set()
 
 
+_DAY_N_RE = re.compile(r"\b(day|week|month|year)s?\s+(\d{2,3})(?:\s*[-–]\s*(\d{2,3}))?\b", re.IGNORECASE)
+
+
+def _periods(text: str) -> set[tuple[float, str]]:
+    out = {(q.value, q.unit) for q in claim_match.quantities(text)}
+    for m in _DAY_N_RE.finditer(text):
+        out |= {(float(n), m.group(1).lower()) for n in (m.group(2), m.group(3)) if n}
+    return out
+
+
 def data_backed(spec: VisualSpec, article_text: str) -> bool:
     """True unless a data graphic shows a number the article text never states.
 
     Donut percentages are worked out from the values, so only the values themselves
-    are checked. Text-only graphics always pass.
+    are checked. In a text graphic the amounts and periods are ("60 days", "Rs 500", "Day 90"); plain step
+    numbers and "Week 1" are not.
     """
     if spec.kind not in DATA_KINDS:
-        return True
+        # Text graphics too: "Charge sheet within 90 days" or "Day 90" must be the article's own figure.
+        text = html_lib.unescape(re.sub(r"<[^>]+>", " ", article_text or ""))
+        return _periods(" . ".join([spec.title, *(f"{i.label} . {i.detail}" for i in spec.items)])) <= _periods(text)
     stated = _numbers(html_lib.unescape(re.sub(r"<[^>]+>", " ", article_text or "")))
     return spec_numbers(spec) <= stated
 

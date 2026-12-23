@@ -218,6 +218,19 @@ def _combined_cost_label(state: dict[str, Any], text_label: str) -> str:
     return label if text_calls else f"{label[:-1]} + local Ollama)"
 
 
+def _checked_alt(alt: str, pkg: ContentPackage) -> str:
+    """The alt text written after the fact check may describe the picture, not state facts the article does
+    not (audit A9): with a number, Act, court or case of its own, a plain description is used instead."""
+    import fact_check
+
+    article = " ".join([pkg.blog_title, pkg.meta_description, pkg.image_alt, fact_check.article_text(pkg.blog_html)])
+    new = set(fact_check.fact_tokens(alt)) - set(fact_check.fact_tokens(article))
+    if new:
+        logger.info("Alt text of the featured image states what the article does not (%s); a plain one is used", ", ".join(sorted(new)))
+        return f"Illustration for the article: {pkg.blog_title}"[:125]
+    return alt
+
+
 class RequestProcessor:
     def __init__(
         self,
@@ -641,7 +654,7 @@ class RequestProcessor:
                 "file": name,
                 "mime": generated.mime,
                 # Art direction (image_concept) drew a new scene: its alt text describes that picture.
-                "alt_text": generated.alt_text if getattr(generated, "art_directed", False)
+                "alt_text": _checked_alt(generated.alt_text, pkg) if getattr(generated, "art_directed", False)
                 else (pkg.image_alt or generated.alt_text),
                 "model": generated.model,
                 "cost_usd": round(float(generated.cost_usd or 0.0), 6),

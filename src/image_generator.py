@@ -32,19 +32,19 @@ import base64
 import io
 import ipaddress
 import logging
-import time
 import os
 import re
 import socket
+import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 import requests
 
 import branding
-import llm_spend
 import image_concept
 import image_style
+import llm_spend
 import safe_http
 from llm_client import OPENROUTER_URL, _headers, record_usage
 from reliability import env_flag

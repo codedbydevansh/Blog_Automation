@@ -5,7 +5,13 @@ from datetime import date
 import pytest
 
 import research
-from research import GroundingConfig, classify_topic, load_config, research_topic, source_authority
+from research import (
+    GroundingConfig,
+    classify_topic,
+    load_config,
+    research_topic,
+    source_authority,
+)
 
 CFG = load_config()
 SENSITIVE = {

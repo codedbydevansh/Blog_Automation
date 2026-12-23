@@ -41,6 +41,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html import unescape
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -426,7 +427,7 @@ def kanoon_court(head: str) -> str:
     Supreme Court is not a Supreme Court judgment (audit A10)."""
     lines = [line.strip(" #*") for line in (head or "").splitlines()]
     lines = [line for line in lines if line and not re.match(r"\W*\[?cite", line, re.IGNORECASE)][:8]
-    for before, line in zip(lines, lines[1:], strict=False):
+    for before, line in pairwise(lines):
         if re.search(r"\bvs?\.?\s", line, re.IGNORECASE) and re.search(r"\bon \d{1,2} \w+,? \d{4}|\.\.\.", line):
             return before[:120]
     return lines[0][:120] if lines else ""
