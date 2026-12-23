@@ -22,3 +22,23 @@ def test_a_vendor_to_such_a_trade_is_judged_by_the_topic(niche):
     "Skip to content\nMenu\nSupreme Court of India\nBench: X\nJudgment"])
 def test_a_judgment_page_with_a_menu_keeps_its_rank(text):
     assert research.source_authority("indiankanoon.org", text)[0] == "supreme_court"
+
+
+@pytest.mark.parametrize(("niche", "category"), [
+    ("Law firm for startups", "legal"), ("Technology and corporate law firm", "legal"), ("Chartered accountants for startups", "tax"),
+    ("Hospital with a telemedicine app", "medical"), ("Personal finance", "financial"), ("Help for divorce cases", "legal")])
+def test_a_vendor_word_does_not_turn_a_real_firm_ordinary(niche, category):
+    assert category in research.classify_topic("Checklist before you sign up", research.load_config(), niche)
+
+
+@pytest.mark.parametrize("niche", ["Custom software for law firms", "Healthcare software", "Legal tech startup"])
+def test_a_vendor_stays_a_vendor(niche):
+    assert research.classify_topic("Checklist before you sign up", research.load_config(), niche) == []
+
+
+@pytest.mark.parametrize(("text", "rank"), [
+    ("Menu\nSupreme Court Judgments\nDelhi District Court\nJudgment", "commentary"),
+    ("Supreme Court\nHigh Court\nA vs B on 1 May, 2024\nDelhi District Court\nText", "commentary"),
+    ("Main menu\nA vs B on 1 May, 2024\nSupreme Court of India\nText", "supreme_court")])
+def test_a_menu_never_gives_a_judgment_its_rank(text, rank):
+    assert research.source_authority("indiankanoon.org", text)[0] == rank

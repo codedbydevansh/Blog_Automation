@@ -56,3 +56,19 @@ def test_embeddings_and_image_style_ask_the_limit_first(spend, monkeypatch):
     with pytest.raises(llm_spend.BudgetExceeded):
         image_style.describe(["https://x.example/a.png"])
     assert sent == []
+
+
+def test_a_day_limit_reached_during_research_is_not_taken_for_missing_sources():
+    from datetime import date
+
+    from test_research import FakeSearch, _hit
+
+    import research
+
+    def ask(*_):
+        raise llm_spend.BudgetExceeded("Spend limit: today's limit is used up", retryable=True)
+
+    hits = [_hit(f"https://site{i}.gov.in/a", published="2026-11-01") for i in range(4)]
+    with pytest.raises(llm_spend.BudgetExceeded) as err:
+        research.research_topic("Office lease checklist", provider=FakeSearch(hits), ask=ask, fetch=lambda u: None, today=date(2026, 12, 21))
+    assert err.value.retryable

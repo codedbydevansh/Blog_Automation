@@ -61,14 +61,16 @@
                    "aadhaar", "aadhar", "pan card", "passport", "visa", "voter id", "ration card", "birth certificate"]
   },
   "client_niche_keywords": {
-    "legal": ["law firm", "lawyer", "advocate", "legal services", "legal practice", "legal consultancy", "attorney", "solicitor",
-              "law", "legal", "litigation", "divorce", "criminal defence", "property dispute", "notary", "immigration", "trademark", "company secretary"],
-    "tax": ["chartered accountant", "tax consultant", "tax consultancy", "tax advisory", "accounting firm", "tax", "gst", "accounting",
-            "accountant", "bookkeeping", "audit firm"],
-    "financial": ["financial advisor", "financial planner", "wealth management", "insurance agency", "insurance broker",
-                  "insurance", "loan", "investment", "mutual fund", "stock broker", "banking", "lending"],
-    "medical": ["clinic", "hospital", "doctor", "dentist", "physiotherapy", "pharmacy", "diagnostic centre", "healthcare",
-                "medical", "ivf", "fertility", "treatment", "therapy", "dental", "ayurveda", "nutrition", "mental health", "diagnostics"]
+    "legal": ["law firm", "lawyer", "advocate", "legal services", "legal practice", "legal consultancy", "attorney", "solicitor"],
+    "tax": ["chartered accountant", "tax consultant", "tax consultancy", "tax advisory", "accounting firm", "audit firm"],
+    "financial": ["financial advisor", "financial planner", "wealth management", "insurance agency", "insurance broker"],
+    "medical": ["clinic", "hospital", "doctor", "dentist", "physiotherapy", "pharmacy", "diagnostic centre"]
+  },
+  "niche_trade_words": {
+    "legal": ["law", "legal", "litigation", "divorce", "criminal defence", "property dispute", "notary", "immigration", "trademark", "company secretary"],
+    "tax": ["tax", "gst", "accounting", "accountant", "bookkeeping"],
+    "financial": ["finance", "financial", "insurance", "loan", "investment", "mutual fund", "stock broker", "banking", "lending"],
+    "medical": ["healthcare", "medical", "ivf", "fertility", "treatment", "therapy", "dental", "ayurveda", "nutrition", "mental health", "diagnostics"]
   },
   "niche_vendor_words": ["software", "saas", "app", "platform", "website", "web", "marketing", "seo", "agency for", "it services", "ai",
                          "automation", "scanner", "chatbot", "technology", "tech", "hosting", "digital", "startup"],

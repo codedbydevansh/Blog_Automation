@@ -49,6 +49,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 from pydantic import BaseModel, Field
 
+import llm_spend
 from legal_checks import MOVED_HOSTS, OFFICIAL_SOURCES
 from prompt_text import untrusted
 from reliability import ConfigError, PipelineError, classify_error, one_line, retry_call
@@ -97,6 +98,7 @@ class GroundingConfig:
     historical_keywords: tuple[str, ...] = ()
     # What the client does, by category: every article for a law firm is a legal one, whatever its title.
     client_niche_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    niche_trade_words: dict[str, tuple[str, ...]] = field(default_factory=dict)
     niche_vendor_words: tuple[str, ...] = ()
     # Jina Reader (r.jina.ai) for the full text of a PDF or an unreadable page; "none" turns it off.
     reader: str = "none"
@@ -199,7 +201,7 @@ def parse_config(data: dict) -> GroundingConfig:
             errors.append(f"{key} must be a list")
         else:
             vals[key] = _domains(data.get(key))
-    for key in ("sensitive_keywords", "client_niche_keywords"):
+    for key in ("sensitive_keywords", "client_niche_keywords", "niche_trade_words"):
         kw = data.get(key, {})
         if not isinstance(kw, dict) or not all(isinstance(v, list) for v in kw.values()):
             errors.append(f"{key} must map each category to a list of words")
@@ -274,10 +276,15 @@ def _has_word(text: str, word: str) -> bool:
 
 def classify_topic(text: str, cfg: GroundingConfig, niche: str = "") -> list[str]:
     """The sensitive categories a topic belongs to (empty: an ordinary topic). niche: what the client does.
-    A firm that sells software or marketing to lawyers is no law firm: its topics decide."""
-    trade = "" if any(_has_word(niche, w) for w in cfg.niche_vendor_words) else niche
+    A firm that sells software or marketing to lawyers is no law firm: its topics decide. What stands before
+    "for" is the trade ("Law firm for startups", "Software for law firms"), unless it says nothing."""
+    trades = [*cfg.client_niche_keywords.values(), *cfg.niche_trade_words.values(), cfg.niche_vendor_words]
+    head = re.split(r"\bfor\b", niche, maxsplit=1, flags=re.IGNORECASE)[0]
+    trade = head if any(_has_word(head, w) for words in trades for w in words) else niche
+    vendor = any(_has_word(trade, w) for w in cfg.niche_vendor_words)
     cats = [cat for cat, words in cfg.sensitive_keywords.items() if any(_has_word(text, w) for w in words)
-            or any(_has_word(trade, w) for w in cfg.client_niche_keywords.get(cat, ()))]
+            or any(_has_word(trade, w) for w in cfg.client_niche_keywords.get(cat, ()))
+            or (not vendor and any(_has_word(trade, w) for w in cfg.niche_trade_words.get(cat, ())))]
     if "legal" not in cats:
         import legal_checks
 
@@ -424,7 +431,8 @@ _HC_NAME = re.compile(r"\b(?:High Court of (?:Judicature at )?[A-Z][a-z]+(?: [A-
                       r"[A-Z][a-z]+(?: [A-Z][a-z]+)? High Court)\b")
 
 
-_COURT_LINE = re.compile(r"(?i)^(?=.{5,90}$)(?!.*\bvs?\.?\s).*\b(?:court|tribunal|commission|forum)\b")
+# A line that is only a court's name: "Calcutta High Court (Appellete Side)", "Supreme Court of India". Not "Supreme Court Judgments".
+_COURT_LINE = re.compile(r"^(?=.{5,120}$)(?!.*\bvs?\.?\s)[\w,.&' -]*\b(?:court|tribunal|commission|forum)(?: (?:of|at|for) [\w,&' -]+)?(?:\s*[-–,(:].*)?$", re.IGNORECASE)
 
 
 def kanoon_court(head: str) -> str:
@@ -434,12 +442,14 @@ def kanoon_court(head: str) -> str:
     lines = [line.strip(" #*") for line in (head or "").splitlines()]
     lines = [line for line in lines if line and not re.match(r"\W*\[?cite", line, re.IGNORECASE)][:8]
     for before, line in pairwise(lines):
-        if re.search(r"\bvs?\.?\s", line, re.IGNORECASE) and re.search(r"\bon \d{1,2} \w+,? \d{4}|\.\.\.", line):
+        title = re.search(r"\bvs?\.?\s", line, re.IGNORECASE) and re.search(r"\bon \d{1,2} \w+,? \d{4}|\.\.\.", line)
+        if title and _COURT_LINE.match(before):
             return before[:120]
-    # No such pair (a menu line first, or the case title above the court): the first line that is only a court.
-    alone = next((line for line in lines[:4] if _COURT_LINE.match(line) and not re.search(r"\.\s|\bheld\b", line)), "")
+    # No such pair (a menu line first, or the case title above the court): the one line that is only a court.
+    # Two different ones: a menu names courts too, so none is taken and the page stays commentary.
+    alone = list(dict.fromkeys(line for line in lines if _COURT_LINE.match(line) and not re.search(r"\.\s|\bheld\b", line)))
     if alone:
-        return alone
+        return alone[0] if len(alone) == 1 else ""
     # No line of its own: only the first sentence, so a court cited after it is not taken for the deciding one.
     return re.split(r"\.\s", lines[0], maxsplit=1)[0][:120] if lines else ""
 
@@ -1287,6 +1297,8 @@ def research_topic(
         try:
             facts, unquoted = extract_facts(topic, clean_title(hit.title, html, text, c.host), text, ask,
                                             cfg.max_facts_per_source)
+        except llm_spend.BudgetExceeded:
+            raise                              # not "no usable sources": the article waits for the next day
         except Exception as exc:  # noqa: BLE001 - a failed extraction loses this source only
             logger.warning("Fact extraction failed for %s: %s", hit.url[:120], one_line(exc))
             return {"url": hit.url, "reason": f"fact extraction failed: {one_line(exc, 120)}"}
