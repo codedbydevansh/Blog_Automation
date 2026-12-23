@@ -662,3 +662,20 @@ def test_a_draft_with_an_image_without_address_is_refused():
     blog = {"content_html": '<p>Text</p><figure><img alt="chart" width="900"></figure>', "featured_image_url": ""}
     with pytest.raises(cw.wp.WordPressError, match="no address"):
         cw.prepare(blog, "client.example", fetch=lambda *a, **k: None)
+
+
+@pytest.mark.parametrize(("admin", "warned"), [(True, True), (False, False)])
+def test_the_connection_test_warns_about_an_administrator_login(monkeypatch, admin, warned):
+    import wp_publisher as wp
+
+    class Reply:
+        status_code, headers = 200, {}
+
+        def json(self):
+            return {"username": "agent", "roles": ["administrator" if admin else "author"], "capabilities": {
+                "edit_posts": True, "publish_posts": True, "upload_files": True, "manage_options": admin}}
+
+    monkeypatch.setattr(wp, "_http", lambda: type("H", (), {"get": staticmethod(lambda *a, **k: Reply())}))
+    with wp.using_site(wp.WPSite("https://client.example", "agent", "abcd efgh ijkl mnop qrst uvwx")):
+        ok, message = wp.check_login()
+    assert ok and ("administrator account" in message) is warned

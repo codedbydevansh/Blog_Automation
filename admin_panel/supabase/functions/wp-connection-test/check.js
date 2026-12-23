@@ -102,5 +102,7 @@ export async function checkLogin({ siteUrl, username, appPassword }, fetchImpl =
   const name = String(me.username || me.slug || me.name || '?').slice(0, 80);
   const roles = (Array.isArray(me.roles) ? me.roles.join(', ') : '').slice(0, 80) || 'no role';
   if (missing.length) return { ok: false, message: `Connected as ${name} (${roles}), but this user cannot ${missing.join(', ')}: use an Author or Editor account` };
-  return { ok: true, message: `Connected as ${name} (${roles}): can write, schedule and upload images` };
+  // The agent only writes its own posts: a leaked administrator password would hand over the whole site.
+  const admin = caps.manage_options ? '. This is an administrator account, which can do far more than needed: an Author account is safer' : '';
+  return { ok: true, message: `Connected as ${name} (${roles}): can write, schedule and upload images${admin}` };
 }

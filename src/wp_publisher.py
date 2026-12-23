@@ -1198,5 +1198,8 @@ def check_login() -> tuple[bool, str]:
     roles = ", ".join(str(r) for r in (me.get("roles") or []))[:80] or "no role"
     if missing:
         return False, f"Connected as {name} ({roles}), but this user cannot {', '.join(missing)}: use an Author or Editor account"
-    return True, f"Connected as {name} ({roles}): can write, schedule and upload images"
+    # The agent only writes its own posts: a leaked administrator password would hand over the whole site.
+    admin = (". This is an administrator account, which can do far more than needed: an Author account is safer"
+             if caps.get("manage_options") else "")
+    return True, f"Connected as {name} ({roles}): can write, schedule and upload images{admin}"
 
