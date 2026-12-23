@@ -208,13 +208,16 @@ def repeated_phrases(paragraph: str, n: int = REPEAT_NGRAM) -> list[str]:
     return list(dict.fromkeys(" ".join(words[a : b + n]) for a, b in stretches))
 
 
-_STUTTER_RE = re.compile(r"\b(\w+(?:\W+\w+){1,40}?)(\W+)\1(?!\w)", re.IGNORECASE)
+_STUTTER_RE = re.compile(r"\b(\w+(?:\W+\w+){1,40}?)(\W+)\1(?!\w|[.,]\d)", re.IGNORECASE)
 
 
 def _is_stutter(m: re.Match) -> bool:
     """Two copies with a full stop between them count when the first is a whole sentence or label ("Prompt
     versioning. Prompt versioning."), so "... in the family court. The family court then ..." does not.
-    Without one, three words or more must repeat ("more and more and more" is ordinary)."""
+    Without one, three words or more must repeat ("more and more and more" is ordinary). Numbers alone
+    ("0.0.0.0") are never a slip."""
+    if len(re.findall(r"[^\W\d_]{2,}", m.group(1))) < 2:
+        return False
     if re.search(r"[.!?:]", m.group(2)):
         before = m.string[:m.start()].rstrip(" \"'(“‘")
         return not before or before[-1] in ".!?:"

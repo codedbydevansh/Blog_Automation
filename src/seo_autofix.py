@@ -181,14 +181,21 @@ def keyword_prominence(html: str, keyword: str, ask: AskFn | None = None) -> tup
 
 
 _TEXT_RE = re.compile(r">([^<>]+)<")
+_AS_WRITTEN_RE = re.compile(r"(<(pre|code|table|svg|script|style)\b.*?</\2>)", re.IGNORECASE | re.DOTALL)
 
 
 def without_stutters(html: str) -> str:
     """Phrases that stand twice in a row within one piece of text kept once. A repeat with a link or bold in one
-    copy is left for the quality gate, which cannot be sure which copy to keep."""
+    copy is left for the quality gate, which cannot be sure which copy to keep. Code and tables may repeat."""
     def fix(m: re.Match) -> str:
         return f">{style.collapse_stutters(m.group(1))}<" if style.stutters(m.group(1)) else m.group(0)
-    return _TEXT_RE.sub(fix, html)
+    kept: list[str] = []
+
+    def hide(m: re.Match) -> str:
+        kept.append(m.group(1))
+        return f"<kept-{len(kept) - 1}>"
+    out = _TEXT_RE.sub(fix, _AS_WRITTEN_RE.sub(hide, html))
+    return re.sub(r"<kept-(\d+)>", lambda m: kept[int(m.group(1))], out)
 
 
 def autofix(pkg: ContentPackage, request: ContentRequest,
