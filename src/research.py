@@ -94,6 +94,8 @@ class GroundingConfig:
     blocked_domains: tuple[str, ...] = ()
     sensitive_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
     historical_keywords: tuple[str, ...] = ()
+    # What the client does, by category: every article for a law firm is a legal one, whatever its title.
+    client_niche_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # Jina Reader (r.jina.ai) for the full text of a PDF or an unreadable page; "none" turns it off.
     reader: str = "none"
     reader_min_chars: int = 1500
@@ -195,11 +197,12 @@ def parse_config(data: dict) -> GroundingConfig:
             errors.append(f"{key} must be a list")
         else:
             vals[key] = _domains(data.get(key))
-    kw = data.get("sensitive_keywords", {})
-    if not isinstance(kw, dict) or not all(isinstance(v, list) for v in kw.values()):
-        errors.append("sensitive_keywords must map each category to a list of words")
-    else:
-        vals["sensitive_keywords"] = {str(k).lower(): _domains(v) for k, v in kw.items()}
+    for key in ("sensitive_keywords", "client_niche_keywords"):
+        kw = data.get(key, {})
+        if not isinstance(kw, dict) or not all(isinstance(v, list) for v in kw.values()):
+            errors.append(f"{key} must map each category to a list of words")
+        else:
+            vals[key] = {str(k).lower(): _domains(v) for k, v in kw.items()}
     ages = data.get("max_age_months_by_category", {})
     if not isinstance(ages, dict) or not all(isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 240
                                              for v in ages.values()):
@@ -263,12 +266,14 @@ def startup_warnings() -> list[str]:
 # Topic classification
 # ---------------------------------------------------------------------------
 def _has_word(text: str, word: str) -> bool:
-    return bool(re.search(r"(?<![\w-])" + re.escape(word) + r"(?![\w-])", text, re.IGNORECASE))
+    """The word or phrase, plural too ("symptom" finds "symptoms")."""
+    return bool(re.search(r"(?<![\w-])" + re.escape(word) + r"(?:s|es)?(?![\w-])", text, re.IGNORECASE))
 
 
-def classify_topic(text: str, cfg: GroundingConfig) -> list[str]:
-    """The sensitive categories a topic belongs to (empty: an ordinary topic)."""
-    cats = [cat for cat, words in cfg.sensitive_keywords.items() if any(_has_word(text, w) for w in words)]
+def classify_topic(text: str, cfg: GroundingConfig, niche: str = "") -> list[str]:
+    """The sensitive categories a topic belongs to (empty: an ordinary topic). niche: what the client does."""
+    cats = [cat for cat, words in cfg.sensitive_keywords.items() if any(_has_word(text, w) for w in words)
+            or any(_has_word(niche, w) for w in cfg.client_niche_keywords.get(cat, ()))]
     if "legal" not in cats:
         import legal_checks
 
@@ -415,6 +420,18 @@ _HC_NAME = re.compile(r"\b(?:High Court of (?:Judicature at )?[A-Z][a-z]+(?: [A-
                       r"[A-Z][a-z]+(?: [A-Z][a-z]+)? High Court)\b")
 
 
+def kanoon_court(head: str) -> str:
+    """The court whose judgment an Indian Kanoon page shows: the line above "A vs B on <date>", or the first
+    line. Courts named further down are cited, not deciding: a district court's order that quotes the
+    Supreme Court is not a Supreme Court judgment (audit A10)."""
+    lines = [line.strip(" #*") for line in (head or "").splitlines()]
+    lines = [line for line in lines if line and not re.match(r"\W*\[?cite", line, re.IGNORECASE)][:8]
+    for before, line in zip(lines, lines[1:], strict=False):
+        if re.search(r"\bvs?\.?\s", line, re.IGNORECASE) and re.search(r"\bon \d{1,2} \w+,? \d{4}|\.\.\.", line):
+            return before[:120]
+    return lines[0][:120] if lines else ""
+
+
 def source_authority(host: str, text: str = "", official: bool = False) -> tuple[str, str]:
     """(rank, issuer) for a source: supreme_court, high_court, statute, government or commentary.
     Indian Kanoon hosts judgments of every court: its rank comes from the court line at the top."""
@@ -426,9 +443,10 @@ def source_authority(host: str, text: str = "", official: bool = False) -> tuple
                 return _ISSUERS["digiscr.sci.gov.in"]
             return found
     if _on(host, "indiankanoon.org"):
-        if re.search(r"\bSupreme Court of India\b", head):
+        court = kanoon_court(head)
+        if re.match(r"supreme court\b", court, re.IGNORECASE):
             return "supreme_court", "Supreme Court of India"
-        m = _HC_NAME.search(head)
+        m = _HC_NAME.search(court)
         if m:
             return "high_court", m.group(0)
         return _ISSUERS["indiankanoon.org"]
@@ -1026,6 +1044,8 @@ def default_fetch(url: str) -> tuple[str, str] | None:
     return resp.text, resp.content_type
 
 
+_FULL_TEXT = ("supreme_court", "high_court", "statute")
+CUT_LENGTH = 7000           # a page this long from the search API may have been cut
 _SET_ORDER = {"authority": 0, "overruling": 1, "current": 2, "": 3}
 
 
@@ -1060,6 +1080,7 @@ def research_topic(
     retry_attempts: int = 3,
     read: Read | None = None,
     fallback: SearchProvider | None = None,
+    niche: str = "",
 ) -> ResearchPack:
     """Search, filter, fetch and extract facts. Raises ResearchError when too few usable sources remain."""
     cfg = cfg or load_config()
@@ -1067,7 +1088,7 @@ def research_topic(
     today = today or date.today()
     started = time.monotonic()
     subject = " ".join([topic, *keywords])
-    categories = classify_topic(subject, cfg)
+    categories = classify_topic(subject, cfg, niche)
     sensitive = bool(categories)
     historical = is_historical(subject, cfg)
     max_age = cfg.max_age_for(categories)
@@ -1242,9 +1263,15 @@ def research_topic(
             exempt = (c.official and cfg.official_exempt_from_age) or law_page(c.host)
             if age_days > max_age * 30.44 and not exempt:
                 return {"url": hit.url, "reason": f"too old ({latest.isoformat()}, limit {max_age} months)"}
-        authority, issuer = source_authority(c.host, text, c.official)
-        judgment = authority in ("supreme_court", "high_court")
-        text = text[: cfg.max_source_chars_judgment if judgment else cfg.max_source_chars]
+        authority, issuer = source_authority(c.host, hit.raw_content.strip() or text, c.official)
+        if read is not None and authority in _FULL_TEXT and CUT_LENGTH <= len(text) < cfg.max_source_chars_judgment:
+            # The search API returns about the first 10,000 characters. A judgment's holding and an Act's
+            # provisos sit further down (audit A3), so the whole page is read.
+            full = read(hit.url)
+            if full and len(full) > len(text):
+                logger.info("%s: %d characters from Jina Reader (the search gave %d)", c.host, len(full), len(text))
+                text = full
+        text = text[: cfg.max_source_chars_judgment if authority in _FULL_TEXT else cfg.max_source_chars]
         try:
             facts, unquoted = extract_facts(topic, clean_title(hit.title, html, text, c.host), text, ask,
                                             cfg.max_facts_per_source)
