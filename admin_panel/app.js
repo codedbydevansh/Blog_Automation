@@ -236,6 +236,7 @@ function friendly(error) {
   if (code === '23505') return 'A client with this website already exists. Search the list for it instead.';
   if (code === '23503') return 'This client still has blogs or topic plans on record. Pause it, then use Delete to remove it with all its data.';
   if (code === '23514') {
+    if (/^Approval: /.test(msg)) { const m = msg.replace(/^Approval: /, ''); return `${m.charAt(0).toUpperCase()}${m.slice(1)}.`; }
     if (/^Calendar: /.test(msg)) { const m = msg.replace(/^Calendar: /, ''); return m.charAt(0).toUpperCase() + m.slice(1); }
     if (/blog status|live URL|scheduled blog|date and time/.test(msg)) return msg.charAt(0).toUpperCase() + msg.slice(1) + '.';
     if (/^WordPress login: /.test(msg)) { const m = msg.replace(/^WordPress login: /, ''); return m.charAt(0).toUpperCase() + m.slice(1) + '.'; }
@@ -1964,7 +1965,7 @@ async function renderClientDetail(clientId, inPlace = false) {
   const [{ data: c, error }, blogs, schedRes, slots, flow, poolRes, wpRes, deliveryRes, alertRes, siteRes] = await Promise.all([
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('blogs').select('blog_id,title,status,legacy_sheet_row,published_url,created_at,status_changed_at,'
-      + 'status_changed_by,scheduled_for,published_at,review_flag,last_error,draft_url')
+      + 'status_changed_by,scheduled_for,published_at,review_flag,last_error,draft_url,text_version,approval_needs_reason')
       .eq('client_id', clientId).order('created_at', { ascending: false }).limit(200),
     sb.from('client_schedules').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('schedule_slots').select('slot_at,status,blog_id,note').eq('client_id', clientId)
@@ -2482,7 +2483,17 @@ function statusDialog(b, moves, done) {
   const urlField = field('mv_url', 'Live URL', url);
   const whenField = field('mv_when', 'Goes live (your local time)', when);
   const msg = h('div', { role: 'status', id: 'mv-msg' });
+  // An approval covers the version loaded here: the database refuses it when the article changed since.
+  // One that failed its checks, or was never fact-checked, needs a written reason.
+  const reason = h('textarea', { id: 'mv_reason', rows: 3, maxlength: 500, 'aria-describedby': 'mv-msg' });
+  const reasonField = field('mv_reason', 'Why may it be approved anyway?', reason,
+    'This article failed its checks or was never fact-checked. Your reason is kept in its history.');
+  const readFirst = h('p', { class: 'field-hint', id: 'mv-read' }, 'You approve the article as it was when this page loaded. ',
+    h('a', { href: blogHref(b) }, 'Read it first'), '.');
+  const approving = () => b.status === 'in_review' && ['approved', 'published'].includes(select.value);
   const sync = () => {
+    reasonField.classList.toggle('hidden', !(approving() && b.approval_needs_reason));
+    readFirst.classList.toggle('hidden', !approving() || location.hash === blogHref(b));
     urlField.classList.toggle('hidden', select.value !== 'published');
     whenField.classList.toggle('hidden', select.value !== 'scheduled');
   };
@@ -2490,7 +2501,7 @@ function statusDialog(b, moves, done) {
   sync();
   const save = button('Save', { type: 'submit', kind: 'btn-primary' });
   const form = h('form', { class: 'form-stack status-form', 'aria-label': `Change the status of ${b.blog_id}` },
-    field('mv_status', 'New status', select), urlField, whenField, field('mv_note', 'Note', note),
+    field('mv_status', 'New status', select), readFirst, reasonField, urlField, whenField, field('mv_note', 'Note', note),
     msg, h('div', { class: 'dialog-actions' }, button('Cancel', { onclick: () => close() }), save));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -2505,6 +2516,13 @@ function statusDialog(b, moves, done) {
       const at = when.value ? new Date(when.value) : null;
       if (!at || Number.isNaN(at.getTime())) { fill(msg, alertBox('danger', 'Pick the date and time it goes live.')); return; }
       args.p_scheduled_for = at.toISOString();
+    }
+    if (approving()) {
+      args.p_version = b.text_version;
+      if (b.approval_needs_reason) {
+        args.p_reason = reason.value.trim();
+        if (args.p_reason.length < 10) { fill(msg, alertBox('danger', 'Write why it may be approved anyway (at least 10 characters).')); reason.focus(); return; }
+      }
     }
     await busy(save, async () => {
       const { error } = await sb.rpc('move_blog_status', args);
@@ -2573,7 +2591,7 @@ async function historyDialog(b) {
   const list = h('div', { class: 'dialog-scroll', tabindex: '0', role: 'group', 'aria-label': 'Status changes', 'aria-busy': 'true' },
     h('p', { class: 'sr-only', role: 'status' }, 'Loading…'), h('div', { class: 'stack', 'aria-hidden': 'true' }, bone('is-medium'), bone('is-short'), bone('is-medium')));
   subjectDialog(blogSubject(b), 'hist-title', 'History', list, 'is-wide');
-  const res = await sb.from('blog_status_history').select('from_status,to_status,changed_at,changed_by,note')
+  const res = await sb.from('blog_status_history').select('from_status,to_status,changed_at,changed_by,note,override_reason')
     .eq('blog_id', b.blog_id).order('changed_at', { ascending: false }).limit(50);
   list.removeAttribute('aria-busy');
   fill(list, historyTimeline(res));
@@ -2589,7 +2607,7 @@ const BLOG_LIMIT = 1000;   // newest first; the page says so when there may be m
 const BLOG_PAGE = 100;     // blogs drawn at first, then this many more at a time
 const BLOG_COLUMNS = 'blog_id,client_id,title,focus_keyword,secondary_keywords,status,review_flag,last_error,request_id,'
   + 'legacy_sheet_row,published_url,draft_url,featured_image_url,slug,seo_title,meta_description,word_count,'
-  + 'generated_at,created_at,status_changed_at,status_changed_by,scheduled_for,published_at';
+  + 'generated_at,created_at,status_changed_at,status_changed_by,scheduled_for,published_at,text_version,approval_needs_reason';
 // A blog's own page also reads its article, image alt text, internal links and WordPress post.
 const BLOG_PAGE_COLUMNS = `${BLOG_COLUMNS},content_html,featured_image_alt,internal_links,backlink_suggestions,wp_post_id,edited_at,edited_by,`
   + 'image_base_url,image_settings,image_edited_at,image_edited_by,wp_categories,wp_category_options,wp_categories_set_by,fact_check';
@@ -2667,6 +2685,7 @@ function historyTimeline(res) {
   return h('ol', { class: 'timeline history', reversed: true }, res.data.map((r) => h('li', {},
     h('div', { class: 'cluster' }, r.from_status && r.from_status !== r.to_status ? [status(r.from_status), ' → '] : null, status(r.to_status)),
     h('div', { class: 'cell-note' }, `${fmtDate(r.changed_at)} · ${changedBy(r.changed_by) || 'unknown'}`),
+    r.override_reason ? h('p', { class: 'timeline-note' }, h('strong', {}, 'Approved although its checks did not pass: '), r.override_reason) : null,
     r.note ? h('p', { class: 'timeline-note' }, r.note) : null)));
 }
 
@@ -2993,7 +3012,8 @@ function articleEditor(b, c, { onSaved, onCancel }) {
       if (error) return toast(friendly(error), 'error');
       if (data && data.code) return toast(friendly(data), 'error');
       leave();
-      toast(data && data.changed ? 'Saved. Send it to WordPress when you are ready.' : 'Nothing had changed.');
+      toast(!(data && data.changed) ? 'Nothing had changed.'
+        : b.status === 'approved' ? 'Saved. It is back in review: approve it again.' : 'Saved. Send it to WordPress when you are ready.');
       onSaved();
     });
   });
@@ -3377,7 +3397,7 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
     sb.from('clients').select('*').eq('client_id', clientId).maybeSingle(),
     sb.from('blog_status_transitions').select('from_status,to_status,by_team,permission'),
     sb.from('wordpress_deliveries').select('blog_id,state,wp_status,wp_link,wp_date,last_error,attempts').eq('blog_id', blogId).maybeSingle(),
-    sb.from('blog_status_history').select('from_status,to_status,changed_at,changed_by,note').eq('blog_id', blogId)
+    sb.from('blog_status_history').select('from_status,to_status,changed_at,changed_by,note,override_reason').eq('blog_id', blogId)
       .order('changed_at', { ascending: false }).limit(50),
     can('blogs.review')
       ? sb.from('blog_actions').select('*').eq('blog_id', blogId).order('created_at', { ascending: false }).limit(30)
@@ -3512,6 +3532,7 @@ async function renderBlog(blogId, inPlace = false, editing = false) {
     b.status === 'failed' ? alertBox('danger', ['Writing this blog failed: ', b.last_error || 'no error recorded',
       '. Retry it from its Discord alert or with python src/runner.py --retry ', b.request_id || 'its request ID', '.'], { role: 'alert' }) : null,
     REVIEW_FLAG[b.review_flag] && b.status !== 'failed' ? alertBox('warning', `${REVIEW_FLAG[b.review_flag]}. Read the article and the checks below before approving.`) : null,
+    b.status === 'approved' && editing && !editLock ? alertBox('info', 'This blog is approved. A change to its text or image sends it back to review.') : null,
     flowRes.error ? alertBox('danger', `Could not load the status rules, so the status cannot be changed right now: ${friendly(flowRes.error)}`, { role: 'alert' }) : null,
     h('div', { class: 'detail' },
       h('div', { class: 'detail-main' }, written ? [

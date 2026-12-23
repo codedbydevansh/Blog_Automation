@@ -39,7 +39,7 @@ const db = {
     { client_id: 'CL-0002', name: 'POSH Workplace', website_url: 'https://poshworkplace.com', platform: 'custom', niche: '', status: 'paused', tone_of_voice: 'Warm', target_audience: '', keywords: [], content_pillars: [], logo_url: '', logo_path: '', notes: '', min_queue: 2, max_per_day: null, last_planned_at: null, last_result: '' },
   ],
   blogs: [
-    { blog_id: 'CL-0001-tp_0123456789', client_id: 'CL-0001', title: 'GST guide', status: 'in_review', review_flag: 'needs_review', last_error: '',
+    { blog_id: 'CL-0001-tp_0123456789', client_id: 'CL-0001', title: 'GST guide', status: 'in_review', review_flag: 'needs_review', last_error: '', text_version: 4, approval_needs_reason: true,
       legacy_sheet_row: 32, published_url: '', created_at: '2026-12-10T10:00:00Z', status_changed_at: '2026-12-11T10:00:00Z', status_changed_by: 'pipeline' },
     { blog_id: 'CL-0001-tp_aaaaaaaaaa', client_id: 'CL-0001', title: 'TDS guide', status: 'failed', review_flag: '', last_error: 'wordpress_draft: 401 <b>Unauthorized</b>',
       library_row_url: 'javascript:alert(1)',
@@ -97,7 +97,7 @@ const db = {
     logo_checked_at: '2026-12-14T10:00:00Z', profile: { niche: 'POSH Act compliance', brand_tone: 'Formal', target_audience: 'HR teams in India',
       business_purpose: 'Trains <b>internal committees</b>.', offerings: ['IC training', 'Audits'], geography: 'India',
       content_pillars: ['POSH basics', 'Inquiry practice', 42] } }],
-  blog_status_history: [{ blog_id: 'CL-0001-tp_0123456789', from_status: 'draft', to_status: 'in_review', changed_at: '2026-12-11T10:00:00Z',
+  blog_status_history: [{ blog_id: 'CL-0001-tp_0123456789', from_status: 'draft', to_status: 'in_review', changed_at: '2026-12-11T10:00:00Z', override_reason: '',
     changed_by: 'pipeline', note: '<script>x</script>' }],
   team_members: [
     { user_id: 'u1', email: 'me@team.test', role: signedInRole || 'viewer', active: true, created_at: '2026-12-01T00:00:00Z', added_by_email: '',
@@ -356,6 +356,7 @@ window.supabase = {
       }
       if (name === 'move_blog_status') {
         const b = db.blogs.find((x) => x.blog_id === args.p_blog_id);
+        if (args.p_note === 'edited meanwhile') return { data: null, error: { code: '23514', message: 'Approval: the article changed after you opened it. Reload the page and read it again before approving' } };
         if (args.p_live_url === 'https://refused.test/x') return { data: null, error: { code: '23514', message: 'blog status cannot go from in_review to published' } };
         Object.assign(b, { status: args.p_status, published_url: args.p_live_url || b.published_url, review_flag: '', status_changed_by: 'panel:me@team.test' });
         return { data: { steps: [args.p_status] }, error: null };
@@ -1032,9 +1033,22 @@ if (role === 'none') {
   await nav('#/blogs');
   $('#change-CL-0001-tp_0123456789').click();
   await tick();
+  const press = async () => { $('.status-form').dispatchEvent(new window.Event('submit', { cancelable: true })); await tick(); await tick(); await tick(); };
+  const moves = () => log.filter((l) => l.rpc === 'move_blog_status');
+  $('#mv_status').value = 'rejected'; $('#mv_status').dispatchEvent(new window.Event('change'));
+  check('rejecting asks for no reason', $('#mv_reason').closest('.hidden') !== null && $('#mv-read').matches('.hidden'));
   $('#mv_status').value = 'approved'; $('#mv_status').dispatchEvent(new window.Event('change'));
-  $('.status-form').dispatchEvent(new window.Event('submit', { cancelable: true }));
-  await tick(); await tick(); await tick();
+  check('approving a blog that failed its checks asks why, with a link to read it', $('#mv_reason').closest('.hidden') === null
+    && !$('#mv-read').matches('.hidden') && $('#mv-read a').getAttribute('href') === '#/blog/CL-0001-tp_0123456789');
+  const sent = moves().length;
+  await press();
+  check('without a reason nothing is sent', moves().length === sent && /at least 10 characters/.test($('dialog').textContent) && document.activeElement.id === 'mv_reason');
+  $('#mv_reason').value = 'Read every section against the Act'; $('#mv_note').value = 'edited meanwhile';
+  await press();
+  check('an article changed meanwhile is explained', /The article changed after you opened it/.test($('dialog').textContent) && db.blogs[0].status === 'in_review');
+  $('#mv_note').value = '';
+  await press();
+  check('the approval says which version was read, and why', moves().at(-1).args.p_version === 4 && moves().at(-1).args.p_reason === 'Read every section against the Act');
   check('approve from the blogs page', log.some((l) => l.rpc === 'move_blog_status' && l.args.p_blog_id === 'CL-0001-tp_0123456789' && l.args.p_status === 'approved')
     && /Approved/.test(document.querySelector('tr[data-blog="CL-0001-tp_0123456789"]').textContent) && location.hash === '#/blogs');
   db.blogs[0].status = 'in_review'; db.blogs[0].review_flag = 'needs_review';   // put back for the client page checks below
@@ -1365,7 +1379,7 @@ if (role === 'none') {
   $('.status-form').dispatchEvent(new window.Event('submit', { cancelable: true }));
   await tick();
   check('a bad live URL is refused before saving', /Enter the live URL/.test(text()) && !log.some((l) => l.rpc === 'move_blog_status' && l.args.p_status === 'published'));
-  $('#mv_url').value = 'https://refused.test/x';
+  $('#mv_url').value = 'https://refused.test/x'; $('#mv_reason').value = 'Posted by hand after a full read';
   $('.status-form').dispatchEvent(new window.Event('submit', { cancelable: true }));
   await tick(); await tick();
   check('a move the database refuses is explained', /Blog status cannot go from in_review to published/.test(text()));

@@ -24,7 +24,9 @@ Status (D) and Approval Status (S), which are kept as they are for debugging.
 from __future__ import annotations
 
 import logging
-from typing import Any
+import os
+from datetime import UTC, datetime, timedelta
+from typing import Any, NamedTuple
 
 logger = logging.getLogger("blog-status")
 
@@ -163,9 +165,62 @@ def move(registry, blog_id: str, status: str, **kwargs) -> bool:
         return False
 
 
-def record_decision(request_id: str, decision: str, actor: str, live_url: str = "", registry=None) -> bool:
+class CardCheck(NamedTuple):
+    """May this Discord card approve its blog? problem: why not ('' = it may). The rest is None/'' for a
+    blog that is not in the library (no database behind it)."""
+    problem: str = ""
+    version: int | None = None      # the text_version the approval covers
+    blog_id: str = ""
+    status: str = ""
+
+
+CLOCK_SLACK = timedelta(minutes=5)   # generated_at is this computer's clock, the card's time Discord's
+
+
+def _time(value: Any) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(str(value or ""))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=UTC)
+
+
+def check_card(request_id: str, card_at: datetime | None, registry=None) -> CardCheck:
+    """An approver on Discord read the text the card was made from. When the blog changed after that (an edit
+    in the panel, a new writing), or needs a written reason, it is approved on its page in the admin panel."""
+    import client_registry
+
+    if not request_id or (registry is None and not client_registry.configured()):
+        return CardCheck()
+    try:
+        blog = (registry or client_registry.ClientRegistry()).approval_state(request_id)
+    except client_registry.RegistryError as exc:
+        logger.warning("Could not check the blog of %s before its approval: %s", request_id, exc)
+        return CardCheck("Could not check whether the article changed since this card was posted (blog library error). "
+                         "Nothing was approved; try again in a moment.")
+    if not blog:
+        return CardCheck()
+    blog_id = str(blog.get("blog_id") or "")
+    base = os.environ.get("ADMIN_PANEL_URL", "").strip().rstrip("/")
+    where = f"on its page in the admin panel: {base}/#/blog/{blog_id}" if base else f"on its page in the admin panel ({blog_id})"
+    problem = ""
+    if blog.get("status") == "in_review":
+        edits = [t for t in (_time(blog.get("edited_at")), _time(blog.get("image_edited_at"))) if t]
+        written = _time(blog.get("generated_at"))
+        if card_at is None or any(t > card_at for t in edits) or (written and written - CLOCK_SLACK > card_at):
+            problem = f"The article changed after this card was posted. Nothing was approved: read it and approve it {where}"
+        elif blog.get("approval_needs_reason") is not False:
+            problem = ("This article failed its checks or was never fact-checked, so approving it needs a written reason. "
+                       f"Nothing was approved: do it {where}")
+    version = blog.get("text_version")
+    return CardCheck(problem, int(version) if version is not None else None, blog_id, str(blog.get("status") or ""))
+
+
+def record_decision(request_id: str, decision: str, actor: str, live_url: str = "", registry=None,
+                    version: int | None = None) -> bool:
     """Apply a Discord decision (APPROVED / REJECTED / EXPIRED) to the request's blog, if it
-    is in the blog library. Best effort: the Audit_Log stays the record of the decision."""
+    is in the blog library. Best effort: the Audit_Log stays the record of the decision.
+    version: the text_version an approval covers (check_card)."""
     import client_registry
 
     if not request_id or (registry is None and not client_registry.configured()):
@@ -180,15 +235,16 @@ def record_decision(request_id: str, decision: str, actor: str, live_url: str = 
         return False
     by = f"discord:{actor}"[:200]
     d = (decision or "").upper()
+    read = {} if version is None else {"version": version}
     if d == "APPROVED":
         return move(reg, blog["blog_id"], "published", by=by, live_url=live_url or None,
-                    note="Approve & Publish in Discord")
+                    note="Approve & Publish in Discord", **read)
     if d == "APPROVED_FOR_SITE":
         # A WordPress client with a login (TK-1527): Approved, which queues it for its site.
-        return move(reg, blog["blog_id"], "approved", by=by, note="Approved in Discord: sent to the client's WordPress site")
+        return move(reg, blog["blog_id"], "approved", by=by, note="Approved in Discord: sent to the client's WordPress site", **read)
     if d == "APPROVED_NO_DRAFT":
         # Approved in Discord before any WordPress draft existed: nothing was published.
-        return move(reg, blog["blog_id"], "approved", by=by, note="Approved in Discord (no WordPress draft yet)")
+        return move(reg, blog["blog_id"], "approved", by=by, note="Approved in Discord (no WordPress draft yet)", **read)
     if d == "REJECTED":
         return move(reg, blog["blog_id"], "rejected", by=by, note="Rejected in Discord")
     if d == "EXPIRED":

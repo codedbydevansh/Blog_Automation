@@ -390,9 +390,14 @@ class ClientRegistry:
 
     def move_blog_status(self, blog_id: str, status: str, *, by: str = "pipeline", note: str = "",
                          live_url: str | None = None, scheduled_for: str | None = None,
-                         flag: str | None = None, error: str | None = None) -> dict:
+                         flag: str | None = None, error: str | None = None,
+                         version: int | None = None, reason: str | None = None) -> dict:
         """Move a blog to `status` through the allowed transitions (TK-1525); returns
         {"blog_id", "from", "to", "steps"}. Same status: only the given fields change.
+
+        An approval (in_review -> approved or published) needs `version`, the text_version that was
+        read, a named person in `by` ("discord:<user>") and, for an article that failed its checks or was
+        never fact-checked, a `reason`. The database refuses it otherwise.
 
         Raises BlogStatusError when the move is not allowed (e.g. published -> generating,
         rejected -> published) and BlogNotFound when there is no such blog.
@@ -407,6 +412,10 @@ class ClientRegistry:
             body["p_flag"] = flag
         if error is not None:
             body["p_error"] = str(error)[:2000]
+        if version is not None:
+            body["p_version"] = int(version)
+        if reason is not None:
+            body["p_reason"] = str(reason)[:500]
         resp = self._request("POST", "/rest/v1/rpc/move_blog_status", json=body, allow=(400, 404))
         if resp.status_code >= 400:
             detail = _error_detail(resp)
@@ -433,6 +442,17 @@ class ClientRegistry:
             return None
         resp = self._request("GET", "/rest/v1/blogs", params={
             "select": "blog_id,client_id,status,published_url,review_flag", "request_id": f"eq.{request_id}", "limit": "1"})
+        rows = [r for r in _json_list(resp, "/blogs") if isinstance(r, dict)]
+        return rows[0] if rows else None
+
+    def approval_state(self, request_id: str) -> dict | None:
+        """What an approval of this request's blog must know: its status, text_version, when its text or
+        image last changed, and whether approving it needs a written reason. None: not in the library."""
+        if not REQUEST_ID_RE.match(request_id or ""):
+            return None
+        resp = self._request("GET", "/rest/v1/blogs", params={
+            "select": "blog_id,status,text_version,generated_at,edited_at,image_edited_at,approval_needs_reason",
+            "request_id": f"eq.{request_id}", "limit": "1"})
         rows = [r for r in _json_list(resp, "/blogs") if isinstance(r, dict)]
         return rows[0] if rows else None
 
