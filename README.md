@@ -573,7 +573,7 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
  
 # 3. Dependencies
-pip install -r requirements.txt
+pip install -r requirements.txt -c constraints.txt
  
 # 4. Pull the model (skip if you only use OpenRouter)
 ollama pull qwen3.5:4b

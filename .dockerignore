@@ -1,6 +1,7 @@
 # Only src/, config/ and requirements.txt go into the images, and the SEO report's font (seo_worker/Dockerfile).
 *
 !requirements.txt
+!constraints.txt
 !src/
 !config/
 !seo_worker/fonts/
