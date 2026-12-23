@@ -19,6 +19,7 @@
   "keep_undated": true,
   "max_source_chars": 12000,
   "max_facts_per_source": 8,
+  "country": "india",
   "reader": "jina",
   "reader_min_chars": 1500,
   "fallback_provider": "exa",
@@ -37,8 +38,16 @@
   "sensitive_keywords": {
     "legal": ["law", "legal", "lawyer", "advocate", "court", "statute", "petition", "divorce",
               "alimony", "custody", "bail", "fir", "litigation", "posh", "harassment", "contract",
-              "bns", "bnss", "ipc", "crpc", "tribunal", "compliance", "penalty"],
-    "tax": ["tax", "gst", "tds", "itr", "income-tax", "income tax", "deduction", "assessment", "cess", "duty"],
+              "bns", "bnss", "ipc", "crpc", "tribunal", "compliance", "penalty",
+              "legal notice", "cheque bounce", "dishonour of cheque", "section 138", "eviction", "evict", "landlord", "tenant rights",
+              "rent agreement", "rent control", "lease deed", "sale deed", "title deed", "gift deed", "partition deed", "conveyance",
+              "agreement to sell", "encumbrance", "title verification", "property title", "property document", "property paper",
+              "property dispute", "property due diligence", "property registration", "mutation of property", "rera",
+              "register a will", "write a will", "make a will", "probate", "succession certificate", "property inheritance", "inheritance rights", "legal heir",
+              "consumer complaint", "trademark", "copyright", "power of attorney", "affidavit", "winding up", "insolvency",
+              "arbitration", "injunction", "defamation", "dowry", "domestic violence", "guardianship"],
+    "tax": ["tax", "gst", "tds", "itr", "income-tax", "income tax", "deduction", "assessment", "cess", "duty",
+            "capital gains", "stamp duty"],
     "financial": ["loan", "interest rate", "investment", "insurance", "mutual fund", "stock", "pension", "epf",
                   "ppf", "credit card", "emi", "rbi", "sebi", "banking"],
     "medical": ["health", "medical", "medicine", "disease", "treatment", "symptom", "drug", "dosage", "diagnosis",
@@ -46,6 +55,13 @@
     "government": ["government", "scheme", "yojana", "subsidy", "regulation", "rule", "rules", "ministry",
                    "notification", "policy", "licence", "license", "registration", "deadline", "fee", "fees"]
   },
+  "client_trades": {
+    "legal": ["law firm", "law practice", "lawyer", "advocate", "legal services", "legal practice", "attorney", "solicitor", "litigation"],
+    "tax": ["chartered accountant", "tax consultant", "tax filing", "ca firm", "accounting firm"],
+    "medical": ["clinic", "hospital", "doctor", "dentist", "healthcare provider"]
+  },
+  "vendor_words": ["software", "saas", "app", "platform", "website", "web", "marketing", "seo", "it services", "automation",
+                   "scanner", "chatbot", "tech", "hosting"],
   "historical_keywords": ["history", "historical", "origin", "origins", "evolution", "timeline of", "landmark",
                           "in the past", "how it began"]
 }

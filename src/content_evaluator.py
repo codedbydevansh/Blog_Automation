@@ -1080,7 +1080,8 @@ def seo_checklist(view: ArticleView, pkg: ContentPackage, request: ContentReques
         "no sentence appears twice" if not repeats else
         "keep each sentence once: delete or rewrite every later copy (a copy with a link added included): "
         + " | ".join(f'"{_excerpt(r, 120)}"' for r in repeats[:5]))
-    restated = [(b.text, r) for b in view.body_blocks() for r in style.repeated_phrases(b.text)]
+    restated = [(b.text, r) for b in view.body_blocks()
+                for r in dict.fromkeys(style.repeated_phrases(b.text) + style.stutters(b.text))]
     add(not restated, "Repeated phrases",
         "none" if not restated else
         "a paragraph says the same words twice; cut the repeat: "
@@ -1716,7 +1717,9 @@ _SOCIAL_JUDGE_SYSTEM = (
 )
 
 
-def _article_as_text(view: ArticleView, max_chars: int = 9000) -> str:
+def _article_as_text(view: ArticleView, max_chars: int = 60000) -> str:
+    """The whole article for the judge (2,000 words are about 13,000 characters): cut at 9,000, it called the ending
+    truncated and scored a conclusion it had not seen."""
     lines: list[str] = []
     for b in view.blocks:
         if b.is_heading:

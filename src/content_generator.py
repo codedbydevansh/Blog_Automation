@@ -754,14 +754,20 @@ def plan_article(
 
 
 def _outline(model: str, system: str, user: str, opts: dict) -> "ArticlePlan | None":
+    """The outline, asked for a second time when the first reply is cut off or empty."""
+    return _one_outline(model, system, user, opts, "asking once more") or _one_outline(
+        model, system, user, opts, "drafting from the brief alone")
+
+
+def _one_outline(model: str, system: str, user: str, opts: dict, then: str) -> "ArticlePlan | None":
     try:
         raw = _ask_ollama(model=model, system=system, user=user, schema=ArticlePlan.model_json_schema(), opts=opts)
         plan = ArticlePlan.model_validate_json(raw or "")
     except (ValidationError, ValueError) as exc:
-        logger.warning("Outline stage failed (%s); drafting from the brief alone", str(exc)[:160])
+        logger.warning("Outline stage failed (%s); %s", " ".join(str(exc).split())[:160], then)
         return None
     if not plan.focus_keyword.strip() or not plan.sections:
-        logger.warning("Outline stage returned no keyword or sections; drafting from the brief alone")
+        logger.warning("Outline stage returned no keyword or sections; %s", then)
         return None
     return plan
 

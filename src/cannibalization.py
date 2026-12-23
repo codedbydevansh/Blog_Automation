@@ -85,14 +85,17 @@ def decide(title: str, focus_keyword: str, intent: str, rows: list[Item],
     rows = [r for r in rows if r.ref not in skip]
     problem = ""
     vectors: dict[str, Any] = {}
-    mine = None
+    mine = plain = None
     if embeddings.model_name() != cfg["calibrated_for"]:
         problem = f"the similarity thresholds were set for {cfg['calibrated_for']}, not {embeddings.model_name()}"
     else:
         try:
             if rows:
                 vectors = content_index.vectors(rows[0].host, rows)
-                mine = embeddings.embed([content_index.embedding_text(title, focus_keyword, intent)])[0]
+                # A planned topic is stored as title and keyword only, so it is compared with title and keyword only:
+                # a sentence about the reader put a repeat at 0.73, just under the limit, that scores 0.77 without it.
+                mine, plain = embeddings.embed([content_index.embedding_text(title, focus_keyword, intent),
+                                                content_index.embedding_text(title, focus_keyword, "")])
         except embeddings.EmbeddingsUnavailable as exc:
             problem = f"similarity could not be checked ({one_line(exc, 150)})"
             logger.warning("Topic %r: %s", title[:80], problem)
@@ -103,7 +106,7 @@ def decide(title: str, focus_keyword: str, intent: str, rows: list[Item],
     for row in rows:
         theirs = terms(row.focus_keyword)
         overlap = _jaccard(wanted, theirs)
-        score = embeddings.similarity(mine, vectors[row.ref]) if mine is not None else None
+        score = embeddings.similarity(mine if row.summary else plain, vectors[row.ref]) if mine is not None else None
         impressions = ranking.get(_url_key(row.url), 0) if row.url else 0
         level, why = 0, ""
         if overlap == 1.0:
@@ -123,7 +126,8 @@ def decide(title: str, focus_keyword: str, intent: str, rows: list[Item],
     conflicts = [c for _, c in found[: int(cfg["max_conflicts_shown"])]]
     if found and found[0][0] == 2:
         top = conflicts[0]
-        where = f"update {top.url} instead" if top.url else "that topic is already planned"
+        where = (f"update {top.url} instead" if top.url else "that topic waits for a person's decision" if top.status == "held"
+                 else "that topic is already planned")
         return Decision(BLOCK, f"{top.why} as '{top.title}': {where}", conflicts, bool(problem))
     if found:
         return Decision(REVIEW, f"{conflicts[0].why}: '{conflicts[0].title}'" + (f"; {problem}" if problem else ""),
@@ -203,9 +207,16 @@ class Guard:
                 # Not WordPress, or its API is closed: the crawl still knows titles and addresses.
                 self.rows += [Item(self.host, f"crawl:{k.ref}", "post", k.title, url=k.ref, status="publish") for k in known
                               if k.source in ("site_post", "published_post") and content_index.host_of(k.ref) == self.host]
+            self.rows += self._on_hold()
         except Exception as exc:
             logger.exception("Cannibalization check of %s could not start", self.host)
             self.failure = f"the content index could not be read ({type(exc).__name__})"
+
+    def _on_hold(self) -> list[Item]:
+        """The topics that wait for a person: a new idea close to one of them is a repeat too."""
+        with seo_store.db() as con:
+            rows = con.execute("SELECT id, title, focus_keyword FROM topic_reviews WHERE host=? AND state='held'", (self.host,)).fetchall()
+        return [Item(self.host, f"held:{r['id']}", "plan", r["title"], focus_keyword=r["focus_keyword"], status="held") for r in rows]
 
     def add(self, title: str, focus_keyword: str, ref: str) -> None:
         """A topic accepted in this run: the next ideas are checked against it too."""
@@ -214,18 +225,28 @@ class Guard:
     def check(self, title: str, focus_keyword: str, intent: str, entry: dict) -> Decision:
         """The decision, with a person's earlier answer applied. A new REVIEW topic is held
         with `entry` (the backlog entry that lets a later run plan it)."""
+        earlier = None
+        try:
+            earlier = self._earlier(focus_keyword)
+        except Exception:
+            logger.exception("The earlier decision on %r could not be read", title[:80])
+            self.failure = self.failure or "the earlier decisions on topics could not be read"
         if self.failure:
             decision = Decision(REVIEW, self.failure, [], True)
         else:
             try:
-                decision = decide(title, focus_keyword, intent, self.rows, self._ranking(focus_keyword))
+                decision = decide(title, focus_keyword, intent, self.rows, self._ranking(focus_keyword),
+                                  exclude=[f"held:{earlier['id']}"] if earlier else ())
             except Exception as exc:
                 logger.exception("Cannibalization check failed for %r", title[:80])
                 decision = Decision(REVIEW, f"the check failed ({type(exc).__name__})", [], True)
-        if decision.action == ALLOW:
+        if decision.action == ALLOW and not earlier:
             return decision
         try:
-            earlier = self._earlier(focus_keyword)
+            # The same keyword was held, or decided, before: that stands, whatever this wording scores.
+            if decision.action == ALLOW and earlier["state"] == "held":
+                return Decision(REVIEW, f"it waits for a decision since {earlier['created_at'][:10]}, as '{earlier['title']}' "
+                                f"({earlier['reason']})", decision.conflicts)
             if earlier and earlier["state"] == "approved":
                 return Decision(ALLOW, f"approved by {earlier['decided_by']}", decision.conflicts)
             if earlier and earlier["state"] == "dropped":

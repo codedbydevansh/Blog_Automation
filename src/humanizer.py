@@ -187,7 +187,21 @@ def _context(paragraphs: list[str], sentence: str) -> str:
 
 
 def humanize_html(html: str, keyword: str = "", ask=None, sensitive: bool = False) -> tuple[str, list[str]]:
-    """Rewrite the flagged sentences in html. Returns (html, changes). ask: LLM call (for tests)."""
+    """Rewrite the flagged sentences in html. Returns (html, changes). ask: LLM call (for tests).
+    Tables are left out: a label in one ("Chain of title from the mother deed") came back as an instruction."""
+    tables: list[str] = []
+
+    def hide(m: re.Match) -> str:
+        tables.append(m.group(0))
+        return f"<!--table {len(tables) - 1}-->"
+    html, changes = _humanize_text(_TABLE_RE.sub(hide, html), keyword, ask, sensitive)
+    return re.sub(r"<!--table (\d+)-->", lambda m: tables[int(m.group(1))], html), changes
+
+
+_TABLE_RE = re.compile(r"<table\b.*?</table>", re.DOTALL | re.IGNORECASE)
+
+
+def _humanize_text(html: str, keyword: str, ask, sensitive: bool) -> tuple[str, list[str]]:
     paragraphs = _body_paragraphs(html)
     flagged = style.ai_patterns(paragraphs)
     if not flagged:

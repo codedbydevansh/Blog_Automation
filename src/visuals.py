@@ -140,8 +140,24 @@ def skipping(kinds):
         _skipped.reset(token)
 
 
+# A rating shows the AI's own scores ("how badly each red flag hurts", 1 to 5). On a legal, medical, tax or money
+# topic a reader takes them for facts, and no source backs them.
+OPINION_KINDS = frozenset({"rating"})
+_sensitive: ContextVar[bool] = ContextVar("sensitive_topic_graphics", default=False)
+
+
+@contextmanager
+def for_topic(*, sensitive: bool):
+    """Inside it, a sensitive topic gets no graphic that shows the AI's own opinion as figures."""
+    token = _sensitive.set(bool(sensitive))
+    try:
+        yield
+    finally:
+        _sensitive.reset(token)
+
+
 def skipped_kinds() -> frozenset[str]:
-    return _skipped.get()
+    return _skipped.get() | (OPINION_KINDS if _sensitive.get() else frozenset())
 
 
 def usable_specs(specs) -> list[VisualSpec]:
@@ -207,14 +223,36 @@ def spec_numbers(spec: VisualSpec) -> set[float]:
     return set()
 
 
+_WORD_N = {w: n for n, w in enumerate(["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"], 1)} | {
+    "fifteen": 15, "eighteen": 18, "twenty": 20, "thirty": 30, "forty-five": 45, "sixty": 60, "ninety": 90}
+_N = rf"(\d{{1,4}}|{'|'.join(sorted(_WORD_N, key=len, reverse=True))})"
+_TO = r"\s*(?:-|–|to|or|and)\s*"
+_LONG_RE = re.compile(rf"\b{_N}(?:{_TO}{_N})?[\s-]*(day|week|month|year|hour|minute)s?\b", re.IGNORECASE)     # "2 to 3 weeks", "six-month"
+_NTH_RE = re.compile(rf"\b(day|week|month|year)s?\s+{_N}(?:{_TO}{_N})?\b", re.IGNORECASE)                       # "Days 6-10", "Day 90"
+
+
+def _periods(text: str) -> set[tuple[int, str]]:
+    out: set[tuple[int, str]] = set()
+
+    def add(unit: str, *numbers: str | None) -> None:
+        out.update((_WORD_N.get(n.lower()) or int(n), unit.lower()) for n in numbers if n)
+    for m in _LONG_RE.finditer(text):
+        add(m[3], m[1], m[2])
+    for m in _NTH_RE.finditer(text):
+        if m[3] or (m[2].isdigit() and int(m[2]) >= 10):
+            add(m[1], m[2], m[3])
+    return out
+
+
 def data_backed(spec: VisualSpec, article_text: str) -> bool:
     """True unless a data graphic shows a number the article text never states.
 
     Donut percentages are worked out from the values, so only the values themselves
-    are checked. Text-only graphics always pass.
+    are checked. In a text graphic the periods are ("Days 6-10", "3 weeks"); "Week 1" and "Step 3" are only steps.
     """
     if spec.kind not in DATA_KINDS:
-        return True
+        text = html_lib.unescape(re.sub(r"<[^>]+>", " ", article_text or ""))
+        return _periods(" . ".join([spec.title, *(f"{i.label} . {i.detail}" for i in spec.items)])) <= _periods(text)
     stated = _numbers(html_lib.unescape(re.sub(r"<[^>]+>", " ", article_text or "")))
     return spec_numbers(spec) <= stated
 

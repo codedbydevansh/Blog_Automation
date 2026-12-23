@@ -492,6 +492,26 @@ def verify(raw_claims: list[dict], texts: dict[str, str]) -> list[Claim]:
     return out
 
 
+def apply_replaced_law(claims: list[Claim], article: str) -> list[Claim]:
+    """A source that still names a replaced law decides nothing (legal_checks.replaced_law, rules checked by hand).
+    It does not make the old law right: such a "supported" claim is outdated. And it does not contradict the new
+    one: a correction to the current Act was thrown out because a property portal still named the 1961 Act."""
+    import legal_checks
+
+    for c in claims:
+        if c.verdict == "supported":
+            now = legal_checks.replaced_law(c.claim, article)
+            if now:
+                c.verdict, c.note = "outdated", f"{c.source_id} still names the old law. {now}"
+        elif c.verdict in ("contradicted", "outdated"):
+            now = legal_checks.replaced_law(c.evidence)
+            years = {n for n in _figures(squash(c.evidence)) if re.fullmatch(r"(?:19|20)\d\d", n)}
+            if now and not legal_checks.replaced_law(c.claim, article) and set(_figures(squash(c.evidence))) - years <= set(_figures(squash(c.claim))):
+                c.note = f"the source still names the old law ({c.source_id}: \"{c.evidence[:120]}\"), so it does not speak against this. {now}"
+                c.verdict, c.source_id, c.evidence = "unsupported", "", ""
+    return claims
+
+
 CLAIM_MIN_WORD_SHARE = 0.6   # a claim shares at least this much of its wording with the article
 
 
@@ -582,7 +602,7 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
         extra = [c for c in claims if not in_article(squash(c.claim), whole)]
         for c in extra:
             logger.info("Fact check: dropped a claim the article does not make: %s", c.claim[:140])
-        claims = apply_hierarchy([c for c in claims if c not in extra], pack)
+        claims = apply_replaced_law(apply_hierarchy([c for c in claims if c not in extra], pack), article_text(pkg.blog_html))
     except Exception as exc:  # noqa: BLE001 - reported, never raised: the gate flags the article
         logger.warning("Fact check failed: %s", one_line(exc))
         return FactCheckReport(checked=False, error=one_line(exc, 300), **base)

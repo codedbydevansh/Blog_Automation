@@ -226,13 +226,36 @@ def _research(req) -> dict | None:
 
     if not research.load_config().enabled:
         return None
-    pack = research.research_topic(req.title or ", ".join(req.keywords), list(req.keywords))
+    pack = research.research_topic(req.title or ", ".join(req.keywords), list(req.keywords), niche=client_trade(_writing_for.get()))
     path = research.save_pack(pack)
     logger.info("Row %d research: %s (%s)", req.row, pack.summary_line(), path.name)
     return pack.to_dict()
 
 
+def client_trade(client) -> str:
+    """What the client does: the niche set in the panel, else the one research found on its website (the panel field is
+    usually empty), else its name ("... - Law Firm in Faridabad"). '' without a client."""
+    if client is None:
+        return ""
+    niche = str(getattr(client, "niche", "") or "").strip()
+    if not niche:
+        try:
+            row = ClientRegistry().get_site_profile(client.client_id)
+            niche = str(((row or {}).get("profile") or {}).get("niche") or "").strip()
+        except Exception as exc:  # noqa: BLE001 - the name still tells most of it
+            logger.warning("Could not read what %s does: %s", client.client_id, redact(str(exc))[:200])
+    return niche or str(getattr(client, "name", "") or "")
+
+
 def _generate(req, research: dict | None = None, internal_links: list[dict] | None = None) -> Generated:
+    """_write, with the graphics a sensitive topic may have."""
+    import visuals
+
+    with visuals.for_topic(sensitive=bool((research or {}).get("sensitive"))):
+        return _write(req, research, internal_links)
+
+
+def _write(req, research: dict | None = None, internal_links: list[dict] | None = None) -> Generated:
     """Generation + quality gate for one request.
 
     research: the request's research pack; facts and citations come from it.

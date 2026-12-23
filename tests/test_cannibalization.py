@@ -57,7 +57,7 @@ def test_overlapping_keyword_alone_is_a_review(monkeypatch):
 @pytest.mark.parametrize("score,action", [(0.95, can.BLOCK), (0.80, can.REVIEW), (0.40, can.ALLOW)])
 def test_similarity_thresholds(monkeypatch, score, action):
     monkeypatch.setattr(ci, "vectors", lambda host, rows: {r.ref: array("f", [1.0]) for r in rows})
-    monkeypatch.setattr(embeddings, "embed", lambda t: [array("f", [1.0])])
+    monkeypatch.setattr(embeddings, "embed", lambda ts: [array("f", [1.0]) for _ in ts])
     monkeypatch.setattr(embeddings, "similarity", lambda a, b: score)
     assert can.decide("New", "brand new subject", "", [post(1, "Old", "something else")]).action == action
 

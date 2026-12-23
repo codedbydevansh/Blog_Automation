@@ -92,7 +92,12 @@ STIFF_TRANSITIONS = ("furthermore", "moreover", "additionally", "consequently", 
 
 _CONTRACTION_RE = re.compile(r"\b\w+(?:'|’)(?:s|t|re|ve|ll|d|m)\b", re.IGNORECASE)
 _YOU_RE = re.compile(r"\byou(?:r|rs|'re|’re|'ll|’ll|'ve|’ve)?\b", re.IGNORECASE)
-_SENT_RE = re.compile(r"(?<=[.!?])[\"')\]]*\s+")
+# A full stop that ends no sentence: "Amardeep Singh v. Harveen Kaur", "Sec. 5", "Rs. 500", "No. 36", "A. Rao".
+# Splitting there sends half a sentence to the humanizer, which gives back the whole one, so a part stands twice.
+NO_BREAK = (r"(?<!(?i:\bv\.))(?<!(?i:\bvs\.))(?<!(?i:\bsec\.))(?<!(?i:\brs\.))(?<!(?i:\bart\.))(?<!(?i:\bsmt\.))"
+            r"(?<!(?i:\bdr\.))(?<!(?i:\bmr\.))(?<!(?i:\bmrs\.))(?<!(?i:\bms\.))(?<!\b[A-Z]\.)(?!(?<=(?i:\bno\.))\s*\d)"
+            r"(?!(?<=(?i:\bnos\.))\s*\d)")
+_SENT_RE = re.compile(NO_BREAK + r"(?<=[.!?])[\"')\]]*\s+")
 
 
 def _norm(text: str) -> str:
@@ -198,6 +203,36 @@ def repeated_phrases(paragraph: str, n: int = REPEAT_NGRAM) -> list[str]:
         else:
             stretches.append([i, i])
     return list(dict.fromkeys(" ".join(words[a : b + n]) for a, b in stretches))
+
+
+_STUTTER_RE = re.compile(r"\b(\w+(?:\W+\w+){1,40}?)(\W+)\1(?!\w|[.,]\d)", re.IGNORECASE)
+
+
+def _is_stutter(m: re.Match) -> bool:
+    """Two copies with a full stop between them count when the first is a whole sentence or label, so "... in the family
+    court. The family court then ..." does not. Without one, three words or more must repeat ("more and more and more"
+    is ordinary). Numbers alone ("0.0.0.0") are never a slip."""
+    if len(re.findall(r"[^\W\d_]{2,}", m.group(1))) < 2:
+        return False
+    if re.search(r"[.!?:]", m.group(2)):
+        before = m.string[:m.start()].rstrip(" \"'(“‘")
+        return not before or before[-1] in ".!?:;"
+    return len(re.findall(r"\w+", m.group(1))) >= 3
+
+
+def stutters(text: str) -> list[str]:
+    """Phrases written twice in a row ("Match one against the other. Match one against the other."): a rewriter's slip."""
+    text = " ".join((text or "").split())
+    return [" ".join(m.group(1).split()) for m in _STUTTER_RE.finditer(text) if _is_stutter(m)]
+
+
+def collapse_stutters(text: str) -> str:
+    """The text with each phrase that stands twice in a row kept once."""
+    for _ in range(5):                     # three copies in a row take two passes
+        text, before = _STUTTER_RE.sub(lambda m: m.group(1) if _is_stutter(m) else m.group(0), text), text
+        if text == before:
+            break
+    return text
 
 
 def stiff_transition_count(text: str) -> int:

@@ -170,7 +170,9 @@ RULES: tuple[Rule, ...] = (
         "timeline_as_fact", _LEGAL,
         re.compile(r"\b\d+\s*(?:to|-|–)\s*\d+\s*years\b", _I),
         re.compile(r"\bestimate\w*\b|\broughly\b|\baround\b|\babout\b|\boften\b|\btypically\b|\bmany\b|\bcan\b|"
-                   r"\bmay\b|\bin practice\b|\busually\b|\bno fixed\b|\bnot a (?:legal|statutory)\b|\bvar(?:y|ies)\b",
+                   r"\bmay\b|\bin practice\b|\busually\b|\bno fixed\b|\bnot a (?:legal|statutory)\b|\bvar(?:y|ies)\b|"
+                   # How far back a search or certificate goes is no court timeline.
+                   r"\bencumbrance\b|\bcertificate\b|\btrace\w*\b|\bback\b|\brecords?\b|\btitle\b|\bchain\b|\bpast\b",
                    _I), None,
         "Present the timeline as a practical estimate that varies by court and case, not as a fixed or "
         "statutory period.",
@@ -353,6 +355,21 @@ def _quote(text: str, match: re.Match, width: int = 140) -> str:
     start = max(0, match.start() - 30)
     piece = " ".join(text[start: start + width].split())
     return ("..." if start else "") + piece + ("..." if start + width < len(text) else "")
+
+
+# Rules about a law that was replaced or struck down: a source that still names it proves nothing.
+REPLACED_LAW = frozenset({"leprosy_ground", "adultery_offence", "ipc_as_current", "crpc_as_current", "evidence_act_as_current",
+                          "income_tax_1961_as_current", "assessment_year_after_2026"})
+
+
+def replaced_law(statement: str, whole: str = "") -> str:
+    """What is current instead, when one statement gives a replaced law as the law of today; '' when it does not.
+    whole: the article it stands in, which may name the current law elsewhere."""
+    for rule in RULES:
+        if (rule.key in REPLACED_LAW and rule.scope.search(f"{statement} {whole}") and rule.pattern.search(statement)
+                and not (rule.unless and rule.unless.search(statement)) and not (rule.article_unless and rule.article_unless.search(whole or statement))):
+            return rule.fix
+    return ""
 
 
 def check(blocks: list[str]) -> list[Finding]:

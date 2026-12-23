@@ -218,7 +218,7 @@ def test_sensitive_topic_keeps_only_allowed_sites_and_exempts_old_official_pages
     assert [s.id for s in pack.sources] == ["S1", "S2", "S3"]
     assert pack.sources[0].facts[0]["id"] == "S1-F1"
     # a legal topic: leading authorities on court and statute sites, current status on official and trusted ones
-    assert set(pack.query_sets) == {"authority", "current", "overruling"}
+    assert set(pack.query_sets) == {"authority", "statute", "current", "overruling"}
     for q, inc in provider.calls:
         if q in pack.query_sets["authority"]:
             assert "sci.gov.in" in inc and "indiankanoon.org" in inc and "livelaw.in" not in inc

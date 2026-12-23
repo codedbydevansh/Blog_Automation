@@ -16,6 +16,8 @@ publishing site, posts written by people included (read only).
 | BLOCK | Same focus keyword, or nearly the same topic | Not queued; the decision log names the page to update instead |
 
 A topic a person types into the sheet is never blocked: the approval card lists the similar pages.
+A topic that is on hold stays on hold when the same keyword comes back in other words, whatever it scores, and new
+ideas are compared with the topics on hold too. Planned topics are compared by title and keyword only.
 When the embeddings service is down the keyword check still runs and the result is REVIEW, never ALLOW.
 
 ### How the thresholds were set

@@ -93,6 +93,9 @@ class GroundingConfig:
     blocked_domains: tuple[str, ...] = ()
     sensitive_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
     historical_keywords: tuple[str, ...] = ()
+    # What the client does, by category: every article of a law firm is a legal one, whatever its title.
+    client_trades: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    vendor_words: tuple[str, ...] = ()       # a firm that sells software to lawyers is no law firm
     # Jina Reader (r.jina.ai) for the full text of a PDF or an unreadable page; "none" turns it off.
     reader: str = "none"
     reader_min_chars: int = 1500
@@ -189,16 +192,17 @@ def parse_config(data: dict) -> GroundingConfig:
     vals["fallback_provider"] = fallback
     vals["country"] = str(data.get("country", "") or "").strip().lower()
     for key in ("official_domain_suffixes", "official_domains", "trusted_domains", "blocked_domains",
-                "historical_keywords", "court_domains"):
+                "historical_keywords", "court_domains", "vendor_words"):
         if key in data and not isinstance(data[key], list):
             errors.append(f"{key} must be a list")
         else:
             vals[key] = _domains(data.get(key))
-    kw = data.get("sensitive_keywords", {})
-    if not isinstance(kw, dict) or not all(isinstance(v, list) for v in kw.values()):
-        errors.append("sensitive_keywords must map each category to a list of words")
-    else:
-        vals["sensitive_keywords"] = {str(k).lower(): _domains(v) for k, v in kw.items()}
+    for key in ("sensitive_keywords", "client_trades"):
+        kw = data.get(key, {})
+        if not isinstance(kw, dict) or not all(isinstance(v, list) for v in kw.values()):
+            errors.append(f"{key} must map each category to a list of words")
+        else:
+            vals[key] = {str(k).lower(): _domains(v) for k, v in kw.items()}
     ages = data.get("max_age_months_by_category", {})
     if not isinstance(ages, dict) or not all(isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 240
                                              for v in ages.values()):
@@ -251,12 +255,18 @@ def startup_problems() -> list[str]:
 # Topic classification
 # ---------------------------------------------------------------------------
 def _has_word(text: str, word: str) -> bool:
-    return bool(re.search(r"(?<![\w-])" + re.escape(word) + r"(?![\w-])", text, re.IGNORECASE))
+    """The word or phrase, plural too ("property document" finds "property documents")."""
+    return bool(re.search(r"(?<![\w-])" + re.escape(word) + r"(?:s|es)?(?![\w-])", text, re.IGNORECASE))
 
 
-def classify_topic(text: str, cfg: GroundingConfig) -> list[str]:
-    """The sensitive categories a topic belongs to (empty: an ordinary topic)."""
-    cats = [cat for cat, words in cfg.sensitive_keywords.items() if any(_has_word(text, w) for w in words)]
+def classify_topic(text: str, cfg: GroundingConfig, trade: str = "") -> list[str]:
+    """The sensitive categories a topic belongs to (empty: an ordinary topic). trade: what the client does; what
+    stands before "for" counts ("Law firm for startups" is one, "Software for law firms" is not)."""
+    does = re.split(r"\bfor\b", trade, maxsplit=1, flags=re.IGNORECASE)[0]
+    if any(_has_word(does, w) for w in cfg.vendor_words):
+        does = ""
+    cats = [cat for cat, words in cfg.sensitive_keywords.items() if any(_has_word(text, w) for w in words)
+            or any(_has_word(does, w) for w in cfg.client_trades.get(cat, ()))]
     if "legal" not in cats:
         import legal_checks
 
@@ -267,6 +277,37 @@ def classify_topic(text: str, cfg: GroundingConfig) -> list[str]:
 
 def is_historical(text: str, cfg: GroundingConfig) -> bool:
     return any(_has_word(text, w) for w in cfg.historical_keywords)
+
+
+# ---------------------------------------------------------------------------
+# Pages about another country
+# ---------------------------------------------------------------------------
+# A Kenyan guide backed a Faridabad article's "two to three weeks", and a US one its "closing disclosure".
+# Names that are also ordinary words or people (Jordan, Turkey, Georgia, Chad) are left out.
+_COUNTRIES = {"Kenya": "kenyan", "Nigeria": "nigerian", "Ghana": "ghanaian", "South Africa": "south african", "Uganda": "ugandan",
+              "Tanzania": "tanzanian", "United States": "usa|u\\.s\\.|american", "United Kingdom": "uk|england|british|scotland",
+              "Canada": "canadian", "Australia": "australian", "New Zealand": "", "Ireland": "irish", "Germany": "german", "France": "french",
+              "Spain": "spanish", "Italy": "italian", "Portugal": "portuguese", "Netherlands": "dutch", "Singapore": "", "Malaysia": "malaysian",
+              "Indonesia": "bali|indonesian", "Thailand": "thai", "Philippines": "filipino|philippine", "Vietnam": "vietnamese",
+              "Pakistan": "pakistani", "Bangladesh": "bangladeshi", "Sri Lanka": "sri lankan", "Nepal": "nepali|nepalese", "China": "chinese",
+              "Japan": "japanese", "United Arab Emirates": "uae|dubai", "Saudi Arabia": "saudi", "Mexico": "mexican", "Brazil": "brazilian"}
+_HOME = {"india": re.compile(r"\b(?:india|indian|bharat|nri)\b", re.IGNORECASE)}
+_NAMES = {name: re.compile(rf"\b(?:{name})\b", re.IGNORECASE) for name in _COUNTRIES}
+_ALIASES = {name: re.compile(rf"\b(?:{'|'.join(x for x in (name, more) if x)})(?!\w)", re.IGNORECASE) for name, more in _COUNTRIES.items()}
+
+
+def other_country(title: str, url: str, text: str, home: str, topic: str, sensitive: bool) -> str:
+    """The country a page is about when it is not the readers' own ('' = theirs, or none in particular). A title that
+    names another country is enough. On a sensitive topic so is a text that names one and never the readers' own."""
+    ours = _HOME.get((home or "").lower())
+    if ours is None or ours.search(title) or urlsplit(url).netloc.lower().endswith(".in"):
+        return ""
+    named = [n for n, rx in _NAMES.items() if rx.search(title) and not _ALIASES[n].search(topic)]
+    if named or not sensitive or ours.search(text):
+        return named[0] if named else ""
+    counts = {n: len(rx.findall(text)) for n, rx in _ALIASES.items() if not rx.search(topic)}
+    top = max(counts, key=counts.get, default="")
+    return top if top and counts[top] >= 2 else ""
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +440,9 @@ _ISSUERS = {
     "indiankanoon.org": ("commentary", "Indian Kanoon"),
 }
 _HC_HOST = re.compile(r"(?:^|\.)(?:[a-z]*highcourt[a-z]*|hc[a-z]*)\.(?:gov|nic)\.in$")
+# Indian Kanoon's page of one section of an Act: "Union of India - Section / Section 13B in The Hindu Marriage Act, 1955".
+_ACT_SECTION = re.compile(r"^\W*Section (?P<no>\d+[A-Za-z]{0,3})(?P<sub>(?:\(\w{1,4}\))*) in (?P<act>.{4,120}?(?:Act|Code|Sanhita|Adhiniyam|Rules)\b[^\n]{0,60})\s*$",
+                          re.IGNORECASE | re.MULTILINE)
 _HC_NAME = re.compile(r"\b(?:High Court of (?:Judicature at )?[A-Z][a-z]+(?: [A-Z][a-z]+){0,2}|"
                       r"[A-Z][a-z]+(?: [A-Z][a-z]+)? High Court)\b")
 
@@ -414,6 +458,9 @@ def source_authority(host: str, text: str = "", official: bool = False) -> tuple
                 return _ISSUERS["digiscr.sci.gov.in"]
             return found
     if _on(host, "indiankanoon.org"):
+        section = _ACT_SECTION.search(head[:400])
+        if section and re.search(r"^\W*[A-Z][\w ]+ - Section\s*$", head[:400], re.MULTILINE):
+            return "statute", " ".join(section["act"].split())
         if re.search(r"\bSupreme Court of India\b", head):
             return "supreme_court", "Supreme Court of India"
         m = _HC_NAME.search(head)
@@ -777,12 +824,21 @@ def _clip(text: Any, n: int = 120) -> str:
 
 
 def plan_legal_search(topic: str, keywords: list[str], ask: Ask) -> LegalSearchPlan:
-    """The statutes and leading cases to search for. Never raises: a failed plan means topic-only queries."""
-    user = f"Topic: {topic}\nKeywords: {', '.join(keywords) or '-'}\nUp to 3 statutes and 5 cases."
+    """The statutes and leading cases to search for. Never raises: a failed plan means topic-only queries.
+    A plan that names no section is asked for once more: without one, the text of the Act is not looked up."""
+    plan = _legal_plan(topic, keywords, ask)
+    if any(s.section for s in plan.statutes):
+        return plan
+    again = _legal_plan(topic, keywords, ask, "\nName the sections of the Acts this topic turns on, with their section numbers.")
+    return LegalSearchPlan(statutes=again.statutes or plan.statutes, cases=plan.cases or again.cases)
+
+
+def _legal_plan(topic: str, keywords: list[str], ask: Ask, more: str = "") -> LegalSearchPlan:
+    user = f"Topic: {topic}\nKeywords: {', '.join(keywords) or '-'}\nUp to {MAX_ACT_SECTIONS} statute sections and 5 cases.{more}"
     try:
         data = _json_object(ask(LEGAL_PLAN_SYSTEM, user, LegalSearchPlan.model_json_schema()))
         plan = LegalSearchPlan.model_validate(
-            {"statutes": [s for s in data.get("statutes") or [] if isinstance(s, dict) and s.get("act")][:3],
+            {"statutes": [s for s in data.get("statutes") or [] if isinstance(s, dict) and s.get("act")][:MAX_ACT_SECTIONS],
              "cases": [c for c in data.get("cases") or [] if isinstance(c, dict) and c.get("name")][:5]})
     except Exception as exc:  # noqa: BLE001 - planning only steers the searches
         logger.info("Legal search plan failed, searching on the topic only: %s", one_line(exc))
@@ -813,6 +869,44 @@ def legal_searches(topic: str, keywords: list[str], plan: LegalSearchPlan, cfg: 
         if q.lower() not in seen:
             seen.add(q.lower())
             out.append(PlannedSearch(q, qset, inc, start))
+    return out
+
+
+ACT_TEXT_HOSTS = ["indiankanoon.org"]     # one page per section, with its text; India Code's pages list only the Act's details
+MAX_ACT_SECTIONS = 4
+
+
+def act_searches(plan: LegalSearchPlan) -> list[PlannedSearch]:
+    """The text of each section the topic turns on (one search each): judgments quote it, but not all of it."""
+    names = dict.fromkeys(f"Section {s.section} in The {re.sub(r'^the ', '', s.act, flags=re.IGNORECASE)}" for s in plan.statutes if s.section)
+    return [PlannedSearch(q, "statute", ACT_TEXT_HOSTS) for q in list(names)[:MAX_ACT_SECTIONS]]
+
+
+def _act_key(text: str) -> tuple[str, frozenset[str]] | None:
+    m = _ACT_SECTION.search(text or "")
+    if not m:
+        return None
+    words = {w for w in re.findall(r"[a-z]+|\d{4}", m["act"].lower()) if w not in ("the", "of", "and", "act")}
+    return m["no"].lower(), frozenset(words)
+
+
+def is_section(hit: SearchHit) -> bool:
+    """The hit is the page of the very section that was searched: same number, same Act."""
+    want, got = _act_key(hit.query), _act_key(_plain(hit.title))
+    return bool(want and got and want[0] == got[0] and want[1] <= got[1])
+
+
+MAX_SUB_SECTIONS = 2
+
+
+def section_pages(hits: list[SearchHit]) -> list[SearchHit]:
+    """The pages of the searched sections, best first: the whole section, or else up to two of its sub-sections (a long
+    section is often stored in parts only)."""
+    out: list[SearchHit] = []
+    for query in dict.fromkeys(h.query for h in hits):
+        mine = [h for h in hits if h.query == query and is_section(h)]
+        whole = [h for h in mine if not _ACT_SECTION.search(_plain(h.title))["sub"]]
+        out += whole[:1] or mine[:MAX_SUB_SECTIONS]
     return out
 
 
@@ -908,9 +1002,11 @@ def _json_object(raw: str | None) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def extract_facts(topic: str, title: str, text: str, ask: Ask, limit: int) -> tuple[list[dict], int]:
+def extract_facts(topic: str, title: str, text: str, ask: Ask, limit: int, country: str = "") -> tuple[list[dict], int]:
     """(facts whose quote is really on the page, number dropped because it was not)."""
-    user = (f"Topic: {topic}\nPage title: {title}\nUp to {limit} facts.\n\n<page>\n{text}\n</page>")
+    readers = (f"\nThe readers are in {country.title()}: from a page about the law, procedure, documents, fees or prices of another "
+               "country, return no facts." if country else "")
+    user = (f"Topic: {topic}\nPage title: {title}\nUp to {limit} facts.{readers}\n\n<page>\n{text}\n</page>")
     data = _json_object(ask(FACT_SYSTEM, user, ExtractedFacts.model_json_schema()))
     page = _squash(text)
     facts, dropped = [], 0
@@ -1014,7 +1110,7 @@ def default_fetch(url: str) -> tuple[str, str] | None:
     return resp.text, resp.content_type
 
 
-_SET_ORDER = {"authority": 0, "overruling": 1, "current": 2, "": 3}
+_SET_ORDER = {"statute": -1, "authority": 0, "overruling": 1, "current": 2, "": 3}
 
 
 @dataclass
@@ -1048,14 +1144,16 @@ def research_topic(
     retry_attempts: int = 3,
     read: Read | None = None,
     fallback: SearchProvider | None = None,
+    niche: str = "",
 ) -> ResearchPack:
-    """Search, filter, fetch and extract facts. Raises ResearchError when too few usable sources remain."""
+    """Search, filter, fetch and extract facts. Raises ResearchError when too few usable sources remain.
+    niche: what the client does (runner.client_trade)."""
     cfg = cfg or load_config()
     keywords = [k.strip() for k in (keywords or []) if k and k.strip()]
     today = today or date.today()
     started = time.monotonic()
     subject = " ".join([topic, *keywords])
-    categories = classify_topic(subject, cfg)
+    categories = classify_topic(subject, cfg, niche)
     sensitive = bool(categories)
     historical = is_historical(subject, cfg)
     max_age = cfg.max_age_for(categories)
@@ -1115,6 +1213,11 @@ def research_topic(
                             retryable=info.retryable)
     checked: list[str] = []
     if legal_plan is not None:
+        # The Acts themselves. A failed search leaves the article without the section's text, as before, no worse.
+        acts = act_searches(legal_plan)
+        found, _ = run(provider, acts)
+        hits.extend(section_pages(found))
+        planned += acts
         # Every leading authority found: has it been overruled, modified or referred to a larger bench?
         checked = leading_cases(legal_plan, hits, cfg)
         later = overruling_searches(checked, cfg)
@@ -1144,6 +1247,10 @@ def research_topic(
         if is_blocked(host, cfg):
             dropped.append({"url": h.url, "reason": "blocked site"})
             continue
+        abroad = other_country(h.title, h.url, h.raw_content or h.content, cfg.country, subject, sensitive)
+        if abroad:
+            dropped.append({"url": h.url, "reason": f"about another country ({abroad})"})
+            continue
         if host in MOVED_HOSTS:
             dropped.append({"url": h.url, "reason": MOVED_HOSTS[host]})
             continue
@@ -1163,11 +1270,16 @@ def research_topic(
     if legal:
         # Judgments and Acts first, so news cannot crowd the leading authorities out.
         law = [c for c in ordered if law_page(c.host)]
-        ordered = law[: cfg.legal_authority_slots + 2] + [c for c in ordered if c not in law[: cfg.legal_authority_slots + 2]]
+        acts_first = [c for c in law if c.query_set == "statute"]
+        first = acts_first + [c for c in law if c not in acts_first][: cfg.legal_authority_slots + 2]
+        ordered = first + [c for c in ordered if c not in first]
     per_host: dict[str, int] = {}
     candidates: list[_Candidate] = []
     for c in ordered:
         cap = 4 if law_page(c.host) else 2   # several leading judgments can sit on one law site
+        if c.query_set == "statute":
+            candidates.append(c)             # a section's text takes no judgment's place
+            continue
         if per_host.get(c.host, 0) >= cap:
             dropped.append({"url": c.hit.url, "reason": f"already {cap} sources from this site"})
             continue
@@ -1204,7 +1316,7 @@ def research_topic(
         if not (published or updated):
             published = url_date(hit.url, today)
             found_in = "URL (month)" if published else ""
-        if len(text) < 300:
+        if len(text) < (80 if c.query_set == "statute" else 300):      # some sections are two lines
             return {"url": hit.url, "reason": "no readable text"}
         latest = max(d for d in (published, updated) if d) if (published or updated) else None
         if latest is None and not cfg.keep_undated:
@@ -1215,11 +1327,14 @@ def research_topic(
             if age_days > max_age * 30.44 and not exempt:
                 return {"url": hit.url, "reason": f"too old ({latest.isoformat()}, limit {max_age} months)"}
         authority, issuer = source_authority(c.host, text, c.official)
+        if c.query_set == "statute":
+            # section_pages matched its title; the text may start with the site's own header.
+            authority, issuer = "statute", " ".join(_ACT_SECTION.search(_plain(hit.title))["act"].split(" - ")[0].split())
         judgment = authority in ("supreme_court", "high_court")
         text = text[: cfg.max_source_chars_judgment if judgment else cfg.max_source_chars]
         try:
             facts, unquoted = extract_facts(topic, clean_title(hit.title, html, text, c.host), text, ask,
-                                            cfg.max_facts_per_source)
+                                            cfg.max_facts_per_source, cfg.country)
         except Exception as exc:  # noqa: BLE001 - a failed extraction loses this source only
             logger.warning("Fact extraction failed for %s: %s", hit.url[:120], one_line(exc))
             return {"url": hit.url, "reason": f"fact extraction failed: {one_line(exc, 120)}"}
@@ -1243,7 +1358,8 @@ def research_topic(
     good = [item for item in built if not isinstance(item, dict)]
     dropped.extend(item for item in built if isinstance(item, dict))
     if legal:
-        law = [x for x in good if law_page(x.domain)][: cfg.legal_authority_slots]
+        acts_first = [x for x in good if x.query_set == "statute"]
+        law = acts_first + [x for x in good if law_page(x.domain) and x not in acts_first][: cfg.legal_authority_slots]
         good = law + [x for x in good if x not in law]
     for item in good:
         if len(sources) < max_sources:
@@ -1260,7 +1376,7 @@ def research_topic(
         categories=categories, sensitive=sensitive, historical=historical, max_age_months=max_age,
         queries=queries, sources=sources, dropped=dropped, credits_used=credits,
         legal_plan=({**legal_plan.model_dump(), "checked_for_overruling": checked} if legal_plan is not None else {}),
-        query_sets=({k: [ps.query for ps in planned if ps.query_set == k] for k in ("authority", "current", "overruling")}
+        query_sets=({k: [ps.query for ps in planned if ps.query_set == k] for k in ("authority", "statute", "current", "overruling")}
                     if legal else {}))
     logger.info("Research for %r: %s (%.1fs)", topic[:80], pack.summary_line(), time.monotonic() - started)
     for d in dropped:
