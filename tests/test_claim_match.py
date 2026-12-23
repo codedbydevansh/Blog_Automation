@@ -64,8 +64,8 @@ def test_number_words_and_no_are_not_negations():
 
 # -- the check -----------------------------------------------------------------
 def _pkg(html, **k):
-    return ContentPackage(**{**{"blog_title": "T", "seo_title": "T", "meta_description": "M", "estimated_ai_cost": "", "blog_html": html,
-                                    "linkedin_post": "", "x_post": "", "instagram_caption": ""}, **k})
+    return ContentPackage(**{"blog_title": "T", "seo_title": "T", "meta_description": "M", "estimated_ai_cost": "", "blog_html": html,
+                                    "linkedin_post": "", "x_post": "", "instagram_caption": "", **k})
 
 
 _n = iter(range(10**6))
@@ -128,7 +128,7 @@ def test_a_skipped_fact_is_asked_about_once_more():
     a, b = _claim("Section 138 sets a 30 day notice.", "", "unsupported"), _claim("The fine is Rs 5,000.", "", "unsupported")
     rep, asked = _run(FACTS, _pack(THIRTY), [a], [b])
     assert len(rep.claims) == 2 and rep.unchecked == []
-    assert "- The fine is Rs 5,000." in asked[1] and "- Section 138" not in asked[1].split("in them only")[1]
+    assert "- The fine is Rs 5,000." in asked[1] and "- Section 138" not in asked[1].split("left out these sentences")[1]
 
 
 def test_a_fact_nobody_checked_is_named_and_fails_the_article():

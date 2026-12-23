@@ -421,7 +421,7 @@ def passages(page: str, article: str, limit: int) -> str:
         return page
     low = page.lower()
     needles = [rf"(?:section|sec\.|s\.|rule|article|clause)\s*{re.escape(r)}\b" for r in sorted(claim_match.references(article))]
-    needles += [re.escape(m.group(1).split()[-1].lower()) for m in claim_match._CASE_RE.finditer(article)]
+    needles += [re.escape(m.group(1).split()[-1].lower()) for m in claim_match.cases(article)]
     needles += [rf"\b{int(q.value)}\s*{q.unit}" for q in sorted(claim_match.quantities(article))
                 if q.unit not in ("money", "percent") and q.value.is_integer()]
     needles += [r"\bprovided (?:further )?that\b", r"\bproviso\b", r"\bnotwithstanding\b", r"\boverruled\b", r"\bexcept\b"]
@@ -648,16 +648,24 @@ def drop_foreign(claims: list[Claim], article: str) -> list[Claim]:
     return out
 
 
+# Written by grounding.finish_article, not by the model: the date line, and the list old articles end with.
+_OWN_LINES_RE = re.compile(r"<p><em>Last updated:.*?</em></p>|<h2>Sources</h2>\s*<ul>.*?</ul>\s*$", re.DOTALL)
+
+
 def uncovered(pkg, claims: list[Claim]) -> list[str]:
-    """Sentences with an amount, period, section or case that no listed claim covers: nobody checked them."""
+    """Sentences with an amount, count, period, date, section or case that no listed claim covers: nobody checked
+    them. A count is looked at in full sentences only ("15 Questions to Ask" is a heading), from ten up."""
     seen = " ".join(squash(c.claim) for c in claims)
-    q, refs, cases = claim_match.quantities(seen), claim_match.references(seen), seen
+    q, refs, days, numbers = (claim_match.quantities(seen), claim_match.references(seen), claim_match.dates(seen),
+                              claim_match._values(seen))
     out: list[str] = []
-    for text in [pkg.blog_title, pkg.meta_description, *graphic_texts(pkg), *article_text(pkg.blog_html).split("\n")]:
+    for text in [pkg.blog_title, pkg.meta_description, *graphic_texts(pkg), *article_text(_OWN_LINES_RE.sub("", pkg.blog_html)).split("\n")]:
         for sentence in claim_match.sentences(text):
-            named = [m.group(1).split()[-1].lower() for m in claim_match._CASE_RE.finditer(sentence)]
+            named = [m.group(1).split()[-1].lower() for m in claim_match.cases(sentence)]
+            many = {c.value for c in claim_match.counts(sentence) if c.value >= 10} if sentence.rstrip("\"')”’ ")[-1:] in ".!?" else set()
             if (claim_match.quantities(sentence) - q or claim_match.references(sentence) - refs
-                    or any(n not in cases for n in named)) and sentence not in out:
+                    or claim_match.dates(sentence) - days or many - numbers
+                    or any(n not in seen for n in named)) and sentence not in out:
                 out.append(sentence)
     return out
 
@@ -731,8 +739,9 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
         left = uncovered(pkg, claims)
         if left:
             # The checker skips a fact now and then: ask once more, about those sentences only.
-            more = listed(user + "\nYour last list left out the facts in these sentences. List and label the claims in "
-                          "them only:\n" + untrusted("\n".join(f"- {s}" for s in left[:40])))
+            more = listed(user + "\nYour last list left out these sentences. Give one claim for every sentence, in its own "
+                          "words, and label it. Plain advice that states no fact about the world (\"block 30 minutes every "
+                          "Friday\") gets kind \"other\"; a rule, deadline, fee, date or statistic never does:\n" + untrusted("\n".join(f"- {s}" for s in left[:40])))
             have = {squash(c.claim) for c in claims}
             claims += [c for c in more if squash(c.claim) not in have]
             left = uncovered(pkg, claims)

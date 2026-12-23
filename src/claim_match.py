@@ -5,18 +5,20 @@ page. That proves the page contains the words, not that they back the claim: "fi
 was accepted on a quote that says 30 days (audit A1). mismatch() compares the parts a reader acts on:
 
 * amounts with a unit (30 days, 6 months, 12%, Rs 50 lakh), number words included;
+* counts without a unit (20 or more employees), full dates, and sub-sections (13B(2));
 * section, rule and article numbers, and years, which must appear in the sources;
 * the court, which the quoted source must mention, and case names, which some source must;
 * "not", and may against must, when claim and quote are otherwise nearly the same sentence.
 
-It is deliberately narrow. A figure the quote leaves out counts when the page states it close by:
-checkers quote half a sentence. Only the site's own words are compared, never outside knowledge.
+It is deliberately narrow. A figure the quote leaves out counts when the page states it close by, or
+where the page talks about the same thing: checkers quote half a sentence. Only the site's own words are compared, never outside knowledge.
 """
 
 from __future__ import annotations
 
 import difflib
 import re
+from functools import lru_cache
 from typing import NamedTuple
 
 from style import NO_BREAK
@@ -33,7 +35,7 @@ _UNIT = {"day": "day", "week": "week", "month": "month", "year": "year", "hour":
 _CURRENCY = r"(?:₹|\$|€|£|\brs\.?|\binr|\busd|\brupees?)"
 _QTY_RE = re.compile(
     rf"(?P<cur>{_CURRENCY})?\s*(?P<num>{_NUM})(?:\s*(?:-|–|to|or|and)\s*(?P<cur2>{_CURRENCY})?\s*(?P<num2>{_NUM}))?"
-    rf"[-\s]*(?P<scale>hundred|thousand|lakhs?|lacs?|crores?|million|billion|[km]\b)?[-\s]*"
+    rf"[-\s]{{0,3}}(?P<scale>hundred|thousand|lakhs?|lacs?|crores?|million|billion|[km]\b)?[-\s]{{0,3}}"
     rf"(?P<unit>(?:calendar |working |business )?(?:days?|weeks?|months?|years?|hours?|hrs?|minutes?|mins?)\b|%|per\s?cent\b|rupees\b|/-)?",
     re.IGNORECASE)
 _REF_RE = re.compile(r"\b(?:sections?|sec\.|rules?|articles?|clauses?|regulations?)\s+(\d+[a-z]{0,2})\b", re.IGNORECASE)
@@ -63,10 +65,22 @@ def sentences(text: str) -> list[str]:
     return [s.strip() for s in _SENTENCE_RE.split(text or "") if s.strip()]
 
 
-def quantities(text: str) -> set[Quantity]:
-    """Every number in the text that carries a unit: "six to eighteen months" is 6 months and 18 months."""
-    out: set[Quantity] = set()
-    for m in _QTY_RE.finditer((text or "").replace("\u00a0", " ")):
+_HUNDREDS_RE = re.compile(rf"\b(one|two|three|four|five|six|seven|eight|nine|a) hundred(?:(?: and)?[ -]({_WORD_NUM}))?\b", re.IGNORECASE)
+
+
+@lru_cache(maxsize=64)
+def _norm(text: str) -> str:
+    """One space between words, and "one hundred and eighty" as 180: read word by word it was 80."""
+    def digits(m: re.Match) -> str:
+        return str(int(_WORDS.get(m[1].lower(), 1) * 100 + ((_value(m[2]) or 0) if m[2] else 0)))
+    return _HUNDREDS_RE.sub(digits, " ".join((text or "").split()))
+
+
+@lru_cache(maxsize=64)
+def _found(text: str) -> tuple[tuple[int, int, Quantity], ...]:
+    """(start, end, quantity) of every number with a unit in _norm(text)."""
+    out: list[tuple[int, int, Quantity]] = []
+    for m in _QTY_RE.finditer(_norm(text)):
         unit_raw = re.sub(r"\s+", " ", (m["unit"] or "").lower())
         unit_raw = re.sub(r"^(?:calendar|working|business) ", "", unit_raw)
         money = bool(m["cur"] or m["cur2"]) or unit_raw in ("rupees", "/-")
@@ -77,7 +91,95 @@ def quantities(text: str) -> set[Quantity]:
         for raw in (m["num"], m["num2"]):
             value = _value(raw) if raw else None
             if value is not None:
-                out.add(Quantity(value * scale, unit))
+                out.append((m.start(), m.end(), Quantity(value * scale, unit)))
+    return tuple(out)
+
+
+def quantities(text: str) -> set[Quantity]:
+    """Every number in the text that carries a unit: "six to eighteen months" is 6 months and 18 months."""
+    return {q for _, _, q in _found(text or "")}
+
+
+_MONTHS = {m: n for n, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+_MONTH = (r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|"
+          r"nov(?:ember)?|dec(?:ember)?)")
+_DMY_RE = re.compile(rf"(?<![\d.,/-])(\d{{1,2}})(?:st|nd|rd|th)?(?: day)?(?: of)? {_MONTH}\b\.?(?:,? ((?:19|20)\d\d)\b)?", re.IGNORECASE)
+_MDY_RE = re.compile(rf"\b{_MONTH}\.? (\d{{1,2}})(?:st|nd|rd|th)?(?![\d%])(?:,? ((?:19|20)\d\d)\b)?", re.IGNORECASE)
+_MY_RE = re.compile(rf"\b{_MONTH}\.?,? ((?:19|20)\d\d)\b", re.IGNORECASE)
+_NUM_DATE_RE = re.compile(r"(?<![\d./-])(?:(\d{1,2})[./-](\d{1,2})[./-]((?:19|20)\d\d)|((?:19|20)\d\d)-(\d\d)-(\d\d))(?![\d/-])")
+
+
+def _date_spans(text: str) -> list[tuple[int, int, int, int, int]]:
+    """(start, end, day, month, year) in _norm(text); 0 for a part that is not given."""
+    text, out = _norm(text), []
+    for m in _NUM_DATE_RE.finditer(text):
+        d, mo, y = (int(m[1]), int(m[2]), int(m[3])) if m[1] else (int(m[6]), int(m[5]), int(m[4]))
+        out.append((m.start(), m.end(), d, mo, y))
+    for m in _DMY_RE.finditer(text):
+        out.append((m.start(), m.end(), int(m[1]), _MONTHS[m[2][:3].lower()], int(m[3] or 0)))
+    for m in _MDY_RE.finditer(text):
+        if m[3] or m[1].lower() != "may":             # "may 10 persons" is no date
+            out.append((m.start(), m.end(), int(m[2]), _MONTHS[m[1][:3].lower()], int(m[3] or 0)))
+    for m in _MY_RE.finditer(text):
+        out.append((m.start(), m.end(), 0, _MONTHS[m[1][:3].lower()], int(m[2])))
+    return [x for x in out if x[2] <= 31 and 1 <= x[3] <= 12]
+
+
+def dates(text: str) -> set[tuple[str, int, int]]:
+    """The dates a text gives, as ("day", 31, 7) for 31 July and ("month", 7, 2026) for July 2026: "31 July
+    2026" gives both, however it is written."""
+    out = set()
+    for _, _, d, mo, y in _date_spans(text or ""):
+        if d:
+            out.add(("day", d, mo))
+        if y:
+            out.add(("month", mo, y))
+    return out
+
+
+_COUNT_RE = re.compile(rf"(?<![\w.,/:-])(\d+(?:,\d+)*(?:\.\d+)?)(?:([km])\b)?(?![\w/]|[.,:-]\d)|\b({_WORD_NUM})\b", re.IGNORECASE)
+_COUNT_SCALE_RE = re.compile(r" (thousand|lakhs?|lacs?|crores?|million|billion)\b", re.IGNORECASE)
+_LABEL_RE = re.compile(r"(?:\b(?:no|nos|number|form|rule|order|chapter|part|schedule|step|page|para|paragraph|class|day|week|month|year|s|sec|section|sections|"
+                       r"article|articles|clause|regulation|bns|bnss|bsa|ipc|crpc|cpc|version|phase)\.? ?)$", re.IGNORECASE)
+SMALL_WORD = 10           # "two motions", "one of": number words under ten are left alone
+
+
+@lru_cache(maxsize=64)
+def _count_spans(text: str) -> tuple[tuple[int, int, Quantity], ...]:
+    clean = _norm(text)
+    taken = [(a, b) for a, b, _ in _found(text)] + [(a, b) for a, b, *_ in _date_spans(text)]
+    out = []
+    for m in _COUNT_RE.finditer(clean):
+        value = _value(m[1] or m[3])
+        bracketed = clean[max(0, m.start() - 1): m.end() + 1] == f"({m[0]})"             # "(2)" is a sub-section or a list mark
+        if (value is None or (m[3] and value < SMALL_WORD) or bracketed or _YEAR_RE.fullmatch(m[0]) or any(a <= m.start() < b for a, b in taken)
+                or _LABEL_RE.search(clean[max(0, m.start() - 14): m.start()])):
+            continue
+        scale = _COUNT_SCALE_RE.match(clean, m.end())
+        word = m[2] or (scale[1] if scale else "")
+        out.append((m.start(), m.end(), Quantity(value * (_SCALE[word.lower()] if word else 1.0), "")))
+    return tuple(out)
+
+
+def counts(text: str) -> set[Quantity]:
+    """Numbers without a unit that say how many or how much ("20 or more employees", "the fee is 500"). Years,
+    dates, section and form numbers are not counts."""
+    return {q for _, _, q in _count_spans(text or "")}
+
+
+def _values(text: str) -> set[float]:
+    """Every number in the text, whatever it counts."""
+    return {q.value for q in quantities(text) | counts(text)} | {_value(n) or 0.0 for n in re.findall(r"\d[\d,]*(?:\.\d+)?", _norm(text))}
+
+
+_SUB_RE = re.compile(r"\b(\d+[a-z]{0,2})((?: ?(?:, |and |or |to )?\([\da-z]{1,4}\)){1,6})", re.IGNORECASE)
+
+
+def subsections(text: str) -> dict[str, list[str]]:
+    """{"13b": ["1", "2"]} for "section 13B(1) and (2)"."""
+    out: dict[str, list[str]] = {}
+    for m in _SUB_RE.finditer(_norm(text or "")):
+        out.setdefault(m[1].lower(), []).extend(re.findall(r"\(([\da-z]+)\)", m[2].lower()))
     return out
 
 
@@ -127,7 +229,26 @@ def _turned(claim: str, evidence: str) -> str:
 
 _ANY_COURT = frozenset(["the", "this", "that", "a", "any", "each", "every", "one", "several", "many", "some", "other", "recent", "most", "different", "various", "state"])
 _COURT_RE = re.compile(r"\b(supreme court|(?:[A-Z][a-z]+(?: (?:and|&) [A-Z][a-z]+)? )high court|high court of [A-Z][a-z]+)\b", re.IGNORECASE)
-_CASE_RE = re.compile(r"\b([A-Z][\w.'-]*(?: (?:[A-Z][\w.'-]*|of|and|&|the)){0,5}) (?:v\.?|vs\.?|versus) ([A-Z][\w.'-]*)")
+_CASE_RE = re.compile(r"(?<![\w.'-])([A-Z][\w.'-]{0,40}(?: (?:[A-Z][\w.'-]{0,40}|of|and|&|the)){0,5}) (v\.|v|vs\.?|versus) ([A-Z][\w.'-]{0,40})")
+_CASE_CONTEXT_RE = re.compile(r"\b(?:court|tribunal|bench|judge?ment|SCC|AIR|INSC|SCR|State|Union|Ltd|Limited|Commissioner|Singh|Kumar|Sharma|Kaur|Devi|"
+                              r"Gupta|Verma|Khan|Reddy|Rao|Patel|Yadav|Jain|Bano|Begum)\b|\((?:19|20)\d\d\)", re.IGNORECASE)
+_NO_PARTY = frozenset(["court", "courts", "divorce", "bail", "act", "law", "notice", "fact", "facts", "reality", "supreme", "high", "district", "civil",
+                       "criminal", "mutual", "contested", "tribunal", "lawyer", "arbitration", "mediation", "litigation"])
+_HIGH_COURTS = frozenset(["allahabad", "andhra", "pradesh", "bombay", "mumbai", "calcutta", "kolkata", "chhattisgarh", "delhi", "gauhati", "guwahati", "gujarat", "himachal", "jammu",
+                          "kashmir", "ladakh", "jharkhand", "karnataka", "kerala", "madhya", "madras", "chennai", "manipur", "meghalaya", "orissa", "odisha", "patna", "punjab",
+                          "haryana", "rajasthan", "sikkim", "telangana", "tripura", "uttarakhand"])
+
+
+def cases(text: str) -> list[re.Match]:
+    """The court cases a text names (group 1 and 3: the parties). "X v. Y" is one; "X vs Y" only beside a court, a
+    year in brackets or a party's name: "Next.js vs Remix" and "Mutual vs Contested Divorce" compare things."""
+    out = []
+    for m in _CASE_RE.finditer(text or ""):
+        around = text[max(0, m.start() - 80): m.end() + 80]
+        sides = {m[1].split()[-1].lower().strip("."), m[1].split()[0].lower(), m[3].lower().strip(".")}
+        if m[2] == "v." or (_CASE_CONTEXT_RE.search(around) and not sides & _NO_PARTY):
+            out.append(m)
+    return out
 
 
 def _names(claim: str, page: str, everywhere: str) -> str:
@@ -136,18 +257,21 @@ def _names(claim: str, page: str, everywhere: str) -> str:
     for m in _COURT_RE.finditer(claim):
         words = [w for w in re.findall(r"[a-z]+", m.group(1).lower()) if w not in ("high", "court", "of", "and", "the", "supreme")]
         court = "supreme court" if "supreme" in m.group(1).lower() else "high court"
-        if court not in page_l or (court == "high court" and words and words[-1] not in page_l
-                                   and words[-1] not in _ANY_COURT):
+        # Only a real High Court's name must stand on the page: "the jurisdictional High Court" names none.
+        named = [w for w in words if w in _HIGH_COURTS]
+        known = court in page_l or (court == "supreme court" and "apex court" in page_l)
+        if not known or (named and not any(w in page_l for w in named)):
             return f"the quoted source does not mention the {m.group(1)}"
-    for m in _CASE_RE.finditer(claim):
+    for m in cases(claim):
         first = m.group(1).split()[-1].lower().strip(".")
-        if first not in all_l or m.group(2).lower().strip(".") not in all_l:
+        if first not in all_l or m.group(3).lower().strip(".") not in all_l:
             return f"no source names the case {m.group(0)}"
     return ""
 
 
 SAME_SENTENCE = 0.6       # word-order similarity that makes claim and quote "the same sentence"
 NEAR = 400                # characters around the quote that count as its context
+AROUND = 250              # characters around a figure that show what it is about
 
 
 def _nearby(evidence: str, page: str) -> str:
@@ -158,7 +282,7 @@ def _nearby(evidence: str, page: str) -> str:
 
 def _say(q: Quantity) -> str:
     n = f"{q.value:,.0f}" if q.value.is_integer() else f"{q.value:g}"
-    return f"Rs/$ {n}" if q.unit == "money" else f"{n}%" if q.unit == "percent" else f"{n} {q.unit}{'' if q.value == 1 else 's'}"
+    return n if not q.unit else f"Rs/$ {n}" if q.unit == "money" else f"{n}%" if q.unit == "percent" else f"{n} {q.unit}{'' if q.value == 1 else 's'}"
 
 
 def names(text: str) -> set[str]:
@@ -168,7 +292,7 @@ def names(text: str) -> set[str]:
         words = m.group(1).lower().split()
         out.add("court:" + " ".join(w for w in words if w not in _ANY_COURT))
     for m in _CASE_RE.finditer(text or ""):
-        out.add(f"case:{m.group(1).split()[-1].lower()} v {m.group(2).lower().strip('.')}")
+        out.add(f"case:{m.group(1).split()[-1].lower()} v {m.group(3).lower().strip('.')}")
     return out
 
 
@@ -198,21 +322,67 @@ _NO = frozenset(["zero", "none", "nothing", "nobody", "instead", "rather", "avoi
 _FILLER = frozenset(["only", "just", "that", "this", "with", "your", "have", "been", "they", "them", "from", "more", "than", "when", "what", "will", "need", "want", "does"])
 
 
+def _topic(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z]+", text.lower()) if len(w) > 3 and w not in _FILLER and w not in _UNIT}
+
+
+def _stated(q: Quantity, claim: str, page: str, spans: tuple[tuple[int, int, Quantity], ...]) -> bool:
+    """The page gives this figure where it talks about what the claim is about: "Rs 50,000" further down, for
+    something else, backs nothing."""
+    text, said = _norm(page), _norm(claim)
+    # A claim may join two facts: only its words around this figure count.
+    words = set().union(*(_topic(said[max(0, a - 80): b + 80]) for a, b, found in (*_found(claim), *_count_spans(claim)) if found == q))
+    return any(found == q and (not words or len(words & _topic(text[max(0, a - AROUND): b + AROUND])) / len(words) >= 0.34)
+               for a, b, found in spans)
+
+
+def _wrong_figure(claim: str, evidence: str, near: str, page: str) -> str:
+    for mine, theirs, close, spans in (
+            (quantities(claim), quantities(evidence), quantities(near), _found(page)),
+            (counts(claim), counts(evidence), counts(near), _count_spans(page))):
+        for q in sorted(mine - theirs):
+            if not q.unit and q.value in _values(evidence):
+                continue                      # "the fee is 500" on "a fee of Rs 500"
+            same_unit = {t for t in theirs if t.unit == q.unit}
+            if q in close and (not same_unit or same_unit & mine):
+                continue                      # the quote is half of the sentence that states it
+            if same_unit and not same_unit & mine:
+                return f"the claim says {_say(q)}, the quoted source says {' and '.join(_say(t) for t in sorted(same_unit))}"
+            if not _stated(q, claim, page, spans) and not (not q.unit and q.value in _values(near)):
+                return f"the source does not state {_say(q)}"
+    return ""
+
+
+def _wrong_date(claim: str, evidence: str, near: str, pool: str) -> str:
+    mine, theirs, close = dates(claim), dates(evidence), dates(near)
+    for d in sorted(mine - theirs):
+        same = {t for t in theirs if t[0] == d[0]}
+        shown = f"{d[1]}/{d[2]}"
+        if same and not same & mine and d not in close:
+            return f"the claim gives the date {shown}, the quoted source {' and '.join(f'{t[1]}/{t[2]}' for t in sorted(same))}"
+        if d not in close and d not in dates(pool):
+            return f"no source gives the date {shown}"
+    return ""
+
+
+def _wrong_subsection(claim: str, evidence: str, near: str) -> str:
+    theirs, close = subsections(evidence), subsections(near)
+    for base, subs in subsections(claim).items():
+        if theirs.get(base) and subs[0] not in theirs[base] and subs[0] not in close.get(base, []):
+            return f"the claim cites {base}({subs[0]}), the quoted source {base}({theirs[base][0]})"
+    return ""
+
+
 def mismatch(claim: str, evidence: str, page: str = "", everywhere: str = "", ignore_years: frozenset[str] = frozenset()) -> str:
     """Why the evidence does not back the claim, '' when it does. page: the source's text; everywhere: every
     source's text (an Act's year or a section number may stand in another source). ignore_years: the
     current year, which an article may name on its own."""
-    mine, theirs = quantities(claim), quantities(evidence)
-    near = quantities(_nearby(evidence, page)) if page else set()
-    for q in sorted(mine - theirs):
-        same_unit = {t for t in theirs if t.unit == q.unit}
-        if q in near and (not same_unit or same_unit & mine):
-            continue                      # the quote is half of the sentence that states it
-        if same_unit and not same_unit & mine:
-            return f"the claim says {_say(q)}, the quoted source says {' and '.join(_say(t) for t in sorted(same_unit))}"
-        if q not in quantities(page or evidence):
-            return f"the source does not state {_say(q)}"
+    near = _nearby(evidence, page) if page else ""
     pool = f"{evidence}\n{page}\n{everywhere}"
+    wrong = (_wrong_figure(claim, evidence, near, page or evidence) or _wrong_date(claim, evidence, near, pool)
+             or _wrong_subsection(claim, evidence, near))
+    if wrong:
+        return wrong
     lost = sorted(references(claim) - {t.lower() for t in re.findall(r"\b\d+[a-z]{0,2}\b", pool.lower())})
     if lost:
         return f"no source mentions {', '.join(lost)}"
