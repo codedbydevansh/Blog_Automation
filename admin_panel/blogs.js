@@ -186,6 +186,11 @@ export function factCheckView(fc, editedAt = '') {
   if (!fc.checked && fc.error) notes.push(`Reason: ${fc.error}`);
   if (fc.sensitive && legalGaps) notes.push('A legal or government topic: every legal claim needs a source before this is approved.');
   if (typeof fc.stale === 'string' && fc.stale) notes.push(fc.stale);
+  const unchecked = (Array.isArray(fc.unchecked) ? fc.unchecked : []).filter((s) => typeof s === 'string' && s);
+  if (unchecked.length) {
+    notes.push(`Not checked, please check by hand: ${unchecked.slice(0, 5).map((s) => `“${s}”`).join(' ')}`
+      + (unchecked.length > 5 ? ` and ${unchecked.length - 5} more.` : ''));
+  }
   if (fc.flagged_cut) notes.push('Some flagged claims are left out here; the full list is in the Discord report.');
   if (Array.isArray(fc.rewrite_changes) && fc.rewrite_changes.length) {
     notes.push('A humanizer pass changed facts or links, so it was undone.');

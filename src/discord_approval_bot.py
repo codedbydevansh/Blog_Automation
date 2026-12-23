@@ -276,7 +276,7 @@ def _add_fact_fields(embed: discord.Embed, fc) -> None:
         value = f"**{fc.summary_line()}**"
         if lines:
             value += "\n" + _fit_lines(lines, 1000 - len(value) - 1, "claims")
-    stale = fc.stale_warning()
+    stale = fc.dates_warning()
     if stale and len(value) < 850:
         value += f"\n🕰️ {_md(stale)[:170]}"
     if fc.rewrite_changes and len(value) < 900:

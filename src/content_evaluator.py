@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 import authorities
+import claim_match
 import grounding as grounding_mod
 import legal_checks
 import seo
@@ -2056,6 +2057,12 @@ UNSUPPORTED_LEGAL_COST = 20    # per unsupported claim about the law, a date, an
 UNSUPPORTED_OTHER_COST = 3     # per unsupported "other" claim: mostly advice the checker listed anyway
 
 
+def states_a_figure(claim) -> bool:
+    """A claim about the world with a number in it ("Fine of Rs 50,000", "66% of cases"). Plain advice the
+    checker listed anyway ("start with 3 pillars", kind other) is not one."""
+    return claim.kind != "other" and bool(re.search(r"\d", claim.claim) or claim_match.quantities(claim.claim))
+
+
 def _unsupported_cost(claim) -> int:
     if claim.is_legal:
         return UNSUPPORTED_LEGAL_COST
@@ -2085,7 +2092,8 @@ _VERDICT_REASON = {
 def apply_fact_check(report: QualityReport, fc: FactCheckReport, settings: QualitySettings) -> QualityReport:
     """The report with the fact check scored as the "Source accuracy" criterion and its hard rules applied:
     any contradicted, outdated, misattributed or superseded claim fails the article; on a sensitive topic (legal, tax, financial, medical,
-    government) so does any unsupported legal claim; a check that could not run fails it too, so a
+    government) so does any unsupported legal claim; on every topic so does an unsupported number, and a
+    figure, section or case the checker never got to; a check that could not run fails it too, so a
     person checks the facts. Other unsupported claims only lower the score."""
     criteria = [c for c in report.blog.criteria if c.key != SOURCE_ACCURACY.key]
     if fc.checked:
@@ -2109,6 +2117,13 @@ def apply_fact_check(report: QualityReport, fc: FactCheckReport, settings: Quali
         for verdict, why in _VERDICT_REASON.items():
             if fc.count(verdict):
                 reasons.append(f"Fact check: {fc.count(verdict)} claim(s) {why}.")
+        figures = [c for c in unsupported if states_a_figure(c)]
+        if figures:
+            # On every topic: a number no source gives is invented, or nobody can tell (audit A6).
+            reasons.append(f"Fact check: {len(figures)} number(s) no source gives.")
+        if fc.unchecked:
+            reasons.append(f"Fact check: {len(fc.unchecked)} sentence(s) with a figure, section or case were not checked; "
+                           "a person must check them.")
         if fc.sensitive and legal:
             reasons.append(f"Fact check: {len(legal)} unsupported legal claim(s) on a "
                            f"{'/'.join(fc.categories) or 'sensitive'} topic; none are allowed.")
@@ -2165,8 +2180,8 @@ def _fact_check_markdown(fc: FactCheckReport) -> list[str]:
     out = ["## Fact check", "", f"- Result: {fc.summary_line()}",
            f"- Checked by: {fc.model or 'unknown'}{f' at {fc.checked_at}' if fc.checked_at else ''}",
            f"- Topic: {', '.join(fc.categories) + ' (sensitive)' if fc.sensitive else 'general'}"]
-    if fc.stale_warning():
-        out.append(f"- **Source dates:** {fc.stale_warning()}")
+    if fc.dates_warning():
+        out.append(f"- **Source dates:** {fc.dates_warning()}")
     if fc.rewrite_changes:
         out.append(f"- Humanizer pass undone, it changed: {', '.join(fc.rewrite_changes[:10])}")
     out.append("")
