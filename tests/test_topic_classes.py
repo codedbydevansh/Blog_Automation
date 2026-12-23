@@ -55,6 +55,7 @@ def test_other_clients_are_judged_by_the_topic(niche):
     ("Delhi District Court\nRam vs Shyam on 4 May, 2024\nAs held by the Supreme Court of India in X, the plaint fails.", "commentary"),
     ("Income Tax Appellate Tribunal - Delhi\nA vs B on 1 June, 2025\nReliance on Bombay High Court.", "commentary"),
     ("Supreme Court - Daily Orders\nNiyati Sinha vs Aditya Kumar on 22 July, 2026\nIN THE SUPREME COURT", "supreme_court"),
+    ("Income Tax Appellate Tribunal - Delhi. Reliance on Bombay High Court in A vs B.", "commentary"),   # no line breaks
     ("[Cites 4, Cited by 20]\nCalcutta High Court (Appellete Side)\nSoumik Sen vs Sg on 19 August, 2026", "high_court"),
     ("[Cites\n0, Cited by556] \\[Entire Act]\nUnion of India - Section\nSection 17 in The Guardians And Wards Act, 1890\nthe Supreme Court of India", "commentary"),
 ])
@@ -100,3 +101,10 @@ def test_legal_claims_that_rest_on_undated_or_old_pages_are_pointed_out():
     assert "(S2)" in rep(authority="government", published="2021-01-01").dates_warning()
     assert rep(authority="government", published="2026-10-01").dates_warning() == ""
     assert rep(authority="statute").dates_warning() == ""
+
+
+def test_a_proviso_far_down_a_long_page_is_shown_to_the_checker():
+    import fact_check as fc
+
+    page = "The court may grant bail. " * 1500 + "PROVISO: unless the accused is a minor. " + "Other text. " * 500
+    assert "unless the accused is a minor" in fc.passages(page, "Bail may be granted.", 6000)

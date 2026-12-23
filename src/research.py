@@ -430,7 +430,8 @@ def kanoon_court(head: str) -> str:
     for before, line in pairwise(lines):
         if re.search(r"\bvs?\.?\s", line, re.IGNORECASE) and re.search(r"\bon \d{1,2} \w+,? \d{4}|\.\.\.", line):
             return before[:120]
-    return lines[0][:120] if lines else ""
+    # No line of its own: only the first sentence, so a court cited after it is not taken for the deciding one.
+    return re.split(r"\.\s", lines[0], maxsplit=1)[0][:120] if lines else ""
 
 
 def source_authority(host: str, text: str = "", official: bool = False) -> tuple[str, str]:

@@ -424,7 +424,7 @@ def passages(page: str, article: str, limit: int) -> str:
     needles += [re.escape(m.group(1).split()[-1].lower()) for m in claim_match._CASE_RE.finditer(article)]
     needles += [rf"\b{int(q.value)}\s*{q.unit}" for q in sorted(claim_match.quantities(article))
                 if q.unit not in ("money", "percent") and q.value.is_integer()]
-    needles += [r"\bprovided (?:further )?that\b", r"\bnotwithstanding\b", r"\boverruled\b", r"\bexcept\b"]
+    needles += [r"\bprovided (?:further )?that\b", r"\bproviso\b", r"\bnotwithstanding\b", r"\boverruled\b", r"\bexcept\b"]
     spans = [(0, min(limit // 4, len(page)))]
     size = spans[0][1]
     for needle in dict.fromkeys(needles):
