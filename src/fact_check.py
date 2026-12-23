@@ -565,7 +565,7 @@ def _readable(item: dict) -> dict:
     return out
 
 
-def verify(raw_claims: list[dict], texts: dict[str, str], year: str = "") -> list[Claim]:
+def verify(raw_claims: list[dict], texts: dict[str, str], year: str = "", legal: bool = False) -> list[Claim]:
     """Claims from the checker, with every evidence quote checked against its source text, and every supported
     claim compared with its quote (claim_match). year: the current one, which an article may name itself."""
     squashed = {k: squash(v) for k, v in texts.items()}
@@ -593,7 +593,7 @@ def verify(raw_claims: list[dict], texts: dict[str, str], year: str = "") -> lis
                 c.verdict, c.evidence, c.source_id = "unsupported", "", ""
             else:
                 c.source_id = src
-                why = (claim_match.mismatch(c.claim, ev, squashed[src], everywhere, frozenset({year}))
+                why = (claim_match.mismatch(c.claim, ev, squashed[src], everywhere, frozenset({year}), legal)
                        if c.verdict == "supported" else "")
                 if why:
                     c.note = (f"checker said supported, but {why} (quote from {src}: \"{c.evidence[:160]}\"); " + c.note).strip("; ")
@@ -649,20 +649,25 @@ def drop_foreign(claims: list[Claim], article: str) -> list[Claim]:
 
 
 # Written by grounding.finish_article, not by the model: the date line, and the list old articles end with.
-_OWN_LINES_RE = re.compile(r"<p><em>Last updated:.*?</em></p>|<h2>Sources</h2>\s*<ul>.*?</ul>\s*$", re.DOTALL)
+_OWN_LINES_RE = re.compile(r"^\s*<p><em>Last updated:[^<]{0,40}</em></p>|<h2>Sources</h2>\s*<ul>(?:(?!</ul>).)*</ul>\s*$", re.DOTALL)
 
 
-def uncovered(pkg, claims: list[Claim]) -> list[str]:
+def uncovered(pkg, claims: list[Claim], legal: bool = False) -> list[str]:
     """Sentences with an amount, count, period, date, section or case that no listed claim covers: nobody checked
-    them. A count is looked at in full sentences only ("15 Questions to Ask" is a heading), from ten up."""
+    them. Counts are looked at from ten up, and not in headings ("15 Questions to Ask")."""
+    from content_evaluator import parse_blocks
+
     seen = " ".join(squash(c.claim) for c in claims)
     q, refs, days, numbers = (claim_match.quantities(seen), claim_match.references(seen), claim_match.dates(seen),
                               claim_match._values(seen))
     out: list[str] = []
-    for text in [pkg.blog_title, pkg.meta_description, *graphic_texts(pkg), *article_text(_OWN_LINES_RE.sub("", pkg.blog_html)).split("\n")]:
+    blocks, _ = parse_blocks(_OWN_LINES_RE.sub("", pkg.blog_html or ""))
+    parts = [(pkg.blog_title, False), (pkg.meta_description, True), *((t, False) for t in graphic_texts(pkg)),
+             *((line, b.tag in ("p", "li")) for b in blocks for line in b.text.split("\n"))]
+    for text, running in parts:
         for sentence in claim_match.sentences(text):
-            named = [m.group(1).split()[-1].lower() for m in claim_match.cases(sentence)]
-            many = {c.value for c in claim_match.counts(sentence) if c.value >= 10} if sentence.rstrip("\"')”’ ")[-1:] in ".!?" else set()
+            named = [m.group(1).split()[-1].lower() for m in claim_match.cases(sentence, legal)]
+            many = {c.value for c in claim_match.counts(sentence) if c.value >= 10} if running else set()
             if (claim_match.quantities(sentence) - q or claim_match.references(sentence) - refs
                     or claim_match.dates(sentence) - days or many - numbers
                     or any(n not in seen for n in named)) and sentence not in out:
@@ -722,7 +727,7 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
     user = (f"Today: {pack.get('today', '')}\n\n{sources}\n\n{article}\n\n"
             "List and label every checkable factual claim in the article.")
     ask = ask or default_ask()
-    year = str(pack.get("today") or "")[:4]
+    year, legal = str(pack.get("today") or "")[:4], "legal" in base["categories"]
     whole = squash(" ".join([pkg.blog_title, pkg.meta_description, getattr(pkg, "image_alt", "") or "",
                              getattr(pkg, "image_caption", "") or "", *graphic_texts(pkg), article_text(pkg.blog_html)]))
 
@@ -732,11 +737,11 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
         found = _json_object(raw).get("claims")
         if not isinstance(found, list):
             raise TypeError("the fact checker returned no claims list")
-        return drop_foreign(verify([c for c in found if isinstance(c, dict)], texts, year), whole)
+        return drop_foreign(verify([c for c in found if isinstance(c, dict)], texts, year, legal), whole)
 
     try:
         claims = listed(user)
-        left = uncovered(pkg, claims)
+        left = uncovered(pkg, claims, legal)
         if left:
             # The checker skips a fact now and then: ask once more, about those sentences only.
             more = listed(user + "\nYour last list left out these sentences. Give one claim for every sentence, in its own "
@@ -744,7 +749,7 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
                           "Friday\") gets kind \"other\"; a rule, deadline, fee, date or statistic never does:\n" + untrusted("\n".join(f"- {s}" for s in left[:40])))
             have = {squash(c.claim) for c in claims}
             claims += [c for c in more if squash(c.claim) not in have]
-            left = uncovered(pkg, claims)
+            left = uncovered(pkg, claims, legal)
         if not claims and left:
             raise ValueError("the fact checker listed no claims, although the article states facts")
         claims = apply_hierarchy(claims, pack)

@@ -2062,8 +2062,20 @@ UNSUPPORTED_OTHER_COST = 3     # per unsupported "other" claim: mostly advice th
 
 def states_a_figure(claim) -> bool:
     """A claim about the world with a number in it ("Fine of Rs 50,000", "66% of cases"). Plain advice the
-    checker listed anyway ("start with 3 pillars", kind other) is not one."""
-    return claim.kind != "other" and bool(re.search(r"\d", claim.claim) or claim_match.quantities(claim.claim))
+    checker listed anyway ("start with 3 pillars", kind other) is not one, but a statement with an amount, share,
+    date, section or large number is, whatever the checker called it."""
+    text = claim.claim
+    if claim.kind != "other":
+        return bool(re.search(r"\d", text) or claim_match.quantities(text))
+    weighty = (any(q.unit in ("money", "percent") for q in claim_match.quantities(text)) or claim_match.dates(text)
+               or claim_match.references(text) or any(c.value >= 100 for c in claim_match.counts(text)))
+    return bool(weighty and _STATES_RE.search(text))
+
+
+# A verb that reports, not one that tells the reader what to do ("Set aside Rs 5,000 for tests").
+_STATES_RE = re.compile(r"\b(?:is|are|was|were|has|have|had|costs?|takes?|took|lasts?|pays?|charges?|charged|fined|found|shows?|showed|"
+                        r"reports?|reported|says?|said|applies|applied|requires?|required|must|shall|allows?|allowed|sets?|started|starts|ends|ended|"
+                        r"grew|grows|fell|falls|rose|rises|won|lost|settled?|gets?|got|gives?|gave)\b", re.IGNORECASE)
 
 
 def _unsupported_cost(claim) -> int:

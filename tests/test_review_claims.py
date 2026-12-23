@@ -95,3 +95,66 @@ def test_the_second_ask_lets_the_checker_answer_for_plain_advice():
     rep = fc.check_article(_pkg(html), {"today": "2026-12-23", "created_at": "advice", "sources": []}, ask=ask)
     assert "one claim for every sentence" in asked[1] and 'kind "other"' in asked[1]
     assert rep.checked and rep.unchecked == []
+
+
+# -- the second review ---------------------------------------------------------------------
+@pytest.mark.parametrize(("claim", "quote"), [
+    ("The committee has at least 4 members.", "the committee shall have at least four members"),
+    ("File 3 copies.", "three copies of the plaint are filed"), ("There are 2 motions.", "the act requires two motions"),
+    ("A court under Section 24 may order interim support.", "the court may order interim support under section 24"),
+    ("The fine is Rs 1,500.", "a fine of one thousand five hundred rupees"), ("The limit is Rs 1.5 lakh.", "one lakh fifty thousand rupees"),
+    ("Live apart for one year.", "living separately for twelve months"), ("Report within 24 hours.", "it is reported within one day"),
+    ("The fee is five to ten lakh rupees.", "between rs 5 lakh and rs 10 lakh"),
+    ("Section 13(1)(ib) covers desertion.", "section 13(1)(ia) and (ib) of the act"), ("Section 13(1) lists the grounds.", "under section 13(1)(ia)"),
+    ("The Punjab and Haryana High Court allowed it.", "the high court of punjab & haryana allowed the plea"),
+    ("The Concerned High Court decides.", "an appeal lies to the high court"),
+    ("It ends on 5 May.", "it ends on 5 may"),
+    ("There are two motions.", "one motion comes six months after the other"), ("The Act of 1996 read with the rules applies.", "the act, 19961 read with the rules"),
+])
+def test_right_claims_in_other_words(claim, quote):
+    assert cm.mismatch(claim, quote, quote, quote) == ""
+
+
+@pytest.mark.parametrize(("claim", "quote"), [
+    ("Section 13(1)(ib) covers cruelty.", "section 13(1)(ia) deals with cruelty"),
+    ("The committee has four members.", "the committee shall have seven members"),
+    ("It covers offices with 20 or more employees.", "rule 20: offices with 10 or more employees"),
+    ("The Madhya Pradesh High Court held so.", "the andhra pradesh high court held so"),
+    ("The Faridabad High Court held so.", "the delhi high court held so"),
+    ("The fee is $500.", "the fee is rs 500"), ("File by the end of March.", "file by the end of july"),
+    ("The fine is Rs 500.", "a fine of one thousand five hundred rupees"), ("Live apart for two years.", "living separately for twelve months"),
+])
+def test_wrong_claims_the_second_review_found(claim, quote):
+    assert cm.mismatch(claim, quote, quote, quote)
+
+
+def test_an_invented_case_in_a_legal_article_is_seen():
+    text = "Meera Nair vs Arjun Menon lets couples skip the wait."
+    pack = {"today": "2026-12-23", "created_at": "invented", "categories": ["legal"], "sensitive": True,
+            "sources": [{"id": "S1", "url": "https://a.gov.in/x", "title": "t", "text": "Couples may ask to skip the wait.", "facts": []}]}
+    claim = '{"claims": [{"claim": "%s", "kind": "law", "verdict": "supported", "source_id": "S1", "evidence": "ask to skip the wait"}]}'
+    assert fc.check_article(_pkg(f"<p>{text}</p>"), pack, ask=lambda *a: '{"claims": []}').checked is False
+    [c] = fc.check_article(_pkg(f"<p>{text}</p>"), {**pack, "created_at": "i2"}, ask=lambda *a: claim % text).claims
+    assert c.verdict == "unsupported" and "names the case" in c.note
+
+
+@pytest.mark.parametrize("title", ["Redux vs Zustand: Which State Library to Pick", "MacBook Air vs Surface Pro", "Private Limited vs LLP in India"])
+def test_more_comparisons_that_are_no_case(title):
+    assert fc.uncovered(_pkg(title=title), []) == []
+
+
+def test_a_count_in_a_list_item_is_seen():
+    assert fc.uncovered(_pkg("<ul><li>Over 12,000 firms fined</li></ul><h2>25 Things to Know</h2>"), []) == ["Over 12,000 firms fined"]
+
+
+def test_only_the_date_line_itself_is_left_out():
+    html = "<p><em>Last updated:</em> December 2026</p><p>The fine is Rs 5,000.</p><p>See <em>this</em></p>"
+    assert "The fine is Rs 5,000." in fc.uncovered(_pkg(html), [])
+
+
+@pytest.mark.parametrize(("claim", "figure"), [("Over 12,000 firms were fined.", True), ("66% of cases are settled.", True),
+                                               ("Block 30 minutes every Friday.", False), ("Start with 3 pillars.", False)])
+def test_a_statistic_labelled_as_advice_still_counts(claim, figure):
+    from content_evaluator import states_a_figure
+
+    assert states_a_figure(fc.Claim(claim=claim, kind="other", verdict="unsupported")) is figure

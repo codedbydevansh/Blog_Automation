@@ -65,15 +65,45 @@ def sentences(text: str) -> list[str]:
     return [s.strip() for s in _SENTENCE_RE.split(text or "") if s.strip()]
 
 
-_HUNDREDS_RE = re.compile(rf"\b(one|two|three|four|five|six|seven|eight|nine|a) hundred(?:(?: and)?[ -]({_WORD_NUM}))?\b", re.IGNORECASE)
+_SCALE_WORD = {"hundred": 100, "thousand": 1000, "lakh": 100_000, "lakhs": 100_000, "lac": 100_000, "lacs": 100_000,
+               "crore": 10_000_000, "crores": 10_000_000, "million": 1_000_000, "billion": 1_000_000_000}
+_NUMBER_RUN_RE = re.compile(rf"\b(?:a|{'|'.join(_WORDS)})(?:(?:[ -]| and )(?:{'|'.join([*_WORDS, *_SCALE_WORD])})\b){{1,14}}", re.IGNORECASE)
+
+
+def _run_value(words: list[str]) -> int | None:
+    """["one", "lakh", "fifty", "thousand"] is 150000. None when the words are not one number ("five six")."""
+    total = part = 0
+    last = 10**12                                # each scale must be smaller than the one before it
+    for w in words:
+        if w in _WORDS or w == "a":
+            n = _WORDS.get(w, 1)
+            if part % 100 and not (part % 100 >= 20 and part % 10 == 0 and 0 < n < 10):
+                return None
+            part += n
+        elif w == "hundred":
+            if not 0 < part < 100:
+                return None
+            part *= 100
+        else:
+            if not part or _SCALE_WORD[w] >= last:
+                return None
+            last = _SCALE_WORD[w]
+            total, part = total + part * last, 0
+    return total + part
 
 
 @lru_cache(maxsize=64)
 def _norm(text: str) -> str:
-    """One space between words, and "one hundred and eighty" as 180: read word by word it was 80."""
+    """One space between words, and "one hundred and eighty" or "one lakh fifty thousand" in digits: read word
+    by word they were 80 and 50,000. "Ten lakh" and "twenty-one" are read where they stand."""
     def digits(m: re.Match) -> str:
-        return str(int(_WORDS.get(m[1].lower(), 1) * 100 + ((_value(m[2]) or 0) if m[2] else 0)))
-    return _HUNDREDS_RE.sub(digits, " ".join((text or "").split()))
+        words = [w for w in re.split(r"[ -]", m[0].lower()) if w != "and"]
+        scales = [w for w in words if w in _SCALE_WORD]
+        if not scales or (words[-1] == scales[0] != "hundred" and len(scales) == 1):
+            return m[0]
+        value = _run_value(words)
+        return m[0] if value is None else str(value)
+    return _NUMBER_RUN_RE.sub(digits, " ".join((text or "").split()))
 
 
 @lru_cache(maxsize=64)
@@ -109,6 +139,10 @@ _MY_RE = re.compile(rf"\b{_MONTH}\.?,? ((?:19|20)\d\d)\b", re.IGNORECASE)
 _NUM_DATE_RE = re.compile(r"(?<![\d./-])(?:(\d{1,2})[./-](\d{1,2})[./-]((?:19|20)\d\d)|((?:19|20)\d\d)-(\d\d)-(\d\d))(?![\d/-])")
 
 
+_DATE_LEAD_RE = re.compile(r"\b(?:on|by|from|before|until|till|since|after|of|dated|and|to) $", re.IGNORECASE)
+_BARE_MONTH_RE = re.compile(rf"\b(?:in|of|by|from|until|till|since|before|after|early|late|mid) {_MONTH}\b(?!\.?,? ?\d)", re.IGNORECASE)
+
+
 def _date_spans(text: str) -> list[tuple[int, int, int, int, int]]:
     """(start, end, day, month, year) in _norm(text); 0 for a part that is not given."""
     text, out = _norm(text), []
@@ -116,6 +150,9 @@ def _date_spans(text: str) -> list[tuple[int, int, int, int, int]]:
         d, mo, y = (int(m[1]), int(m[2]), int(m[3])) if m[1] else (int(m[6]), int(m[5]), int(m[4]))
         out.append((m.start(), m.end(), d, mo, y))
     for m in _DMY_RE.finditer(text):
+        before = text[max(0, m.start() - 14): m.start()]
+        if _LABEL_RE.search(before) or (m[2].lower() == "may" and not m[3] and not _DATE_LEAD_RE.search(before)):
+            continue                                  # "a court under Section 24 may order"
         out.append((m.start(), m.end(), int(m[1]), _MONTHS[m[2][:3].lower()], int(m[3] or 0)))
     for m in _MDY_RE.finditer(text):
         if m[3] or m[1].lower() != "may":             # "may 10 persons" is no date
@@ -141,6 +178,9 @@ _COUNT_RE = re.compile(rf"(?<![\w.,/:-])(\d+(?:,\d+)*(?:\.\d+)?)(?:([km])\b)?(?!
 _COUNT_SCALE_RE = re.compile(r" (thousand|lakhs?|lacs?|crores?|million|billion)\b", re.IGNORECASE)
 _LABEL_RE = re.compile(r"(?:\b(?:no|nos|number|form|rule|order|chapter|part|schedule|step|page|para|paragraph|class|day|week|month|year|s|sec|section|sections|"
                        r"article|articles|clause|regulation|bns|bnss|bsa|ipc|crpc|cpc|version|phase)\.? ?)$", re.IGNORECASE)
+# "20 or more employees", "at least four members": the number and what it counts.
+_COUNTED_RE = re.compile(rf"(?<![\w.,/:-])(\d+(?:,\d+)*|{_WORD_NUM})(?: or more| or fewer| or less| other| such| of the| full| different| separate)? "
+                         r"([a-z]{4,})\b", re.IGNORECASE)
 SMALL_WORD = 10           # "two motions", "one of": number words under ten are left alone
 
 
@@ -169,17 +209,63 @@ def counts(text: str) -> set[Quantity]:
 
 def _values(text: str) -> set[float]:
     """Every number in the text, whatever it counts."""
-    return {q.value for q in quantities(text) | counts(text)} | {_value(n) or 0.0 for n in re.findall(r"\d[\d,]*(?:\.\d+)?", _norm(text))}
+    text = _norm(text)
+    return ({q.value for q in quantities(text) | counts(text)}
+            | {_value(n) or 0.0 for n in re.findall(rf"\d[\d,]*(?:\.\d+)?|\b{_WORD_NUM}\b", text, re.IGNORECASE)})
+
+
+def _counted(text: str) -> dict[str, set[float]]:
+    """{"member": {4.0}} for "at least four members"."""
+    out: dict[str, set[float]] = {}
+    clean = _norm(text)
+    for m in _COUNTED_RE.finditer(clean):
+        noun, value = m[2].lower().rstrip("s"), _value(m[1])
+        if (value is not None and not _YEAR_RE.fullmatch(m[1]) and noun not in _UNIT and m[2].lower() not in _SCALE_WORD and not _DMY_WORD_RE.fullmatch(m[2])
+                and not _LABEL_RE.search(clean[max(0, m.start() - 14): m.start()])):
+            out.setdefault(noun, set()).add(value)
+    return out
+
+
+_DMY_WORD_RE = re.compile(_MONTH, re.IGNORECASE)
+_MONEY_RE = re.compile(rf"(?P<cur>{_CURRENCY}) ?(?P<num>\d[\d,]*(?:\.\d+)?)|(?P<num2>\d[\d,]*(?:\.\d+)?)[a-z ]{{0,9}} (?P<cur2>rupees|dollars|euros|pounds)\b",
+                       re.IGNORECASE)
+
+
+def _currencies(text: str) -> dict[float, set[str]]:
+    out: dict[float, set[str]] = {}
+    for m in _MONEY_RE.finditer(_norm(text)):
+        cur = (m["cur"] or m["cur2"]).lower()
+        kind = next(k for k, names in (("$", ("$", "usd", "dollars")), ("€", ("€", "euros")), ("£", ("£", "pounds")), ("rs", ("",)))
+                    if any(cur.startswith(n) for n in names))
+        out.setdefault(_value(m["num"] or m["num2"]) or 0.0, set()).add(kind)
+    return out
+
+
+_BASE = {"year": (12, "month"), "month": (1, "month"), "week": (168, "hour"), "day": (24, "hour"), "hour": (1, "hour"), "minute": (1 / 60, "hour")}
+
+
+def _same(q: Quantity) -> tuple[float, str]:
+    """One year is twelve months and one day is 24 hours. 90 days is not three months: the law counts them apart."""
+    times, base = _BASE.get(q.unit, (1, q.unit))
+    return round(q.value * times, 4), base
 
 
 _SUB_RE = re.compile(r"\b(\d+[a-z]{0,2})((?: ?(?:, |and |or |to )?\([\da-z]{1,4}\)){1,6})", re.IGNORECASE)
 
 
-def subsections(text: str) -> dict[str, list[str]]:
-    """{"13b": ["1", "2"]} for "section 13B(1) and (2)"."""
-    out: dict[str, list[str]] = {}
+def subsections(text: str) -> dict[str, list[tuple[str, ...]]]:
+    """{"13": [("1", "ia"), ("1", "ib")]} for "section 13(1)(ia) and (ib)"."""
+    out: dict[str, list[tuple[str, ...]]] = {}
     for m in _SUB_RE.finditer(_norm(text or "")):
-        out.setdefault(m[1].lower(), []).extend(re.findall(r"\(([\da-z]+)\)", m[2].lower()))
+        paths = out.setdefault(m[1].lower(), [])
+        before: tuple[str, ...] = ()
+        for n, part in enumerate(re.split(r" ?(?:, |and |or |to )", m[2].lower())):
+            path = tuple(re.findall(r"\(([\da-z]+)\)", part))
+            if path and n and len(before) > len(path):
+                path = before[: len(before) - len(path)] + path
+            if path:
+                paths.append(path)
+                before = path
     return out
 
 
@@ -227,42 +313,47 @@ def _turned(claim: str, evidence: str) -> str:
     return ""
 
 
-_ANY_COURT = frozenset(["the", "this", "that", "a", "any", "each", "every", "one", "several", "many", "some", "other", "recent", "most", "different", "various", "state"])
-_COURT_RE = re.compile(r"\b(supreme court|(?:[A-Z][a-z]+(?: (?:and|&) [A-Z][a-z]+)? )high court|high court of [A-Z][a-z]+)\b", re.IGNORECASE)
+_ANY_COURT = frozenset(["the", "this", "that", "a", "any", "each", "every", "one", "several", "many", "some", "other", "recent", "most", "different", "various", "state", "your", "his", "her", "their", "its", "our", "concerned", "jurisdictional", "relevant", "respective", "appropriate", "competent", "local", "same", "indian", "in", "by", "before", "to", "and", "or", "for", "from", "under", "if", "when", "as", "then", "but", "with", "only", "no", "which", "what", "whether", "at", "on"])
 _CASE_RE = re.compile(r"(?<![\w.'-])([A-Z][\w.'-]{0,40}(?: (?:[A-Z][\w.'-]{0,40}|of|and|&|the)){0,5}) (v\.|v|vs\.?|versus) ([A-Z][\w.'-]{0,40})")
-_CASE_CONTEXT_RE = re.compile(r"\b(?:court|tribunal|bench|judge?ment|SCC|AIR|INSC|SCR|State|Union|Ltd|Limited|Commissioner|Singh|Kumar|Sharma|Kaur|Devi|"
-                              r"Gupta|Verma|Khan|Reddy|Rao|Patel|Yadav|Jain|Bano|Begum)\b|\((?:19|20)\d\d\)", re.IGNORECASE)
+_CASE_CONTEXT_RE = re.compile(r"\b(?:[Cc]ourt|[Tt]ribunal|[Bb]ench|[Jj]udge?ment|SCC|AIR|INSC|SCR|State of|Union of|Ltd|Limited|Commissioner|Singh|Kumar|Sharma|Kaur|Devi|"
+                              r"Gupta|Verma|Khan|Reddy|Rao|Patel|Yadav|Jain|Bano|Begum)\b|\((?:19|20)\d\d\)")
 _NO_PARTY = frozenset(["court", "courts", "divorce", "bail", "act", "law", "notice", "fact", "facts", "reality", "supreme", "high", "district", "civil",
-                       "criminal", "mutual", "contested", "tribunal", "lawyer", "arbitration", "mediation", "litigation"])
+                       "criminal", "mutual", "contested", "tribunal", "lawyer", "arbitration", "mediation", "litigation", "parole", "llp", "opc", "partnership", "trademark", "copyright",
+                       "judicial", "separation", "annulment", "will", "lease", "licence", "license", "section", "police", "fir", "complaint"])
 _HIGH_COURTS = frozenset(["allahabad", "andhra", "pradesh", "bombay", "mumbai", "calcutta", "kolkata", "chhattisgarh", "delhi", "gauhati", "guwahati", "gujarat", "himachal", "jammu",
                           "kashmir", "ladakh", "jharkhand", "karnataka", "kerala", "madhya", "madras", "chennai", "manipur", "meghalaya", "orissa", "odisha", "patna", "punjab",
                           "haryana", "rajasthan", "sikkim", "telangana", "tripura", "uttarakhand"])
+_HC_NAMES = (r"(?:(?:andhra|madhya|himachal) pradesh|jammu(?: (?:and|&) kashmir)?(?: and ladakh)?|punjab(?: (?:and|&) haryana)?|"
+             + "|".join(sorted(_HIGH_COURTS - {"andhra", "pradesh", "madhya", "himachal", "jammu", "kashmir", "ladakh", "punjab"})) + ")")
+_COURT_RE = re.compile(rf"\b(supreme court|{_HC_NAMES} high court|high court of (?:judicature at )?(?:the )?[a-z]+(?: (?:and|&) [a-z]+| pradesh)?|(?:[a-z]+ )?high court)\b", re.IGNORECASE)
 
 
-def cases(text: str) -> list[re.Match]:
+def cases(text: str, legal: bool = False) -> list[re.Match]:
     """The court cases a text names (group 1 and 3: the parties). "X v. Y" is one; "X vs Y" only beside a court, a
-    year in brackets or a party's name: "Next.js vs Remix" and "Mutual vs Contested Divorce" compare things."""
+    year in brackets or a party's name: "Next.js vs Remix" and "Mutual vs Contested Divorce" compare things.
+    legal: in an article about the law every "X vs Y" is a case unless its words are legal terms."""
     out = []
     for m in _CASE_RE.finditer(text or ""):
         around = text[max(0, m.start() - 80): m.end() + 80]
         sides = {m[1].split()[-1].lower().strip("."), m[1].split()[0].lower(), m[3].lower().strip(".")}
-        if m[2] == "v." or (_CASE_CONTEXT_RE.search(around) and not sides & _NO_PARTY):
+        if m[2] == "v." or ((legal or _CASE_CONTEXT_RE.search(around)) and not sides & _NO_PARTY):
             out.append(m)
     return out
 
 
-def _names(claim: str, page: str, everywhere: str) -> str:
+def _names(claim: str, page: str, everywhere: str, legal: bool = False) -> str:
     """A court the quoted source never mentions, or a case no source names."""
     page_l, all_l = page.lower(), everywhere.lower()
     for m in _COURT_RE.finditer(claim):
         words = [w for w in re.findall(r"[a-z]+", m.group(1).lower()) if w not in ("high", "court", "of", "and", "the", "supreme")]
         court = "supreme court" if "supreme" in m.group(1).lower() else "high court"
-        # Only a real High Court's name must stand on the page: "the jurisdictional High Court" names none.
-        named = [w for w in words if w in _HIGH_COURTS]
+        # The court's name must stand on the page; "the jurisdictional High Court" names none, "Faridabad High Court" does.
+        spelt = [w for w in re.findall(r"[A-Za-z]+", m.group(1)) if w.lower() in words]
+        named = [w.lower() for w in spelt if w.lower() in _HIGH_COURTS or (w[0].isupper() and w.lower() not in _ANY_COURT and w.lower() != "judicature")]
         known = court in page_l or (court == "supreme court" and "apex court" in page_l)
-        if not known or (named and not any(w in page_l for w in named)):
+        if not known or not all(w in page_l for w in named):
             return f"the quoted source does not mention the {m.group(1)}"
-    for m in cases(claim):
+    for m in cases(claim, legal):
         first = m.group(1).split()[-1].lower().strip(".")
         if first not in all_l or m.group(3).lower().strip(".") not in all_l:
             return f"no source names the case {m.group(0)}"
@@ -340,16 +431,26 @@ def _wrong_figure(claim: str, evidence: str, near: str, page: str) -> str:
     for mine, theirs, close, spans in (
             (quantities(claim), quantities(evidence), quantities(near), _found(page)),
             (counts(claim), counts(evidence), counts(near), _count_spans(page))):
+        shared = {_same(q) for q in mine} & {_same(t) for t in theirs}
         for q in sorted(mine - theirs):
-            if not q.unit and q.value in _values(evidence):
-                continue                      # "the fee is 500" on "a fee of Rs 500"
-            same_unit = {t for t in theirs if t.unit == q.unit}
-            if q in close and (not same_unit or same_unit & mine):
+            if _same(q) in shared or (not q.unit and q.value in _values(evidence)):
+                continue                      # "one year" on "twelve months", "the fee is 500" on "a fee of Rs 500"
+            same_unit = {t for t in theirs if _same(t)[1] == _same(q)[1]}
+            if q in close and (not same_unit or shared):
                 continue                      # the quote is half of the sentence that states it
-            if same_unit and not same_unit & mine:
+            if same_unit and not shared:
                 return f"the claim says {_say(q)}, the quoted source says {' and '.join(_say(t) for t in sorted(same_unit))}"
             if not _stated(q, claim, page, spans) and not (not q.unit and q.value in _values(near)):
                 return f"the source does not state {_say(q)}"
+    theirs_by_noun, close_by_noun = _counted(evidence), _counted(near)
+    for noun, values in _counted(claim).items():
+        found = theirs_by_noun.get(noun, set()) - {1.0}          # "one motion after the other" sets no number
+        if found and not values & found and not values & close_by_noun.get(noun, set()) and values != {1.0}:
+            return f"the claim says {min(values):g} {noun}s, the quoted source says {min(found):g}"
+    paid = _currencies(evidence)
+    for value, cur in _currencies(claim).items():
+        if paid.get(value) and not cur & paid[value]:
+            return f"the claim gives {value:g} in another currency than the source"
     return ""
 
 
@@ -362,21 +463,33 @@ def _wrong_date(claim: str, evidence: str, near: str, pool: str) -> str:
             return f"the claim gives the date {shown}, the quoted source {' and '.join(f'{t[1]}/{t[2]}' for t in sorted(same))}"
         if d not in close and d not in dates(pool):
             return f"no source gives the date {shown}"
+    said, given = _bare_months(claim), _bare_months(evidence)
+    if said and given and not said & (given | _bare_months(near) | {d[2] if d[0] == "day" else d[1] for d in theirs}):
+        return "the claim names another month than the quoted source"
     return ""
+
+
+def _bare_months(text: str) -> set[int]:
+    """Months named without a day or year: "by the end of March"."""
+    return {_MONTHS[m[:3].lower()] for m in _BARE_MONTH_RE.findall(_norm(text))}
 
 
 def _wrong_subsection(claim: str, evidence: str, near: str) -> str:
     theirs, close = subsections(evidence), subsections(near)
-    for base, subs in subsections(claim).items():
-        if theirs.get(base) and subs[0] not in theirs[base] and subs[0] not in close.get(base, []):
-            return f"the claim cites {base}({subs[0]}), the quoted source {base}({theirs[base][0]})"
+    for base, paths in subsections(claim).items():
+        found = theirs.get(base)
+        for path in paths if found else []:
+            # 13(1) and 13(1)(ia) fit each other; 13(1)(ib) and 13(1)(ia) do not.
+            if not any(path[: len(p)] == p[: len(path)] for p in [*found, *close.get(base, [])]):
+                return f"the claim cites {base}({')('.join(path)}), the quoted source {base}({')('.join(found[0])})"
     return ""
 
 
-def mismatch(claim: str, evidence: str, page: str = "", everywhere: str = "", ignore_years: frozenset[str] = frozenset()) -> str:
+def mismatch(claim: str, evidence: str, page: str = "", everywhere: str = "", ignore_years: frozenset[str] = frozenset(),
+             legal: bool = False) -> str:
     """Why the evidence does not back the claim, '' when it does. page: the source's text; everywhere: every
     source's text (an Act's year or a section number may stand in another source). ignore_years: the
-    current year, which an article may name on its own."""
+    current year, which an article may name on its own. legal: the article is about the law (see cases)."""
     near = _nearby(evidence, page) if page else ""
     pool = f"{evidence}\n{page}\n{everywhere}"
     wrong = (_wrong_figure(claim, evidence, near, page or evidence) or _wrong_date(claim, evidence, near, pool)
@@ -389,4 +502,4 @@ def mismatch(claim: str, evidence: str, page: str = "", everywhere: str = "", ig
     lost = sorted(years(claim) - set(re.findall(r"\d{4}", pool)) - ignore_years)
     if lost:
         return f"no source mentions {', '.join(lost)}"
-    return (_names(claim, f"{page}\n{evidence}", pool) if page else "") or _turned(claim, evidence)
+    return (_names(claim, f"{page}\n{evidence}", pool, legal) if page else "") or _turned(claim, evidence)
