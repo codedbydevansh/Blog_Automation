@@ -49,6 +49,7 @@ import requests
 from pydantic import BaseModel, Field
 
 from legal_checks import MOVED_HOSTS, OFFICIAL_SOURCES
+from prompt_text import untrusted
 from reliability import ConfigError, PipelineError, classify_error, one_line, retry_call
 
 logger = logging.getLogger("research")
@@ -910,7 +911,7 @@ def _json_object(raw: str | None) -> dict:
 
 def extract_facts(topic: str, title: str, text: str, ask: Ask, limit: int) -> tuple[list[dict], int]:
     """(facts whose quote is really on the page, number dropped because it was not)."""
-    user = (f"Topic: {topic}\nPage title: {title}\nUp to {limit} facts.\n\n<page>\n{text}\n</page>")
+    user = (f"Topic: {topic}\nPage title: {untrusted(title)}\nUp to {limit} facts.\n\n<page>\n{untrusted(text)}\n</page>")
     data = _json_object(ask(FACT_SYSTEM, user, ExtractedFacts.model_json_schema()))
     page = _squash(text)
     facts, dropped = [], 0

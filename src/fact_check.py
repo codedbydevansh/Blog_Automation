@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import html as html_lib
 import json
 import logging
 import os
@@ -46,6 +47,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from prompt_text import untrusted
 from reliability import one_line, retry_call
 
 logger = logging.getLogger("fact-check")
@@ -387,14 +389,14 @@ def _sources_block(pack: dict, experience: str, max_chars: int) -> tuple[str, di
         texts[s["id"]] = f"{page}\n{quotes}"
         date = s.get("updated_date") or s.get("published_date") or "no date shown"
         facts = "\n".join(f"- {_origin(f)}{f['fact']} (quote: \"{f.get('quote', '')}\")" for f in s.get("facts") or [])
-        rank = (f' issuer="{s["issuer"]}"' if s.get("issuer") else "") + (
+        rank = (f' issuer="{html_lib.escape(s["issuer"])}"' if s.get("issuer") else "") + (
             f' authority="{s["authority"]}"' if s.get("authority") else "")
-        parts.append(f'<source id="{s["id"]}" url="{s["url"]}" date="{date}"{rank}>\nFacts:\n{facts}\n'
-                     f"Page text:\n{page}\n</source>")
+        parts.append(f'<source id="{s["id"]}" url="{html_lib.escape(s["url"])}" date="{date}"{rank}>\n'
+                     f"Facts:\n{untrusted(facts)}\nPage text:\n{untrusted(page)}\n</source>")
     if experience.strip():
         texts[OWN_SOURCE] = experience
         parts.append(f'<source id="{OWN_SOURCE}" note="the site owner\'s own data and experience">\n'
-                     f"{experience.strip()}\n</source>")
+                     f"{untrusted(experience.strip())}\n</source>")
     return "<sources>\n" + "\n".join(parts) + "\n</sources>", texts
 
 
@@ -415,7 +417,7 @@ def _article_block(pkg) -> str:
         lines.append(f"[image alt] {pkg.image_alt}")
     blocks, _ = parse_blocks(pkg.blog_html)
     lines += [f"[{i}] {'## ' if b.is_heading else ''}{b.text}" for i, b in enumerate(blocks, 1)]
-    return "<article>\n" + "\n".join(lines) + "\n</article>"
+    return "<article>\n" + untrusted("\n".join(lines)) + "\n</article>"
 
 
 def _json_object(raw: str | None) -> dict:

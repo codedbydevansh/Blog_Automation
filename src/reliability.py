@@ -184,6 +184,10 @@ _SECRET_PATTERNS = [
     (re.compile(r"sk-[A-Za-z0-9_\-]{8,}"), "sk-***"),
     # Tavily search keys
     (re.compile(r"tvly-[A-Za-z0-9_\-]{8,}"), "tvly-***"),
+    # Supabase secret keys, JSON Web Tokens (its older service key) and Jina keys, also when they stand alone
+    (re.compile(r"sb_secret_[A-Za-z0-9_\-]{8,}"), "sb_secret_***"),
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"), "[TOKEN REDACTED]"),
+    (re.compile(r"\bjina_[A-Za-z0-9]{16,}"), "jina_***"),
     # Discord bot tokens: <base64 user id>.<timestamp>.<hmac>
     (re.compile(r"\b[MNO][A-Za-z\d_-]{23,27}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,40}\b"), "[DISCORD TOKEN REDACTED]"),
     # Authorization header values
