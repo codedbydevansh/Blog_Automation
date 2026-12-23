@@ -464,6 +464,10 @@ How the providers behave:
 | `WP_RETRY_ATTEMPTS` | `3` | Tries of each WordPress call on timeouts, network errors, 429 and 5xx |
 | `LLM_RETRY_ATTEMPTS` | `3` | Tries of a local Ollama call when no fallback provider is configured |
 | `MAX_REQUESTS_PER_RUN` | `25` | Requests executed per batch (`0` = unlimited). Bounds LLM spend if the sheet is flooded; the rest wait for the next run |
+| `MAX_COST_PER_ARTICLE_USD` | `0.50` | Model and image spend of one run of one article; past it the article waits for a person (`0` = off). A normal one costs about $0.06 |
+| `MAX_COST_PER_CLIENT_DAY_USD` | `3` | Spend for one client per UTC day; the client's other rows wait for the next day (`0` = off) |
+| `MAX_COST_PER_DAY_USD` | `6` | Spend for all clients per UTC day (`0` = off) |
+| `LLM_CALL_LOG_PATH` | `logs/llm_calls.jsonl` | One line per paid call: article, client, stage, start, seconds, tokens, cached tokens, cost. The limits are counted from it, so keep it with the server |
 | `MAX_ALERTS_PER_RUN` | `25` | Discord alerts per batch; any beyond it are logged and summarised in one message |
 | `ALERT_ON_RETRY` | `false` | Post a Discord alert when a request fails and will be **retried automatically**. Off by default: those are only logged. Requests that end `FAILED` and need a person always alert |
 | `ALERTS_ENABLED` | `true` | TK-1529: per-client alerts after each batch (see *Overview and alerts per client*); needs the client registry |
