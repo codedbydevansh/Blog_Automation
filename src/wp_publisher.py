@@ -271,47 +271,6 @@ def current_user_id() -> int:
     return user_id
 
 
-_LOOKUP_PAGES = 5      # own items read without a search: 500, newest first
-
-
-def _own_items(endpoint: str, params: dict[str, str | int], auth: tuple[str, str], headers: dict[str, str],
-               what: str) -> list:
-    """The agent's own posts or images matching `params`. Some security plugins refuse the search word
-    (HTTP 400): then its newest own items are listed without it, and the caller looks for its marker.
-    When that fails too, this raises: "could not look" must never be read as "there is none", or a
-    retry would make a second article."""
-    def get(query: dict[str, str | int]):
-        try:
-            return _http().get(endpoint, auth=auth, headers=headers, params=query, timeout=30)
-        except requests.RequestException as exc:
-            raise WordPressError(f"WordPress {what} failed: {exc}") from exc
-
-    def rows(resp) -> list:
-        if resp.status_code != 200:
-            raise WordPressError(f"WordPress {what} HTTP {resp.status_code}: {resp.text[:200]}", resp.status_code)
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            raise WordPressError(f"WordPress {what} returned invalid JSON: {resp.text[:200]}", resp.status_code) from exc
-        return data if isinstance(data, list) else []
-
-    resp = get(params)
-    if resp.status_code != 400:
-        return rows(resp)
-    logger.warning("WordPress refused the search in the %s (HTTP 400); listing the agent's own items instead", what)
-    plain = {**{k: v for k, v in params.items() if k != "search"}, "per_page": 100, "orderby": "date", "order": "desc"}
-    out: list = []
-    for page in range(1, _LOOKUP_PAGES + 1):
-        resp = get({**plain, "page": page})
-        if resp.status_code == 400 and page > 1:
-            break                          # past the last page
-        found = rows(resp)
-        out += found
-        if len(found) < 100:
-            break
-    return out
-
-
 def find_post_by_request_id(request_id: str, statuses: tuple[str, ...] = ("draft",)) -> dict | None:
     """The draft this agent created earlier for this request, if any.
 
@@ -336,7 +295,23 @@ def find_post_by_request_id(request_id: str, statuses: tuple[str, ...] = ("draft
         "per_page": 10,
         "_fields": "id,status,link,content,author,featured_media",
     }
-    posts = _own_items(endpoint, params, auth, headers, f"lookup for {request_id}")
+    try:
+        resp = _http().get(endpoint, auth=auth, headers=headers, params=params, timeout=30)
+    except requests.RequestException as exc:
+        raise WordPressError(f"WordPress lookup for {request_id} failed: {exc}") from exc
+    if resp.status_code == 400:
+        # Some security plugins refuse search queries. The local checkpoint
+        # still prevents duplicates; only lost-response recovery is lost.
+        logger.warning("WordPress refused the duplicate-draft lookup (HTTP 400); relying on local checkpoints")
+        return None
+    if resp.status_code != 200:
+        raise WordPressError(
+            f"WordPress lookup HTTP {resp.status_code} for {request_id}: {resp.text[:200]}", resp.status_code
+        )
+    try:
+        posts = resp.json()
+    except ValueError as exc:
+        raise WordPressError(f"WordPress lookup returned invalid JSON: {resp.text[:200]}", resp.status_code) from exc
     marker = request_marker(request_id)
     for post in posts if isinstance(posts, list) else []:
         content = post.get("content") or {}
@@ -590,7 +565,19 @@ def find_media_by_request_id(request_id: str, digest: str) -> dict | None:
         "per_page": 10,
         "_fields": "id,author,source_url,title,description",
     }
-    items = _own_items(f"{site_url}/wp-json/wp/v2/media", params, auth, headers, f"media lookup for {request_id}")
+    try:
+        resp = _http().get(f"{site_url}/wp-json/wp/v2/media", auth=auth, headers=headers, params=params, timeout=30)
+    except requests.RequestException as exc:
+        raise WordPressError(f"WordPress media lookup for {request_id} failed: {exc}") from exc
+    if resp.status_code == 400:
+        logger.warning("WordPress refused the media lookup (HTTP 400); relying on local checkpoints")
+        return None
+    if resp.status_code != 200:
+        raise WordPressError(f"WordPress media lookup HTTP {resp.status_code}: {resp.text[:200]}", resp.status_code)
+    try:
+        items = resp.json()
+    except ValueError as exc:
+        raise WordPressError(f"WordPress media lookup returned invalid JSON: {resp.text[:200]}", resp.status_code) from exc
     marker = _media_marker(request_id, digest)
     for item in items if isinstance(items, list) else []:
         if item.get("author") != own_id:
@@ -925,6 +912,9 @@ def publish_wordpress_post_by_id(post_id: int) -> str:
     return _set_wordpress_post_status(post_id, "publish")
 
 
+def revert_wordpress_post_to_draft(post_id: int) -> None:
+    _set_wordpress_post_status(post_id, "draft")
+
 
 # ---------------------------------------------------------------------------
 # A client's own WordPress site (TK-1527): drafts and scheduled posts, never published
@@ -1152,10 +1142,7 @@ def schedule_post(post_id: int, status: str, publish_at: datetime | None = None)
             raise WordPressError("A scheduled post needs a publish time at least 5 minutes ahead",
                                  retryable=False, kind="content")
         payload["date_gmt"] = _gmt(publish_at)
-    if require_own_post(post_id)["status"] == "publish":
-        # It went live meanwhile: this change would take the page offline.
-        raise WordPressError(f"Post {post_id} is already published: change it in WordPress. Nothing was changed.",
-                             retryable=False, kind="wordpress_state")
+    require_own_post(post_id)
     site_url, _, _ = _wp_auth_and_url()
     data = _save(f"{site_url}/wp-json/wp/v2/posts/{int(post_id)}", payload, f"schedule change of post {post_id}")
     if str(data.get("status") or "") != status:
@@ -1211,8 +1198,5 @@ def check_login() -> tuple[bool, str]:
     roles = ", ".join(str(r) for r in (me.get("roles") or []))[:80] or "no role"
     if missing:
         return False, f"Connected as {name} ({roles}), but this user cannot {', '.join(missing)}: use an Author or Editor account"
-    # The agent only writes its own posts: a leaked administrator password would hand over the whole site.
-    admin = (". This is an administrator account, which can do far more than needed: an Author account is safer"
-             if caps.get("manage_options") else "")
-    return True, f"Connected as {name} ({roles}): can write, schedule and upload images{admin}"
+    return True, f"Connected as {name} ({roles}): can write, schedule and upload images"
 

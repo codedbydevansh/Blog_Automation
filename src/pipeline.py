@@ -39,7 +39,6 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 from collections.abc import Callable
 
-import llm_spend
 from content_evaluator import QualityReport
 from content_generator import ContentPackage
 from execution_log import ExecutionLogger, ExecutionRecord, utc_now
@@ -218,19 +217,6 @@ def _combined_cost_label(state: dict[str, Any], text_label: str) -> str:
     return label if text_calls else f"{label[:-1]} + local Ollama)"
 
 
-def _checked_alt(alt: str, pkg: ContentPackage) -> str:
-    """The alt text written after the fact check may describe the picture, not state facts the article does
-    not (audit A9): with a number, Act, court or case of its own, a plain description is used instead."""
-    import fact_check
-
-    article = " ".join([pkg.blog_title, pkg.meta_description, pkg.image_alt, fact_check.article_text(pkg.blog_html)])
-    new = set(fact_check.fact_tokens(alt)) - set(fact_check.fact_tokens(article))
-    if new:
-        logger.info("Alt text of the featured image states what the article does not (%s); a plain one is used", ", ".join(sorted(new)))
-        return f"Illustration for the article: {pkg.blog_title}"[:125]
-    return alt
-
-
 class RequestProcessor:
     def __init__(
         self,
@@ -269,12 +255,9 @@ class RequestProcessor:
             rec.stages.append({"stage": stage, "seconds": round(time.monotonic() - stage_t0, 3), "result": "ok"})
             stage, stage_t0 = name, time.monotonic()
             rec.stage_reached = name
-            llm_spend.set_context(stage=name)
             logger.info("[%s] row %d -> %s", rec.execution_id, req.row, name)
 
         rec.stage_reached = stage
-        llm_spend.set_context(request_id=request_id, stage=stage)
-        llm_spend.start_article()
         try:
             self.s.usage_reset()
         except Exception:
@@ -504,7 +487,6 @@ class RequestProcessor:
                 # (KeyboardInterrupt / SystemExit): the next run resumes it.
                 rec.status = "INTERRUPTED"
             self._finish_record(rec, started)
-            llm_spend.set_context(request_id="", stage="")
         return rec
 
     # ------------------------------------------------------------------
@@ -654,7 +636,7 @@ class RequestProcessor:
                 "file": name,
                 "mime": generated.mime,
                 # Art direction (image_concept) drew a new scene: its alt text describes that picture.
-                "alt_text": _checked_alt(generated.alt_text, pkg) if getattr(generated, "art_directed", False)
+                "alt_text": generated.alt_text if getattr(generated, "art_directed", False)
                 else (pkg.image_alt or generated.alt_text),
                 "model": generated.model,
                 "cost_usd": round(float(generated.cost_usd or 0.0), 6),

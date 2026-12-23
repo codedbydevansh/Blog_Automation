@@ -17,12 +17,12 @@ from sheets_client import (
     request_retry,
 )
 import seo_store
-from wp_publisher import publish_wordpress_post_by_id
+from wp_publisher import publish_wordpress_post_by_id, revert_wordpress_post_to_draft
 from interlinker import link_new_post
 from content_evaluator import QualityReport
 from fact_check import WRONG_VERDICTS
 from image_generator import featured_image_enabled
-from blog_status import CardCheck, check_card, record_decision, withdraw_site_approval
+from blog_status import record_decision, withdraw_site_approval
 import client_wordpress
 
 
@@ -276,7 +276,7 @@ def _add_fact_fields(embed: discord.Embed, fc) -> None:
         value = f"**{fc.summary_line()}**"
         if lines:
             value += "\n" + _fit_lines(lines, 1000 - len(value) - 1, "claims")
-    stale = fc.dates_warning()
+    stale = fc.stale_warning()
     if stale and len(value) < 850:
         value += f"\n🕰️ {_md(stale)[:170]}"
     if fc.rewrite_changes and len(value) < 900:
@@ -789,11 +789,6 @@ class ApprovalView(discord.ui.View):
 
         return True, rec
 
-    read = CardCheck()          # set by _on_approve: the version this approval covers
-
-    def _read_version(self) -> dict[str, int]:
-        return {} if self.read.version is None else {"version": self.read.version}
-
     async def _on_approve(self, interaction: discord.Interaction) -> None:
         ok, rec = await self._validate_and_lock(interaction)
         if not ok or not rec:
@@ -807,14 +802,6 @@ class ApprovalView(discord.ui.View):
             wp_post_id = int(sheet_post) if sheet_post.isdigit() else 0
         blog_title = rec.get("blog_title") or (f"Post #{wp_post_id}" if wp_post_id else self.approval_id)
         actor = f"{interaction.user} ({interaction.user.id})"
-
-        # The approval covers the text this card was made from, not what someone made of it since.
-        self.read = await asyncio.to_thread(check_card, rec.get("request_id", ""),
-                                            interaction.message.created_at if interaction.message else None)
-        if self.read.problem:
-            logger.warning("Approval of %s refused: %s", self.approval_id, self.read.problem)
-            await _safe_followup_send(interaction, self.read.problem, ephemeral=True)
-            return
 
         # A WordPress client with a saved login (TK-1527): the blog goes to the client's own
         # site, as a draft or scheduled post, instead of being published on the test site.
@@ -863,22 +850,22 @@ class ApprovalView(discord.ui.View):
                 )
                 updated = False
             if not updated:
-                # The post went live but the audit record could not be marked APPROVED (another
-                # decision won, or Sheets failed). A live post is never taken offline by the agent:
-                # the approver is told, and decides.
-                logger.critical("Post %s is LIVE but approval %s was not recorded", wp_post_id, self.approval_id)
+                # The post went live but the audit record could not be marked
+                # APPROVED (another decision won, or Sheets failed). Put the post
+                # back to draft so WordPress matches the audit log.
+                reverted = await self._revert_to_draft(wp_post_id)
                 await _safe_followup_send(
                     interaction,
                     "Could not record the approval in the Audit_Log (already decided, or Sheets error). "
-                    + f"**Post #{wp_post_id} is live.** If it should not be, change it in WordPress: {_safe_url(published_url)}",
+                    + ("The post was returned to draft." if reverted
+                       else f"**Post #{wp_post_id} is still live and could not be reverted — check WordPress.**"),
                     ephemeral=True,
                 )
                 return
 
             await asyncio.to_thread(_ledger_record, self.approval_id, "APPROVED", actor)
             # Blog library status (TK-1525): In Review -> Approved -> Published, with the live URL.
-            await asyncio.to_thread(record_decision, rec.get("request_id", ""), "APPROVED", actor, published_url,
-                                    **self._read_version())
+            await asyncio.to_thread(record_decision, rec.get("request_id", ""), "APPROVED", actor, published_url)
 
             for child in self.children:
                 if isinstance(child, discord.ui.Button):
@@ -927,30 +914,17 @@ class ApprovalView(discord.ui.View):
     ) -> None:
         """Approve a blog that has no WordPress draft yet: record the decision only. Nothing is
         published; the team sends the draft from the blog's page and publishes it in WordPress."""
-        in_library = self.read.version is not None
-        if in_library and not await asyncio.to_thread(record_decision, rec.get("request_id", ""), "APPROVED_NO_DRAFT", actor,
-                                                      **self._read_version()):
-            # The blog library decides (as in _approve_for_client_site): it may have changed just now.
-            await _safe_followup_send(
-                interaction, "Could not mark the blog **Approved** in the blog library (it changed just now, its status does "
-                "not allow it, or Supabase failed). Nothing was recorded; check it in the admin panel.", ephemeral=True)
-            return
         try:
             updated = await asyncio.to_thread(finalize_audit_status, self.approval_id, "APPROVED", actor, "", "APPROVED")
         except Exception:
             logger.exception("Audit_Log update failed for %s", self.approval_id)
             updated = False
         if not updated:
-            undone = (not in_library or self.read.status in ("approved", "scheduled")
-                      or await asyncio.to_thread(withdraw_site_approval, self.read.blog_id, actor))
-            await _safe_followup_send(
-                interaction, "Could not record the approval in the Audit_Log (already decided, or Sheets error). "
-                + ("Nothing was changed." if undone else
-                   "**The blog is still Approved in the blog library: send it back to review in the admin panel.**"), ephemeral=True)
+            await _safe_followup_send(interaction, "Could not record the approval in the Audit_Log (already decided, "
+                                      "or Sheets error). Nothing was changed.", ephemeral=True)
             return
         await asyncio.to_thread(_ledger_record, self.approval_id, "APPROVED", actor)
-        if not in_library:
-            await asyncio.to_thread(record_decision, rec.get("request_id", ""), "APPROVED_NO_DRAFT", actor)
+        await asyncio.to_thread(record_decision, rec.get("request_id", ""), "APPROVED_NO_DRAFT", actor)
         for child in self.children:
             if isinstance(child, discord.ui.Button):
                 child.disabled = True
@@ -987,8 +961,7 @@ class ApprovalView(discord.ui.View):
         """
         blog_id = str(target.blog.get("blog_id") or "")
         was_approved = str(target.blog.get("status") or "") in ("approved", "scheduled")
-        moved = await asyncio.to_thread(record_decision, rec.get("request_id", ""), "APPROVED_FOR_SITE", actor,
-                                        **self._read_version())
+        moved = await asyncio.to_thread(record_decision, rec.get("request_id", ""), "APPROVED_FOR_SITE", actor)
         if not moved:
             logger.warning("Blog %s of %s could not be moved to Approved; approval not recorded",
                            blog_id, self.approval_id)
@@ -1080,6 +1053,21 @@ class ApprovalView(discord.ui.View):
             )
         except discord.HTTPException:
             logger.warning("Could not post the interlink summary for %s", self.approval_id)
+
+    async def _revert_to_draft(self, wp_post_id: int) -> bool:
+        try:
+            await asyncio.to_thread(revert_wordpress_post_to_draft, wp_post_id)
+            logger.error(
+                "Reverted post %s to draft: approval %s could not be finalized",
+                wp_post_id, self.approval_id,
+            )
+            return True
+        except Exception:
+            logger.critical(
+                "Post %s is LIVE but approval %s was not recorded, and reverting to draft failed",
+                wp_post_id, self.approval_id, exc_info=True,
+            )
+            return False
 
     async def _on_reject(self, interaction: discord.Interaction) -> None:
         ok, rec = await self._validate_and_lock(interaction)

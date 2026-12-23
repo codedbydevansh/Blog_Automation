@@ -22,13 +22,6 @@ test('a working Author login passes', async () => {
   assert.equal(reply.last.opts.headers.Authorization, 'Basic ' + btoa('agent:abcdEFGH1234ijklMNOP5678'));
 });
 
-test('an administrator login works but is warned about', async () => {
-  const r = await check(login, reply(200, { username: 'agent', roles: ['administrator'],
-    capabilities: { edit_posts: true, publish_posts: true, upload_files: true, manage_options: true } }));
-  assert.equal(r.ok, true);
-  assert.match(r.message, /administrator account.*Author account is safer/);
-});
-
 test('missing permissions are named', async () => {
   const r = await check(login, reply(200, { username: 'agent', roles: ['contributor'], capabilities: { edit_posts: true } }));
   assert.equal(r.ok, false);

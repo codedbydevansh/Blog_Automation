@@ -41,7 +41,6 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html import unescape
-from itertools import pairwise
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -49,9 +48,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 from pydantic import BaseModel, Field
 
-import llm_spend
 from legal_checks import MOVED_HOSTS, OFFICIAL_SOURCES
-from prompt_text import untrusted
 from reliability import ConfigError, PipelineError, classify_error, one_line, retry_call
 
 logger = logging.getLogger("research")
@@ -96,10 +93,6 @@ class GroundingConfig:
     blocked_domains: tuple[str, ...] = ()
     sensitive_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
     historical_keywords: tuple[str, ...] = ()
-    # What the client does, by category: every article for a law firm is a legal one, whatever its title.
-    client_niche_keywords: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    niche_trade_words: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    niche_vendor_words: tuple[str, ...] = ()
     # Jina Reader (r.jina.ai) for the full text of a PDF or an unreadable page; "none" turns it off.
     reader: str = "none"
     reader_min_chars: int = 1500
@@ -196,17 +189,16 @@ def parse_config(data: dict) -> GroundingConfig:
     vals["fallback_provider"] = fallback
     vals["country"] = str(data.get("country", "") or "").strip().lower()
     for key in ("official_domain_suffixes", "official_domains", "trusted_domains", "blocked_domains",
-                "historical_keywords", "court_domains", "niche_vendor_words"):
+                "historical_keywords", "court_domains"):
         if key in data and not isinstance(data[key], list):
             errors.append(f"{key} must be a list")
         else:
             vals[key] = _domains(data.get(key))
-    for key in ("sensitive_keywords", "client_niche_keywords", "niche_trade_words"):
-        kw = data.get(key, {})
-        if not isinstance(kw, dict) or not all(isinstance(v, list) for v in kw.values()):
-            errors.append(f"{key} must map each category to a list of words")
-        else:
-            vals[key] = {str(k).lower(): _domains(v) for k, v in kw.items()}
+    kw = data.get("sensitive_keywords", {})
+    if not isinstance(kw, dict) or not all(isinstance(v, list) for v in kw.values()):
+        errors.append("sensitive_keywords must map each category to a list of words")
+    else:
+        vals["sensitive_keywords"] = {str(k).lower(): _domains(v) for k, v in kw.items()}
     ages = data.get("max_age_months_by_category", {})
     if not isinstance(ages, dict) or not all(isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 240
                                              for v in ages.values()):
@@ -255,37 +247,16 @@ def startup_problems() -> list[str]:
     return []
 
 
-def startup_warnings() -> list[str]:
-    """Backups that are configured but would not work: nothing fails today, but nobody should count on them."""
-    try:
-        cfg = load_config()
-    except ConfigError:
-        return []
-    if cfg.enabled and cfg.fallback_provider == "exa" and not exa_key():
-        return ["The backup search (Exa) is configured but EXA_API_KEY is not set: when Tavily is down, no article is written"]
-    return []
-
-
 # ---------------------------------------------------------------------------
 # Topic classification
 # ---------------------------------------------------------------------------
 def _has_word(text: str, word: str) -> bool:
-    """The word or phrase, plural too ("symptom" finds "symptoms")."""
-    return bool(re.search(r"(?<![\w-])" + re.escape(word) + r"(?:s|es)?(?![\w-])", text, re.IGNORECASE))
+    return bool(re.search(r"(?<![\w-])" + re.escape(word) + r"(?![\w-])", text, re.IGNORECASE))
 
 
-def classify_topic(text: str, cfg: GroundingConfig, niche: str = "") -> list[str]:
-    """The sensitive categories a topic belongs to (empty: an ordinary topic). niche: what the client does.
-    A firm that sells software or marketing to lawyers is no law firm: its topics decide. What stands before
-    "for" is the trade ("Law firm for startups", "Software for law firms"), unless it says nothing."""
-    trades = [*cfg.client_niche_keywords.values(), *cfg.niche_trade_words.values(), cfg.niche_vendor_words,
-              ("ai", "digital", "technology", "startup")]          # name a trade ("AI for healthcare"), but cancel none
-    head = re.split(r"\bfor\b", niche, maxsplit=1, flags=re.IGNORECASE)[0]
-    trade = head if any(_has_word(head, w) for words in trades for w in words) else niche
-    vendor = any(_has_word(trade, w) for w in cfg.niche_vendor_words)
-    cats = [cat for cat, words in cfg.sensitive_keywords.items() if any(_has_word(text, w) for w in words)
-            or any(_has_word(trade, w) for w in cfg.client_niche_keywords.get(cat, ()))
-            or (not vendor and any(_has_word(trade, w) for w in cfg.niche_trade_words.get(cat, ())))]
+def classify_topic(text: str, cfg: GroundingConfig) -> list[str]:
+    """The sensitive categories a topic belongs to (empty: an ordinary topic)."""
+    cats = [cat for cat, words in cfg.sensitive_keywords.items() if any(_has_word(text, w) for w in words)]
     if "legal" not in cats:
         import legal_checks
 
@@ -432,29 +403,6 @@ _HC_NAME = re.compile(r"\b(?:High Court of (?:Judicature at )?[A-Z][a-z]+(?: [A-
                       r"[A-Z][a-z]+(?: [A-Z][a-z]+)? High Court)\b")
 
 
-# A line that is only a court's name: "Calcutta High Court (Appellete Side)", "Supreme Court of India". Not "Supreme Court Judgments".
-_COURT_LINE = re.compile(r"^(?=.{5,120}$)(?!.*\bvs?\.?\s)[\w,.&' -]*\b(?:court|tribunal|commission|forum)(?: (?:of|at|for) [\w,&' -]+)?(?:\s*[-–,(:].*)?$", re.IGNORECASE)
-
-
-def kanoon_court(head: str) -> str:
-    """The court whose judgment an Indian Kanoon page shows: the line above "A vs B on <date>", or the first
-    line. Courts named further down are cited, not deciding: a district court's order that quotes the
-    Supreme Court is not a Supreme Court judgment (audit A10)."""
-    lines = [line.strip(" #*") for line in (head or "").splitlines()]
-    lines = [line for line in lines if line and not re.match(r"\W*\[?cite", line, re.IGNORECASE)][:8]
-    for before, line in pairwise(lines):
-        title = re.search(r"\bvs?\.?\s", line, re.IGNORECASE) and re.search(r"\bon \d{1,2} \w+,? \d{4}|\.\.\.", line)
-        if title and _COURT_LINE.match(before):
-            return before[:120]
-    # No such pair (a menu line first, or the case title above the court): the one line that is only a court.
-    # Two different ones: a menu names courts too, so none is taken and the page stays commentary.
-    alone = list(dict.fromkeys(line for line in lines if _COURT_LINE.match(line) and not re.search(r"\.\s|\bheld\b", line)))
-    if alone:
-        return alone[0] if len(alone) == 1 else ""
-    # No line of its own: only the first sentence, so a court cited after it is not taken for the deciding one.
-    return re.split(r"\.\s", lines[0], maxsplit=1)[0][:120] if lines else ""
-
-
 def source_authority(host: str, text: str = "", official: bool = False) -> tuple[str, str]:
     """(rank, issuer) for a source: supreme_court, high_court, statute, government or commentary.
     Indian Kanoon hosts judgments of every court: its rank comes from the court line at the top."""
@@ -466,12 +414,9 @@ def source_authority(host: str, text: str = "", official: bool = False) -> tuple
                 return _ISSUERS["digiscr.sci.gov.in"]
             return found
     if _on(host, "indiankanoon.org"):
-        court = re.sub(r"^in the ", "", kanoon_court(head), flags=re.IGNORECASE)
-        if court.isupper():
-            court = re.sub(r"\b(?:Of|At)\b", lambda m: m[0].lower(), court.title())
-        if re.match(r"supreme court\b", court, re.IGNORECASE):
+        if re.search(r"\bSupreme Court of India\b", head):
             return "supreme_court", "Supreme Court of India"
-        m = _HC_NAME.search(court)
+        m = _HC_NAME.search(head)
         if m:
             return "high_court", m.group(0)
         return _ISSUERS["indiankanoon.org"]
@@ -965,7 +910,7 @@ def _json_object(raw: str | None) -> dict:
 
 def extract_facts(topic: str, title: str, text: str, ask: Ask, limit: int) -> tuple[list[dict], int]:
     """(facts whose quote is really on the page, number dropped because it was not)."""
-    user = (f"Topic: {topic}\nPage title: {untrusted(title)}\nUp to {limit} facts.\n\n<page>\n{untrusted(text)}\n</page>")
+    user = (f"Topic: {topic}\nPage title: {title}\nUp to {limit} facts.\n\n<page>\n{text}\n</page>")
     data = _json_object(ask(FACT_SYSTEM, user, ExtractedFacts.model_json_schema()))
     page = _squash(text)
     facts, dropped = [], 0
@@ -1069,8 +1014,6 @@ def default_fetch(url: str) -> tuple[str, str] | None:
     return resp.text, resp.content_type
 
 
-_FULL_TEXT = ("supreme_court", "high_court", "statute")
-CUT_LENGTH = 7000           # a page this long from the search API may have been cut
 _SET_ORDER = {"authority": 0, "overruling": 1, "current": 2, "": 3}
 
 
@@ -1105,7 +1048,6 @@ def research_topic(
     retry_attempts: int = 3,
     read: Read | None = None,
     fallback: SearchProvider | None = None,
-    niche: str = "",
 ) -> ResearchPack:
     """Search, filter, fetch and extract facts. Raises ResearchError when too few usable sources remain."""
     cfg = cfg or load_config()
@@ -1113,7 +1055,7 @@ def research_topic(
     today = today or date.today()
     started = time.monotonic()
     subject = " ".join([topic, *keywords])
-    categories = classify_topic(subject, cfg, niche)
+    categories = classify_topic(subject, cfg)
     sensitive = bool(categories)
     historical = is_historical(subject, cfg)
     max_age = cfg.max_age_for(categories)
@@ -1139,10 +1081,9 @@ def research_topic(
                 ", historical" if historical else "", len(planned))
 
     # -- search ---------------------------------------------------------------
-    def run(engine: SearchProvider, searches: list[PlannedSearch]) -> tuple[list[SearchHit],
-                                                                            list[tuple[PlannedSearch, BaseException]]]:
+    def run(engine: SearchProvider, searches: list[PlannedSearch]) -> tuple[list[SearchHit], list[BaseException]]:
         found_all: list[SearchHit] = []
-        failed: list[tuple[PlannedSearch, BaseException]] = []
+        failed: list[BaseException] = []
         for ps in searches:
             extra = {"start_date": ps.start_date} if ps.start_date else {}
             try:
@@ -1153,7 +1094,7 @@ def research_topic(
             except Exception as exc:  # noqa: BLE001 - one failed search does not sink the others
                 logger.warning("Search %r failed (%s): %s", ps.query[:80], getattr(engine, "name", "search"),
                                one_line(exc))
-                failed.append((ps, exc))
+                failed.append(exc)
                 continue
             logger.info("Search %r%s: %d results", ps.query[:80], f" [{ps.query_set}]" if ps.query_set else "",
                         len(found))
@@ -1169,31 +1110,16 @@ def research_topic(
         hits, errors = run(fallback, planned)
         provider = fallback
     if errors and len(errors) == len(planned):
-        info = classify_error(errors[-1][1])
+        info = classify_error(errors[-1])
         raise ResearchError(f"Every search failed ({info.kind}): {info.message}", kind="research",
                             retryable=info.retryable)
-
-    def must_run(failed: list[tuple[PlannedSearch, BaseException]], what: str) -> None:
-        """A legal article is not written while a check of its law could not run: an old rule or an
-        overruled case would look current. The backup engine gets one try first."""
-        if failed and fallback is not None and provider is not fallback:
-            more, failed = run(fallback, [ps for ps, _ in failed])
-            hits.extend(more)
-        if failed:
-            info = classify_error(failed[-1][1])
-            raise ResearchError(f"{what} could not be checked, {len(failed)} search(es) failed ({info.kind}): {info.message}",
-                                kind="research", retryable=info.retryable)
-
     checked: list[str] = []
-    if legal:
-        must_run([f for f in errors if f[0].query_set == "current"], "Whether the law is current")
     if legal_plan is not None:
         # Every leading authority found: has it been overruled, modified or referred to a larger bench?
         checked = leading_cases(legal_plan, hits, cfg)
         later = overruling_searches(checked, cfg)
-        more, unchecked = run(provider, later)
+        more, _ = run(provider, later)
         hits.extend(more)
-        must_run(unchecked, "Whether the leading cases were overruled")
         planned += later
     if legal:
         # The Act pages checked by hand (legal_checks.OFFICIAL_SOURCES) are read like any source: an article
@@ -1288,20 +1214,12 @@ def research_topic(
             exempt = (c.official and cfg.official_exempt_from_age) or law_page(c.host)
             if age_days > max_age * 30.44 and not exempt:
                 return {"url": hit.url, "reason": f"too old ({latest.isoformat()}, limit {max_age} months)"}
-        authority, issuer = source_authority(c.host, hit.raw_content.strip() or text, c.official)
-        if read is not None and authority in _FULL_TEXT and CUT_LENGTH <= len(text) < cfg.max_source_chars_judgment:
-            # The search API returns about the first 10,000 characters. A judgment's holding and an Act's
-            # provisos sit further down (audit A3), so the whole page is read.
-            full = read(hit.url)
-            if full and len(full) > len(text):
-                logger.info("%s: %d characters from Jina Reader (the search gave %d)", c.host, len(full), len(text))
-                text = full
-        text = text[: cfg.max_source_chars_judgment if authority in _FULL_TEXT else cfg.max_source_chars]
+        authority, issuer = source_authority(c.host, text, c.official)
+        judgment = authority in ("supreme_court", "high_court")
+        text = text[: cfg.max_source_chars_judgment if judgment else cfg.max_source_chars]
         try:
             facts, unquoted = extract_facts(topic, clean_title(hit.title, html, text, c.host), text, ask,
                                             cfg.max_facts_per_source)
-        except llm_spend.BudgetExceeded:
-            raise                              # not "no usable sources": the article waits for the next day
         except Exception as exc:  # noqa: BLE001 - a failed extraction loses this source only
             logger.warning("Fact extraction failed for %s: %s", hit.url[:120], one_line(exc))
             return {"url": hit.url, "reason": f"fact extraction failed: {one_line(exc, 120)}"}

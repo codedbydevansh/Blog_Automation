@@ -33,18 +33,16 @@ def candidates(registry, client_ids: list[str], cfg, limit: int) -> list[dict]:
     """Published blogs on a sensitive topic, newest first per client, at most `limit` in all."""
     import research
 
-    clients = {c.client_id: c for c in registry.list_clients()}
-    ids = client_ids or list(clients)
+    ids = client_ids or [c.client_id for c in registry.list_clients()]
     out: list[dict] = []
     for client_id in ids:
         for row in registry.published_blogs(client_id):
             subject = f"{row.get('title') or ''} {row.get('focus_keyword') or ''}"
-            niche = str(getattr(clients.get(client_id), "niche", "") or "")
-            if not research.classify_topic(subject, cfg, niche):
+            if not research.classify_topic(subject, cfg):
                 continue
             blog = registry.get_blog(row["blog_id"], BLOG_FIELDS)
             if blog and blog.get("content_html"):
-                out.append({**blog, "_niche": niche})
+                out.append(blog)
             if len(out) >= limit:
                 return out
     return out
@@ -61,8 +59,7 @@ def recheck_blog(blog: dict, cfg, *, research_fn=None, check_fn=None) -> dict:
     topic = str(blog.get("title") or "")
     keywords = [k for k in [str(blog.get("focus_keyword") or "")] if k]
     try:
-        pack = (research_fn or research.research_topic)(topic, keywords, cfg=cfg,
-                                                          **({"niche": blog["_niche"]} if blog.get("_niche") else {})).to_dict()
+        pack = (research_fn or research.research_topic)(topic, keywords, cfg=cfg).to_dict()
     except research.ResearchError as exc:
         return {"blog_id": blog["blog_id"], "title": topic, "url": blog.get("published_url") or "",
                 "result": "research failed", "needs_look": True, "reasons": [str(exc)], "fact_check": None,

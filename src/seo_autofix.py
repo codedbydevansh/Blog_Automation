@@ -20,7 +20,6 @@ import re
 from collections.abc import Callable
 
 import seo
-import style
 from content_evaluator import (
     ArticleView,
     ContentRequest,
@@ -180,36 +179,14 @@ def keyword_prominence(html: str, keyword: str, ask: AskFn | None = None) -> tup
     return html, changes
 
 
-_TEXT_RE = re.compile(r">([^<>]+)<")
-_AS_WRITTEN_RE = re.compile(r"(<(pre|code|table|svg|script|style)\b.*?</\2>)", re.IGNORECASE | re.DOTALL)
-
-
-def without_stutters(html: str) -> str:
-    """Phrases that stand twice in a row within one piece of text kept once. A repeat with a link or bold in one
-    copy is left for the quality gate, which cannot be sure which copy to keep. Code and tables may repeat."""
-    def fix(m: re.Match) -> str:
-        return f">{style.collapse_stutters(m.group(1))}<" if style.stutters(m.group(1)) else m.group(0)
-    kept: list[str] = []
-
-    def hide(m: re.Match) -> str:
-        kept.append(m.group(1))
-        return f"<kept-{len(kept) - 1}>"
-    out = _TEXT_RE.sub(fix, _AS_WRITTEN_RE.sub(hide, html))
-    return re.sub(r"<kept-(\d+)>", lambda m: kept[int(m.group(1))], out)
-
-
 def autofix(pkg: ContentPackage, request: ContentRequest,
             ask: AskFn | None = None) -> tuple[ContentPackage, list[str]]:
     """Apply the fixes that are needed. Returns the (possibly unchanged) package and what was changed."""
     keyword = _split_keywords(request, pkg)[0].strip()
-    changes: list[str] = []
-    once = without_stutters(pkg.blog_html)
-    if once != pkg.blog_html:
-        pkg = pkg.model_copy(update={"blog_html": once})
-        changes.append("a phrase written twice in a row kept once")
     if not keyword:
-        return pkg, changes
+        return pkg, []
     update: dict = {}
+    changes: list[str] = []
     fixed = keyword_heading(pkg.blog_html, keyword)
     if fixed:
         update["blog_html"], note = fixed

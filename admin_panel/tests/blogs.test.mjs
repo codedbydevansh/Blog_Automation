@@ -181,11 +181,3 @@ test('the fact check: a rule credited to the wrong authority, and one a higher c
   const only = factCheckView({ ...FC, contradicted: 0, misattributed: 1, flagged: flagged.slice(0, 1) });
   assert.equal(only.headline, '1 claim credits a rule to the wrong authority');
 });
-
-test('facts the checker never got to are named for the reviewer', () => {
-  const v = factCheckView({ ...FC, unchecked: ['The fine is Rs 5,000.', 'x', 'y', 'z', 'w', 'q', 7] });
-  const note = v.notes.find((n) => n.startsWith('Not checked'));
-  assert.match(note, /“The fine is Rs 5,000\.”/);
-  assert.match(note, /and 1 more\.$/);
-  assert.equal(factCheckView({ ...FC, unchecked: [] }).notes.some((n) => n.startsWith('Not checked')), false);
-});

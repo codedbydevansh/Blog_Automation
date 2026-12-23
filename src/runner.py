@@ -37,7 +37,6 @@ import logging.handlers
 import blog_library
 import blog_status
 import link_pool
-import llm_spend
 import branding
 import client_look
 import image_fallback
@@ -180,9 +179,6 @@ def run_lock(lock_path: str):
         os.close(fd)
 
 
-_warned: set[str] = set()
-
-
 def preflight_errors() -> list[str]:
     """Configuration problems that would fail every request.
 
@@ -220,10 +216,6 @@ def preflight_errors() -> list[str]:
     import research
 
     errors.extend(research.startup_problems())
-    for warning in research.startup_warnings():
-        if warning not in _warned:        # once per start, not every batch
-            _warned.add(warning)
-            logger.warning("%s", warning)
     return errors
 
 
@@ -234,9 +226,7 @@ def _research(req) -> dict | None:
 
     if not research.load_config().enabled:
         return None
-    client = _writing_for.get()
-    pack = research.research_topic(req.title or ", ".join(req.keywords), list(req.keywords),
-                                   niche=str(getattr(client, "niche", "") or "") if client is not None else "")
+    pack = research.research_topic(req.title or ", ".join(req.keywords), list(req.keywords))
     path = research.save_pack(pack)
     logger.info("Row %d research: %s (%s)", req.row, pack.summary_line(), path.name)
     return pack.to_dict()
@@ -450,11 +440,9 @@ def _filing(client, plan):
         client.client_id if client is not None else "")
     token = _filed_blog.set((client_id, plan_id))
     writer = _writing_for.set(client)
-    llm_spend.set_context(client_id=client_id)
     try:
         yield
     finally:
-        llm_spend.set_context(client_id="")
         _writing_for.reset(writer)
         _filed_blog.reset(token)
 
@@ -653,7 +641,6 @@ def run_batch(
             deferred = 0
             waiting_on_client = 0
             waiting_on_slot = 0
-            waiting_on_budget = 0
             if sched is not None and only_rows is None and only_request_ids is None:
                 # A targeted run (--retry, --then-run) never claims slots; a full run does.
                 sched.assign(*_held_rows(rows, gate, sched))
@@ -697,12 +684,6 @@ def run_batch(
                     # Bounds LLM spend per run; untouched rows wait for the next run.
                     deferred += 1
                     continue
-                over = llm_spend.problem(client.client_id if client else "", article=False)
-                if over:
-                    # Left as it is: it runs once the limit allows (a new day, or a higher limit).
-                    logger.warning("Row %d waits: %s", row_idx, over)
-                    waiting_on_budget += 1
-                    continue
                 refused = _start_blog(registry, plan, client, req)
                 if refused:
                     logger.warning("Row %d skipped: %s", row_idx, refused)
@@ -732,8 +713,6 @@ def run_batch(
 
             if deferred:
                 logger.warning("MAX_REQUESTS_PER_RUN=%d reached; %d request(s) left for the next run", max_requests, deferred)
-            if waiting_on_budget:
-                _budget_alert(notifier, waiting_on_budget)
             if waiting_on_client:
                 logger.info("%d row(s) wait for a paused client (or the client registry) and were not generated", waiting_on_client)
             if waiting_on_slot:
@@ -801,20 +780,6 @@ class GenerateJob:
         else:
             again = " The next run tries again by itself." if rec.status == "RETRY_REQUIRED" else ""
             self.fail(f"Writing failed at {rec.error_stage or 'a step'}: {redact(rec.error_message)[:300]}{again}")
-
-
-_budget_alert_day = ""
-
-
-def _budget_alert(notifier: Notifier, rows: int) -> None:
-    """Tell the team once a day that articles wait for the spend limit."""
-    global _budget_alert_day
-    today = datetime_cls.now().date().isoformat()
-    if _budget_alert_day != today:
-        _budget_alert_day = today
-        notifier.system_alert("Spend limit reached", f"{rows} article(s) wait. They run by themselves tomorrow, or "
-                              "sooner with a higher limit.", next_step="Check the spend, then raise MAX_COST_PER_DAY_USD or "
-                              "MAX_COST_PER_CLIENT_DAY_USD in .env if it is right.")
 
 
 def _start_generate_job(registry, registry_error: str, real_sheet: bool, sites: "list[ResearchSite]",

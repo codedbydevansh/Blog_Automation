@@ -464,10 +464,6 @@ How the providers behave:
 | `WP_RETRY_ATTEMPTS` | `3` | Tries of each WordPress call on timeouts, network errors, 429 and 5xx |
 | `LLM_RETRY_ATTEMPTS` | `3` | Tries of a local Ollama call when no fallback provider is configured |
 | `MAX_REQUESTS_PER_RUN` | `25` | Requests executed per batch (`0` = unlimited). Bounds LLM spend if the sheet is flooded; the rest wait for the next run |
-| `MAX_COST_PER_ARTICLE_USD` | `0.50` | Model and image spend of one run of one article; past it the article waits for a person (`0` = off). A normal one costs about $0.06 |
-| `MAX_COST_PER_CLIENT_DAY_USD` | `3` | Spend for one client per UTC day; the client's other rows wait for the next day (`0` = off) |
-| `MAX_COST_PER_DAY_USD` | `6` | Spend for all clients per UTC day (`0` = off) |
-| `LLM_CALL_LOG_PATH` | `logs/llm_calls.jsonl` | One line per paid call: article, client, stage, start, seconds, tokens, cached tokens, cost. The limits are counted from it, so keep it with the server |
 | `MAX_ALERTS_PER_RUN` | `25` | Discord alerts per batch; any beyond it are logged and summarised in one message |
 | `ALERT_ON_RETRY` | `false` | Post a Discord alert when a request fails and will be **retried automatically**. Off by default: those are only logged. Requests that end `FAILED` and need a person always alert |
 | `ALERTS_ENABLED` | `true` | TK-1529: per-client alerts after each batch (see *Overview and alerts per client*); needs the client registry |
@@ -577,7 +573,7 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
  
 # 3. Dependencies
-pip install -r requirements.txt -c constraints.txt
+pip install -r requirements.txt
  
 # 4. Pull the model (skip if you only use OpenRouter)
 ollama pull qwen3.5:4b
@@ -738,7 +734,6 @@ Created / Generating / Draft → Failed      Failed / Rejected / In Review → G
 | Rejected | Turned down | Discord **Reject**, or the admin panel |
 | Failed | Generation failed; the error is in *Flag / Error* | pipeline (a retry moves it back to Generating) |
 
-- **An approval covers the text that was read.** It names the version of the article (`text_version`); when the text or image changed since, it is refused, and changing an approved blog sends it back to review. An article that failed its checks, or was never fact-checked, is approved only in the admin panel with a written reason, kept in the blog's history. The pipeline itself cannot approve: only a signed-in team member, or a named person in Discord. A Discord card approves only the text it was posted for.
 - **Every change is checked by the database.** `move_blog_status()` allows only the moves above; anything else is refused (e.g. Rejected → Published, or rewriting a Published blog). A row whose blog is Approved, Scheduled or Published is not regenerated: the run skips it and writes why in Error / Note.
 - **Every change is recorded.** Status moves, plus changes that keep the status (a review flag, a failed blog's error, a scheduled time, a corrected live URL). Who and when is on the blog (`status_changed_at`, `status_changed_by`), plus one row per step in `blog_status_history` (shown under **History** in the admin panel). Published and scheduled blogs also get `published_at` / `scheduled_for`.
 - **Change it in the admin panel, not the sheet.** On a client's page, **Change status** offers the moves allowed from the blog's current status. The sheet's Status column has a dropdown of the allowed values, but the sheet is a mirror: an edit there is overwritten by the next sync.

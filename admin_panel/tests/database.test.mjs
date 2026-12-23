@@ -86,10 +86,6 @@ async function expectAffected(name, role, sub, sql, n) {
   catch (e) { bad(name, e.message); }
 }
 
-// What an approval must say since the approval-version migration: the version that was read, a reason (these
-// test blogs were never fact-checked) and, for the pipeline's key, the person in Discord who decided.
-const READ = (id, by = '') => `, p_version => (select text_version from public.blogs where blog_id = '${id}'), p_reason => 'read by hand in this test'${by ? `, p_by => '${by}'` : ''}`;
-
 console.log('admin adds the member');
 await expectRows('admin add_team_member', 'authenticated', ADMIN, `select * from public.add_team_member('Member@Team.test', 'manager')`, 1);
 await expectDenied('member cannot add team members', MEMBER, `select public.add_team_member('outsider@gmail.test', 'admin')`);
@@ -353,7 +349,7 @@ console.log('blog status flow (TK-1525)');
   await expectError('a live URL must be http(s)', 'authenticated', MEMBER,
     `select public.move_blog_status('${B}', 'published', p_live_url => 'javascript:alert(1)')`, /live URL/);
   await expectError('scheduled needs a time', 'authenticated', MEMBER, `select public.move_blog_status('${B}', 'scheduled')`, /cannot go from in_review to scheduled/);
-  await move('authenticated', MEMBER, 'approved', READ(B));
+  await move('authenticated', MEMBER, 'approved');
   await expectError('scheduled needs a time (from approved)', 'authenticated', MEMBER, `select public.move_blog_status('${B}', 'scheduled')`, /date and time/);
   await move('authenticated', MEMBER, 'scheduled', `, p_scheduled_for => '2026-12-20T10:00:00Z'`);
   s = await st();
@@ -392,7 +388,7 @@ console.log('blog status flow (TK-1525)');
   await expectError('the team cannot re-run a rejected blog', 'authenticated', MEMBER, `select public.move_blog_status('${R}', 'in_review')`, /cannot go from rejected/);
   const back = (await mv('service_role', '', 'in_review')).rows[0].r.steps;
   JSON.stringify(back) === '["generating","draft","in_review"]' ? ok('a rejected blog rewritten by the pipeline is back in review') : bad('rewrite', JSON.stringify(back));
-  const pub = (await mv('service_role', '', 'published', `, p_live_url => 'https://wp.test/p'${READ(R, 'discord:vikas')}`)).rows[0].r.steps;
+  const pub = (await mv('service_role', '', 'published', `, p_live_url => 'https://wp.test/p', p_by => 'discord:vikas'`)).rows[0].r.steps;
   JSON.stringify(pub) === '["approved","published"]' ? ok('Discord approve & publish records approved, then published') : bad('discord publish', JSON.stringify(pub));
   await expectError('approved cannot be regenerated through review', 'service_role', '',
     `select public.move_blog_status('${R}', 'generating')`, /cannot go from published/);
@@ -475,7 +471,7 @@ console.log('WordPress publishing (TK-1527)');
   const B = 'CL-0001-tp_ab00000001';
   await as('service_role', '', `insert into public.blogs (blog_id, client_id, plan_id, title) values ('${B}', 'CL-0001', 'tp_ab00000001', 'WP')`);
   await as('service_role', '', `select public.move_blog_status('${B}', 'in_review')`);
-  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved'${READ(B)})`);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
   const q = (await as('authenticated', MEMBER, `select state, client_id from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0];
   q && q.state === 'pending' ? ok('approving a WordPress client\'s blog queues it for the client\'s site') : bad('queue', JSON.stringify(q));
   await expectError('the team cannot write deliveries', 'authenticated', MEMBER,
@@ -486,7 +482,7 @@ console.log('WordPress publishing (TK-1527)');
   const c1 = (await as('service_role', '', `select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0];
   c1.state === 'cancelled' ? ok('sending it back to review before it was sent cancels it') : bad('cancel', c1.state);
   await as('service_role', '', `update public.wordpress_deliveries set state = 'failed', attempts = 3, last_error = 'x' where blog_id = '${B}'`);
-  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved'${READ(B)})`);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
   const re = (await as('service_role', '', `select state, attempts, last_error from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0];
   re.state === 'pending' && re.attempts === 0 && re.last_error === '' ? ok('approving it again queues it again, with a clean slate') : bad('requeue', JSON.stringify(re));
   // #29: the saved password never follows a new site or user, and blogs waiting for the
@@ -515,7 +511,7 @@ console.log('WordPress publishing (TK-1527)');
     && nowSaved.site_url === 'https://new.bakshiandassociates.com' && nowSaved.app_password === PW
     ? ok('a new host, with the password, cancels the blogs waiting for the old site') : bad('host change', JSON.stringify([moved, nowSaved]));
   await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'in_review')`);
-  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved'${READ(B)})`);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
   (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'pending'
     ? ok('... and approving one again sends it to the new site') : bad('requeue after move', 'not pending');
   // #32: one sender per delivery. The claim takes a pending row once; a second claim gets nothing.
@@ -530,7 +526,7 @@ console.log('WordPress publishing (TK-1527)');
   await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'in_review')`);
   (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'sending'
     ? ok('withdrawing the approval leaves a send in progress to its sender') : bad('withdraw while sending', 'changed');
-  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved'${READ(B)})`);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
   (await db.query(`select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0].state === 'sending'
     ? ok('approving again while it is being sent does not hand it to a second sender') : bad('requeue while sending', 'pending');
   await db.query(`update public.wordpress_deliveries set updated_at = now() - interval '16 minutes' where blog_id = '${B}'`);
@@ -545,7 +541,7 @@ console.log('WordPress publishing (TK-1527)');
   const SB = `${SHOP}-tp_ab00000002`;
   await as('service_role', '', `insert into public.blogs (blog_id, client_id, plan_id, title) values ('${SB}', '${SHOP}', 'tp_ab00000002', 'X')`);
   await as('service_role', '', `select public.move_blog_status('${SB}', 'in_review')`);
-  await as('authenticated', MEMBER, `select public.move_blog_status('${SB}', 'approved'${READ(SB)})`);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${SB}', 'approved')`);
   await expectRows('a client on another platform is never queued', 'service_role', '',
     `select * from public.wordpress_deliveries where blog_id = '${SB}'`, 0);
 
@@ -556,7 +552,7 @@ console.log('WordPress publishing (TK-1527)');
   gone.secrets === 0 && gone.logins === 0 && gone.state === 'cancelled'
     ? ok('removing a login deletes its Vault secret and cancels unsent blogs') : bad('remove', JSON.stringify(gone));
   await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'in_review')`);
-  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved'${READ(B)})`);
+  await as('authenticated', MEMBER, `select public.move_blog_status('${B}', 'approved')`);
   const none = (await as('service_role', '', `select state from public.wordpress_deliveries where blog_id = '${B}'`)).rows[0];
   none.state === 'cancelled' ? ok('without a login, an approved blog is not queued') : bad('no login', none.state);
 }
@@ -826,7 +822,7 @@ console.log('roles and permissions (TK-1530)');
   (await status()) === 'in_review' ? ok('... and the blog stays in review') : bad('still in review', await status());
   await expectError('a move that does not exist is still a plain error', 'authenticated', CONTRIB,
     `select public.move_blog_status('${RB}', 'generating')`, /cannot go from in_review to generating/);
-  await as('authenticated', MANAGER, `select public.move_blog_status('${RB}', 'approved'${READ(RB)})`);
+  await as('authenticated', MANAGER, `select public.move_blog_status('${RB}', 'approved')`);
   (await status()) === 'approved' ? ok('a manager approves') : bad('approve', await status());
   await as('authenticated', MANAGER, `select public.move_blog_status('${RB}', 'published', 'by hand', 'https://bakshiandassociates.com/p')`);
   await expectDenied('a viewer cannot correct a live URL', VIEWER, `select public.move_blog_status('${RB}', 'published', '', 'https://bakshiandassociates.com/q')`);
@@ -1099,7 +1095,7 @@ console.log('blog text edits, the WordPress draft and sheet buttons, Discord per
   st === 'failed' ? ok('a request left working by a dead process is closed') : bad('stale', st);
 
   // Locks: approved and sent to the client's site, scheduled, published
-  await as('service_role', '', `select public.move_blog_status('${B}', 'approved'${READ(B, 'discord:test')})`);
+  await as('service_role', '', `select public.move_blog_status('${B}', 'approved')`);
   const approvedNoSite = await askAction(MANAGER, 'wordpress_draft');
   approvedNoSite.status === 'queued' ? ok('an approved blog with no client site can still get a draft') : bad('approved draft', JSON.stringify(approvedNoSite));
   await as('service_role', '', `update public.blog_actions set status = 'done' where id = ${approvedNoSite.id}`);
@@ -1213,7 +1209,7 @@ console.log('featured image edits: replace, remove, logo, headline, alt text, pr
   await expectError('the panel cannot write the image columns directly', 'authenticated', MANAGER,
     `update public.blogs set featured_image_url = '' where blog_id = '${B}'`, /permission denied/);
 
-  for (const to of ['in_review', 'approved']) await as('service_role', '', `select public.move_blog_status('${B}', '${to}'${READ(B, 'discord:test')})`);
+  for (const to of ['in_review', 'approved']) await as('service_role', '', `select public.move_blog_status('${B}', '${to}')`);
   await as('service_role', '', `select public.move_blog_status('${B}', 'published', '', 'https://image.example/p')`);
   await expectError('a published blog\'s image cannot be changed', 'authenticated', MANAGER,
     `select public.remove_featured_image('${B}')`, /published/);
@@ -1275,7 +1271,7 @@ console.log('WordPress categories: chosen by the pipeline, changed in the panel'
     ? ok('a manager sets categories (in the order chosen, names from the site\'s list)') : bad('set categories', JSON.stringify(saved));
   const hist = (await db.query(`select note from public.blog_status_history where blog_id = '${B}' order by changed_at desc limit 1`)).rows[0];
   /Legal Advices, Legal Procedures/.test(hist.note) ? ok('the change is in the blog\'s history') : bad('history', JSON.stringify(hist));
-  for (const to of ['approved', 'published']) await as('service_role', '', `select public.move_blog_status('${B}', '${to}', '', 'https://cat.example/p'${READ(B, 'discord:test')})`);
+  for (const to of ['approved', 'published']) await as('service_role', '', `select public.move_blog_status('${B}', '${to}', '', 'https://cat.example/p')`);
   await expectError('a published blog\'s categories are changed in WordPress', 'authenticated', MANAGER,
     `select public.set_blog_wp_categories('${B}', array[11])`, /published/);
   await as('service_role', '', `delete from public.blogs where blog_id = '${B}'`);
@@ -1460,114 +1456,6 @@ console.log('SEO audits (TK-1563)');
   const gone = (await db.query(`select count(*)::int as n from public.seo_audits where client_id = '${cid}'`)).rows[0].n;
   gone === 0 ? ok('deleting a client deletes its audits') : bad('cascade', String(gone));
   await as('service_role', '', `delete from public.clients where client_id = '${other}'`);
-}
-
-console.log('an approval covers only the text that was read');
-{
-  // MEMBER is the admin, OUTSIDER a manager.
-  const cid = (await as('service_role', '', `insert into public.clients (name, website_url, platform) values ('Approve Co', 'https://approve.example', 'wordpress') returning client_id`)).rows[0].client_id;
-  const make = async (plan, { flag = '', checked = true } = {}) => {
-    const id = `${cid}-${plan}`;
-    await as('service_role', '', `insert into public.blogs (blog_id, client_id, plan_id, title, request_id) values ('${id}', '${cid}', '${plan}', 'T', 'req_${plan.slice(3)}')`);
-    await as('service_role', '', `update public.blogs set content_html = '<p>first text</p>'${checked ? `, fact_check = '{"checked": true}'` : ''} where blog_id = '${id}'`);
-    await as('service_role', '', `select public.move_blog_status('${id}', 'in_review', p_flag => '${flag}')`);
-    return id;
-  };
-  const read = async (id) => (await as('authenticated', MEMBER, `select text_version, status, review_flag, checks_failed, public.approval_needs_reason(b) as needs from public.blogs b where blog_id = '${id}'`)).rows[0];
-  const call = (id, to, extra) => `select public.move_blog_status('${id}', '${to}'${extra}) as r`;
-  const edit = (id, text) => as('authenticated', OUTSIDER, `select public.save_blog_text('${id}', 'T', '', '<p>${text}</p>') as r`).then((x) => x.rows[0].r);
-  const last = async (id, n = 1) => (await db.query(`select * from public.blog_status_history where blog_id = '${id}' order by id desc limit ${n}`)).rows;
-
-  // The version.
-  const A = await make('tp_a000000001');
-  const v1 = (await read(A)).text_version;
-  await expectError('an approval that names no version is refused', 'authenticated', MEMBER, call(A, 'approved', ''), /Approval: .*version/);
-  await edit(A, 'a colleague changed this');
-  (await read(A)).text_version === v1 + 1 ? ok('an edit makes a new version') : bad('version', JSON.stringify(await read(A)));
-  await expectError('approving the text from before a colleague\'s edit is refused', 'authenticated', MEMBER, call(A, 'approved', `, p_version => ${v1}`), /Approval: the article changed/);
-  await expectError('so is marking it published', 'authenticated', MEMBER, call(A, 'published', `, p_live_url => 'https://approve.example/p', p_version => ${v1}`), /Approval: the article changed/);
-  (await read(A)).status === 'in_review' ? ok('... and it stays in review') : bad('after refusal', JSON.stringify(await read(A)));
-  await as('service_role', '', `update public.blogs set wp_post_id = 7, word_count = 9 where blog_id = '${A}'`);
-  (await read(A)).text_version === v1 + 1 ? ok('bookkeeping makes no new version') : bad('bookkeeping', JSON.stringify(await read(A)));
-  await as('service_role', '', `update public.blogs set text_version = 1 where blog_id = '${A}'`);
-  (await read(A)).text_version === v1 + 1 ? ok('the version cannot be set back') : bad('set back', JSON.stringify(await read(A)));
-  await as('authenticated', MEMBER, call(A, 'approved', `, p_version => ${v1 + 1}`));
-  const [h] = await last(A);
-  h.to_status === 'approved' && h.text_version === v1 + 1 && h.override_reason === '' && (await read(A)).status === 'approved'
-    ? ok('the version that was read is approved, and the history says which') : bad('approved', JSON.stringify(h));
-
-  // Editing an approved blog.
-  const saved = await edit(A, 'changed after the approval');
-  const two = await last(A, 2);
-  saved.blog.status === 'in_review' && (await read(A)).status === 'in_review' && two[1].from_status === 'approved' && two[1].to_status === 'in_review'
-    && two[1].changed_by === 'panel:outsider@gmail.test' ? ok('editing an approved blog sends it back to review, with who did it') : bad('back to review', JSON.stringify([saved.blog.status, two]));
-  await as('authenticated', MEMBER, call(A, 'approved', `, p_version => ${(await read(A)).text_version}`));
-  await as('service_role', '', `update public.blogs set featured_image_url = 'https://cdn.example/new.png' where blog_id = '${A}'`);
-  (await read(A)).status === 'in_review' ? ok('a new image does too') : bad('image', JSON.stringify(await read(A)));
-  await as('authenticated', MEMBER, call(A, 'approved', `, p_version => ${(await read(A)).text_version}`));
-  await as('service_role', '', `insert into public.wordpress_deliveries (blog_id, client_id, state) values ('${A}', '${cid}', 'pending') on conflict (blog_id) do update set state = 'pending'`);
-  await as('service_role', '', `update public.blogs set content_html = '<p>changed by the pipeline</p>' where blog_id = '${A}'`);
-  const del = (await db.query(`select state from public.wordpress_deliveries where blog_id = '${A}'`)).rows[0];
-  del.state === 'cancelled' && (await read(A)).status === 'in_review' ? ok('text changed after the approval is never sent to the site') : bad('delivery', JSON.stringify(del));
-
-  // Failed checks.
-  const F = await make('tp_a000000002', { flag: 'needs_review' });
-  const f = await read(F);
-  f.needs && f.checks_failed ? ok('an article that failed its checks needs a reason') : bad('needs', JSON.stringify(f));
-  const ver = `, p_version => ${f.text_version}`;
-  await expectError('approving it without a reason is refused', 'authenticated', MEMBER, call(F, 'approved', ver), /Approval: .*reason|Approval: .*Write why/);
-  await expectError('a few letters are no reason', 'authenticated', MEMBER, call(F, 'approved', `${ver}, p_reason => '  ok  '`), /Write why/);
-  await as('service_role', '', `select public.move_blog_status('${F}', 'in_review', p_flag => 'expired', p_by => 'discord:SYSTEM_TIMEOUT')`);
-  (await read(F)).needs ? ok('an expired card does not hide that the checks failed') : bad('expired hides', JSON.stringify(await read(F)));
-  await as('authenticated', MEMBER, call(F, 'approved', `${ver}, p_reason => 'Checked every section against the Act'`));
-  const [fh] = await last(F);
-  fh.override_reason === 'Checked every section against the Act' ? ok('the reason is kept in the history') : bad('reason', JSON.stringify(fh));
-  await as('authenticated', MEMBER, call(F, 'in_review', ''));
-  const again = await read(F);
-  again.needs && again.review_flag === 'needs_review' ? ok('back in review it is flagged again') : bad('flag back', JSON.stringify(again));
-  await as('service_role', '', `select public.move_blog_status('${F}', 'generating')`);
-  await as('service_role', '', `select public.move_blog_status('${F}', 'in_review', p_flag => '')`);
-  (await read(F)).needs === false ? ok('written again and passed: no reason needed') : bad('rewritten', JSON.stringify(await read(F)));
-  const N = await make('tp_a000000003', { checked: false });
-  (await read(N)).needs ? ok('an article that was never fact-checked needs a reason too') : bad('never checked', JSON.stringify(await read(N)));
-
-  // Who approves.
-  const P = await make('tp_a000000004');
-  const pv = `, p_version => ${(await read(P)).text_version}`;
-  await expectError('the pipeline cannot approve', 'service_role', '', call(P, 'approved', pv), /Approval: .*named person/);
-  await expectError('nor publish', 'service_role', '', call(P, 'published', `${pv}, p_live_url => 'https://approve.example/x', p_by => 'pipeline'`), /Approval: .*named person/);
-  await expectError('nor can the approval timer', 'service_role', '', call(P, 'approved', `${pv}, p_by => 'discord:SYSTEM_TIMEOUT'`), /Approval: .*named person/);
-  await as('service_role', '', call(P, 'approved', `${pv}, p_by => 'discord:asha (42)'`));
-  (await read(P)).status === 'approved' ? ok('a person in Discord can') : bad('discord', JSON.stringify(await read(P)));
-  await as('service_role', '', call(P, 'scheduled', `, p_scheduled_for => now() + interval '2 days', p_by => 'wordpress:approve.example'`));
-  await as('service_role', '', call(P, 'approved', `, p_by => 'wordpress:approve.example'`));
-  (await read(P)).status === 'approved' ? ok('a post unscheduled in WordPress goes back to approved: no new approval') : bad('unscheduled', JSON.stringify(await read(P)));
-  await as('service_role', '', `delete from public.blogs where client_id = '${cid}'`);
-  await as('service_role', '', `delete from public.clients where client_id = '${cid}'`);
-}
-
-console.log('the approval-version migration can be undone, and applied again');
-{
-  const file = '20270113000000_approval_version.sql';
-  const sql = (path) => readFileSync(fileURLToPath(new URL(`../supabase/${path}/${file}`, import.meta.url)), 'utf8');
-  const cid = (await as('service_role', '', `insert into public.clients (name, website_url) values ('Undo Co', 'https://undo.example') returning client_id`)).rows[0].client_id;
-  const U = `${cid}-tp_f000000001`;
-  await as('service_role', '', `insert into public.blogs (blog_id, client_id, plan_id, title) values ('${U}', '${cid}', 'tp_f000000001', 'U')`);
-  await as('service_role', '', `select public.move_blog_status('${U}', 'in_review', p_flag => 'expired')`);
-  const before = (await db.query(`select updated_at, revision, sheet_dirty from public.blogs where blog_id = '${U}'`)).rows[0];
-  await db.exec(sql('undo'));
-  await as('authenticated', MEMBER, `select public.move_blog_status('${U}', 'approved')`);
-  await as('authenticated', MEMBER, `select public.move_blog_status('${U}', 'in_review')`);
-  await as('service_role', '', `select public.move_blog_status('${U}', 'in_review', p_flag => 'expired')`);
-  const cols = (await db.query(`select count(*)::int as n from information_schema.columns where table_name = 'blogs' and column_name in ('text_version', 'checks_failed')`)).rows[0].n;
-  cols === 0 ? ok('undone: approvals work as before') : bad('undo', String(cols));
-  await expectError('... and anon still cannot approve', 'anon', '', `select public.move_blog_status('${U}', 'approved')`, /permission denied/);
-  const mid = (await db.query(`select updated_at, revision, sheet_dirty from public.blogs where blog_id = '${U}'`)).rows[0];
-  await db.exec(sql('migrations'));
-  const now = (await db.query(`select updated_at, revision, sheet_dirty, checks_failed from public.blogs where blog_id = '${U}'`)).rows[0];
-  now.checks_failed && now.revision === mid.revision && String(now.updated_at) === String(mid.updated_at) && before.revision > 0
-    ? ok('applied again: an expired blog needs a reason, and no blog is marked changed') : bad('reapply', JSON.stringify([mid, now]));
-  await expectError('... and an approval names its version again', 'authenticated', MEMBER, `select public.move_blog_status('${U}', 'approved')`, /Approval: /);
 }
 
 console.log(failures ? `\n${failures} FAILED` : '\nall checks passed');

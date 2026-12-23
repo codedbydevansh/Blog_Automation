@@ -156,9 +156,7 @@ def test_claims_are_labelled_and_evidence_is_checked_on_the_page():
 
 
 def test_the_same_article_is_checked_once():
-    ask, calls = _ask([{"claim": c, "kind": "law", "verdict": "unsupported"} for c in (
-        "Employers with 10 or more staff need an Internal Committee", "Members serve up to 5 years",
-        "The annual report is due by 31 January", "Your team saved 12 hours a month")])
+    ask, calls = _ask([])
     check_article(ARTICLE, PACK, ask=ask)
     check_article(ARTICLE, PACK, ask=ask)
     assert len(calls) == 1
@@ -241,8 +239,7 @@ def test_a_contradicted_claim_fails_whatever_the_style_score():
 
 
 def test_unsupported_claims_lower_the_score_on_an_ordinary_topic():
-    no_number = {"claim": "Every firm must appoint a trainer", "kind": "law", "verdict": "unsupported"}
-    rep = apply_fact_check(_scored_report(85), _fc(OK, UNSUP_STAT, no_number), SETTINGS)
+    rep = apply_fact_check(_scored_report(85), _fc(OK, UNSUP_STAT, UNSUP_LAW), SETTINGS)
     assert rep.blog.criterion("source_accuracy").score == 100 - 10 - 20
     assert rep.overall_score < 85 and rep.passed                 # lower, but not a fail on its own
 

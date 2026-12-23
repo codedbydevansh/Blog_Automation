@@ -445,33 +445,3 @@ def test_a_planned_row_may_name_the_clients_site():
     planned = dataclasses.replace(typed, plan_id="tp_0123456789")
     assert not any("does not match" in e for e in validation.validate_request(planned, settings))
     assert any("does not match" in e for e in validation.validate_request(typed, settings)), "a typed-in row is still checked"
-
-
-def test_a_live_post_stays_live_when_its_approval_could_not_be_recorded(monkeypatch):
-    """Audit R2: the agent never takes a live post offline; it tells the approver instead."""
-    import client_registry
-
-    said = []
-    monkeypatch.setattr(client_wordpress, "target_for_request", lambda rid, registry=None: None)
-    monkeypatch.setattr(client_registry, "configured", lambda: False)
-    monkeypatch.setattr(bot, "_draft_on_test_site", lambda url: True)
-    monkeypatch.setattr(bot, "publish_wordpress_post_by_id", lambda pid: "https://test.example/p")
-    monkeypatch.setattr(bot, "finalize_audit_status", lambda *a: False)
-    import wp_publisher
-    monkeypatch.setattr(wp_publisher, "_set_wordpress_post_status", lambda *a: said.append("STATUS CHANGED"))
-
-    async def followup(interaction, content, ephemeral=True):
-        said.append(content)
-
-    async def validated(interaction):
-        return True, {"request_id": "req_abc123def456", "blog_title": "T", "wp_post_id": "301", "preview_url": "x"}
-
-    monkeypatch.setattr(bot, "_safe_followup_send", followup)
-
-    async def run():
-        view = bot.ApprovalView("apr_x", 301)
-        view._validate_and_lock = validated
-        await view._on_approve(SimpleNamespace(message=None, channel=None, user=USER))
-
-    asyncio.run(run())
-    assert len(said) == 1 and "Post #301 is live" in said[0] and "https://test.example/p" in said[0]

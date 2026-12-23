@@ -31,7 +31,6 @@ from dataclasses import dataclass
 
 import requests
 
-import llm_spend
 from reliability import env_flag
 
 logger = logging.getLogger("image-concept")
@@ -172,7 +171,6 @@ def direct(title: str, *, keyword: str = "", summary: str = "", scene: str = "",
                    _clean(story, 500))
     model = concept_model()
     try:
-        llm_spend.check()
         resp = (post or requests.post)(OPENROUTER_URL, headers=_headers(), timeout=timeout, json={
             "model": model, "temperature": 0.95, "max_tokens": 1200, "usage": {"include": True},
             "response_format": {"type": "json_object"},
@@ -183,7 +181,7 @@ def direct(title: str, *, keyword: str = "", summary: str = "", scene: str = "",
         usage = data.get("usage") or {}
         served = str(data.get("model") or model)
         record_usage("openrouter", served, int(usage.get("prompt_tokens") or 0),
-                     int(usage.get("completion_tokens") or 0), float(usage.get("cost") or 0.0), schema="ImageConcept")
+                     int(usage.get("completion_tokens") or 0), float(usage.get("cost") or 0.0))
         raw = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
         start, end = raw.find("{"), raw.rfind("}")
         found = json.loads(raw[start:end + 1]) if 0 <= start < end else {}

@@ -23,7 +23,6 @@ import re
 from datetime import date
 
 import seo
-from prompt_text import untrusted
 
 logger = logging.getLogger("grounding")
 
@@ -90,7 +89,7 @@ def prompt_block(pack: dict, max_chars: int = 24000) -> str:
                  + (f' authority="{_attr(src["authority"])}"' if src.get("authority") else "") + ">")]
         for f in src.get("facts") or []:
             when = f" (applies from {f['applies_from']})" if f.get("applies_from") else ""
-            lines.append(f"- [{f.get('id', '')}] {untrusted(_fact_origin(f) + ' '.join(f['fact'].split()) + when)}")
+            lines.append(f"- [{f.get('id', '')}] {_fact_origin(f)}{' '.join(f['fact'].split())}{when}")
         lines.append("</document>")
         block = "\n".join(lines)
         if used + len(block) > max_chars:

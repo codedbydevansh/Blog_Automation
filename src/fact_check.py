@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import difflib
 import hashlib
-import html as html_lib
 import json
 import logging
 import os
@@ -43,12 +42,10 @@ import re
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, date, datetime
-from typing import Literal, get_args
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
-import claim_match
-from prompt_text import untrusted
 from reliability import one_line, retry_call
 
 logger = logging.getLogger("fact-check")
@@ -108,8 +105,6 @@ def fact_tokens(text: str) -> Counter:
         out[f"unit:{m.group(1).lower().rstrip('s')}"] += 1
     for m in _MONTH_RE.finditer(text):
         out[f"month:{(m.group(1) or m.group(2) or m.group(3)).lower()[:3]}"] += 1
-    for name in claim_match.names(text):
-        out[name] = 1                     # courts and cases: named or not, however often
     for m in _CURRENCY_RE.finditer(text):
         cur = m.group(1).lower().rstrip(".")
         out[f"cur:{'inr' if cur in ('₹', 'rs', 'inr') else cur}"] += 1
@@ -228,7 +223,6 @@ class FactCheckReport(BaseModel):
     max_age_months: int = 0          # the research step's age limit for this topic (0: unknown)
     as_of: str = ""                  # the research date (ISO)
     claims: list[Claim] = Field(default_factory=list)
-    unchecked: list[str] = Field(default_factory=list)   # sentences with a figure, section or case no claim covers
     # Facts or links the humanizer changed; that humanizer pass was undone (src/content_reviser.py).
     rewrite_changes: list[str] = Field(default_factory=list)
     checked_at: str = ""
@@ -247,8 +241,7 @@ class FactCheckReport(BaseModel):
             return f"fact check did not run: {self.error or 'unknown error'}"
         line = (f"{self.count('supported')} supported · {self.count('unsupported')} unsupported · "
                 f"{self.count('contradicted')} contradicted")
-        line += "".join(f" · {self.count(v)} {v}" for v in WRONG_VERDICTS[1:] if self.count(v))
-        return line + (f" · {len(self.unchecked)} sentence(s) not checked" if self.unchecked else "")
+        return line + "".join(f" · {self.count(v)} {v}" for v in WRONG_VERDICTS[1:] if self.count(v))
 
     def wrong(self) -> int:
         """Claims the sources say otherwise about: contradicted, outdated, misattributed or superseded."""
@@ -263,36 +256,16 @@ class FactCheckReport(BaseModel):
         if not dated:
             return "No source shows a date: check that the rules quoted are still current."
         newest = dated[-1]
-        months = self._months_old(newest)
-        if months is not None and self.max_age_months and months > self.max_age_months:
+        try:
+            as_of = date.fromisoformat((self.as_of or self.checked_at or "")[:10])
+            then = date.fromisoformat(newest[:10])
+        except ValueError:
+            return ""
+        months = (as_of.year - then.year) * 12 + as_of.month - then.month - (as_of.day < then.day)
+        if self.max_age_months and months > self.max_age_months:
             return (f"The newest dated source is from {newest} ({months} months old; the limit for this topic is "
                     f"{self.max_age_months}): check that nothing has changed since.")
         return ""
-
-    def dates_warning(self) -> str:
-        """stale_warning(), or the legal claims that rest only on undated or old pages (audit A13): a pack with one
-        recent source can still take a rule from an old one."""
-        weak = self.weakly_dated()
-        if self.stale_warning() or not weak:
-            return self.stale_warning()
-        ids = ", ".join(dict.fromkeys(c.source_id for c in weak))
-        return (f"{len(weak)} legal claim(s) rest only on pages with no date or an old one ({ids}): check that "
-                "they are still current.")
-
-    def _months_old(self, day: str) -> int | None:
-        try:
-            as_of = date.fromisoformat((self.as_of or self.checked_at or "")[:10])
-            then = date.fromisoformat(day[:10])
-        except ValueError:
-            return None
-        return (as_of.year - then.year) * 12 + as_of.month - then.month - (as_of.day < then.day)
-
-    def weakly_dated(self) -> list[Claim]:
-        """Supported legal claims whose only source is an undated page, or one past the topic's age limit. Acts and
-        judgments are left out: they are the law until replaced, and the overruling check covers them."""
-        weak = {s.id for s in self.sources if s.authority not in ("supreme_court", "high_court", "statute")
-                and (not s.date or (self.max_age_months and (self._months_old(s.date) or 0) > self.max_age_months))}
-        return [c for c in self.claims if c.verdict == "supported" and c.is_legal and c.source_id in weak]
 
     def flagged_first(self) -> list[Claim]:
         """Flagged claims, the worst first: the sources say otherwise, then unsupported legal, then the rest."""
@@ -313,9 +286,8 @@ class FactCheckReport(BaseModel):
             "flagged": [{"claim": c.claim[:400], "verdict": c.verdict, "kind": c.kind, "legal": c.is_legal,
                          "source_id": c.source_id, "evidence": c.evidence[:300], "note": c.note[:300]}
                         for c in flagged[:max_claims]],
-            "unchecked": [s[:300] for s in self.unchecked[:20]],
             "rewrite_changes": self.rewrite_changes[:10],
-            "stale": self.dates_warning(),
+            "stale": self.stale_warning(),
         }
 
 
@@ -402,77 +374,27 @@ def squash(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def faithful(fact: dict, page: str) -> bool:
-    """The extracted fact says what its quote says (audit A2): the checker often quotes the fact's wording, so a
-    wrong figure in it ("60 days" for a page that says 30) would otherwise prove itself. page: with its title
-    and issuer, since a judgment calls itself "this Court"."""
-    quote, text = squash(fact.get("quote", "")), squash(page)
-    return not claim_match.mismatch(str(fact.get("fact") or ""), quote, text or quote, text)
-
-
-PASSAGE = 700          # characters shown around each place on the page that the article's facts point to
-
-
-def passages(page: str, article: str, limit: int) -> str:
-    """At most `limit` characters of a page: its start, then the parts about what the article states (its
-    sections, amounts, case names). The first characters alone lost provisos and holdings further down
-    (audit A3). Parts left out are marked, so the checker knows the page goes on."""
-    if len(page) <= limit:
-        return page
-    low = page.lower()
-    needles = [rf"(?:section|sec\.|s\.|rule|article|clause)\s*{re.escape(r)}\b" for r in sorted(claim_match.references(article))]
-    needles += [re.escape(m.group(1).split()[-1].lower()) for m in claim_match.cases(article)]
-    needles += [rf"\b{int(q.value)}\s*{q.unit}" for q in sorted(claim_match.quantities(article))
-                if q.unit not in ("money", "percent") and q.value.is_integer()]
-    needles += [r"\bprovided (?:further )?that\b", r"\bproviso\b", r"\bnotwithstanding\b", r"\boverruled\b", r"\bexcept\b"]
-    spans = [(0, min(limit // 4, len(page)))]
-    size = spans[0][1]
-    for needle in dict.fromkeys(needles):
-        for n, m in enumerate(re.finditer(needle, low)):
-            a, b = max(0, m.start() - PASSAGE // 2), min(len(page), m.start() + PASSAGE // 2)
-            if any(x <= m.start() < y for x, y in spans):
-                continue
-            if n >= 3 or size + (b - a) > limit:
-                break
-            spans.append((a, b))
-            size += b - a
-    if size < limit:                      # room left: more of the start, where most pages state their point
-        spans.append((0, min(len(page), spans[0][1] + limit - size)))
-    merged: list[list[int]] = []
-    for a, b in sorted(spans):
-        if merged and a <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], b)
-        else:
-            merged.append([a, b])
-    return "\n[... part of the page left out ...]\n".join(page[a:b] for a, b in merged)
-
-
-def _sources_block(pack: dict, experience: str, max_chars: int, article: str = "") -> tuple[str, dict[str, str]]:
-    """The <sources> prompt block and each source's checkable text: the whole page, the fact quotes and the
-    fact statements that match their quote."""
+def _sources_block(pack: dict, experience: str, max_chars: int) -> tuple[str, dict[str, str]]:
+    """The <sources> prompt block and each source's checkable text: page text, fact quotes and the fact
+    statements themselves (the checker often quotes those; each was kept only because its quote is on the page)."""
     sources = pack.get("sources") or []
     per = max(2000, max_chars // max(1, len(sources)))
     texts: dict[str, str] = {}
     parts = []
     for s in sources:
-        full = s.get("text") or ""
-        # The extractor's own wording counts as evidence only where it says what its quote says.
-        about = "\n".join([s.get("title") or "", s.get("issuer") or "", full])
-        quotes = "\n".join(f"{f.get('quote', '')}\n" + (f.get("fact", "") if faithful(f, about) else "")
-                           for f in s.get("facts") or [])
-        page = passages(full, article, per)
-        # Quotes are looked up on the whole page, with its title and issuer: what the page really says.
-        texts[s["id"]] = f"{about}\n{quotes}"
+        quotes = "\n".join(f"{f.get('quote', '')}\n{f.get('fact', '')}" for f in s.get("facts") or [])
+        page = (s.get("text") or "")[:per]
+        texts[s["id"]] = f"{page}\n{quotes}"
         date = s.get("updated_date") or s.get("published_date") or "no date shown"
         facts = "\n".join(f"- {_origin(f)}{f['fact']} (quote: \"{f.get('quote', '')}\")" for f in s.get("facts") or [])
-        rank = (f' issuer="{html_lib.escape(s["issuer"])}"' if s.get("issuer") else "") + (
+        rank = (f' issuer="{s["issuer"]}"' if s.get("issuer") else "") + (
             f' authority="{s["authority"]}"' if s.get("authority") else "")
-        parts.append(f'<source id="{s["id"]}" url="{html_lib.escape(s["url"])}" date="{date}"{rank}>\n'
-                     f"Facts:\n{untrusted(facts)}\nPage text:\n{untrusted(page)}\n</source>")
+        parts.append(f'<source id="{s["id"]}" url="{s["url"]}" date="{date}"{rank}>\nFacts:\n{facts}\n'
+                     f"Page text:\n{page}\n</source>")
     if experience.strip():
         texts[OWN_SOURCE] = experience
         parts.append(f'<source id="{OWN_SOURCE}" note="the site owner\'s own data and experience">\n'
-                     f"{untrusted(experience.strip())}\n</source>")
+                     f"{experience.strip()}\n</source>")
     return "<sources>\n" + "\n".join(parts) + "\n</sources>", texts
 
 
@@ -485,28 +407,15 @@ def _origin(fact: dict) -> str:
     return f"[{kind}{': ' + who if who else ''}] "
 
 
-def graphic_texts(pkg) -> list[str]:
-    """What each graphic says to the reader: drawn text is read like the article, so it is checked like it."""
-    out = []
-    for g in getattr(pkg, "visuals", None) or []:
-        items = [" ".join(str(x) for x in (i.get("label"), i.get("value"), g.get("unit") if i.get("value") is not None else "",
-                                           i.get("detail")) if x not in (None, "")) for i in g.get("items") or []]
-        out.append(". ".join(t for t in (g.get("title"), *items, g.get("caption"), g.get("alt_text")) if t))
-    return out
-
-
 def _article_block(pkg) -> str:
     from content_evaluator import parse_blocks
 
     lines = [f"[title] {pkg.blog_title}", f"[meta description] {pkg.meta_description}"]
     if getattr(pkg, "image_alt", ""):
         lines.append(f"[image alt] {pkg.image_alt}")
-    if getattr(pkg, "image_caption", ""):
-        lines.append(f"[image caption] {pkg.image_caption}")
-    lines += [f"[graphic {n}] {text}" for n, text in enumerate(graphic_texts(pkg), 1)]
     blocks, _ = parse_blocks(pkg.blog_html)
     lines += [f"[{i}] {'## ' if b.is_heading else ''}{b.text}" for i, b in enumerate(blocks, 1)]
-    return "<article>\n" + untrusted("\n".join(lines)) + "\n</article>"
+    return "<article>\n" + "\n".join(lines) + "\n</article>"
 
 
 def _json_object(raw: str | None) -> dict:
@@ -547,34 +456,18 @@ def on_page(evidence: str, page: str) -> bool:
     if difflib.SequenceMatcher(None, page[start:start + len(evidence)], evidence,
                                autojunk=False).ratio() < EVIDENCE_MIN_RATIO:
         return False
-    if claim_match._turned(evidence, page[start:start + len(evidence)]):
-        return False                      # near enough in wording, but a "not" was dropped or added
     # Near enough in wording, but the figures must be the page's own: "60 days" is not "90 days".
     return not (_figures(evidence) - _figures(window))
 
 
-def _readable(item: dict) -> dict:
-    """The checker's claim with an unknown kind or verdict made usable. Skipping such a claim would hide it
-    (audit A4): an unknown kind counts as law, the strictest, and an unknown verdict as unsupported."""
-    out = {k: item.get(k) for k in Claim.model_fields if item.get(k) is not None}
-    out = {k: v if isinstance(v, str) else str(v) for k, v in out.items()}
-    for key, known, default in (("kind", get_args(ClaimKind), "law"), ("verdict", get_args(Verdict), "unsupported")):
-        value = out.get(key, "").strip().lower()
-        if key in out:
-            out[key] = value if value in known else default
-    return out
-
-
-def verify(raw_claims: list[dict], texts: dict[str, str], year: str = "") -> list[Claim]:
-    """Claims from the checker, with every evidence quote checked against its source text, and every supported
-    claim compared with its quote (claim_match). year: the current one, which an article may name itself."""
+def verify(raw_claims: list[dict], texts: dict[str, str]) -> list[Claim]:
+    """Claims from the checker, with every evidence quote checked against its source text."""
     squashed = {k: squash(v) for k, v in texts.items()}
-    everywhere = "\n".join(squashed.values())
     out: list[Claim] = []
     seen: set[tuple[str, str]] = set()
     for item in raw_claims:
         try:
-            c = Claim(**_readable(item))
+            c = Claim(**{k: item.get(k) for k in Claim.model_fields if item.get(k) is not None})
         except (ValueError, TypeError):
             continue
         c.claim = " ".join(c.claim.split())[:500]
@@ -593,11 +486,6 @@ def verify(raw_claims: list[dict], texts: dict[str, str], year: str = "") -> lis
                 c.verdict, c.evidence, c.source_id = "unsupported", "", ""
             else:
                 c.source_id = src
-                why = (claim_match.mismatch(c.claim, ev, squashed[src], everywhere, frozenset({year}), c.kind == "authority")
-                       if c.verdict == "supported" else "")
-                if why:
-                    c.note = (f"checker said supported, but {why} (quote from {src}: \"{c.evidence[:160]}\"); " + c.note).strip("; ")
-                    c.verdict, c.evidence, c.source_id = "unsupported", "", ""
         else:
             c.source_id, c.evidence = "", ""
         out.append(c)
@@ -630,49 +518,6 @@ HIGHER_SOURCE_RANK = AUTHORITY_RANK["high_court"]   # judgments: what a legal cl
 def _point_tokens(text: str) -> Counter:
     """The section numbers and figures a claim or source pins down: what makes it "the same point"."""
     return Counter({k: v for k, v in fact_tokens(text).items() if k.startswith(("ref:", "num:"))})
-
-
-def drop_foreign(claims: list[Claim], article: str) -> list[Claim]:
-    """Without the claims the article never makes. A claim the sources speak against is kept when it shares
-    wording with the article: the checker often rewords it ("60 days, not 30"), and dropping it would pass
-    the very error it found (audit A4)."""
-    out = []
-    for c in claims:
-        text = squash(c.claim)
-        words = _words(text)
-        related = not words or len(words & _words(article)) / len(words) >= 0.4
-        if in_article(text, article) or (c.verdict in WRONG_VERDICTS and related):
-            out.append(c)
-        else:
-            logger.info("Fact check: dropped a claim the article does not make: %s", c.claim[:140])
-    return out
-
-
-# Written by grounding.finish_article, not by the model: the date line, and the list old articles end with.
-_OWN_LINES_RE = re.compile(r"^\s*<p><em>Last updated:[^<]{0,40}</em></p>|<h2>Sources</h2>\s*<ul>(?:(?!</ul>).)*</ul>\s*$", re.DOTALL)
-
-
-def uncovered(pkg, claims: list[Claim]) -> list[str]:
-    """Sentences with an amount, count, period, date, section or case that no listed claim covers: nobody checked
-    them. Counts are looked at from ten up, and not in headings ("15 Questions to Ask")."""
-    from content_evaluator import parse_blocks
-
-    seen = " ".join(squash(c.claim) for c in claims)
-    q, refs, days, numbers = (claim_match.quantities(seen), claim_match.references(seen), claim_match.dates(seen),
-                              claim_match._values(seen))
-    out: list[str] = []
-    blocks, _ = parse_blocks(_OWN_LINES_RE.sub("", pkg.blog_html or ""))
-    parts = [(pkg.blog_title, False), (pkg.meta_description, True), *((t, False) for t in graphic_texts(pkg)),
-             *((line, b.tag in ("p", "li")) for b in blocks for line in b.text.split("\n"))]
-    for text, running in parts:
-        for sentence in claim_match.sentences(text):
-            named = [m.group(1).split()[-1].lower() for m in claim_match.cases(sentence)]
-            many = {c.value for c in claim_match.counts(sentence) if c.value >= 10} if running else set()
-            if (claim_match.quantities(sentence) - q or claim_match.references(sentence) - refs
-                    or claim_match.dates(sentence) - days or many - numbers
-                    or any(n not in seen for n in named)) and sentence not in out:
-                out.append(sentence)
-    return out
 
 
 def apply_hierarchy(claims: list[Claim], pack: dict) -> list[Claim]:
@@ -718,45 +563,30 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
             "model": model() if ask is None else "custom", "sources": source_refs(pack, pkg.blog_html),
             "max_age_months": int(pack.get("max_age_months") or 0), "as_of": str(pack.get("today") or "")}
     key = hashlib.sha256(json.dumps([pkg.blog_title, pkg.meta_description, getattr(pkg, "image_alt", ""),
-                                     getattr(pkg, "image_caption", ""), getattr(pkg, "visuals", None) or [],
                                      pkg.blog_html, pack.get("created_at"), experience]).encode()).hexdigest()
     if key in _cache:
         return _cache[key].model_copy(deep=True)
-    article = _article_block(pkg)
-    sources, texts = _sources_block(pack, experience, max_source_chars, article)
-    user = (f"Today: {pack.get('today', '')}\n\n{sources}\n\n{article}\n\n"
+    sources, texts = _sources_block(pack, experience, max_source_chars)
+    user = (f"Today: {pack.get('today', '')}\n\n{sources}\n\n{_article_block(pkg)}\n\n"
             "List and label every checkable factual claim in the article.")
     ask = ask or default_ask()
-    year = str(pack.get("today") or "")[:4]
-    whole = squash(" ".join([pkg.blog_title, pkg.meta_description, getattr(pkg, "image_alt", "") or "",
-                             getattr(pkg, "image_caption", "") or "", *graphic_texts(pkg), article_text(pkg.blog_html)]))
-
-    def listed(prompt: str) -> list[Claim]:
-        raw = retry_call(lambda: ask(SYSTEM, prompt, _ChecksOut.model_json_schema()), attempts=2, base_delay=3.0,
-                         label="fact check")
-        found = _json_object(raw).get("claims")
-        if not isinstance(found, list):
-            raise TypeError("the fact checker returned no claims list")
-        return drop_foreign(verify([c for c in found if isinstance(c, dict)], texts, year), whole)
-
     try:
-        claims = listed(user)
-        left = uncovered(pkg, claims)
-        if left:
-            # The checker skips a fact now and then: ask once more, about those sentences only.
-            more = listed(user + "\nYour last list left out these sentences. Give one claim for every sentence, in its own "
-                          "words, and label it. Plain advice that states no fact about the world (\"block 30 minutes every "
-                          "Friday\") gets kind \"other\"; a rule, deadline, fee, date or statistic never does:\n" + untrusted("\n".join(f"- {s}" for s in left[:40])))
-            have = {squash(c.claim) for c in claims}
-            claims += [c for c in more if squash(c.claim) not in have]
-            left = uncovered(pkg, claims)
-        if not claims and left:
-            raise ValueError("the fact checker listed no claims, although the article states facts")
-        claims = apply_hierarchy(claims, pack)
+        raw = retry_call(lambda: ask(SYSTEM, user, _ChecksOut.model_json_schema()), attempts=2, base_delay=3.0,
+                         label="fact check")
+        data = _json_object(raw)
+        if "claims" not in data:
+            raise ValueError("the fact checker returned no claims list")
+        claims = verify([c for c in data["claims"] if isinstance(c, dict)], texts)
+        whole = squash(" ".join([pkg.blog_title, pkg.meta_description, getattr(pkg, "image_alt", "") or "",
+                                 article_text(pkg.blog_html)]))
+        extra = [c for c in claims if not in_article(squash(c.claim), whole)]
+        for c in extra:
+            logger.info("Fact check: dropped a claim the article does not make: %s", c.claim[:140])
+        claims = apply_hierarchy([c for c in claims if c not in extra], pack)
     except Exception as exc:  # noqa: BLE001 - reported, never raised: the gate flags the article
         logger.warning("Fact check failed: %s", one_line(exc))
         return FactCheckReport(checked=False, error=one_line(exc, 300), **base)
-    report = FactCheckReport(checked=True, claims=claims, unchecked=left[:30], checked_at=datetime.now(UTC).isoformat(
+    report = FactCheckReport(checked=True, claims=claims, checked_at=datetime.now(UTC).isoformat(
         timespec="seconds"), **base)
     logger.info("Fact check (%s): %s", base["model"], report.summary_line())
     for c in report.flagged()[:10]:

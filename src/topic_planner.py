@@ -51,7 +51,6 @@ from collections.abc import Callable, Iterable
 from pydantic import BaseModel, Field, ValidationError
 
 import seo
-from prompt_text import untrusted
 from run_trace import in_worker, replay
 from site_crawler import CrawlError, SiteSnapshot, crawl_site, host_key, is_key_page, normalize_site_url
 
@@ -723,8 +722,8 @@ def _profile_user(snap: SiteSnapshot) -> str:
     posts = "\n".join(f"- {p['title']}" for p in snap.posts[:40]) or "(none found)"
     return (
         f"Website: {snap.url}\nSite name: {snap.site_name}\nLanguage: {snap.language or 'unknown'}\n\n"
-        "<site_content>\n" + untrusted("\n\n---\n\n".join(blocks)) + "\n</site_content>\n\n"
-        f"Existing blog post titles (sample):\n<site_content>\n{untrusted(posts)}\n</site_content>"
+        "<site_content>\n" + "\n\n---\n\n".join(blocks) + "\n</site_content>\n\n"
+        f"Existing blog post titles (sample):\n<site_content>\n{posts}\n</site_content>"
     )
 
 
@@ -736,18 +735,18 @@ def _ideas_user(profile: SiteProfile, taken: list[str], targets: list[dict], n: 
              + "\n".join(f"- {r}" for r in rejected[-30:])) if rejected else ""
     wanted = ("CLIENT'S TARGET KEYWORDS (set by our team: build ideas around these where they fit the "
               "pillars; one focus keyword per article; skip any already covered by an existing title):\n"
-              "<site_content>\n" + untrusted("\n".join(f"- {k}" for k in keywords[:50])) + "\n</site_content>\n\n") if keywords else ""
+              "<site_content>\n" + "\n".join(f"- {k}" for k in keywords[:50]) + "\n</site_content>\n\n") if keywords else ""
     if search_data:
         wanted += ("GOOGLE SEARCH CONSOLE (this site's own numbers, strongest first; prefer ideas that support the pages "
                    "close to page one, and never plan another article for a query a page already targets. Google "
                    "reports only the top queries, so a topic missing here may still have demand):\n<site_content>\n"
-                   + untrusted("\n".join(f"- {line}" for line in search_data)) + "\n</site_content>\n\n")
+                   + "\n".join(f"- {line}" for line in search_data) + "\n</site_content>\n\n")
     return (
-        "SITE PROFILE\n<site_content>\n" + untrusted(json.dumps(profile.model_dump(), ensure_ascii=False, indent=1))
+        "SITE PROFILE\n<site_content>\n" + json.dumps(profile.model_dump(), ensure_ascii=False, indent=1)
         + "\n</site_content>\n\n" + wanted +
         "EXISTING AND PLANNED TITLES ON THIS SITE (never repeat or reword these):\n<site_content>\n"
-        + untrusted(taken_text) + "\n</site_content>" + untrusted(extra) + "\n\n"
-        "SITE LINKS (choose internal_link_ids from these numbers):\n<site_content>\n" + untrusted(links) + "\n</site_content>\n\n"
+        + taken_text + "\n</site_content>" + extra + "\n\n"
+        "SITE LINKS (choose internal_link_ids from these numbers):\n<site_content>\n" + links + "\n</site_content>\n\n"
         f"Return {n} new article ideas in `ideas`."
     )
 
@@ -798,7 +797,7 @@ def _fill_niche(p: SiteProfile, ask: Ask) -> str:
         f"Business: {p.business_purpose}", f"Offerings: {', '.join(p.offerings)}" if p.offerings else "",
         f"Audience: {p.target_audience}") if x)
     try:
-        found = _parse_json(ask(NICHE_SYSTEM, f"<site_content>\n{untrusted(about)}\n</site_content>",
+        found = _parse_json(ask(NICHE_SYSTEM, f"<site_content>\n{about}\n</site_content>",
                                 {"type": "object", "properties": {"niche": {"type": "string"}}, "required": ["niche"]},
                                 {"temperature": 0.2, "num_predict": 200}))
         niche = _clean(str(found.get("niche") or ""), 100)
@@ -883,8 +882,8 @@ def ask_relevance(profile: SiteProfile, ideas: list[TopicIdea], ask: Ask) -> dic
         "site_name", "business_purpose", "offerings", "target_audience", "conversion_goal")}
     listed = "\n".join(f"{i}. {_clean(t.title, 120)} (focus keyword: {_clean(t.focus_keyword, 80)}; "
                        f"audience: {_clean(t.audience, 120)})" for i, t in enumerate(ideas, 1))
-    user = ("BUSINESS\n<site_content>\n" + untrusted(json.dumps(business, ensure_ascii=False, indent=1)) + "\n</site_content>\n\n"
-            "IDEAS\n<site_content>\n" + untrusted(listed) + "\n</site_content>")
+    user = ("BUSINESS\n<site_content>\n" + json.dumps(business, ensure_ascii=False, indent=1) + "\n</site_content>\n\n"
+            "IDEAS\n<site_content>\n" + listed + "\n</site_content>")
     data = _parse_json(ask(RELEVANCE_SYSTEM, user, IdeaRelevances.model_json_schema(), {"temperature": 0.3, "num_predict": 1024}))
     out: dict[int, str] = {}
     for item in data.get("items") or []:

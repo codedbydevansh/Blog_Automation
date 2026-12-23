@@ -29,7 +29,6 @@ from typing import Any
 
 from pydantic import AliasChoices, BaseModel, Field, ValidationError, field_validator
 
-import claim_match
 import fact_check
 import style
 import visuals as vis
@@ -103,7 +102,7 @@ Detector-bait to remove whenever you see it: "First, ... Second, ... Third, ..."
 
 Hard rules:
 - Keep the meaning, every fact and every number exactly (same figures, no new ones). No new names, studies or claims.
-- Keep each link token such as [L1] exactly once, unchanged; it stands for the linked or bold words given in `tokens`. Those words are already in the text: never write them yourself, and keep the sentence readable with them in it.
+- Keep each link token such as [L1] exactly once, unchanged; it stands for linked or bold text and must stay readable in the sentence.
 - Keep the focus keyword phrase word for word as often as the original uses it.
 - Keep roughly the same length (within about 20%; a little longer when you add an example). Plain, simple words; easy to read.
 - Use contractions. Never use an em dash or en dash.
@@ -170,8 +169,8 @@ def _acceptable(original: str, rewrite: str, keyword: str, sensitive: bool = Fal
     n_old, n_new = len(original.split()), len(rewrite.split())
     if not (0.5 * n_old - 2 <= n_new <= 1.8 * n_old + 6):
         return False
-    if not fact_check.same_facts(original, rewrite) or claim_match.meaning_changed(original, rewrite):
-        return False  # every number, section, Act, month, court, case and "not" kept: no fact may change
+    if not fact_check.same_facts(original, rewrite):
+        return False  # every number, section, Act, month and money word kept: no fact may change
     if keyword and keyword.lower() in original.lower() and keyword.lower() not in rewrite.lower():
         return False
     if len(style.repeated_phrases(rewrite)) > len(style.repeated_phrases(original)):
@@ -212,17 +211,10 @@ def humanize_html(html: str, keyword: str = "", ask=None, sensitive: bool = Fals
             continue
         for variant in _variants(original):
             if html.count(variant) == 1:
-                changed = html.replace(variant, html_lib.escape(new, quote=False))
-                if _stutter_count(changed) > _stutter_count(html):
-                    break                 # the rewrite repeats the words before it
-                html = changed
+                html = html.replace(variant, html_lib.escape(new, quote=False))
                 changes.append(f"[{item['problem']}] {original[:70]} -> {new[:70]}")
                 break
     return html, changes
-
-
-def _stutter_count(html: str) -> int:
-    return sum(len(style.stutters(p)) for p in _body_paragraphs(html))
 
 
 def _rewrites(ask, items: list[dict], keyword: str) -> dict[int, str]:
@@ -346,15 +338,6 @@ def voice_enabled() -> bool:
     return env_flag("HUMANIZER_VOICE", True)
 
 
-def _words_of(tag: str) -> str:
-    return " ".join(html_lib.unescape(re.sub(r"<[^>]+>", "", tag)).split())
-
-
-def _shown(text: str, kept: list[str]) -> str:
-    """The text as a reader sees it: tokens replaced by their words."""
-    return _TOKEN_RE.sub(lambda t: _words_of(kept[int(t.group(1)) - 1]) if 0 < int(t.group(1)) <= len(kept) else "", text)
-
-
 def _tokenise(inner: str) -> tuple[str, list[str]]:
     """Inline elements (links, bold...) become [L1], [L2]... so the model cannot break them."""
     kept: list[str] = []
@@ -376,8 +359,7 @@ def _voice_ok(original: str, rewrite: str, n_tokens: int, keyword: str, sensitiv
     n_old, n_new = len(original.split()), len(rewrite.split())
     if not (0.7 * n_old <= n_new <= 1.45 * n_old + 4):
         return False
-    if (_numbers(rewrite) != _numbers(original) or not fact_check.same_facts(original, rewrite)
-            or claim_match.meaning_changed(original, rewrite)):
+    if _numbers(rewrite) != _numbers(original) or not fact_check.same_facts(original, rewrite):
         return False  # every figure, section, Act, month and money word kept, none invented
     if len(style.repeated_phrases(rewrite)) > len(style.repeated_phrases(original)):
         return False  # padding a paragraph by restating a clause (seen in a published post)
@@ -429,9 +411,7 @@ def voice_html(html: str, keyword: str = "", ask=None, changed_from: str = "",
     batches = [starts[b:b + size] for b in range(0, len(starts), size)]
 
     def run(batch: list[int]) -> dict[int, str]:
-        # tokens: the words behind [L1]. Hidden, the model wrote them again ("Prompt versioning. Prompt versioning.").
-        items = [{"id": s, "kind": "list item" if candidates[s][2] else "paragraph", "paragraph": candidates[s][0],
-                  **({"tokens": {f"L{n}": _words_of(tag) for n, tag in enumerate(candidates[s][1], 1)}} if candidates[s][1] else {})}
+        items = [{"id": s, "kind": "list item" if candidates[s][2] else "paragraph", "paragraph": candidates[s][0]}
                  for s in batch]
         return _rewrites(ask, items, keyword)
 
@@ -445,8 +425,7 @@ def voice_html(html: str, keyword: str = "", ask=None, changed_from: str = "",
         for s in batch:
             text, kept, _ = candidates[s]
             new = by_id.get(s, "")
-            if (not _same_text(text, new) and _voice_ok(text, new, len(kept), keyword, sensitive)
-                    and len(style.stutters(_shown(new, kept))) <= len(style.stutters(_shown(text, kept)))):
+            if not _same_text(text, new) and _voice_ok(text, new, len(kept), keyword, sensitive):
                 accepted[s] = _restore_tokens(html_lib.escape(new, quote=False), kept)
                 changes.append(f"[voice] {text[:50]} -> {new[:50]}")
     if not accepted:
