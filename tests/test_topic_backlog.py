@@ -68,7 +68,7 @@ def test_the_model_is_asked_only_for_the_rest(tmp_path):
     result = _run(reg, llm, 2)
     assert [p.title for p in result.plans] == [B["title"], d["title"]]
     [ask] = _ideas_calls(llm)
-    assert "Return 2 new article ideas" in ask       # 1 still needed, asked for twice that
+    assert "Return 5 new article ideas" in ask       # 1 still needed, asked for twice that
 
 
 def test_backlog_ideas_are_rechecked_for_duplicates(tmp_path):

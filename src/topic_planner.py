@@ -68,7 +68,10 @@ _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 MAX_BATCH = 10
 SITE_TEXT_BUDGET = 9000      # characters of page text sent to the profile prompt
-MAX_TITLES_IN_PROMPT = 120
+MAX_TITLES_IN_PROMPT = 600   # all of them for most sites: a subject the model cannot see is proposed again
+MAX_TITLES_LOCAL_MODEL = 120  # Ollama's context is small
+MIN_IDEAS_PER_ROUND = 5      # one topic wanted: two ideas a round were too few to get past the repeats
+MAX_ROUNDS = 5
 MAX_LINK_TARGETS_IN_PROMPT = 60
 PILLAR_MAX_CHARS = 160       # "Name (what it covers)"; was 80, which cut pillars mid-word
 EVIDENCE_MAX_CHARS = 300
@@ -322,6 +325,45 @@ def is_near_duplicate(title: str, keyword: str, other: KnownTopic) -> str:
     if kb and len(kb) >= 2 and kb <= ta and len(ta) - len(kb) <= 1:
         return "existing keyword covered by this title"
     return ""
+
+
+_EVERYWHERE = frozenset({"india", "indian"})
+_BROAD_WORDS = frozenset(w for t in ("legal law civil general other service miscellaneous mutual business solution",) for w in t.split())
+_SERVICE_SPLIT = re.compile(r"[,;:|/()\u2026]|\.{3}|\s+(?:and|&|or)\s+", re.IGNORECASE)
+
+
+def _subjects(known: Iterable[KnownTopic], places: frozenset[str]) -> list[frozenset[str]]:
+    return [(terms(k.title) | terms(k.focus_keyword)) - places for k in known]
+
+
+def open_keywords(keywords: Iterable[str], known: Iterable[KnownTopic], places: Iterable[str] = ()) -> tuple[list[str], list[str]]:
+    """(still free, already covered) of the client's target keywords. One is covered when an existing or planned article is
+    about all its words, places aside. A line of several ("notice to wife; reply to notice") is judged part by part."""
+    away = _EVERYWHERE | frozenset(places)
+    subjects = _subjects(known, away)
+    free, used = [], []
+    for line in keywords:
+        for part in (p.strip() for p in str(line).split(";")):
+            if part:
+                want = (terms(part) - away) or terms(part)
+                covered = not want or any(want <= s for s in subjects)
+                (used if covered else free).append(part)
+    return list(dict.fromkeys(free)), list(dict.fromkeys(used))
+
+
+def service_coverage(offerings: Iterable[str], known: Iterable[KnownTopic], places: Iterable[str] = ()) -> list[tuple[str, int]]:
+    """Each service the business names and how many existing or planned articles are about it, the fewest first."""
+    away = _EVERYWHERE | frozenset(places)
+    subjects = _subjects(known, away)
+    out: dict[str, int] = {}
+    for offering in offerings:
+        heading, _, services = offering.partition(":")       # "Family Law: divorce, custody": the services, not the heading
+        for part in _SERVICE_SPLIT.split(services if services.strip() else heading):
+            part = re.sub(r"\s+(?:and|or|&)$", "", " ".join(part.split()).strip(" .-"))
+            want = terms(part) - away
+            if want - {_stem(w) for w in _BROAD_WORDS} and 3 < len(part) <= 60 and part.lower() not in (o.lower() for o in out):
+                out[part] = sum(1 for s in subjects if want <= s)
+    return sorted(out.items(), key=lambda x: x[1])
 
 
 class TopicIndex:
@@ -728,14 +770,24 @@ def _profile_user(snap: SiteSnapshot) -> str:
 
 
 def _ideas_user(profile: SiteProfile, taken: list[str], targets: list[dict], n: int, rejected: list[str],
-                keywords: list[str] | None = None, search_data: list[str] | None = None) -> str:
+                keywords: list[str] | None = None, search_data: list[str] | None = None,
+                coverage: list[tuple[str, int]] | None = None, used_keywords: list[str] | None = None) -> str:
     links = "\n".join(f"{i}. [{t['kind']}] {t['title']}" for i, t in enumerate(targets, 1)) or "(none)"
     taken_text = "\n".join(f"- {t}" for t in taken) or "(none yet)"
-    extra = ("\nAlso already proposed and rejected as repeats (do not propose these again):\n"
-             + "\n".join(f"- {r}" for r in rejected[-30:])) if rejected else ""
+    extra = ("\nAlso already proposed and rejected as repeats. Their SUBJECTS are covered: another angle, year, place or "
+             "format of one is a repeat too. Move on to a different service:\n"
+             + "\n".join(f"- {r}" for r in rejected[-40:])) if rejected else ""
     wanted = ("CLIENT'S TARGET KEYWORDS (set by our team: build ideas around these where they fit the "
               "pillars; one focus keyword per article; skip any already covered by an existing title):\n"
               "<site_content>\n" + "\n".join(f"- {k}" for k in keywords[:50]) + "\n</site_content>\n\n") if keywords else ""
+    if used_keywords:
+        wanted += ("CLIENT KEYWORDS THAT ALREADY HAVE AN ARTICLE (no new article on these):\n<site_content>\n"
+                   + "\n".join(f"- {k}" for k in used_keywords[:50]) + "\n</site_content>\n\n")
+    if coverage:
+        wanted += ("SERVICES OF THE BUSINESS AND HOW MANY ARTICLES EACH HAS (fewest first: start here, and take every idea "
+                   "from a different service. Where a service has articles, only a clearly different question a buyer asks "
+                   "about it is new):\n<site_content>\n"
+                   + "\n".join(f"- {name}: {n}" for name, n in coverage[:40]) + "\n</site_content>\n\n")
     if search_data:
         wanted += ("GOOGLE SEARCH CONSOLE (this site's own numbers, strongest first; prefer ideas that support the pages "
                    "close to page one, and never plan another article for a query a page already targets. Google "
@@ -912,8 +964,9 @@ def _ideas_reply_problem(raw: str | None, data: dict) -> str:
 
 
 def ask_ideas(profile: SiteProfile, taken: list[str], targets: list[dict], n: int, rejected: list[str], ask: Ask,
-              keywords: list[str] | None = None, search_data: list[str] | None = None) -> list[TopicIdea]:
-    user = _ideas_user(profile, taken, targets, n, rejected, keywords, search_data)
+              keywords: list[str] | None = None, search_data: list[str] | None = None,
+              coverage: list[tuple[str, int]] | None = None, used_keywords: list[str] | None = None) -> list[TopicIdea]:
+    user = _ideas_user(profile, taken, targets, n, rejected, keywords, search_data, coverage, used_keywords)
     # A reply with no ideas at all is retried at once, rather than costing a whole planning round.
     for attempt in (1, 2):
         raw = ask(IDEAS_SYSTEM, user, TopicIdeas.model_json_schema(), {"temperature": 0.7})
@@ -1417,7 +1470,7 @@ def _plan_topics(
     crawl: Callable[..., SiteSnapshot] | None = None,
     dry_run: bool = False,
     refresh_profile: bool = False,
-    max_rounds: int = 3,
+    max_rounds: int = MAX_ROUNDS,
     publish_url: str = "",
     client: Any = None,
     prefer: Iterable[str] = (),
@@ -1658,6 +1711,8 @@ def _plan_topics(
     def overlap_problem(idea: TopicIdea, title: str, focus: str, entry: dict | None) -> dict | None:
         """The cannibalization check: None when the topic may be queued."""
         assert guard is not None
+        # A spare idea (the topics asked for are chosen) that needs a person's answer is dropped, not asked about.
+        guard.dry_run = dry_run or len(accepted) >= count
         decision = guard.check(title, focus, _clean(idea.search_intent, 200), entry or backlog_entry(idea))
         shown = {"reason": decision.reason, "focus keyword": focus, "pages": [c.line() for c in decision.conflicts]}
         if decision.action == "ALLOW":
@@ -1802,18 +1857,29 @@ def _plan_topics(
         _trace("step", f"Backlog: {len(saved_backlog)} saved idea(s); {usable} used", {
             "kept for later": [_clean(e["idea"].get("title"), 120) for e in backlog_kept]})
 
+    places = terms(profile.geography)
+    held_titles = [r.title for r in guard.rows if r.status == "held"] if guard is not None else []
+    n_titles = MAX_TITLES_LOCAL_MODEL if os.environ.get("LLM_PROVIDER", "").strip().lower() == "ollama" else MAX_TITLES_IN_PROMPT
     for round_no in range(1, max_rounds + 1):
         need = count - len(accepted)
         if need <= 0:
             break
-        ask_n = min(MAX_BATCH, need * 2)
-        ideas = ask_ideas(profile, index.titles(MAX_TITLES_IN_PROMPT), prompt_targets, ask_n, rejected_titles, ask,
-                          keywords=client_keywords,
+        ask_n = min(MAX_BATCH, max(need * 2, MIN_IDEAS_PER_ROUND))
+        free, used = open_keywords(client_keywords, index.known, places)
+        coverage = service_coverage(profile.offerings, index.known, places)
+        if round_no == 1:
+            _trace("step", "Where the site still has room", {
+                "client keywords still free": free or "none: every one has an article or a planned topic",
+                "client keywords already covered": used or "none",
+                "services with the fewest articles": [f"{name}: {n}" for name, n in coverage[:12]]})
+        titles = list(dict.fromkeys(held_titles + index.titles(n_titles)))
+        ideas = ask_ideas(profile, titles, prompt_targets, ask_n, rejected_titles, ask,
+                          keywords=free, used_keywords=used, coverage=coverage,
                           search_data=search_signals.planning_lines(signals) if signals else None)
         if signals:
             ideas.sort(key=lambda i: -priority(i)[0])     # stable: equal scores keep the model's order
         logger.info("Round %d: %d idea(s) proposed, %d still needed", round_no, len(ideas), need)
-        _trace("step", f"Round {round_no}: asked for {ask_n} idea(s) (twice the {need} still needed, to allow for repeats); got {len(ideas)}")
+        _trace("step", f"Round {round_no}: asked for {ask_n} idea(s) ({need} still needed, the rest to allow for repeats); got {len(ideas)}")
         for idea in ideas:
             ok = check(idea)
             if ok is None:

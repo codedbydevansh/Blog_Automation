@@ -847,8 +847,12 @@ def _start_generate_job(registry, registry_error: str, real_sheet: bool, sites: 
         return None
     _record_blogs(registry, result.plans)
     if not result.queued_rows or not result.plans:
-        why = "; ".join(str(s.get("reason") or "") for s in (result.skipped or [])[:2] if isinstance(s, dict))
-        job.fail("No new topic could be planned" + (f": {why}" if why else " (every idea repeated an existing post)."))
+        tried = [s for s in result.skipped or [] if isinstance(s, dict)]
+        repeats = sum(1 for s in tried if s.get("duplicate_of"))
+        job.fail("No new topic could be planned" + (
+            f": {repeats} of {len(tried)} ideas repeated topics this client already has. Add new target keywords to the "
+            "client, then click Generate blog again." if repeats else
+            f": {'; '.join(str(s.get('reason') or '') for s in tried[:2])}" if tried else "."))
         return None
     plan = result.plans[0]
     job.row = int(result.queued_rows[0])
