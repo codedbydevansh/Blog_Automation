@@ -211,7 +211,8 @@ def test_only_the_searched_section_is_taken(query, title, same):
 
 # -- 5. the source named a replaced law ---------------------------------------------------------------------
 OLD = "Form 15CA or 15CB applies to certain cross-border remittances under the Income Tax Act, 1961."
-NEW = "Form 15CA or 15CB applies to certain cross-border remittances under the Income-tax Act, 2025, which replaced the 1961 Act."
+# The forms were renumbered with the Act: "15CA under the 2025 Act" is wrong too (Income-tax Rules, 2026).
+NEW = "Form No. 145 or 146 (formerly Form 15CA or 15CB) applies to certain cross-border remittances under the Income-tax Act, 2025, which replaced the 1961 Act."
 PORTAL = "Form 15CA or 15CB for certain cross-border remittances for compliance with the Income Tax Act, 1961."
 
 

@@ -41,6 +41,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html import unescape
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -106,6 +107,11 @@ class GroundingConfig:
     legal_current_months: int = 12      # the "current status" window
     legal_max_sources: int = 12
     legal_authority_slots: int = 4      # sources kept for judgments and Acts, so news cannot crowd them out
+    # Sensitive topics: searches for the government pages that show what the reader must do (office, portal, form,
+    # fee, time limit) in the places the readers are, and the sources kept for them.
+    # 0 = off: planning them is one more AI call per article.
+    official_page_searches: int = 0
+    official_page_slots: int = 5
     max_overruling_checks: int = 5
     max_source_chars_judgment: int = 40000   # holdings sit past the first pages of a judgment
 
@@ -137,6 +143,8 @@ _INT_RANGES = {
     "legal_max_sources": (3, 20),
     "legal_authority_slots": (0, 12),
     "max_overruling_checks": (0, 10),
+    "official_page_searches": (0, 8),
+    "official_page_slots": (0, 10),
     "max_source_chars_judgment": (1000, 120000),
 }
 
@@ -346,6 +354,21 @@ def allowed_search_domains(cfg: GroundingConfig) -> list[str]:
     return list(dict.fromkeys([*suffixes, *cfg.official_domains, *cfg.trusted_domains]))
 
 
+def official_search_domains(cfg: GroundingConfig) -> list[str]:
+    """Tavily include_domains for the government pages of a procedure: official sites of the readers' own country, no news or case law."""
+    sites = [d for d in allowed_search_domains(cfg) if d not in cfg.trusted_domains]
+    return [d for d in sites if d.endswith(".in")] if cfg.country == "india" else sites
+
+
+# A link made for one visit (a court portal's PDF behind an authtoken, a signed download): readers get an error later.
+_ONE_VISIT_PARAM = re.compile(r"^(?:auth_?token|access_?token|token|session_?id|jsessionid|phpsessid|signature|x-amz-.+|sig)$", re.IGNORECASE)
+_PATH_SESSION = re.compile(r";jsessionid=[^/?#]*", re.IGNORECASE)
+
+
+def temporary_link(url: str) -> bool:
+    return any(_ONE_VISIT_PARAM.match(k) for k, _ in parse_qsl(urlsplit(url or "").query, keep_blank_values=True))
+
+
 _TRACKING = re.compile(r"^(?:utm_\w+|fbclid|gclid|ref|mc_\w+|lang|language|hl)$", re.IGNORECASE)
 # Parameters that only pick a site's region or display, per host: the page is the same without them
 # (pib.gov.in/PressReleasePage.aspx?PRID=2228130&reg=3&lang=1 is press release 2228130).
@@ -398,6 +421,63 @@ def _plain(fragment: str) -> str:
     return " ".join(unescape(_TAGS.sub(" ", fragment or "")).split())
 
 
+_COURT_PARTIES = re.compile(r"(?P<a>.{3,220}?)\s*(?:\u2026|\.{2,})\s*(?:Appellant|Petitioner)s?\b.{0,320}?\b(?:versus|vs\.?)\s*[$#]?\s*"
+                            r"(?P<b>[^\u2026]{3,110}?)\s*(?:\u2026|\.{2,})\s*Respondents?\b", re.IGNORECASE)
+_CASE_NO_END = re.compile(r"(?:\bof\s+|/)(?:19|20)\d\d\b\)?[\s#]*", re.IGNORECASE)
+_JUDGMENT_DAY = re.compile(r"(?:\b(?:pronounced|delivered|decided)\s+on\s*:?|%\s*date\s*:)\s*(\d{1,2})[./-](\d{1,2})[./-]((?:19|20)\d\d)\b", re.IGNORECASE)
+_JUDGMENT_FILE_DAY = re.compile(r"_(\d{1,2})-([A-Z][a-z]{2})-((?:19|20)\d\d)\.pdf$")
+
+
+def court_case_name(text: str) -> str:
+    """'Ghanshyam v. Yogendra Rathi' from the first page of a court's own PDF, whose link has no title. '' when unsure."""
+    m = _COURT_PARTIES.search(" ".join((text or "")[:2000].split()))
+    if not m:
+        return ""
+    ends = list(_CASE_NO_END.finditer(m["a"]))
+    if not ends:
+        return ""                      # without the case number, where the first name starts is a guess
+    names = [m["a"][ends[-1].end():].rsplit("#", 1)[-1].strip(" #$%+,"), m["b"].strip(" #$%+,")]
+    if not all(2 < len(n) <= 110 and re.match(r"[A-Z]", n) for n in names):
+        return ""
+    return " v. ".join(n.title() if n.isupper() else n for n in names)
+
+
+ENDING_CHARS = 6000
+MODEL_CHARS_JUDGMENT = 10000
+
+
+_ORDER_WORDS = re.compile(r"\b(?:dismissed|allowed|disposed of|set aside|no (?:order as to )?costs|ordered accordingly|decree|remanded|listed? on)\b", re.IGNORECASE)
+_SIGNED = re.compile(r"\bJ\.|\bJJ\.|\bJUDGE\b|\bNew Delhi\b|\bCHIEF JUSTICE\b", re.IGNORECASE)
+
+
+def ends_with_order(text: str) -> bool:
+    """The text reaches the end of the judgment: an order and a signature close it. Search results stop at about 10,000
+    characters, so nearly every judgment came without the part that decides it."""
+    tail = (text or "")[-3000:]
+    return bool(_ORDER_WORDS.search(tail) and _SIGNED.search(tail[-1500:]))
+
+
+def with_ending(text: str, limit: int) -> str:
+    """A long judgment cut to size, its last pages kept: they hold the order. From the start alone, the orders it set aside
+    read like the result."""
+    if len(text) <= limit:
+        return text
+    end = min(ENDING_CHARS, limit // 3)
+    return text[: limit - end] + "\n[...]\n" + text[-end:]
+
+
+def judgment_day(url: str, text: str, today: date) -> date | None:
+    """The day a judgment was given: printed on its first page, or in the Supreme Court's file name."""
+    m = _JUDGMENT_DAY.search(" ".join((text or "")[:1500].split()))
+    try:
+        day = date(int(m[3]), int(m[2]), int(m[1])) if m else None
+        if day is None and (f := _JUDGMENT_FILE_DAY.search(urlsplit(url).path)):
+            day = datetime.strptime("-".join(f.groups()), "%d-%b-%Y").date()
+    except ValueError:
+        return None
+    return day if day and day <= today else None
+
+
 def _url_like(text: str) -> bool:
     return bool(re.match(r"^(?:https?://|www\.)|^[\w.-]+\.[a-z]{2,}/\S*$", text, re.IGNORECASE))
 
@@ -412,6 +492,9 @@ def clean_title(raw: str, html: str = "", text: str = "", host: str = "") -> str
         m = pattern.search(html or "")
         if m and _plain(m.group(1)) and not _url_like(_plain(m.group(1))):
             return _plain(m.group(1))[:300]
+    case = court_case_name(text)
+    if case:
+        return case
     m = _CASE_LINE.search((text or "")[:4000])
     if m:
         return " ".join(m.group(0).split())[:300]
@@ -774,7 +857,7 @@ def build_queries(topic: str, keywords: list[str], categories: list[str], today:
 @dataclass
 class PlannedSearch:
     query: str
-    query_set: str                      # "authority", "current", "overruling" or "" (ordinary topic)
+    query_set: str                      # "authority", "statute", "current", "overruling", "practice" or "" (ordinary topic)
     include_domains: list[str] | None
     start_date: str | None = None       # YYYY-MM-DD, current-status searches only
 
@@ -860,16 +943,136 @@ def legal_searches(topic: str, keywords: list[str], plan: LegalSearchPlan, cfg: 
     authority += sections or [f"{focus} leading case"]
     authority.append(f"{topic} Constitution Bench")
     since = (today - timedelta(days=round(cfg.legal_current_months * 30.44))).isoformat()
-    current = [f"{topic} amendment {today.year}", f"{topic} Supreme Court ruling {today.year}"]
+    current = [f"{topic} Supreme Court ruling {today.year}"]
+    in_force = repeal_search(plan, today) or f"{topic} amendment {today.year}"
     out: list[PlannedSearch] = []
     seen: set[str] = set()
     for q, qset, inc, start in ([(q, "authority", courts, None) for q in authority]
+                                + [(in_force, "current", allowed_search_domains(cfg), None if plan.statutes else since)]
                                 + [(q, "current", allowed_search_domains(cfg), since) for q in current]):
         q = " ".join(q.split())
         if q.lower() not in seen:
             seen.add(q.lower())
             out.append(PlannedSearch(q, qset, inc, start))
     return out
+
+
+# Indian states as they show in government addresses: a whole label (tn.gov.in, py.gov.in) or, for longer names, a part of
+# one (revenueharyana.gov.in, igrodisha.gov.in).
+_STATE_HOSTS = {
+    "andhra pradesh": ("ap",), "arunachal pradesh": ("arunachal",), "assam": ("as", "assam"), "bihar": ("br", "bihar"),
+    "chandigarh": ("chd", "chandigarh", "chdservices"), "chhattisgarh": ("cg", "cgstate", "chhattisgarh"), "delhi": ("delhi",), "goa": ("goa",),
+    "gujarat": ("gujarat",), "haryana": ("hr", "haryana"), "himachal pradesh": ("hp", "himachal"), "jammu and kashmir": ("jk",),
+    "jharkhand": ("jharkhand",), "karnataka": ("kar", "karnataka"), "kerala": ("kerala",), "madhya pradesh": ("mp",),
+    "maharashtra": ("maharashtra",), "manipur": ("manipur",), "meghalaya": ("meghalaya",), "mizoram": ("mizoram",), "nagaland": ("nagaland",),
+    "odisha": ("odisha", "orissa"), "puducherry": ("py", "puducherry"), "punjab": ("punjab",), "rajasthan": ("rajasthan",), "sikkim": ("sikkim",),
+    "tamil nadu": ("tn", "tnesevai", "tnreginet"), "telangana": ("telangana", "ts"), "tripura": ("tripura",), "uttar pradesh": ("up", "up-rera", "igrsup", "upbhulekh"),
+    "uttarakhand": ("uk", "uttarakhand"), "west bengal": ("wb", "westbengal"),
+}
+
+
+def state_of_host(host: str) -> str:
+    """The state whose government runs this site ('' for a central, court or unclear address)."""
+    if not host.endswith(".in"):
+        return ""
+    labels = host.lower().split(".")[:-1]
+    for state, names in _STATE_HOSTS.items():
+        if any(n == label or (len(n) >= 5 and n in label) for n in names for label in labels):
+            return state
+    return ""
+
+
+def states_named(text: str) -> set[str]:
+    text = " ".join((text or "").lower().replace("&", "and").split())
+    return {s for s in _STATE_HOSTS if re.search(rf"\b{s}\b", text)}
+
+
+# Cities our clients' readers are in, for when the plan names no state.
+_CITY_STATE = {"faridabad": "haryana", "palwal": "haryana", "gurugram": "haryana", "gurgaon": "haryana", "sonipat": "haryana", "panipat": "haryana",
+               "ballabhgarh": "haryana", "rohtak": "haryana", "karnal": "haryana", "noida": "uttar pradesh", "ghaziabad": "uttar pradesh", "lucknow": "uttar pradesh",
+               "kanpur": "uttar pradesh", "meerut": "uttar pradesh", "mumbai": "maharashtra", "pune": "maharashtra", "nagpur": "maharashtra", "bengaluru": "karnataka",
+               "bangalore": "karnataka", "chennai": "tamil nadu", "hyderabad": "telangana", "kolkata": "west bengal", "jaipur": "rajasthan", "ahmedabad": "gujarat",
+               "bhopal": "madhya pradesh", "indore": "madhya pradesh", "patna": "bihar", "kochi": "kerala", "mohali": "punjab", "ludhiana": "punjab"}
+
+
+def states_of_cities(text: str) -> set[str]:
+    words = set(re.findall(r"[a-z]+", (text or "").lower()))
+    return {state for city, state in _CITY_STATE.items() if city in words}
+
+
+OFFICIAL_PLAN_SYSTEM = (
+    "You plan web searches on government websites for a writer. The article must tell its readers what to do, so the "
+    "writer needs the official pages of the offices they will deal with: the department or authority, its online "
+    "portal, the certificate or form, the documents asked for, the fee and the time limit.\n"
+    "Write short search queries (4-12 words), each for one body and one thing the reader gets there: \"<state> revenue "
+    "department certified copy of land record time limit\", \"<city> development authority transfer of plot documents "
+    "required\", \"<state> registration department encumbrance certificate online application\", \"<state> RERA "
+    "registered project search\". Name the body and its state or city in each. When the readers are in "
+    "more than one place, cover every place: offices and portals differ from state to state. When something is run "
+    "by the central government (income tax, passports, the RBI), name that body. The queries are only search terms: "
+    "every fact used later comes from the pages found.\n"
+    "states: the full names of the Indian states the readers' cities are in (Noida: Uttar Pradesh); [] when the readers "
+    "are anywhere in the country.\n"
+    'Return JSON only: {"states": ["..."], "searches": ["...", "..."]}'
+)
+
+
+class OfficialSearchPlan(BaseModel):
+    states: list[str] = Field(default_factory=list)
+    searches: list[str] = Field(default_factory=list)
+
+
+def practice_searches(topic: str, keywords: list[str], audience: str, ask: Ask,
+                      cfg: GroundingConfig) -> tuple[list[PlannedSearch], set[str]]:
+    """Searches for the government pages of the procedure itself, in the readers' own places. An article on property
+    papers had only judgments and property portals to go on, so its offices and time limits came from foreign guides.
+    Returns the searches and the states the readers are in (empty: anywhere). Never raises: without a plan, one search on
+    the topic."""
+    n = cfg.official_page_searches
+    states = states_named(" ".join([topic, *keywords, audience])) | states_of_cities(" ".join([topic, *keywords, audience]))
+    if not n:
+        return [], states
+    queries: list[str] = []
+    for more in ("", "\nAnswer with the JSON only, nothing before it."):      # a reply cut short holds no JSON: ask once more
+        try:
+            data = _json_object(ask(OFFICIAL_PLAN_SYSTEM, f"Topic: {topic}\nKeywords: {', '.join(keywords) or '-'}\nReaders: {audience or '(not given)'}\n"
+                                    f"Country: {cfg.country.title() or '-'}\nUp to {n} searches.{more}", OfficialSearchPlan.model_json_schema()))
+            states |= states_named(", ".join(str(s) for s in data.get("states") or []))
+            queries = [_clip(q, 160) for q in data.get("searches") or [] if isinstance(q, str) and q.strip()]
+        except Exception as exc:  # noqa: BLE001 - planning only steers the searches
+            logger.info("Official page plan failed: %s", one_line(exc))
+        if queries:
+            break
+    queries = queries or [f"{keywords[0] if keywords else topic} official procedure documents fee"]
+    domains = official_search_domains(cfg)
+    return [PlannedSearch(q, "practice", domains) for q in list(dict.fromkeys(queries))[:n]], states
+
+
+_PARTIES = re.compile(r"\b(?:petitioner|appellant|respondent|plaintiff|coram|hon'?ble (?:mr|ms|mrs|smt|dr)\b)", re.IGNORECASE)
+
+
+def is_ruling(hit: SearchHit) -> bool:
+    """A judgment or order in one case: searches for an office's page also find rulings that mention the office."""
+    head = (hit.raw_content or hit.content or "")[:3000]
+    return bool(case_from_title(hit.title)) or len({m.group(0).lower() for m in _PARTIES.finditer(head)}) >= 2
+
+
+OLD_DOCUMENT_YEARS = 5
+
+
+def old_document(url: str, today: date) -> int:
+    """The year in an official file's address when it is long past (".../old_reports/.../2008/..."), else 0: an audit
+    report of 2008 is no guide to an office's procedure today."""
+    years = [int(y) for y in re.findall(r"(?<!\d)((?:19|20)\d\d)(?!\d)", urlsplit(url or "").path)]
+    return max(years) if years and max(years) < today.year - OLD_DOCUMENT_YEARS else 0
+
+
+def one_of_each(candidates: list[_Candidate]) -> list[_Candidate]:
+    """Best page of every search first, then the second best ...: no office or place takes all the room."""
+    by_query: dict[str, list[_Candidate]] = {}
+    for c in candidates:
+        by_query.setdefault(c.hit.query, []).append(c)
+    return [c for row in zip_longest(*by_query.values()) for c in row if c is not None]
 
 
 ACT_TEXT_HOSTS = ["indiankanoon.org"]     # one page per section, with its text; India Code's pages list only the Act's details
@@ -926,6 +1129,14 @@ def leading_cases(plan: LegalSearchPlan, hits: list[SearchHit], cfg: GroundingCo
     return out[: cfg.max_overruling_checks]
 
 
+def repeal_search(plan: LegalSearchPlan, today: date) -> str:
+    """Are the Acts the topic turns on still the law? An article on industrial disputes was written from old judgments and
+    the 1947 Act's own page, a year after a Code had taken its place: no page it read could say so. One search, in the
+    place of the one for amendments."""
+    acts = list(dict.fromkeys(" ".join(s.act.split()) for s in plan.statutes if s.act))[:2]
+    return f"{' and '.join(acts)} repealed replaced amended in force {today.year}" if acts else ""
+
+
 def overruling_searches(cases: list[str], cfg: GroundingConfig) -> list[PlannedSearch]:
     include = list(dict.fromkeys([*(cfg.court_domains or allowed_search_domains(cfg)), *cfg.trusted_domains]))
     return [PlannedSearch(f"{c} overruled OR modified OR referred to larger bench", "overruling", include)
@@ -957,6 +1168,9 @@ FACT_SYSTEM = (
     "Also keep what a court decided (its holding) and every procedural step: timing, waiting periods, which "
     "court or forum, the order of filings, who may apply. Say who the rule comes from: a section of an Act, "
     "or a court's decision. Never credit a court's rule to the Act, or the reverse.\n"
+    "A judgment first retells the parties' cases and the orders of the courts below, and decides at the end. Read the final "
+    "order first. Keep what THIS court ordered. Mention an order of a lower court only when this court left it standing; when "
+    "it was set aside or changed, the fact says so (\"The Supreme Court set aside the High Court's order and ...\").\n"
     "`kind`: statute (what an Act or rule says), holding (what a court decided), procedure (a step, time limit "
     "or forum) or other. For a holding, or a procedure a court laid down, fill `case`, `court` and `year`.\n"
     "Every fact needs `quote`: the exact words from the page that state it (one sentence or less), copied "
@@ -1110,7 +1324,7 @@ def default_fetch(url: str) -> tuple[str, str] | None:
     return resp.text, resp.content_type
 
 
-_SET_ORDER = {"statute": -1, "authority": 0, "overruling": 1, "current": 2, "": 3}
+_SET_ORDER = {"statute": -1, "authority": 0, "practice": 1, "overruling": 2, "current": 3, "": 4}
 
 
 @dataclass
@@ -1145,9 +1359,10 @@ def research_topic(
     read: Read | None = None,
     fallback: SearchProvider | None = None,
     niche: str = "",
+    audience: str = "",
 ) -> ResearchPack:
     """Search, filter, fetch and extract facts. Raises ResearchError when too few usable sources remain.
-    niche: what the client does (runner.client_trade)."""
+    niche: what the client does (runner.client_trade). audience: who and where the readers are."""
     cfg = cfg or load_config()
     keywords = [k.strip() for k in (keywords or []) if k and k.strip()]
     today = today or date.today()
@@ -1174,6 +1389,10 @@ def research_topic(
         include = allowed_search_domains(cfg) if sensitive else None
         planned = [PlannedSearch(q, "", include)
                    for q in build_queries(topic, keywords, categories, today, cfg.searches_per_topic)]
+    states: set[str] = set()
+    if sensitive:
+        office_searches, states = practice_searches(topic, keywords, audience, ask, cfg)
+        planned += office_searches
     logger.info("Research for %r: %s%s; %d searches", topic[:80],
                 "sensitive (" + ", ".join(categories) + ")" if sensitive else "ordinary topic",
                 ", historical" if historical else "", len(planned))
@@ -1241,6 +1460,7 @@ def research_topic(
     dropped: list[dict] = []
     seen: dict[str, _Candidate] = {}
     for h in hits:
+        h.url = _PATH_SESSION.sub("", h.url)
         key = normalize_url(h.url)
         host = host_of(h.url)
         official, trusted = is_official(host, cfg), is_trusted(host, cfg)
@@ -1253,6 +1473,19 @@ def research_topic(
             continue
         if host in MOVED_HOSTS:
             dropped.append({"url": h.url, "reason": MOVED_HOSTS[host]})
+            continue
+        if temporary_link(h.url):
+            dropped.append({"url": h.url, "reason": "a link for one visit (login or session token), readers could not open it"})
+            continue
+        state = state_of_host(host) if states and not law_page(host) else ""
+        if state and state not in states:
+            dropped.append({"url": h.url, "reason": f"another state's office ({state.title()}); the readers are in {', '.join(sorted(states)).title()}"})
+            continue
+        if h.query_set == "practice" and (year := old_document(h.url, today)):
+            dropped.append({"url": h.url, "reason": f"an old document ({year}), not the office's current page"})
+            continue
+        if h.query_set == "practice" and is_ruling(h):
+            dropped.append({"url": h.url, "reason": "a court's order in one case, not the office's own page"})
             continue
         if listing_page(h.url, h.title):
             dropped.append({"url": h.url, "reason": "listing page (tag, category, search or archive), not a source"})
@@ -1273,6 +1506,11 @@ def research_topic(
         acts_first = [c for c in law if c.query_set == "statute"]
         first = acts_first + [c for c in law if c not in acts_first][: cfg.legal_authority_slots + 2]
         ordered = first + [c for c in ordered if c not in first]
+    if sensitive:
+        # The offices' own pages come next, before news and further judgments.
+        lead = [c for c in ordered if legal and c in first]
+        offices = one_of_each([c for c in ordered if c.query_set == "practice" and c not in lead])[: cfg.official_page_slots + 2]
+        ordered = lead + offices + [c for c in ordered if c not in lead and c not in offices]
     per_host: dict[str, int] = {}
     candidates: list[_Candidate] = []
     for c in ordered:
@@ -1313,6 +1551,14 @@ def research_topic(
             if full and len(full) > len(text):
                 logger.info("%s: %d characters from Jina Reader (had %d)", c.host, len(full), len(text))
                 text = full
+        if law_page(c.host) and c.query_set != "statute" and source_authority(c.host, text, c.official)[0] in ("supreme_court", "high_court") and not ends_with_order(text):
+            whole = (read(hit.url) if read is not None else None) if is_pdf else html_to_text((fetch(hit.url) or ("", ""))[0])
+            if whole and len(whole) > len(text):
+                logger.info("%s: the whole judgment read, %d characters (the search gave %d)", c.host, len(whole), len(text))
+                text = whole
+        if not (published or updated) and law_page(c.host):
+            published = judgment_day(hit.url, text, today)
+            found_in = "judgment" if published else ""
         if not (published or updated):
             published = url_date(hit.url, today)
             found_in = "URL (month)" if published else ""
@@ -1331,9 +1577,15 @@ def research_topic(
             # section_pages matched its title; the text may start with the site's own header.
             authority, issuer = "statute", " ".join(_ACT_SECTION.search(_plain(hit.title))["act"].split(" - ")[0].split())
         judgment = authority in ("supreme_court", "high_court")
-        text = text[: cfg.max_source_chars_judgment if judgment else cfg.max_source_chars]
+        text = with_ending(text, cfg.max_source_chars_judgment) if judgment else text[: cfg.max_source_chars]
         try:
-            facts, unquoted = extract_facts(topic, clean_title(hit.title, html, text, c.host), text, ask,
+            wanted = f"{topic} (this page was found for: {hit.query})" if c.query_set == "practice" else topic
+            # The model reads no more than before (the search's 10,000 characters), but the right ones: the start, the
+            # parts on the topic and the order at the end.
+            from fact_check import passages  # lazy: fact_check imports this module
+
+            shown = passages(text, f"{topic} {' '.join(keywords)}", MODEL_CHARS_JUDGMENT, ending=True) if judgment else text
+            facts, unquoted = extract_facts(wanted, clean_title(hit.title, html, text, c.host), shown, ask,
                                             cfg.max_facts_per_source, cfg.country)
         except Exception as exc:  # noqa: BLE001 - a failed extraction loses this source only
             logger.warning("Fact extraction failed for %s: %s", hit.url[:120], one_line(exc))
@@ -1361,6 +1613,10 @@ def research_topic(
         acts_first = [x for x in good if x.query_set == "statute"]
         law = acts_first + [x for x in good if law_page(x.domain) and x not in acts_first][: cfg.legal_authority_slots]
         good = law + [x for x in good if x not in law]
+    if sensitive:
+        lead = law if legal else []
+        offices = [x for x in good if x.query_set == "practice" and x not in lead][: cfg.official_page_slots]
+        good = lead + offices + [x for x in good if x not in lead and x not in offices]
     for item in good:
         if len(sources) < max_sources:
             sources.append(item)
@@ -1376,7 +1632,7 @@ def research_topic(
         categories=categories, sensitive=sensitive, historical=historical, max_age_months=max_age,
         queries=queries, sources=sources, dropped=dropped, credits_used=credits,
         legal_plan=({**legal_plan.model_dump(), "checked_for_overruling": checked} if legal_plan is not None else {}),
-        query_sets=({k: [ps.query for ps in planned if ps.query_set == k] for k in ("authority", "statute", "current", "overruling")}
+        query_sets=({k: [ps.query for ps in planned if ps.query_set == k] for k in ("authority", "statute", "practice", "current", "overruling")}
                     if legal else {}))
     logger.info("Research for %r: %s (%.1fs)", topic[:80], pack.summary_line(), time.monotonic() - started)
     for d in dropped:

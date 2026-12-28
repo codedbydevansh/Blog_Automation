@@ -45,7 +45,59 @@ _REPLACED = (r"\b(?:replac\w*|repeal\w*|supersed\w*|formerly|former|old|older|ea
 _LEGAL = re.compile(
     r"\b(?:court|tribunal|act,? \d{4}|section \d+|petition|lawyer|advocate|statute|statutory)\b", _I)
 
+# Income tax forms renumbered by the Income-tax Rules, 2026 (new number: old forms), from the department's own list:
+# https://www.incometaxindia.gov.in/faqs-and-guidance-notes-on-forms-as-per-income-tax-rules-2026 (read 23 December 2026).
+# Only forms whose old number means one thing: "Form 13" and "Form 60" are also forms under other laws.
+INCOME_TAX_FORMS = {"145": ("15CA",), "146": ("15CB",), "121": ("15G", "15H"), "130": ("16",), "131": ("16A",),
+                    "132": ("16B", "16C", "16D", "16E"), "138": ("24Q",), "140": ("26Q",), "141": ("26QB", "26QC", "26QD", "26QE"),
+                    "144": ("27Q",), "168": ("26AS",), "39": ("10E",), "124": ("12BB",), "48": ("3CEB",)}
+_OLD_YEAR = r"\b(?:fy|financial year|ay|assessment year|tax year)\s*20(?:1\d|2[0-5])-|\b20(?:1\d|2[0-5])-\d\d\b"
+
+
+# Central labour laws and the Code that took each one's place on 21 November 2025. Read on 29 December 2026:
+# - Industrial Relations Code, section 104 as amended, Gazette: https://egazette.gov.in/WriteReadData/2026/270186.pdf
+# - the 29 laws, by Code: https://www.pib.gov.in/PressReleasePage.aspx?PRID=2192524
+# - Social Security Code, section 164, items 1, 2 and 4 to 9 in force (Delhi High Court): https://indiankanoon.org/doc/32255130/
+#   Item 3, the Employees' Provident Funds Act, 1952, was NOT switched off: it has no rule here.
+_LABOUR_CODES = {
+    "Industrial Relations Code, 2020": ("industrial_relations", r"industrial disputes act|trade unions act|industrial employment \(?standing orders\)? act"),
+    "Code on Wages, 2019": ("wages", r"payment of wages act|minimum wages act|payment of bonus act|equal remuneration act"),
+    "Code on Social Security, 2020": ("social_security", (
+        r"payment of gratuity act|maternity benefit act|employees?['\u2019]?s?['\u2019]? state insurance act|"
+        r"employees?['\u2019]?s?['\u2019]? compensation act|workmen['\u2019]?s compensation act|unorganised workers['\u2019]? social security act")),
+    "Occupational Safety, Health and Working Conditions Code, 2020": ("occupational_safety", (
+        r"factories act|contract labour (?:\([^)]{0,40}\) )?act|inter-?state migrant work(?:men|ers) [^.]{0,60}?act|"
+        r"building and other construction workers \(?regulation[^.]{0,60}?act")),
+}
+
+
+def _labour_rule(code: str, key: str, acts: str) -> Rule:
+    short = re.sub(r",? \d{4}$", "", code)
+    return Rule(
+        f"labour_{key}_as_current", _LEGAL, re.compile(rf"\b(?:{acts})\b", _I),
+        re.compile(_REPLACED + rf"|\b{re.escape(short)}\b|\bbefore (?:21 )?november 2025\b", _I), None,
+        f"This Act is not the current law: the {code} took its place on 21 November 2025. Give the rule and the section of the Code from "
+        "the sources; name the old Act only as the earlier law, or for a dispute that arose before that date, and say so. When no source "
+        "gives the Code's rule, leave the rule out.")
+
+
+def _form_rule(new: str, old: tuple[str, ...]) -> Rule:
+    names = "|".join(old)
+    # A plain number ("Form 16") is a form under other laws too: only in a sentence about income tax.
+    about = r"(?=.*\b(?:tds|income[- ]?tax|salary|employer|itr|tax return)\b)" if old == ("16",) else ""
+    return Rule(
+        f"income_tax_form_{new}", re.compile(r"\bforms?\b", _I),
+        re.compile(rf"{'^' + about + '.*?' if about else ''}\bforms?(?:\s+nos?\.?)?\s*(?:\w+\s*(?:,|/|&|and|or)\s*(?:form\s*)?){{0,3}}(?:{names})\b", _I | re.DOTALL),
+        re.compile(rf"\b(?:form(?:\s+nos?\.?)?\s*|and |or |/\s*){new}\b|\b(?:formerly|earlier|previously|old)\s+(?:called\s+|known as\s+)?forms?\b|{_OLD_YEAR}", _I), None,
+        f"The Income-tax Rules, 2026 renumbered this form from 1 April 2026: Form {'/'.join(old)} is now Form No. {new}. Write "
+        f"\"Form No. {new} (formerly Form {'/'.join(old)})\"; use the old number alone only for income of 2025-26 and earlier, and say so. "
+        "When no source gives the new form, leave the form number out.",
+    )
+
+
 RULES: tuple[Rule, ...] = (
+    *(_form_rule(new, old) for new, old in INCOME_TAX_FORMS.items()),
+    *(_labour_rule(code, key, acts) for code, (key, acts) in _LABOUR_CODES.items()),
     Rule(
         "leprosy_ground", _DIVORCE_INDIA,
         re.compile(r"\bleprosy\b", _I),
@@ -359,7 +411,8 @@ def _quote(text: str, match: re.Match, width: int = 140) -> str:
 
 # Rules about a law that was replaced or struck down: a source that still names it proves nothing.
 REPLACED_LAW = frozenset({"leprosy_ground", "adultery_offence", "ipc_as_current", "crpc_as_current", "evidence_act_as_current",
-                          "income_tax_1961_as_current", "assessment_year_after_2026"})
+                          "income_tax_1961_as_current", "assessment_year_after_2026"}
+                         | {f"income_tax_form_{new}" for new in INCOME_TAX_FORMS} | {f"labour_{key}_as_current" for key, _ in _LABOUR_CODES.values()})
 
 
 def replaced_law(statement: str, whole: str = "") -> str:
@@ -368,6 +421,21 @@ def replaced_law(statement: str, whole: str = "") -> str:
     for rule in RULES:
         if (rule.key in REPLACED_LAW and rule.scope.search(f"{statement} {whole}") and rule.pattern.search(statement)
                 and not (rule.unless and rule.unless.search(statement)) and not (rule.article_unless and rule.article_unless.search(whole or statement))):
+            return rule.fix
+    return ""
+
+
+# Whole Acts that were replaced: every section an article cites from one is a section of the old law.
+_WHOLE_ACTS = frozenset({"ipc_as_current", "crpc_as_current", "evidence_act_as_current", "income_tax_1961_as_current"}
+                        | {f"labour_{key}_as_current" for key, _ in _LABOUR_CODES.values()})
+
+
+def rests_on_replaced_law(article: str) -> str:
+    """What is current instead, when the article keeps citing a replaced Act (three times or more) and nowhere says it was
+    replaced; '' otherwise."""
+    for rule in RULES:
+        if rule.key in _WHOLE_ACTS and rule.scope.search(article) and len(rule.pattern.findall(article)) >= 3 and not (
+                rule.unless and rule.unless.search(article)) and not (rule.article_unless and rule.article_unless.search(article)):
             return rule.fix
     return ""
 
@@ -406,6 +474,10 @@ WRITING_RULES = (
     "LEGAL ACCURACY (the article is about the law; a lawyer will check every sentence):\n"
     "- Use the current law only. Never list a repealed or omitted provision (e.g. leprosy was removed as a "
     "divorce ground in 2019).\n"
+    "- Labour law: since 21 November 2025 the four Labour Codes are the law (Industrial Relations, Wages, Social Security, "
+    "Occupational Safety), not the Industrial Disputes, Minimum Wages, Payment of Gratuity or Factories Acts.\n"
+    "- A judgment ends with its order. Never give an order, schedule or finding of a lower court as the result when the "
+    "judgment set it aside or changed it, and name each case as its own page names it.\n"
     "- State each legal test in the statute's own terms, with the section number; do not paraphrase it loosely.\n"
     "- Keep remedies apart: annulment of a void or voidable marriage is not divorce (e.g. Special Marriage Act "
     "Section 25 vs Section 27).\n"

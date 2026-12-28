@@ -184,7 +184,8 @@ def test_a_legal_topic_runs_both_query_sets_and_checks_each_leading_case_for_ove
             assert "sci.gov.in" in call["include"] and "digiscr.sci.gov.in" in call["include"]
             assert "indiankanoon.org" in call["include"] and "livelaw.in" not in call["include"]
         elif call["query"] in sets["current"]:
-            assert call["start_date"] == "2025-12-21"               # the last 12 months
+            # the last 12 months; an Act may have been replaced earlier than that, so its own check has no date
+            assert call["start_date"] == (None if "repealed" in call["query"] else "2025-12-21")
     checked = pack.legal_plan["checked_for_overruling"]
     assert checked[:2] == ["Amardeep Singh v. Harveen Kaur (2017)", "Shilpa Sailesh v. Varun Sreenivasan (2023)"]
     assert "Sureshta Devi v. Om Prakash (1991)" in checked          # found by the authority search

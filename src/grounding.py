@@ -117,6 +117,14 @@ def prompt_block(pack: dict, max_chars: int = 24000) -> str:
         "\"cited above\", \"linked above\" or \"per the source\".\n"
         "- When sources disagree, follow the most recent official one. Say \"as of <month year>\" or the date a "
         "rule applies from when the pack gives it.\n"
+        "- Offices, portals, forms, certificates, fees and time limits belong to the place their source is about: "
+        "never give one state's for another. For each place the readers are in, use the pack's own page for that "
+        "place; where the pack has none, tell the reader in one sentence to ask the local office.\n"
+        "- A judgment retells the orders of the courts below before it decides: give only what its final order says, under the "
+        "name of the case on its page.\n"
+        "- A graphic follows the same rule as a sentence: every figure, step and time limit in it is in the pack, for that very "
+        "thing. One chart compares one unit (visits a month with visits a month). No source for it: no graphic.\n"
+        "- A sentence or graphic that no source backs is taken out before anyone reads the article, so leave it out now.\n"
         "- Never mention the research pack, its fact ids, \"the sources\" or these rules in the article. When the "
         "pack does not cover something, write as a writer would (\"the Act does not say\", \"ask your District "
         "Officer\") or leave it out.\n"
@@ -199,6 +207,13 @@ def link_label_problems(html: str, pack: dict | None) -> list[str]:
             continue
         if any(name in anchor for name in _issuer_names(src.get("issuer", ""))):
             continue
+        if src.get("authority") == "government":
+            # An office's page is often titled with its web address only: words that say what the page states label it too
+            # ("certified copies at the Fard Centre"). Every one of them must be in its facts.
+            said = _label_words(" ".join([src.get("title", ""), *(f"{f.get('fact', '')} {f.get('quote', '')}" for f in src.get("facts") or [])]).lower())
+            words = _label_words(anchor)
+            if len(words) >= 2 and words <= said:
+                continue
         out.append(f'"{link["anchor"]}" on {link["href"]} (page title: "{src.get("title", "")[:90]}"'
                    + (f', issuer: {src["issuer"]}' if src.get("issuer") else "") + ")")
     return out

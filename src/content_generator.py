@@ -1041,7 +1041,7 @@ def settle_visuals(html: str, drafts) -> tuple[str, list[dict]]:
                 logger.info("Data graphic %s: numbers updated to match the article (%s -> %s)", spec.id,
                             sorted(vis.spec_numbers(spec)), sorted(vis.spec_numbers(fixed)))
                 specs[i] = fixed
-    unbacked = [s.id for s in specs if not vis.data_backed(s, html)]
+    unbacked = [s.id for s in specs if not vis.data_backed(s, html) or not vis.limits_in_context(s, html)]
     if unbacked:
         logger.info("Data graphic(s) with numbers not stated in the article dropped: %s", ", ".join(unbacked))
     kept = [s for s in specs if s.id in placed and s.id not in unbacked]

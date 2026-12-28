@@ -160,6 +160,49 @@ def skipped_kinds() -> frozenset[str]:
     return _skipped.get() | (OPINION_KINDS if _sensitive.get() else frozenset())
 
 
+_RATE_RE = re.compile(r"\b(?:a|an|per|each|every)\s+(hour|day|week|month|quarter|year)\b|\b(hourly|daily|weekly|monthly|quarterly|yearly|annual)", re.IGNORECASE)
+_RATE_WORD = {"hourly": "hour", "daily": "day", "weekly": "week", "monthly": "month", "quarterly": "quarter", "yearly": "year", "annual": "year"}
+
+
+def rate_units(items) -> set[str]:
+    """The periods the items of a chart are counted in ("a week", "per month")."""
+    found = [_RATE_RE.search(f"{i.label} {i.detail}") for i in items]
+    return {(m[1] or _RATE_WORD[m[2].lower()]).lower() for m in found if m}
+
+
+LIMIT_CONTEXT = 0.4
+
+
+def limits_in_context(spec: VisualSpec, article_html: str) -> bool:
+    """On a sensitive topic, every time limit a graphic shows is shown for the thing the article states it for. A timeline on
+    enforcing visits had a step "Sixty-day disposal target"; the article gave those sixty days to maintenance applications.
+    The best sentence with that limit must share enough of its words with the graphic, or the graphic goes."""
+    if not _sensitive.get():
+        return True
+    around = _label_words(f"{spec.title} {spec.caption}")
+    for item in spec.items:
+        limits = _periods(f"{item.label} . {item.detail}")
+        if not limits:
+            continue
+        mine = {w[:5] for w in around | _label_words(f"{item.label} {item.detail}")}
+        best = 0.0
+        for s in _sentences(article_html):
+            theirs = {w[:5] for w in _label_words(s)}
+            if theirs and limits & _periods(s):
+                best = max(best, len(theirs & mine) / len(theirs))
+        if best < LIMIT_CONTEXT:
+            return False
+    return True
+
+
+def spoken_lines(spec: VisualSpec) -> list[str]:
+    """What a graphic tells the reader, line by line: its title, each item, caption and alt text."""
+    sep = " | " if spec.kind == "comparison" else ": "
+    items = [i.label.strip() + (f"{sep}{i.detail.strip()}" if i.detail.strip() else "")
+             + (f" ({i.value:g}{' ' + spec.unit if spec.unit else ''})" if i.value is not None else "") for i in spec.items]
+    return [x for x in (spec.title.strip(), *items, spec.caption.strip(), spec.alt_text.strip()) if x]
+
+
 def usable_specs(specs) -> list[VisualSpec]:
     """Specs that can be drawn honestly; malformed ones are dropped, not guessed at, and so
     are kinds the client does not want (skipping()): their placeholders are then removed."""
@@ -194,6 +237,8 @@ def usable_specs(specs) -> list[VisualSpec]:
             continue
         if spec.kind == "stats" and not all(re.search(r"\d", i.label) for i in items):
             continue
+        if spec.kind in ("bar", "donut") and len(rate_units(items)) > 1:
+            continue        # "once a month" (1) drawn beside "three days a week" (3): the bars compare nothing
         seen.add(spec.id)
         out.append(spec.model_copy(update={"items": items, "alt_text": _cut(spec.alt_text, ALT_MAX)}))
         if len(out) >= MAX_GRAPHICS:

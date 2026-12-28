@@ -24,6 +24,8 @@ import logging
 import os
 import re
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -1850,6 +1852,34 @@ def _run_judge(model_cls, system: str, user: str, settings: QualitySettings, jud
     return None
 
 
+# The judge's marks by article text. The clean-up (src/claim_cleanup.py) only takes text out: the same marks hold, and
+# asking again would be one more paid call per article.
+_judgements: dict[tuple[str, str], object] = {}
+_marks_of: ContextVar[str] = ContextVar("reuse_marks_of", default="")
+
+
+@contextmanager
+def with_marks_of(html: str):
+    """Inside it the judge is not called: the marks it gave the article `html` are used for any version scored."""
+    token = _marks_of.set(html)
+    try:
+        yield
+    finally:
+        _marks_of.reset(token)
+
+
+def _marks(kind: str, html: str, ask):
+    earlier = _marks_of.get()
+    if earlier:
+        return _judgements.get((kind, earlier))
+    found = ask()
+    if found is not None:
+        if len(_judgements) > 40:
+            _judgements.clear()
+        _judgements[(kind, html)] = found
+    return found
+
+
 def judge_blog(view: ArticleView, pkg: ContentPackage, request: ContentRequest, settings: QualitySettings, judge: JudgeFn) -> BlogJudgement | None:
     user = (
         f"BRIEF\nTopic: {request.topic}\nAudience: {request.audience}\nTone: {request.tone}\n"
@@ -1858,7 +1888,7 @@ def judge_blog(view: ArticleView, pkg: ContentPackage, request: ContentRequest, 
            if request.experience.strip() else "")
         + f"ARTICLE TITLE: {pkg.blog_title}\n\nARTICLE ({view.word_count} words):\n{_article_as_text(view)}"
     )
-    return _run_judge(BlogJudgement, _BLOG_JUDGE_SYSTEM, user, settings, judge)
+    return _marks("blog", pkg.blog_html, lambda: _run_judge(BlogJudgement, _BLOG_JUDGE_SYSTEM, user, settings, judge))
 
 
 def judge_social(view: ArticleView, pkg: ContentPackage, request: ContentRequest, settings: QualitySettings, judge: JudgeFn) -> SocialJudgement | None:
@@ -1868,7 +1898,7 @@ def judge_social(view: ArticleView, pkg: ContentPackage, request: ContentRequest
         f"ARTICLE TITLE: {pkg.blog_title}\nARTICLE EXCERPT:\n{summary}\n\n"
         f"LINKEDIN POST:\n{pkg.linkedin_post}\n\nX POST:\n{pkg.x_post}\n\nINSTAGRAM CAPTION:\n{pkg.instagram_caption}"
     )
-    return _run_judge(SocialJudgement, _SOCIAL_JUDGE_SYSTEM, user, settings, judge)
+    return _marks("social", pkg.blog_html, lambda: _run_judge(SocialJudgement, _SOCIAL_JUDGE_SYSTEM, user, settings, judge))
 
 
 # ---------------------------------------------------------------------------

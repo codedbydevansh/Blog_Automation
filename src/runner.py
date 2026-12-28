@@ -226,7 +226,9 @@ def _research(req) -> dict | None:
 
     if not research.load_config().enabled:
         return None
-    pack = research.research_topic(req.title or ", ".join(req.keywords), list(req.keywords), niche=client_trade(_writing_for.get()))
+    client = _writing_for.get()
+    pack = research.research_topic(req.title or ", ".join(req.keywords), list(req.keywords), niche=client_trade(client),
+                                   audience=client_voice(client, getattr(req, "audience", "") or "", "")[0])
     path = research.save_pack(pack)
     logger.info("Row %d research: %s (%s)", req.row, pack.summary_line(), path.name)
     return pack.to_dict()

@@ -58,7 +58,7 @@ def test_prompt_block_has_today_the_facts_and_the_rules():
 
 def test_prompt_block_stays_within_its_budget():
     big = {**PACK, "sources": [{**PACK["sources"][0], "id": f"S{i}"} for i in range(1, 60)]}
-    assert len(grounding.prompt_block(big, max_chars=2000)) < 4000
+    assert len(grounding.prompt_block(big, max_chars=2000)) < 5000   # the rules' own text is about 3,100
 
 
 def test_seo_rules_hand_external_links_to_the_pack():

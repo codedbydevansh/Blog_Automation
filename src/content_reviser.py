@@ -21,6 +21,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+import claim_cleanup
 import fact_check
 import grounding
 import humanizer
@@ -44,6 +45,7 @@ from content_evaluator import (
     load_settings,
     repeats_existing,
     sensitive_request,
+    with_marks_of,
 )
 from content_generator import (
     NO_EM_DASH_RULE,
@@ -471,6 +473,40 @@ def _is_better(a: QualityReport, b: QualityReport) -> bool:
             > (b.passed, -b.fact_penalty(), -len(b.seo_failures()), b.overall_score))
 
 
+def without_unsupported(pkg: ContentPackage, report: QualityReport, evaluate: Callable[[ContentPackage], QualityReport],
+                        settings: QualitySettings) -> tuple[ContentPackage, QualityReport]:
+    """The article without the claims and graphics its sources do not back, scored again. Runs on every article written
+    from research, passed or not: a claim nobody can show a source for never waits for a reviewer to find it."""
+    fc = report.fact_check
+    if fc is None or not fc.checked or not fc.flagged():
+        return pkg, report
+    done = claim_cleanup.clean(pkg, fc)
+    if done.too_much:
+        # Not saved for review: the whole article would mislead whoever reads it, and trimmed it would say nothing.
+        from research import ResearchError
+
+        why = [f"{c.verdict}: {c.claim[:140]}" + (f" ({c.note[:200]})" if c.note else "") for c in fc.flagged_first()[:3]]
+        logger.warning("Too much of the article is not backed by its sources, so it is not kept: %s", "; ".join(why))
+        raise ResearchError(f"Needs research: {len(fc.flagged())} of {len(fc.claims)} facts in the article are outdated, wrong or in none of its sources, "
+                            f"so it was not saved. First: {why[0]}", details=why)
+    if not done.changed:
+        return pkg, report
+    logger.info("Took out what no source backs: %d sentence(s) or row(s), %d graphic(s)%s", len(done.sentences), len(done.graphics),
+                f" ({', '.join(done.graphics)})" if done.graphics else "")
+    for s in done.sentences:
+        logger.info("  taken out: %s", s[:160])
+    for c in done.left:
+        logger.info("  still there (title or heading): %s", c[:160])
+    p = done.package
+    with with_marks_of(pkg.blog_html):                 # scored by code, with the judge's marks it already has: no paid call
+        scored = evaluate(p)
+    new = flag_prompt_leaks(apply_fact_check(scored, done.report, settings),
+                            grounding.prompt_leaks(p.blog_title, p.meta_description, p.blog_html))
+    logger.info("After the clean-up: %s", new.summary_line())
+    _log_reasons(new)
+    return p, new
+
+
 def _summary(attempt: int, revised: list[str], report: QualityReport | None, error: str = "") -> AttemptSummary:
     if report is None:
         return AttemptSummary(attempt=attempt, revised=revised, error=error[:200])
@@ -607,6 +643,8 @@ def run_quality_gate(
             # minutes on another rewrite, humanize and judge round.
             logger.info("Revision %d did not improve on attempt %d; stopping revisions.", revisions, best_attempt)
             break
+
+    best_pkg, best_report = without_unsupported(best_pkg, best_report, lambda p: evaluate(p, request, settings), settings)
 
     reasons = list(best_report.failure_reasons)
     if not best_report.passed and revisions:

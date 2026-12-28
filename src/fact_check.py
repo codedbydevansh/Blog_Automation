@@ -194,6 +194,14 @@ class SourceRef(BaseModel):
         return self.updated or self.published
 
 
+def recite(refs: list[SourceRef], html: str) -> list[SourceRef]:
+    """The same sources, marked cited by the links the article has now."""
+    import grounding
+
+    linked = {grounding.url_key(href) for href in link_targets(html)}
+    return [r.model_copy(update={"cited": bool(r.url) and grounding.url_key(r.url) in linked}) for r in refs]
+
+
 def source_refs(pack: dict, html: str = "") -> list[SourceRef]:
     """The pack's sources, each marked cited when the article links to it."""
     import grounding
@@ -225,6 +233,8 @@ class FactCheckReport(BaseModel):
     claims: list[Claim] = Field(default_factory=list)
     # Facts or links the humanizer changed; that humanizer pass was undone (src/content_reviser.py).
     rewrite_changes: list[str] = Field(default_factory=list)
+    # What src/claim_cleanup.py took out of the article because no source backs it.
+    removed: list[str] = Field(default_factory=list)
     checked_at: str = ""
 
     def count(self, verdict: str) -> int:
@@ -287,6 +297,7 @@ class FactCheckReport(BaseModel):
                          "source_id": c.source_id, "evidence": c.evidence[:300], "note": c.note[:300]}
                         for c in flagged[:max_claims]],
             "rewrite_changes": self.rewrite_changes[:10],
+            "removed": [r[:300] for r in self.removed[:20]],
             "stale": self.stale_warning(),
         }
 
@@ -316,10 +327,13 @@ SYSTEM = (
     "numbers, what a law requires or allows, penalties, rights, procedures stated as rules, dates, deadlines, "
     "time limits, amounts, fees, rates, percentages, counts, statistics, named authorities, courts, officials, "
     "portals or schemes, court rulings and recent events. Include claims in the title, meta description and "
-    "image alt text. Every procedural instruction is a claim, even when written as advice (\"file the waiver "
+    "image alt text, and what every [graphic ...] shows. Every procedural instruction is a claim, even when written as advice (\"file the waiver "
     "with the first motion\", \"apply after six months\"): timing, waiting periods, waivers, which court or "
     "forum, the order of filings, who may apply, documents needed. Skip opinions, examples and general "
-    "statements nobody could check. One claim per fact: split a sentence that states several. Keep who a "
+    "statements nobody could check. Also skip plain care anyone would take that names no law, office, form, "
+    "required document, time limit or effect in law (\"ask the seller in writing\", \"compare the names on both "
+    "papers\", \"keep copies\"), and titles, headings or image descriptions that only name a subject. When such a "
+    "sentence also states what a record proves, who issues it or what the law does, that part is a claim. One claim per fact: split a sentence that states several. Keep who a "
     "rule is credited to in the claim (\"Section 13B gives...\", \"the Supreme Court held...\").\n"
     "2. Copy each claim word for word from the article (a sentence or the part of it that states the fact).\n"
     "3. Label it against the sources ONLY, never your own knowledge:\n"
@@ -338,6 +352,14 @@ SYSTEM = (
     "commentary (news, blogs, law firm pages). When sources conflict the higher one wins, and between equals "
     "the later one. Check every procedural instruction against the highest source on it. Cite the highest "
     "source that states a fact, not a news report of it.\n"
+    "   Judgments: a judgment first retells the parties' cases and the orders of the courts below, and decides at the "
+    "end. Read the final order. When the article gives an order, schedule, amount or finding of a lower court (or what a "
+    "party argued) as the result, and the same judgment set it aside, changed it or replaced it, the claim is superseded: "
+    "evidence = the final order, note = what was ordered instead. A case named in the article must be the case of the "
+    "page that is linked or quoted for it; under another case's name it is misattributed.\n"
+    "   Graphics: check each [graphic ...] line by line, where = \"graphic <its id>\". Its items are claims even when they are "
+    "a few words. Check the numbers with their units, that a time limit is shown for the thing the source sets it for, and that "
+    "steps are in the order the sources give. A graphic that shows something no source states is unsupported.\n"
     "4. For supported, contradicted and outdated give source_id and evidence: the exact words from that source, "
     "copied character for character (one sentence or less). For contradicted and outdated, say in note what the "
     "source says instead.\n"
@@ -374,16 +396,56 @@ def squash(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _sources_block(pack: dict, experience: str, max_chars: int) -> tuple[str, dict[str, str]]:
+_GAP = "\n[...]\n"
+_PASSAGE = 500
+
+
+def passages(text: str, about: str, limit: int, ending: bool = False) -> str:
+    """The parts of a page that speak about the article, in page order, at most `limit` characters. The first `limit`
+    characters are often a menu or a table of contents: a page's rule on dues sat past the cut, and the checker reported
+    "no source states this" about its very words. The page's start always stays (it says whose page it is).
+    ending: keep the last part too. A judgment ends with its order, and without it the orders it set aside look like the result."""
+    if len(text) <= limit:
+        return text
+    pieces, start = [], 0
+    while start < len(text):
+        end = min(start + _PASSAGE, len(text))
+        if end < len(text):
+            cut = max(text.rfind(". ", start + _PASSAGE // 2, end), text.rfind("\n", start + _PASSAGE // 2, end))
+            end = cut + 1 if cut > 0 else end
+        pieces.append(text[start:end])
+        start = end
+    words = [_words(squash(p)) for p in pieces]
+    seen_in = Counter(w for ws in words for w in ws)
+    wanted = _words(squash(about))
+    score = [sum(1 / seen_in[w] for w in ws & wanted) for ws in words]
+    keep, used = {0}, len(pieces[0])
+    for i in range(len(pieces) - 1, 0, -1) if ending else ():
+        if sum(len(pieces[j]) for j in range(i, len(pieces))) > limit // 3:
+            break
+        keep.add(i)
+        used += len(pieces[i]) + len(_GAP)
+    for i in sorted(set(range(1, len(pieces))) - keep, key=lambda i: (-score[i], i)):
+        if used + len(pieces[i]) + len(_GAP) <= limit:
+            keep.add(i)
+            used += len(pieces[i]) + len(_GAP)
+    out = ""
+    for i in sorted(keep):
+        out += (_GAP if i and i - 1 not in keep else "") + pieces[i]
+    return out
+
+
+def _sources_block(pack: dict, experience: str, max_chars: int, about: str = "") -> tuple[str, dict[str, str]]:
     """The <sources> prompt block and each source's checkable text: page text, fact quotes and the fact
-    statements themselves (the checker often quotes those; each was kept only because its quote is on the page)."""
+    statements themselves (the checker often quotes those; each was kept only because its quote is on the page).
+    about: the article, to show the passages of a long page that matter to it."""
     sources = pack.get("sources") or []
     per = max(2000, max_chars // max(1, len(sources)))
     texts: dict[str, str] = {}
     parts = []
     for s in sources:
         quotes = "\n".join(f"{f.get('quote', '')}\n{f.get('fact', '')}" for f in s.get("facts") or [])
-        page = (s.get("text") or "")[:per]
+        page = passages(s.get("text") or "", about, per, ending=s.get("authority") in ("supreme_court", "high_court"))
         texts[s["id"]] = f"{page}\n{quotes}"
         date = s.get("updated_date") or s.get("published_date") or "no date shown"
         facts = "\n".join(f"- {_origin(f)}{f['fact']} (quote: \"{f.get('quote', '')}\")" for f in s.get("facts") or [])
@@ -407,6 +469,95 @@ def _origin(fact: dict) -> str:
     return f"[{kind}{': ' + who if who else ''}] "
 
 
+# Lines that state nothing about the world: the date line, the scope sentence and the notice at the end.
+_NOT_A_CLAIM = re.compile(
+    r"^(?:last updated\b|updated on\b)|\bthis (?:article|guide|post|page)\b[^.]{0,60}\b(?:general information|not legal advice|not (?:tax|financial|medical) advice)\b"
+    r"|^(?:this|the|our) (?:guide|article|post)\b[^.]{0,40}\b(?:covers?|explains?|doesn't cover|does not cover|is about|deals with)\b"
+    r"|^it (?:doesn't|does not) cover\b", re.IGNORECASE)
+
+
+def not_a_claim(text: str) -> bool:
+    return bool(_NOT_A_CLAIM.search(squash(text)))
+
+
+def graphic_specs(pkg) -> list:
+    """The graphics the article shows (a spec without a placeholder is not drawn)."""
+    import visuals as vis
+
+    placed = set(vis.placeholder_ids(pkg.blog_html))
+    return [s for s in vis.usable_specs(getattr(pkg, "visuals", None)) if s.id in placed]
+
+
+def _graphic_lines(pkg) -> list[str]:
+    import visuals as vis
+
+    out = []
+    for s in graphic_specs(pkg):
+        out.append(f"[graphic {s.id}] a {s.kind} drawn in the article:")
+        out += [f"  - {line}" for line in vis.spoken_lines(s)]
+    return out
+
+
+# A case name as articles write it: "Rosy Jacob v. Jacob A. Chakramakkal", inside a link or an <em>.
+_MARKED_CASE = re.compile(r"<(em|i|a)\b([^>]*)>((?:(?!</?(?:em|i|a)\b).)*?\s(?:v\.?|vs\.?|versus)\s(?:(?!</?(?:em|i|a)\b).)*?)</\1>", re.IGNORECASE | re.DOTALL)
+_PARTY_ROLE = re.compile(r"\b(?:appellant|petitioner|respondent|plaintiff|defendant|applicant)", re.IGNORECASE)
+_COMMON_NAME = frozenset({"state", "union", "india", "government", "kumar", "singh", "sharma", "devi", "others", "another", "private", "limited",
+                          "pradesh", "haryana", "punjab", "delhi"})
+
+
+def _party_words(case: str) -> list[set[str]]:
+    sides = re.split(r"\s+(?:v\.?|vs\.?|versus)\s+", re.sub(r"[(,].*$", "", case), maxsplit=1, flags=re.IGNORECASE)
+    return [{w for w in re.findall(r"[a-z]{4,}", squash(s)) if w not in _COMMON_NAME} for s in sides]
+
+
+NEAR_ITS_NAME = 2500
+
+
+def wrong_case_names(html: str, pack: dict, claims: list[Claim] = ()) -> list[Claim]:
+    """Cases the article names that its sources do not: a link that opens another case (an article called
+    Shyamrao Korwate v. Deepak Tekam "Gaurav Nagpal v. Sumedha Nagpal"), or a case no source mentions. A case cited through
+    a later judgment that quotes it is right: there the words the claim rests on stand beside its name. Plain code."""
+    import grounding
+
+    pages = {str(s.get("id")): (grounding.url_key(s.get("url") or ""), squash(" ".join([str(s.get("title") or ""), str(s.get("text") or ""), *(
+        f"{f.get('fact', '')} {f.get('quote', '')} {f.get('case', '')}" for f in s.get("facts") or [])])), s) for s in pack.get("sources") or []}
+    out: list[Claim] = []
+    seen: set[str] = set()
+
+    def names(case: str, page: str) -> bool:
+        return all(not side or any(re.search(rf"\b{w}\b", page) for w in side) for side in _party_words(case))
+
+    def own_name(case: str, page: str, title: str) -> bool:
+        # The parties stand on a judgment's first page; further down it names the cases it cites. A page that opens
+        # with no parties (news, an Act) may name the case anywhere.
+        head = page[: len(squash(title)) + 1500]
+        return names(case, head if re.search(r"\b(?:versus|vs?\.?)\b", head) and _PARTY_ROLE.search(head) else page)
+
+    def quoted_there(case: str, sid: str, page: str) -> bool:
+        said = [c for c in claims if c.source_id == sid and c.evidence and names(case, squash(c.claim))]
+        for c in said:
+            piece = max((p.strip(" .,;:|[]") for p in re.split(r"\.{3,}|\u2026", squash(c.evidence))), key=len, default="")
+            at = page.find(piece) if len(piece) >= 15 else -1
+            if at >= 0 and names(case, page[max(0, at - NEAR_ITS_NAME): at + len(piece) + 300]):
+                return True
+        return False
+
+    for m in _MARKED_CASE.finditer(html or ""):
+        case = " ".join(re.sub(r"<[^>]+>", " ", m[3]).split())
+        if len(case) > 160 or not any(_party_words(case)) or case.lower() in seen:
+            continue
+        href = re.search(r"href=[\"']([^\"']+)", m[2]) if m[1].lower() == "a" else None
+        linked = next(((sid, page, s) for sid, (key, page, s) in pages.items() if href and key == grounding.url_key(href[1].replace("&amp;", "&"))), None)
+        if linked and not own_name(case, linked[1], str(linked[2].get("title") or "")) and not quoted_there(case, linked[0], linked[1]):
+            seen.add(case.lower())
+            out.append(Claim(claim=case, where="link", kind="law", verdict="misattributed", source_id=linked[0],
+                             note=f"the link opens another case or page: {linked[2].get('title') or linked[2].get('url')}"))
+        elif not linked and pages and not any(names(case, page) for _, page, _ in pages.values()):
+            seen.add(case.lower())
+            out.append(Claim(claim=case, kind="law", verdict="unsupported", note="no source names this case"))
+    return out
+
+
 def _article_block(pkg) -> str:
     from content_evaluator import parse_blocks
 
@@ -415,6 +566,7 @@ def _article_block(pkg) -> str:
         lines.append(f"[image alt] {pkg.image_alt}")
     blocks, _ = parse_blocks(pkg.blog_html)
     lines += [f"[{i}] {'## ' if b.is_heading else ''}{b.text}" for i, b in enumerate(blocks, 1)]
+    lines += _graphic_lines(pkg)
     return "<article>\n" + "\n".join(lines) + "\n</article>"
 
 
@@ -460,9 +612,37 @@ def on_page(evidence: str, page: str) -> bool:
     return not (_figures(evidence) - _figures(window))
 
 
+MAX_JOIN_DISTANCE = 1500
+
+
+def joined_quote(evidence: str, page: str) -> bool:
+    """Two or three exact pieces of one page joined with "...": each piece word for word, in page order and close
+    together. A quote cut short this way is on the page; anything looser is not evidence."""
+    parts = [p.strip(" .,;:|[]") for p in re.split(r"\.{3,}|\u2026", evidence)]
+    parts = [p for p in parts if p]
+    if not 2 <= len(parts) <= 3 or any(len(p) < 15 for p in parts):
+        return False
+    at = page.find(parts[0])
+    while at >= 0:
+        end = at + len(parts[0])
+        for p in parts[1:]:
+            nxt = page.find(p, end)
+            if nxt < 0 or nxt - end > MAX_JOIN_DISTANCE:
+                break
+            end = nxt + len(p)
+        else:
+            return True
+        at = page.find(parts[0], at + 1)
+    return False
+
+
 def verify(raw_claims: list[dict], texts: dict[str, str]) -> list[Claim]:
     """Claims from the checker, with every evidence quote checked against its source text."""
     squashed = {k: squash(v) for k, v in texts.items()}
+
+    def quoted(ev: str, page: str) -> bool:
+        return on_page(ev, page) or joined_quote(ev, page)
+
     out: list[Claim] = []
     seen: set[tuple[str, str]] = set()
     for item in raw_claims:
@@ -477,10 +657,10 @@ def verify(raw_claims: list[dict], texts: dict[str, str]) -> list[Claim]:
         if c.verdict in ("supported", *WRONG_VERDICTS):
             src = c.source_id.strip().upper()
             ev = squash(c.evidence)
-            if len(ev) >= 6 and (src not in squashed or not on_page(ev, squashed[src])):
+            if len(ev) >= 6 and (src not in squashed or not quoted(ev, squashed[src])):
                 # The checker sometimes names the wrong source: the quote counts where it really is.
-                src = next((k for k, page in squashed.items() if on_page(ev, page)), src)
-            if src not in squashed or len(ev) < 6 or not on_page(ev, squashed[src]):
+                src = next((k for k, page in squashed.items() if quoted(ev, page)), src)
+            if src not in squashed or len(ev) < 6 or not quoted(ev, squashed[src]):
                 c.note = (f"checker said {c.verdict}, but its evidence is not on source {src or '(none)'} "
                           f"(it quoted: \"{c.evidence[:160]}\"); " + c.note).strip("; ")
                 c.verdict, c.evidence, c.source_id = "unsupported", "", ""
@@ -498,17 +678,64 @@ def apply_replaced_law(claims: list[Claim], article: str) -> list[Claim]:
     one: a correction to the current Act was thrown out because a property portal still named the 1961 Act."""
     import legal_checks
 
+    old = legal_checks.rests_on_replaced_law(article)
     for c in claims:
         if c.verdict == "supported":
             now = legal_checks.replaced_law(c.claim, article)
+            if not now and old and c.is_legal and re.search(r"\b(?:sections?|sec\.)\s*\d|\bthe act\b", c.claim, re.IGNORECASE):
+                now = old          # "Section 2A lets ...": of the Act that is gone, which the article never says
             if now:
                 c.verdict, c.note = "outdated", f"{c.source_id} still names the old law. {now}"
         elif c.verdict in ("contradicted", "outdated"):
             now = legal_checks.replaced_law(c.evidence)
+            if now and "renumbered this form" in now and not re.search(r"\bforms?\b", c.claim, re.IGNORECASE):
+                now = ""       # an old form number in the source excuses only a claim about the form
             years = {n for n in _figures(squash(c.evidence)) if re.fullmatch(r"(?:19|20)\d\d", n)}
             if now and not legal_checks.replaced_law(c.claim, article) and set(_figures(squash(c.evidence))) - years <= set(_figures(squash(c.claim))):
                 c.note = f"the source still names the old law ({c.source_id}: \"{c.evidence[:120]}\"), so it does not speak against this. {now}"
                 c.verdict, c.source_id, c.evidence = "unsupported", "", ""
+    return claims
+
+
+# What a judgment did with the orders before it, as its last pages say.
+_CHANGED = re.compile(r"\b(?:set(?:ting)? aside|quash(?:ed)?|revers(?:e|ed|ing)|modif(?:y|ied|ication)|appeals? (?:is|are|stands?|deserves to be)?\s*(?:hereby |accordingly |therefore )*"
+                      r"(?:partly |partially )?allowed|we (?:transfer|direct instead|substitute))\b", re.IGNORECASE)
+_LOWER_COURT = r"district (?:judge|court)|civil (?:judge|court)|family court|trial (?:judge|court)|magistrate|sessions? (?:judge|court)|courts? below|labour court|tribunal|principal judge|commissioner"
+_LOWER = {"supreme_court": re.compile(rf"\b(?:{_LOWER_COURT}|high court|(?:learned )?single judge|division bench|impugned (?:order|judgment))\b", re.IGNORECASE),
+          "high_court": re.compile(rf"\b(?:{_LOWER_COURT}|impugned (?:order|judgment))\b", re.IGNORECASE)}
+_ORDERED = re.compile(r"\b(?:order(?:ed|s)?|direct(?:ed|s|ion|ions)?|grant(?:ed|s)?|allow(?:ed|s)?|award(?:ed|s)?|appoint(?:ed|s)?|got|get|gave|given|kept|shall|permitt?(?:ed|s)?|"
+                      r"dismiss(?:ed)?|reject(?:ed)?|held|decreed?|fix(?:ed)?|visitation|custody)\b", re.IGNORECASE)
+_SAYS_SO = re.compile(r"\b(?:set aside|overturn\w*|overrul\w*|quash\w*|modif\w*|revers\w*|changed|replaced|restored|upheld|raised|increased|on appeal|appeal\w*|earlier|at first|interim|"
+                      r"refused|wrongly|before the (?:supreme|high) court)\b", re.IGNORECASE)
+ORDER_AT_THE_END = 5000
+
+
+def apply_final_order(claims: list[Claim], pack: dict) -> list[Claim]:
+    """A lower court's order that the same judgment changed is not what the law or the case came to. The AI checker marked
+    "the father kept custody, the mother got three days a week" as supported: the words stand in the judgment, as the order
+    under appeal, and its last page gives the mother custody. Plain code: the quoted words sit before the final part, the
+    text around them speaks of a lower court, and the final part changes an order. A claim that says it was changed passes."""
+    pages = {str(s.get("id")): (str(s.get("authority") or ""), squash(s.get("text") or "")) for s in pack.get("sources") or [] if isinstance(s, dict)}
+    for c in claims:
+        authority, page = pages.get(c.source_id, ("", ""))
+        lower = _LOWER.get(authority)
+        if c.verdict != "supported" or lower is None or len(page) < ORDER_AT_THE_END or _SAYS_SO.search(c.claim) or not _ORDERED.search(c.claim):
+            continue
+        # What a higher court said ("the Supreme Court held ..."), quoted in this judgment, is no order under appeal.
+        if re.search(r"\b(?:supreme court|apex court)\b" + (r"|\bhigh court\b" if authority == "high_court" else ""), c.claim, re.IGNORECASE):
+            continue
+        ending = page[-ORDER_AT_THE_END // 2:]
+        change = _CHANGED.search(ending)
+        piece = max((p.strip(" .,;:|[]") for p in re.split(r"\.{3,}|\u2026", squash(c.evidence))), key=len, default="")
+        at = page.find(piece) if len(piece) >= 15 else -1
+        if change is None or at < 0 or at > len(page) - ORDER_AT_THE_END // 2:
+            continue
+        around = page[max(0, at - 250): at + len(piece)]
+        if not lower.search(around):
+            continue
+        said = ending[max(0, change.start() - 120): change.end() + 160].strip()
+        c.note = f"an order of a lower court, which this judgment changed at the end: \"...{said}...\". Give the final order. " + c.note
+        c.verdict = "superseded"
     return claims
 
 
@@ -572,6 +799,13 @@ def apply_hierarchy(claims: list[Claim], pack: dict) -> list[Claim]:
     return claims
 
 
+def by_rule(claims: list[Claim], html: str, pack: dict) -> list[Claim]:
+    """The rules that need no AI, over the checker's labels: higher sources first, final orders, replaced laws, case names."""
+    claims = [c for c in claims if not not_a_claim(c.claim)]
+    claims = apply_replaced_law(apply_final_order(apply_hierarchy(claims, pack), pack), article_text(html))
+    return claims + wrong_case_names(html, pack, claims)
+
+
 _cache: dict[str, FactCheckReport] = {}
 
 
@@ -583,10 +817,11 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
             "model": model() if ask is None else "custom", "sources": source_refs(pack, pkg.blog_html),
             "max_age_months": int(pack.get("max_age_months") or 0), "as_of": str(pack.get("today") or "")}
     key = hashlib.sha256(json.dumps([pkg.blog_title, pkg.meta_description, getattr(pkg, "image_alt", ""),
-                                     pkg.blog_html, pack.get("created_at"), experience]).encode()).hexdigest()
+                                     pkg.blog_html, _graphic_lines(pkg), pack.get("created_at"), experience]).encode()).hexdigest()
     if key in _cache:
         return _cache[key].model_copy(deep=True)
-    sources, texts = _sources_block(pack, experience, max_source_chars)
+    sources, texts = _sources_block(pack, experience, max_source_chars,
+                                    " ".join([pkg.blog_title, pkg.meta_description, article_text(pkg.blog_html)]))
     user = (f"Today: {pack.get('today', '')}\n\n{sources}\n\n{_article_block(pkg)}\n\n"
             "List and label every checkable factual claim in the article.")
     ask = ask or default_ask()
@@ -597,12 +832,13 @@ def check_article(pkg, pack: dict, experience: str = "", *, ask: Ask | None = No
         if "claims" not in data:
             raise ValueError("the fact checker returned no claims list")
         claims = verify([c for c in data["claims"] if isinstance(c, dict)], texts)
+        claims = [c for c in claims if not not_a_claim(c.claim) and squash(c.claim).strip(" .") != squash(pkg.blog_title).strip(" .")]
         whole = squash(" ".join([pkg.blog_title, pkg.meta_description, getattr(pkg, "image_alt", "") or "",
-                                 article_text(pkg.blog_html)]))
+                                 article_text(pkg.blog_html), *_graphic_lines(pkg)]))
         extra = [c for c in claims if not in_article(squash(c.claim), whole)]
         for c in extra:
             logger.info("Fact check: dropped a claim the article does not make: %s", c.claim[:140])
-        claims = apply_replaced_law(apply_hierarchy([c for c in claims if c not in extra], pack), article_text(pkg.blog_html))
+        claims = by_rule([c for c in claims if c not in extra], pkg.blog_html, pack)
     except Exception as exc:  # noqa: BLE001 - reported, never raised: the gate flags the article
         logger.warning("Fact check failed: %s", one_line(exc))
         return FactCheckReport(checked=False, error=one_line(exc, 300), **base)

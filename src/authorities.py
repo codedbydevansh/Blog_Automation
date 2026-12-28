@@ -66,8 +66,10 @@ def _source_text(src: dict) -> str:
 
 
 def _section_ok(text: str, section: str) -> bool:
-    sec = re.escape(section.strip().lower())
-    return bool(re.search(rf"\b(?:section|sec\.?|s\.)\s*{sec}\b", text, re.IGNORECASE))
+    # "9 and 10" is two sections; "13(1)" ends in a bracket, so a word boundary after it never matches.
+    parts = [p for p in re.split(r"\s*(?:,|&|\band\b)\s*", section.strip().lower()) if p]
+    return bool(parts) and all(re.search(
+        rf"\b(?:sections?|secs?\.?|s\.)\s*(?:\w+(?:\(\w+\))*\s*(?:,|&|and|or|to)\s*)*{re.escape(p)}(?![\w])", text, re.IGNORECASE) for p in parts)
 
 
 def complete_checklist(items: list[dict], pack: dict | None) -> list[dict]:

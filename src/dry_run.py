@@ -13,6 +13,7 @@ Writes logs/dry_runs/<date>/<slug>-<time>/:
     article.html   the article as it would go to WordPress, in a plain page to open in a browser
     report.md      the quality report: scores, the fact check, every source and claim
     research.json  the research pack
+    plan.json      the outline: sections, authorities checklist and scope
     approval.json  the Discord approval message a real run would post
     summary.json   the outcome in short, with the AI cost
     *.webp         the featured image and the in-article graphics
@@ -170,7 +171,7 @@ def run(topic: str, keywords: list[str] | None = None, *, generate, audience: st
     req = SimpleNamespace(row=0, title=topic, keywords=keywords, plan_id="", experience="", audience=audience, tone=tone)
     files: dict[str, str] = {}
     try:
-        pack_obj = (research_fn or research.research_topic)(topic, keywords, cfg=cfg)
+        pack_obj = (research_fn or research.research_topic)(topic, keywords, cfg=cfg, **({"audience": audience} if audience else {}))
     except research.ResearchError as exc:
         data = summary(topic, error=str(exc), usage=usage_snapshot(settle=30.0))
         (folder / "summary.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -191,6 +192,7 @@ def run(topic: str, keywords: list[str] | None = None, *, generate, audience: st
     package, featured = pictures(folder, gen.package)
     (folder / "article.html").write_text(article_page(package), encoding="utf-8")
     (folder / "report.md").write_text(report_to_markdown(gen.report, title=gen.package.blog_title), encoding="utf-8")
+    (folder / "plan.json").write_text(json.dumps(gen.package.plan or {}, ensure_ascii=False, indent=2), encoding="utf-8")
     files["article"] = str(folder / "article.html")
     files["report"] = str(folder / "report.md")
     used = usage_snapshot(settle=30.0)
