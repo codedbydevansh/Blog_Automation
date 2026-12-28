@@ -126,12 +126,12 @@ def test_the_command_is_headless_capped_and_carries_no_secret():
     assert argv[1:3] == ["-p", f"/seo audit {URL}"]
     assert argv[argv.index("--output-format") + 1] == "json"
     assert json.loads(argv[argv.index("--json-schema") + 1]) == sa.answer_schema("audit")
-    assert argv[argv.index("--max-budget-usd") + 1] == "15.00"
+    assert argv[argv.index("--max-budget-usd") + 1] == "2.00"
     assert argv[argv.index("--model") + 1] == "sonnet"
     assert "--strict-mcp-config" in argv and "--no-session-persistence" in argv
     assert "--dangerously-skip-permissions" not in argv
     assert "sk-ant-test-key-123" not in " ".join(argv)
-    assert kw["timeout"] == 45 * 60
+    assert kw["timeout"] == 20 * 60
 
 
 def test_the_claude_process_gets_no_api_key_and_no_other_secret(monkeypatch):
@@ -274,10 +274,26 @@ def test_the_spending_cap_and_timeout_can_be_set_per_command(monkeypatch):
     monkeypatch.setenv("SEO_AUDIT_MAX_BUDGET_USD_AUDIT", "20")
     monkeypatch.setenv("SEO_AUDIT_TIMEOUT_MINUTES_PAGE", "5")
     assert sa.budget_usd("audit") == 20 and sa.budget_usd("geo") == 5
-    assert sa.timeout_s("page") == 300 and sa.timeout_s("audit") == 45 * 60
+    assert sa.timeout_s("page") == 300 and sa.timeout_s("audit") == 20 * 60
     monkeypatch.setenv("SEO_AUDIT_MAX_BUDGET_USD", "-1")
     with pytest.raises(sa.SeoAuditError):
         sa.budget_usd("geo")
+
+
+def test_the_default_caps_fit_the_measured_runs_and_the_daily_limit(monkeypatch):
+    """GitHub #36: one full audit could spend $15 while all audits of a day may spend $5."""
+    import seo_audits
+    monkeypatch.delenv("SEO_AUDIT_DAILY_BUDGET_USD", raising=False)
+    measured = {"audit": (0.0182, 3.2), "page": (0.0119, 0.8), "geo": (0.0994, 1.6), "schema": (0.0240, 1.6), "local": (0.0135, 0.9)}
+    for kind, (cost, minutes) in measured.items():
+        assert sa.budget_usd(kind) >= 10 * cost and sa.timeout_s(kind) >= 6 * 60 * minutes
+    assert sum(sa.budget_usd(k) for k in sa.KINDS) <= seo_audits.daily_budget_usd()
+
+
+@pytest.mark.parametrize("path", sorted((Path(__file__).resolve().parents[1] / "docs/seo-audit/samples").glob("*.json")), ids=lambda p: p.stem)
+def test_the_saved_samples_fit_the_report_schema(path):
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert sa.validate(report, sa.report_schema()) == [] and path.stem.endswith("-" + report["type"])
 
 
 def test_hitting_the_spending_cap_is_reported_and_logged():

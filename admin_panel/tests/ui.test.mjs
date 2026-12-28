@@ -1338,6 +1338,8 @@ if (role === 'none') {
     && /Site research has not run for this client yet/.test(text()) && /Not researched yet/.test(text()));
   check('notes rendered as text, not HTML', !document.querySelector('#app img[src="x"]') && /<img src=x onerror/.test(text()));
   check('uploaded logo shown via signed URL', Boolean(document.querySelector('.avatar img[src^="https://proj.supabase.co/sign/"]')));
+  // Removed on purpose, the owner's decision (GitHub #44, 19 December 2026). A logo under 128 px still gets a
+  // warning in the automation's log (SHARP_LOGO_PX in src/client_look.py).
   check('no logo-size note on the client page', !$('#logo-small-note') && !/looks soft when enlarged/.test(text()));
   check('schedule and recent slots on the detail page', /2 a week on Tue, Thu at 10:00 Asia\/Kolkata/.test(text())
     && /Next slot/.test(text()) && /Missed/.test(text()) && /not filled within/.test(text()));

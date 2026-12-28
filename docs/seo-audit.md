@@ -136,15 +136,15 @@ claude -p "/seo <kind> <url>"
 
 ### Spending caps and timeouts
 
-Each run has a spending cap, enforced by the relay from the real cost when paying through OpenRouter (and by the CLI's own estimate as well), and a timeout. What a run spent is recorded on the audit even when it fails or times out. These caps are first guesses until the live runs are measured.
+Each run has a spending cap, enforced by the relay from the real cost when paying through OpenRouter (and by the CLI's own estimate as well), and a timeout. What a run spent is recorded on the audit even when it fails or times out. The defaults come from the live runs measured below, with Claude Haiku 5.5. Each cap is at least 10 times what that audit type cost, and one run of every type stays under the daily limit. With a dearer model (`sonnet`, the default without OpenRouter, is not measured yet), watch the first runs and raise the caps if one stops at its cap.
 
 | Command | `--max-budget-usd` | Timeout |
 |---|---|---|
-| audit | 15 | 45 min |
-| page | 3 | 15 min |
-| geo | 4 | 20 min |
-| schema | 3 | 15 min |
-| local | 4 | 20 min |
+| audit | 2 | 20 min |
+| page | 0.50 | 10 min |
+| geo | 1 | 10 min |
+| schema | 0.50 | 10 min |
+| local | 0.50 | 10 min |
 
 Override them for all commands with `SEO_AUDIT_MAX_BUDGET_USD` and `SEO_AUDIT_TIMEOUT_MINUTES`, or per command by adding the suffix, e.g. `SEO_AUDIT_MAX_BUDGET_USD_AUDIT`.
 
@@ -237,17 +237,26 @@ All five are mapped by Claude through `--json-schema`. The full audit also has t
 
 ## Sample runs, time and cost
 
-**Not run yet.** This first pass was build-only, with no API spend. The two sample clients are:
-
-- Synapse (CL-0016, WordPress): https://synapsetechsolution.com
-- POSH (CL-0003, other platform): https://poshworkplace.com
-
-To produce the samples and fill the table, set `ANTHROPIC_API_KEY`, then run each of the five commands against both clients (10 runs). Then run `--summary` and copy the result here and into the ticket. The worst case at the current caps is $58 (2 × (15+3+4+3+4)). Copy each `report.json` into `docs/seo-audit/samples/<host>-<kind>.json`.
+Six audits have completed, all on 18 December 2026, from the admin panel through OpenRouter with `anthropic/claude-haiku-5.5`. Every type has run at least once.
 
 | Command | Runs | Avg time | Max time | Avg cost | Max cost |
 |---|---|---|---|---|---|
-| audit | – | – | – | – | – |
-| page | – | – | – | – | – |
-| geo | – | – | – | – | – |
-| schema | – | – | – | – | – |
-| local | – | – | – | – | – |
+| audit | 1 | 3.1 min | 3.1 min | $0.0182 | $0.0182 |
+| page | 1 | 0.7 min | 0.7 min | $0.0119 | $0.0119 |
+| geo | 1 | 1.5 min | 1.5 min | $0.0994 | $0.0994 |
+| schema | 2 | 1.2 min | 1.6 min | $0.0196 | $0.0240 |
+| local | 1 | 0.9 min | 0.9 min | $0.0135 | $0.0135 |
+
+The costs are the CLI's own estimates; the relay that reads OpenRouter's real charge came a day later (GitHub #37). Nothing has run on the worker since that change, so the first audit after the next deploy is also its first live test.
+
+Reports are saved in `docs/seo-audit/samples/<host>-<kind>.json`. The agreed sample is ten: each type on Synapse (WordPress, https://synapsetechsolution.com) and on POSH (other platform, https://poshworkplace.com).
+
+| Command | Synapse | POSH |
+|---|---|---|
+| audit | not run | not run |
+| page | not run | not run |
+| geo | not run | not run |
+| schema | saved | not run |
+| local | saved | not run |
+
+The page and full audits above were on a client's site and the geo audit on another client's, so those reports stay in the admin panel and are not copied here. The eight missing runs would cost about $0.29 at the average costs above. To run them: set `SEO_OPENROUTER_API_KEY`, start the worker, run each from the client's SEO Audits menu, then save the reports and update both tables.

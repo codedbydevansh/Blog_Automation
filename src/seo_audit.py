@@ -64,11 +64,13 @@ SCORE_LABELS = {
     "local": "Local SEO Score",
 }
 
-# Defaults until the first live runs are measured (TK-1562). Override per kind with
+# Set from the six live runs of 18 December 2026 (docs/seo-audit.md, GitHub #36), all with Claude Haiku 5.5: the dearest cost
+# $0.10 and the longest took 3.1 minutes. Each cap is at least 10 times and each timeout at least 6 times what its kind needed,
+# and one run of every kind stays under the $5 a day all audits share. A dearer model needs higher caps. Override per kind with
 # SEO_AUDIT_MAX_BUDGET_USD_<KIND> / SEO_AUDIT_TIMEOUT_MINUTES_<KIND>, or for all kinds
 # without the suffix.
-DEFAULT_BUDGET_USD = {"audit": 15.0, "page": 3.0, "geo": 4.0, "schema": 3.0, "local": 4.0}
-DEFAULT_TIMEOUT_MIN = {"audit": 45, "page": 15, "geo": 20, "schema": 15, "local": 20}
+DEFAULT_BUDGET_USD = {"audit": 2.0, "page": 0.5, "geo": 1.0, "schema": 0.5, "local": 0.5}
+DEFAULT_TIMEOUT_MIN = {"audit": 20, "page": 10, "geo": 10, "schema": 10, "local": 10}
 
 # Where the worker image installs the skill (seo_worker/Dockerfile). Its scripts run only
 # through this launcher, which itself runs only the skill's own allowlisted scripts.

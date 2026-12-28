@@ -1,0 +1,184 @@
+{
+  "schema_version": "1.0",
+  "type": "local",
+  "url": "https://synapsetechsolution.com",
+  "client_id": "CL-0018",
+  "score_label": "Local SEO Score",
+  "overall_score": null,
+  "summary": "synapsetechsolution.com is a B2B digital agency with two disclosed offices (New Delhi HQ, Noida branch), not a brick-and-mortar local service, so the local map-pack factors apply only partly. The phone number is consistent between the visible text and the tel: link, but the entity markup is unreliable: the homepage Organization node is typed as both Person and Organization, its sameAs points to http://localhost/synapse-tech, the name varies between \"Synapse Solutions\" and \"Synapse Tech Solutions\", and neither office is marked up as a LocalBusiness or PostalAddress. No GBP, review or citation data was collected, so the overall Local SEO Score is left null rather than estimated.",
+  "category_scores": [
+    {
+      "name": "Google Business Profile",
+      "score": null,
+      "weight": null
+    },
+    {
+      "name": "NAP Consistency",
+      "score": 55,
+      "weight": null
+    },
+    {
+      "name": "Local Schema",
+      "score": 15,
+      "weight": null
+    },
+    {
+      "name": "Reviews & Reputation",
+      "score": null,
+      "weight": null
+    },
+    {
+      "name": "Location Pages",
+      "score": null,
+      "weight": null
+    },
+    {
+      "name": "Citations",
+      "score": null,
+      "weight": null
+    }
+  ],
+  "findings": [
+    {
+      "severity": "High",
+      "category": "Local Schema",
+      "title": "Organization sameAs points to a localhost URL",
+      "evidence": "Homepage JSON-LD contains \"sameAs\":[\"http://localhost/synapse-tech\"] on the Person/Organization node (@id https://synapsetechsolution.com/#person). The footer links to LinkedIn, Facebook and Instagram, but none of these appear in sameAs.",
+      "affected_url": "https://synapsetechsolution.com/",
+      "recommended_fix": "Replace the localhost sameAs with the real public profile URLs (LinkedIn company page, Facebook, Instagram), copied from the footer links. Do not add profiles that are not owned by the company.",
+      "effort": "Low"
+    },
+    {
+      "severity": "High",
+      "category": "Local Schema",
+      "title": "Organization entity typed as Person and Organization with a mismatched name",
+      "evidence": "Homepage JSON-LD: \"@type\":[\"Person\",\"Organization\"], \"name\":\"Synapse Solutions\"; the page <title> reads \"Synapse Tech Solutions | AI, Apps & Digital Products\". The Person type is applied to a company.",
+      "affected_url": "https://synapsetechsolution.com/",
+      "recommended_fix": "Use a single @type of Organization (or ProfessionalService) for the company entity, and remove Person from it. Use one canonical name in schema, title, and header, and match it to the registered business name.",
+      "effort": "Low"
+    },
+    {
+      "severity": "Medium",
+      "category": "Local Schema",
+      "title": "No LocalBusiness or PostalAddress markup for the two offices",
+      "evidence": "Contact page lists \"Office HQ — Coworkin, Kushal House, 39 Nehru Place, New Delhi, Delhi 110019\" and \"Branch — Pioneer House, A Block, 4th Floor, Sector-16, Noida, Uttar Pradesh 201301\". Counts on homepage and contact page: PostalAddress 0, LocalBusiness 0, streetAddress 0, addressLocality 0, GeoCoordinates 0. Schema types found: WebSite, WebPage, Person, ImageObject, Article.",
+      "affected_url": "https://synapsetechsolution.com/contact/",
+      "recommended_fix": "Add an Organization/ProfessionalService node with a location entry for each office (streetAddress, addressLocality, addressRegion, postalCode, addressCountry, telephone, url) and link it to the contact page. Add openingHoursSpecification only for hours that are confirmed. Before using the HQ address in local markup, confirm it is the business's own registered location, since it is a coworking address.",
+      "effort": "Medium"
+    },
+    {
+      "severity": "Medium",
+      "category": "NAP Consistency",
+      "title": "Company name varies across the site",
+      "evidence": "Page title and meta description say \"Synapse Tech Solutions\"; header logo, JSON-LD name, and copyright line say \"Synapse Solutions\" or \"synapsetechsolution\" (domain form). Phone +91-97-000-68684 matches between visible text and tel:+919700068684; address appears only on the contact page and the footer.",
+      "affected_url": "https://synapsetechsolution.com/",
+      "recommended_fix": "Choose one name and use it identically in the title, header, footer copyright, schema, and any directory or Google Business Profile listing. Keep the phone and address format identical wherever they appear.",
+      "effort": "Low"
+    },
+    {
+      "severity": "Medium",
+      "category": "Google Business Profile",
+      "title": "No Google Business Profile link or map embed on the site",
+      "evidence": "Homepage and contact page contain no google.com/maps link, maps.google reference, map iframe, or GBP URL (checked: 'google.com/maps' and 'maps.google' absent; 'g.page' 0; 'Google Business' 0).",
+      "affected_url": "https://synapsetechsolution.com/contact/",
+      "recommended_fix": "Check whether the business is eligible for a Google Business Profile at each office (a coworking address may not qualify; a staffed branch usually does). If eligible, claim and verify it, then link the profile and embed a map on the contact page. If not eligible, do not create one for the coworking address.",
+      "effort": "Medium"
+    },
+    {
+      "severity": "Low",
+      "category": "Location Pages",
+      "title": "Branch office has no dedicated location content",
+      "evidence": "The Noida branch appears only as one line on the contact page (\"Branch — Pioneer House ... Noida\"). The homepage and the crawled pages contain no location-specific content, and the site has no location page for either office.",
+      "affected_url": "https://synapsetechsolution.com/contact/",
+      "recommended_fix": "If the Noida office serves local clients, add a short location page with the address, team, and the services delivered from there. Keep the content specific to that office rather than duplicating the HQ text.",
+      "effort": "Medium"
+    }
+  ],
+  "action_plan": [
+    {
+      "priority": 1,
+      "title": "Fix the Organization entity: remove the localhost sameAs, replace it with real profile URLs, and make it a single Organization/ProfessionalService with one canonical name",
+      "why": "The entity markup is the most visible defect. A localhost sameAs and a Person type on a company weaken entity recognition for the brand and for AI and knowledge-graph systems.",
+      "severity": "High",
+      "effort": "Low",
+      "timeframe": "Week 1"
+    },
+    {
+      "priority": 2,
+      "title": "Unify the company name across title, header, footer, schema, and listings",
+      "why": "Two name variants on the same site split entity signals and make NAP matching unreliable across directories.",
+      "severity": "Medium",
+      "effort": "Low",
+      "timeframe": "Week 1"
+    },
+    {
+      "priority": 3,
+      "title": "Add LocalBusiness/ProfessionalService markup with PostalAddress for each office, after confirming the HQ address is a real business location",
+      "why": "Office addresses and phone numbers exist in the text but are not machine-readable, so search engines cannot tie them to the organization with confidence.",
+      "severity": "Medium",
+      "effort": "Medium",
+      "timeframe": "Weeks 2-3"
+    },
+    {
+      "priority": 4,
+      "title": "Check Google Business Profile eligibility for each office, claim and verify where eligible, then link it and embed a map on the contact page",
+      "why": "A verified profile is the main local-pack entity signal. The site currently has no link or map to any profile.",
+      "severity": "Medium",
+      "effort": "Medium",
+      "timeframe": "Weeks 2-4"
+    },
+    {
+      "priority": 5,
+      "title": "Add a dedicated Noida location page if that office serves local clients",
+      "why": "A location-specific page supports queries tied to that city and gives the branch its own content rather than a single contact-page line.",
+      "severity": "Low",
+      "effort": "Medium",
+      "timeframe": "Month 2"
+    }
+  ],
+  "limitations": [
+    "No Google Business Profile lookup, Maps data, or review data was collected. The skill's optional and paid data providers were not used, so GBP, review, and citation categories are null.",
+    "No citation or directory crawl was run, so NAP consistency is assessed only on the site itself, not on third-party listings.",
+    "Only the homepage and the contact page were fetched. The sitemap, blog, and portfolio pages were not crawled, so site-wide local signals are not fully covered.",
+    "The seo-local SKILL.md and its references were not found in the installed skill tree, so the checks were applied from the audit framework and the homepage/contact evidence rather than the local skill's full checklist.",
+    "curl is not installed on this host, so pages were fetched with the bundled fetch_page.py (raw HTTP, no rendering). JavaScript-injected content and rendered schema would not appear, and no visual or mobile check was run.",
+    "The overall Local SEO Score is null because the GBP, reviews, and citation categories were not measured; a score would have been an estimate."
+  ],
+  "details": {
+    "business_type": "Digital agency (B2B) with two disclosed offices (New Delhi HQ, Noida branch). Not a brick-and-mortar local service; local-pack relevance is partial.",
+    "gbp": {
+      "found": null,
+      "url": null,
+      "primary_category": null,
+      "notes": "Not searched. No GBP link, map embed, or GBP reference on the homepage or contact page. Eligibility of the coworking HQ address for a GBP listing needs to be checked."
+    },
+    "nap": {
+      "name": "Synapse Solutions / Synapse Tech Solutions (variants)",
+      "address": "HQ: Coworkin, Kushal House, 39 Nehru Place, New Delhi, Delhi 110019; Branch: Pioneer House, A Block, 4th Floor, Sector-16, Noida, Uttar Pradesh 201301",
+      "phone": "+91-97-000-68684",
+      "consistent": false,
+      "issues": [
+        "Company name differs between the page title (Synapse Tech Solutions) and the header/JSON-LD (Synapse Solutions).",
+        "Address appears only on the contact page and footer; no PostalAddress markup.",
+        "Phone is consistent between visible text and tel: link (+919700068684)."
+      ]
+    },
+    "reviews": {
+      "count": null,
+      "rating": null,
+      "source": null,
+      "notes": "No review data collected. No aggregateRating on the site, which is appropriate for self-published markup."
+    }
+  },
+  "run": {
+    "started_at": "2026-12-18T17:37:39.449482+00:00",
+    "duration_s": 52.7,
+    "cost_usd": 0.0135,
+    "num_turns": 10,
+    "model": "anthropic/claude-haiku-5.5",
+    "cli_version": "2.1.351",
+    "skill_version": "2.7.1",
+    "providers": [],
+    "source": "structured_output"
+  }
+}

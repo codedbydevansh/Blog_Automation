@@ -1,0 +1,230 @@
+{
+  "schema_version": "1.0",
+  "type": "schema",
+  "url": "https://synapsetechsolution.com",
+  "client_id": "CL-0018",
+  "score_label": "Structured Data Score",
+  "overall_score": 55,
+  "summary": "synapsetechsolution.com ships one valid JSON-LD @graph block (Rank Math) on every sampled page, with no Microdata or RDFa. The entity modelling is wrong: the company node is typed as both Person and Organization, an Article node sits on every page including the homepage, and one author sameAs points at http://localhost/synapse-tech. The company name is also inconsistent (\"Synapse Tech Solutions\" vs \"Synapse Solutions\"). Structured Data Score 55/100. Six pages sampled by raw HTTP fetch; no Google validators were run.",
+  "category_scores": [
+    {
+      "name": "Schema / Structured Data",
+      "score": 55,
+      "weight": 10
+    },
+    {
+      "name": "Technical SEO",
+      "score": null,
+      "weight": null
+    },
+    {
+      "name": "Content Quality",
+      "score": null,
+      "weight": null
+    },
+    {
+      "name": "On-Page SEO",
+      "score": null,
+      "weight": null
+    },
+    {
+      "name": "Performance (CWV)",
+      "score": null,
+      "weight": null
+    },
+    {
+      "name": "AI Search Readiness",
+      "score": null,
+      "weight": null
+    },
+    {
+      "name": "Images",
+      "score": null,
+      "weight": null
+    }
+  ],
+  "findings": [
+    {
+      "severity": "High",
+      "category": "Schema / Structured Data",
+      "title": "Company entity typed as Person",
+      "evidence": "Homepage @graph node #person has \"@type\": [\"Person\", \"Organization\"] and \"name\": \"Synapse Solutions\". The same node is the publisher for WebSite and Article.",
+      "affected_url": "https://synapsetechsolution.com/",
+      "recommended_fix": "Use @type Organization only, with @id https://synapsetechsolution.com/#organization. Keep the author as a separate Person node. See synapsetechsolution.com-audit/generated-schema.json.",
+      "effort": "Low"
+    },
+    {
+      "severity": "High",
+      "category": "Schema / Structured Data",
+      "title": "localhost URL in author sameAs",
+      "evidence": "Author Person \"Team Synapse\" has \"sameAs\": [\"http://localhost/synapse-tech\"].",
+      "affected_url": "https://synapsetechsolution.com/",
+      "recommended_fix": "Remove the localhost sameAs now. Add only verified public profile URLs.",
+      "effort": "Low"
+    },
+    {
+      "severity": "Medium",
+      "category": "Schema / Structured Data",
+      "title": "Article applied to non-article pages",
+      "evidence": "An Article node (@id .../#richSnippet, no url property) appears on /, /about/, /services/, /contact/ and /work-ccloser/, each with a page-specific @id.",
+      "affected_url": null,
+      "recommended_fix": "Remove the sitewide Article. Use WebPage (or AboutPage, ContactPage, CollectionPage where they fit). Use BlogPosting only on real post URLs.",
+      "effort": "Low"
+    },
+    {
+      "severity": "Medium",
+      "category": "Schema / Structured Data",
+      "title": "Inconsistent entity name",
+      "evidence": "Title and meta description say \"Synapse Tech Solutions\". og:site_name and the schema name say \"Synapse Solutions\".",
+      "affected_url": "https://synapsetechsolution.com/",
+      "recommended_fix": "Choose one brand/legal name and use it in the schema, og:site_name and the title tag. Confirm the legal name before changing it.",
+      "effort": "Low"
+    },
+    {
+      "severity": "Medium",
+      "category": "Schema / Structured Data",
+      "title": "Malformed ImageObject URL with double slash",
+      "evidence": "ImageObject @id and url: https://synapsetechsolution.com//wp-content/themes/synapse-solutions/assets/images/group-7.png",
+      "affected_url": "https://synapsetechsolution.com/",
+      "recommended_fix": "Fix the URL generator (theme asset helper or Rank Math image source) so the path has a single slash.",
+      "effort": "Low"
+    },
+    {
+      "severity": "Low",
+      "category": "On-Page SEO",
+      "title": "Two title elements in head",
+      "evidence": "The homepage has <title>Synapse Solutions</title> followed by the Rank Math <title>Synapse Tech Solutions | AI, Apps &amp; Digital Products</title>. Outside schema scope.",
+      "affected_url": "https://synapsetechsolution.com/",
+      "recommended_fix": "Remove the static theme title so only the Rank Math title remains.",
+      "effort": "Low"
+    },
+    {
+      "severity": "Low",
+      "category": "Schema / Structured Data",
+      "title": "SearchAction on WebSite gives no rich-result benefit",
+      "evidence": "WebSite has potentialAction SearchAction with target https://synapsetechsolution.com/?s={search_term_string}. Google removed the sitelinks search box in November 2024.",
+      "affected_url": "https://synapsetechsolution.com/",
+      "recommended_fix": "Optional: remove it. It is harmless, but it does not help rich results. The corrected WebSite node in generated-schema.json omits it.",
+      "effort": "Low"
+    },
+    {
+      "severity": "Low",
+      "category": "Schema / Structured Data",
+      "title": "No Service markup on services and case-study pages",
+      "evidence": "/services/ and /work-ccloser/ have only the sitewide graph (Person, Organization, WebSite, WebPage, Article). No Service or project-level type.",
+      "affected_url": "https://synapsetechsolution.com/services/",
+      "recommended_fix": "Add Service markup (and CreativeWork or Product for case studies) after verifying each service name and description from the page copy. Do not add unverified facts.",
+      "effort": "Medium"
+    },
+    {
+      "severity": "Low",
+      "category": "Schema / Structured Data",
+      "title": "Organization missing logo and contact data",
+      "evidence": "The company node has no logo, telephone, address, contactPoint or verified sameAs. The ImageObject group-7.png exists but its use as logo is not confirmed.",
+      "affected_url": "https://synapsetechsolution.com/",
+      "recommended_fix": "Add logo, contactPoint and public sameAs profiles once their values are confirmed by the site owner.",
+      "effort": "Low"
+    }
+  ],
+  "action_plan": [
+    {
+      "priority": 1,
+      "title": "Remove the localhost sameAs and the sitewide Article node",
+      "why": "The localhost URL is invalid on a public site and the Article on every page misstates what the pages are. Both are visible defects in the sampled HTML.",
+      "severity": "High",
+      "effort": "Low",
+      "timeframe": "Week 1"
+    },
+    {
+      "priority": 2,
+      "title": "Retype the company node as Organization and split out the author Person",
+      "why": "Google cannot attach the company's identity correctly to the entity while the company is typed as a Person. generated-schema.json gives the corrected homepage graph.",
+      "severity": "High",
+      "effort": "Low",
+      "timeframe": "Week 1"
+    },
+    {
+      "priority": 3,
+      "title": "Unify the company name across title, og:site_name and schema",
+      "why": "Two names for the same entity weakens entity recognition for search and AI systems.",
+      "severity": "Medium",
+      "effort": "Low",
+      "timeframe": "Week 1"
+    },
+    {
+      "priority": 4,
+      "title": "Fix the double slash in image URLs",
+      "why": "Malformed URLs in schema can fail to resolve as images.",
+      "severity": "Medium",
+      "effort": "Low",
+      "timeframe": "Week 2"
+    },
+    {
+      "priority": 5,
+      "title": "Add verified Service and logo/contact markup",
+      "why": "Adds accurate entity detail to the services and company pages once the facts are confirmed by the owner.",
+      "severity": "Low",
+      "effort": "Medium",
+      "timeframe": "Month 1"
+    }
+  ],
+  "limitations": [
+    "Raw HTTP fetch only (fetch_page.py, no rendering). JavaScript-injected JSON-LD would not appear; the blocks found are in server HTML.",
+    "Six pages sampled (/, /about/, /services/, /contact/, /work-ccloser/, /blog/) out of the site's full URL set. Individual blog post pages were not fetched, so BlogPosting coverage is unverified.",
+    "No Google Rich Results Test, Schema.org validator or Search Console data was used; results are from static inspection.",
+    "Legal company name, logo URL, public sameAs profiles, telephone, address and service names could not be verified and are listed as TO CONFIRM in SCHEMA-REPORT.md, not invented in the generated JSON-LD.",
+    "No Core Web Vitals, crawl-wide, or other category checks were run (schema-only scope), so only the Schema category is scored.",
+    "Files written under synapsetechsolution.com-audit/: SCHEMA-REPORT.md and generated-schema.json. The fetched homepage HTML was saved as raw/homepage.json by mistake (it is HTML, not JSON), and the page HTML is in raw/about.html, services.html, contact.html, work-ccloser.html, blog.html."
+  ],
+  "details": {
+    "detected_types": [
+      "Person",
+      "Organization",
+      "WebSite",
+      "WebPage",
+      "ImageObject",
+      "Article",
+      "CollectionPage"
+    ],
+    "generated_jsonld": [
+      {
+        "schema_type": "Organization",
+        "purpose": "Replace the Person+Organization company node on the homepage with an Organization node (@id https://synapsetechsolution.com/#organization). Also used as publisher and about target for WebSite and WebPage. Add to the homepage Rank Math @graph or set in Rank Math settings.",
+        "jsonld": "{\"@type\":\"Organization\",\"@id\":\"https://synapsetechsolution.com/#organization\",\"name\":\"Synapse Tech Solutions\",\"url\":\"https://synapsetechsolution.com/\",\"description\":\"Synapse Tech Solutions builds innovative websites, mobile apps, AI solutions and digital products that help businesses grow.\"}",
+        "to_confirm": [
+          "Legal company name (site uses both 'Synapse Tech Solutions' and 'Synapse Solutions')",
+          "logo URL (ImageObject group-7.png exists but its use as logo is not confirmed)",
+          "public sameAs profile URLs (none verified on the page)",
+          "telephone, address and contactPoint (not visible in sampled HTML)"
+        ]
+      },
+      {
+        "schema_type": "WebSite",
+        "purpose": "Corrected WebSite node for the homepage @graph. Drops the SearchAction, which gives no Google rich-result benefit since the sitelinks search box was removed in Nov 2024. Publisher now points at the Organization node.",
+        "jsonld": "{\"@type\":\"WebSite\",\"@id\":\"https://synapsetechsolution.com/#website\",\"url\":\"https://synapsetechsolution.com/\",\"name\":\"Synapse Tech Solutions\",\"publisher\":{\"@id\":\"https://synapsetechsolution.com/#organization\"},\"inLanguage\":\"en-US\"}",
+        "to_confirm": [
+          "Site name to use (see Organization name)"
+        ]
+      },
+      {
+        "schema_type": "WebPage",
+        "purpose": "Corrected homepage WebPage node. Replaces the sitewide Article node that was applied to all pages. Uses the homepage URL and the verified title/description.",
+        "jsonld": "{\"@type\":\"WebPage\",\"@id\":\"https://synapsetechsolution.com/#webpage\",\"url\":\"https://synapsetechsolution.com/\",\"name\":\"Synapse Tech Solutions | AI, Apps & Digital Products\",\"isPartOf\":{\"@id\":\"https://synapsetechsolution.com/#website\"},\"about\":{\"@id\":\"https://synapsetechsolution.com/#organization\"},\"inLanguage\":\"en-US\"}",
+        "to_confirm": [
+          "datePublished and dateModified could be added from the Rank Math values (article:published_time, article:modified_time) if the owner wants them, but they were left out here because they describe a page, not an article"
+        ]
+      }
+    ]
+  },
+  "run": {
+    "started_at": "2026-12-18T17:34:44.717972+00:00",
+    "duration_s": 95.0,
+    "cost_usd": 0.024,
+    "num_turns": 17,
+    "model": "anthropic/claude-haiku-5.5",
+    "cli_version": "2.1.351",
+    "skill_version": "2.7.1",
+    "providers": [],
+    "source": "structured_output"
+  }
+}
